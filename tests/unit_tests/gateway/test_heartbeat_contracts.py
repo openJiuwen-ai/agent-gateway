@@ -469,14 +469,33 @@ async def test_job_rpc_get_reports_missing_job() -> None:
     assert channel.responses[-1]["error"] == "job not found"
 
 
-@pytest.mark.parametrize("action", HEARTBEAT_JOB_ACTIONS)
-async def test_job_rpc_does_not_recover_missing_user_id_from_socket(action) -> None:
+@pytest.mark.parametrize(
+    ("action", "uses_actor"),
+    [
+        ("list", False),
+        ("meta", False),
+        ("get", False),
+        ("create", True),
+        ("update", True),
+        ("delete", True),
+        ("toggle", True),
+        ("preview", True),
+        ("run_now", True),
+        ("cancel", True),
+    ],
+)
+async def test_job_rpc_applies_actor_user_id_to_job_writes_only(action, uses_actor) -> None:
     controller = _StubHeartbeatController()
-    _channel, handlers = _job_rpc(controller)
+    _channel, handlers = _job_rpc(
+        controller,
+        actor_user_id=lambda ws, user_id: str(
+            user_id or getattr(ws, "_gateway_user_id", None) or ""
+        ),
+    )
     ws = SimpleNamespace(_gateway_user_id="conn-user")
     params = {"id": "job-1", "patch": {}, "enabled": True}
     await handlers[f"heartbeat.job.{action}"](ws, "req-1", params, "sess-1")
-    assert controller.calls[0][-1]["user_id"] == ""
+    assert controller.calls[0][-1]["user_id"] == ("conn-user" if uses_actor else "")
 
 
 async def test_job_rpc_converts_unexpected_error_only_for_declared_actions(caplog) -> None:

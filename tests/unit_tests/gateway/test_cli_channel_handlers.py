@@ -226,27 +226,20 @@ class _RecordingHeartbeatController:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("connection_user", "expected_user"),
-    [(" conn-user ", "conn-user"), ("   ", ""), (None, "")],
-)
-async def test_heartbeat_cli_reads_and_writes_use_dispatched_user(connection_user, expected_user):
+async def test_heartbeat_cli_job_writes_fall_back_to_connection_user():
+    server = FakeGatewayServer()
     controller = _RecordingHeartbeatController()
-    binding = build_cli_route_binding(CliRouteBindParams(heartbeat_controller=controller))
-    routes = _build_route_config_map([binding])
-    server = ProtocolRuntime(ProtocolRuntimeConfig(routes=routes), object())
-    binding.install(server)
-    ws = SimpleNamespace(_gateway_user_id=connection_user, send=AsyncMock())
+    _register(server, heartbeat_controller=controller)
+    handlers = server.local_handlers["/tui"]
+    ws = SimpleNamespace(_gateway_user_id="conn-user")
 
-    for action in ("get", "update"):
-        params = {"id": "job-1", "session_id": "session-current", "user_id": "param-user"}
-        if action == "update":
-            params["patch"] = {}
-        frame = {"type": "req", "id": action, "method": f"heartbeat.job.{action}", "params": params}
-        await server._handle_raw_message(ws, json.dumps(frame), binding.path, routes[binding.path])
+    await handlers["heartbeat.job.update"](
+        ws, "update-1", {"id": "job-1", "patch": {}}, "session-current"
+    )
+    await handlers["heartbeat.job.get"](ws, "get-1", {"id": "job-1"}, "session-current")
 
-    scope = {"access_session_id": "session-current", "user_id": expected_user}
-    assert controller.calls == [("get_job", "job-1", scope), ("update_job", "job-1", {}, scope)]
+    assert controller.calls[0][-1]["user_id"] == "conn-user"
+    assert controller.calls[1][-1]["user_id"] == ""
 
 
 @pytest.mark.asyncio

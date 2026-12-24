@@ -5628,7 +5628,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     # 响应壳 {ok, payload/error, code} 对齐 cron.job.*。
     from agent_gateway.heartbeat.job_rpc import make_heartbeat_job_handlers
 
-    # Web：未预期异常除 create 外继续上抛给 WebChannel；toggle 先校验 enabled 再校验 id。
+    # Web：user_id 只取请求携带值；未预期异常除 create 外继续上抛给 WebChannel；
+    # toggle 先校验 enabled 再校验 id。
     for method, handler in make_heartbeat_job_handlers(
         channel,
         heartbeat_controller,
