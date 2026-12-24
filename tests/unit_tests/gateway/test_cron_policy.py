@@ -34,7 +34,7 @@ async def test_resolve_max_jobs_per_user_unlimited_on_personal_edition() -> None
 
 
 @pytest.mark.asyncio
-async def test_resolve_max_jobs_per_user_defaults_when_repo_missing() -> None:
+async def test_resolve_max_jobs_per_user_unlimited_when_repo_missing() -> None:
     with (
         patch("agent_gateway.enterprise.is_enterprise", return_value=True),
         patch(
@@ -42,11 +42,11 @@ async def test_resolve_max_jobs_per_user_defaults_when_repo_missing() -> None:
             return_value=None,
         ),
     ):
-        assert await resolve_max_jobs_per_user() == DEFAULT_MAX_JOBS_PER_USER
+        assert await resolve_max_jobs_per_user() is None
 
 
 @pytest.mark.asyncio
-async def test_resolve_max_jobs_per_user_defaults_when_row_missing() -> None:
+async def test_resolve_max_jobs_per_user_unlimited_when_row_missing() -> None:
     repo = MagicMock()
     repo.get = AsyncMock(return_value=None)
     with (
@@ -56,7 +56,7 @@ async def test_resolve_max_jobs_per_user_defaults_when_row_missing() -> None:
             return_value=repo,
         ),
     ):
-        assert await resolve_max_jobs_per_user() == DEFAULT_MAX_JOBS_PER_USER
+        assert await resolve_max_jobs_per_user() is None
 
 
 @pytest.mark.asyncio
@@ -74,7 +74,21 @@ async def test_resolve_max_jobs_per_user_reads_managed_row() -> None:
 
 
 @pytest.mark.asyncio
-async def test_resolve_max_jobs_per_user_falls_back_on_repo_error() -> None:
+async def test_resolve_max_jobs_per_user_keeps_explicit_five() -> None:
+    repo = MagicMock()
+    repo.get = AsyncMock(return_value={"max_jobs_per_user": 5})
+    with (
+        patch("agent_gateway.enterprise.is_enterprise", return_value=True),
+        patch(
+            "agent_gateway.config.enterprise.access.get_enterprise_record_repository",
+            return_value=repo,
+        ),
+    ):
+        assert await resolve_max_jobs_per_user() == 5
+
+
+@pytest.mark.asyncio
+async def test_resolve_max_jobs_per_user_unlimited_on_repo_error() -> None:
     repo = MagicMock()
     repo.get = AsyncMock(side_effect=RuntimeError("db down"))
     with (
@@ -84,7 +98,7 @@ async def test_resolve_max_jobs_per_user_falls_back_on_repo_error() -> None:
             return_value=repo,
         ),
     ):
-        assert await resolve_max_jobs_per_user() == DEFAULT_MAX_JOBS_PER_USER
+        assert await resolve_max_jobs_per_user() is None
 
 
 @pytest.mark.asyncio
