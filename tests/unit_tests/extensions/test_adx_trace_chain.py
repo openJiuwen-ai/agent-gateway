@@ -106,6 +106,13 @@ async def test_retirement_wait_aggregates_queries_but_traces_delete(monkeypatch,
     router, _ = _router(_config(monkeypatch))
     api = router.test_api
     api.environments["old"] = {"id": "old", "tenant_id": "appliance", "status": "running"}
+
+    async def fail_first_query(response):
+        if len(api.requests) == 1:
+            response.status_code = 503
+
+    router._control.http.event_hooks["response"].append(fail_first_query)
+    router._probe_settings = replace(router._probe_settings, wait_running_interval_seconds=0.1)
     try:
         async with router._sandbox_lifecycle("alice") as lifecycle:
             router._fence_retired_instance(lifecycle, "old")
@@ -116,12 +123,16 @@ async def test_retirement_wait_aggregates_queries_but_traces_delete(monkeypatch,
     finally:
         await router.shutdown()
 
-    assert [r.method for r in api.requests] == ["GET", "DELETE", "GET"]
-    first, delete, last = api.requests
-    assert all(r.headers["traceparent"].endswith("-00") for r in (first, last))
+    assert [r.method for r in api.requests] == ["GET", "GET", "DELETE", "GET"]
+    first, retry, delete, last = api.requests
+    for query in (first, retry, last):
+        _, trace_id, _, flags = query.headers["traceparent"].split("-")
+        assert trace_id == UUID(query.headers["x-trace-id"]).hex == create.trace_id
+        assert flags == "00"
     request, wait, parent = exporter.get_finished_spans()
     assert wait.name == "gw.agent.retire.wait" and wait.parent.span_id == parent.context.span_id
-    assert wait.attributes["poll.count"] == 2 and wait.attributes["gateway.outcome"] == "success"
+    assert wait.attributes["poll.count"] == 3 and wait.attributes["gateway.outcome"] == "success"
+    assert wait.attributes["poll.last_error"] == "HTTP 503"
     assert request.name == "adx.control.request" and request.parent.span_id == wait.context.span_id
     assert delete.headers["traceparent"] == f"00-{create.trace_id}-{request.context.span_id:016x}-01"
 
@@ -162,6 +173,7 @@ async def test_resumed_create_uses_resuming_request_trace(tmp_path, monkeypatch,
             assert interrupted.content == replay.content
             assert interrupted.headers["x-request-id"] == replay.headers["x-request-id"]
             assert interrupted.headers["traceparent"].split("-")[1] == first.trace_id
+            assert json.loads(interrupted.content)["env"]["TRACEPARENT"].split("-")[1] == first.trace_id
         assert first.trace_id != second.trace_id
         exported = {f"{s.context.span_id:016x}": s.name for s in exporter.get_finished_spans()
                     if s.context.trace_id == int(second.trace_id, 16)}

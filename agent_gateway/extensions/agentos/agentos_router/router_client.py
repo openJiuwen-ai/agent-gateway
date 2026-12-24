@@ -4445,7 +4445,9 @@ class AgentOSRouterClient(AgentServerClient):
                 while True:
                     retry_at = lifecycle.delete_retry_at
                     polls += 1
-                    if await self._observe_retired_sandbox(lifecycle, allow_retry=retries < 3, polling=True):
+                    if await self._observe_retired_sandbox(
+                        lifecycle, allow_retry=retries < 3, polling=True, wait_op=wait_op,
+                    ):
                         return
                     if lifecycle.retired_exhausted:
                         lifecycle.attempt = None
@@ -4462,11 +4464,13 @@ class AgentOSRouterClient(AgentServerClient):
 
     async def _observe_retired_sandbox(
         self, lifecycle: _SandboxLifecycle, *, allow_retry: bool = True, polling: bool = False,
+        wait_op: TraceOperation | None = None,
     ) -> bool:
         """Return true only for an explicit absence; retry only after a positive observation."""
+        trace_id = wait_op.trace_id if wait_op is not None else None
         try:
-            # Suppress only the repeated GETs. A real DELETE below still belongs to the wait.
-            with unsampled_background_trace("gw.agent.retire.poll") if polling else nullcontext():
+            # Even without a wait span, suppress polling GETs only. Keep DELETE on the caller's trace.
+            with unsampled_background_trace("gw.agent.retire.poll", trace_id=trace_id) if polling else nullcontext():
                 await self._backend.get_agent_info(lifecycle.retired_instance)
         except AgentNotFoundError:
             # Keep retired_instance for the caller's generation check: a
@@ -4477,7 +4481,7 @@ class AgentOSRouterClient(AgentServerClient):
             lifecycle.retired_started_at = asyncio.get_running_loop().time()
             return True
         except AgentApiError as exc:
-            if polling and (wait_op := current_request_trace()) is not None:
+            if wait_op is not None:
                 error = f"HTTP {exc.status_code}" if exc.status_code else type(exc).__name__
                 wait_op.set_attribute("poll.last_error", error)
             lifecycle.retired_last_error = f"{type(exc).__name__}: {exc}"
