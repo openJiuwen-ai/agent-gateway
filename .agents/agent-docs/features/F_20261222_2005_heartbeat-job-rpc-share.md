@@ -23,14 +23,14 @@ design_note: 两侧同构处理器去重，不改公开契约、错误码、payl
 `#1149` 只合并了 TUI 侧内部的前置检查与错误映射，跨渠道仍是两份实现。
 
 现在 `agent_gateway/heartbeat/job_rpc.py` 的 `make_heartbeat_job_handlers` 提供唯一实现，
-两侧注册点各约 15 行；两个渠道文件共 -603/+30 行，新增共享模块 350 行。
+两侧注册点各约 15 行；两个渠道文件共 -603/+30 行，新增共享模块 351 行。
 
 ## 渠道差异（显式参数化，未统一）
 
 | 差异 | TUI | Web |
 | --- | --- | --- |
 | create 写入 | `channel_id=tui`、`source=tui_rpc` | `channel_id=web`、`source=web_rpc` |
-| 任务级写操作 user_id | 请求未带时回退 `ws._gateway_user_id` | 只用请求携带值 |
+| 任务级写操作 user_id | 只在直接调用省略 `user_id` 参数时回退到连接身份 | 只用分发值 |
 | 未预期异常 | 除 meta 外在处理器内记 warning 并回 `INTERNAL_ERROR`（`error=str(exc)`） | 仅 create 回 `INTERNAL_ERROR`，其余上抛给 WebChannel（`handler error: ...`） |
 | toggle 校验顺序 | 先 id 后 enabled | 先 enabled 后 id |
 
@@ -45,7 +45,21 @@ design_note: 两侧同构处理器去重，不改公开契约、错误码、payl
   “注册后填充引用字典”与直接实例两种装配方式。
 - **成功响应位置**：仍在 try 内（TUI 既有行为）；Web 无兜底捕获时与原先一样上抛。
 
-## 验证
+## !1208 CI 修订：区分省略参数与空身份
+
+`ProtocolRuntime` [在分发时归一化连接身份](F_20261222_2134_tui-dispatched-user-id.md)，
+纯空白会显式传入 `user_id=None`。`4e368c7f7` 将它与省略参数混淆，导致 `create` 再次读到原始空格。
+7 个任务级操作现在用独立默认值标记参数省略；显式 `None` 或空串均向控制器传空串，不回读连接。
+直接调用省略参数时保留 TUI 回退。未修改 Web 行为、分发器或南向代理。
+
+Windows、Python 3.14，使用仓库 `.venv` 和锁定的 agent-core `c08d6f8a`、agent-protocol `3d70ab8a`。
+`test_channel_dispatch_contracts.py::test_tui_heartbeat_create_uses_dispatched_user` 在共同基线
+`bdf0eabe7` 两项通过，修复前 1 项失败；新增 7 个操作 × 2 种显式空值的 14 项用例在修复前均失败。
+修复后用 `python -m pytest --no-cov` 运行上述分发文件、下列三个处理器测试文件及
+`test_web_channel_user_id.py`、`test_protocol_runtime_business_boundaries.py`、
+`test_inbound_identity_projection.py`，共 580 项通过。未在本地重跑全仓或初版差分矩阵。
+
+## 初版验证
 
 - **差分对照**：基线 `99c032250` 的两个模块从 git blob 加载，与候选在同一进程跑同一输入矩阵
   （2 渠道 × 3 种控制器引用 × 10 动作 × 参数变体 × 3 种 user_id × 3 种连接身份 × 2 种 session

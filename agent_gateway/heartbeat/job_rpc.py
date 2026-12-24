@@ -7,8 +7,8 @@
 
 - ``create`` 写入的 ``channel_id`` / ``source``；
 - 任务级写操作（``create`` / ``update`` / ``delete`` / ``toggle`` / ``preview`` /
-  ``run_now`` / ``cancel``）的 ``user_id``：``actor_user_id`` 决定请求未带 user_id
-  时是否回退到连接身份；``list`` / ``meta`` / ``get`` 始终只用请求携带的 user_id；
+  ``run_now`` / ``cancel``）仅在直接调用省略 ``user_id`` 时通过 ``actor_user_id``
+  回退到连接身份；分发器显式传入的 ``None`` 也是有效结果，不再回读连接；
 - 未预期异常：``internal_error_actions`` 中的动作在处理器内转成 ``INTERNAL_ERROR``
   响应（``log_internal_error`` 决定是否记 warning），其余继续上抛给渠道调度器；
 - ``toggle`` 的校验顺序：``toggle_checks_enabled_first`` 为真时先校验 ``enabled``
@@ -27,6 +27,7 @@ from agent_gateway.routing.route_binding import resolve_handler_ref
 logger = logging.getLogger(__name__)
 
 JobRpcHandler = Callable[..., Awaitable[None]]
+_USER_ID_UNSET = object()
 
 
 def make_heartbeat_job_handlers(
@@ -101,9 +102,9 @@ def make_heartbeat_job_handlers(
         return job_id
 
     def _actor(ws: Any, user_id: Any) -> str:
-        if actor_user_id is None:
+        if user_id is not _USER_ID_UNSET:
             return str(user_id or "")
-        return actor_user_id(ws, user_id)
+        return actor_user_id(ws, None) if actor_user_id is not None else ""
 
     async def _hb_job_list(ws, req_id, params, session_id, user_id=None):
         hc = await _require_controller(ws, req_id)
@@ -158,7 +159,7 @@ def make_heartbeat_job_handlers(
         except Exception as exc:
             await _unexpected("get", ws, req_id, exc)
 
-    async def _hb_job_create(ws, req_id, params, session_id, user_id=None):
+    async def _hb_job_create(ws, req_id, params, session_id, user_id=_USER_ID_UNSET):
         hc = await _require_controller(ws, req_id)
         if hc is None:
             return
@@ -182,7 +183,7 @@ def make_heartbeat_job_handlers(
         except Exception as exc:
             await _unexpected("create", ws, req_id, exc)
 
-    async def _hb_job_update(ws, req_id, params, session_id, user_id=None):
+    async def _hb_job_update(ws, req_id, params, session_id, user_id=_USER_ID_UNSET):
         hc = await _require_controller(ws, req_id)
         if hc is None:
             return
@@ -206,7 +207,7 @@ def make_heartbeat_job_handlers(
         except Exception as exc:
             await _unexpected("update", ws, req_id, exc)
 
-    async def _hb_job_delete(ws, req_id, params, session_id, user_id=None):
+    async def _hb_job_delete(ws, req_id, params, session_id, user_id=_USER_ID_UNSET):
         hc = await _require_controller(ws, req_id)
         if hc is None:
             return
@@ -225,7 +226,7 @@ def make_heartbeat_job_handlers(
         except Exception as exc:
             await _unexpected("delete", ws, req_id, exc)
 
-    async def _hb_job_toggle(ws, req_id, params, session_id, user_id=None):
+    async def _hb_job_toggle(ws, req_id, params, session_id, user_id=_USER_ID_UNSET):
         hc = await _require_controller(ws, req_id)
         if hc is None:
             return
@@ -261,7 +262,7 @@ def make_heartbeat_job_handlers(
         except Exception as exc:
             await _unexpected("toggle", ws, req_id, exc)
 
-    async def _hb_job_preview(ws, req_id, params, session_id, user_id=None):
+    async def _hb_job_preview(ws, req_id, params, session_id, user_id=_USER_ID_UNSET):
         hc = await _require_controller(ws, req_id)
         if hc is None:
             return
@@ -285,7 +286,7 @@ def make_heartbeat_job_handlers(
         except Exception as exc:
             await _unexpected("preview", ws, req_id, exc)
 
-    async def _hb_job_run_now(ws, req_id, params, session_id, user_id=None):
+    async def _hb_job_run_now(ws, req_id, params, session_id, user_id=_USER_ID_UNSET):
         hc = await _require_controller(ws, req_id)
         if hc is None:
             return
@@ -309,7 +310,7 @@ def make_heartbeat_job_handlers(
         except Exception as exc:
             await _unexpected("run_now", ws, req_id, exc)
 
-    async def _hb_job_cancel(ws, req_id, params, session_id, user_id=None):
+    async def _hb_job_cancel(ws, req_id, params, session_id, user_id=_USER_ID_UNSET):
         hc = await _require_controller(ws, req_id)
         if hc is None:
             return

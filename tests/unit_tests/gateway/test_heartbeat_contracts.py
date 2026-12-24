@@ -498,6 +498,16 @@ async def test_job_rpc_applies_actor_user_id_to_job_writes_only(action, uses_act
     assert controller.calls[0][-1]["user_id"] == ("conn-user" if uses_actor else "")
 
 
+@pytest.mark.parametrize("action", ["create", "update", "delete", "toggle", "preview", "run_now", "cancel"])
+@pytest.mark.parametrize("user_id", [None, ""])
+async def test_job_rpc_keeps_empty_dispatched_identity(action, user_id) -> None:
+    controller = _StubHeartbeatController()
+    _channel, handlers = _job_rpc(controller, actor_user_id=lambda ws, uid: "later-user")
+    params = {"id": "job-1", "patch": {}, "enabled": True}
+    await handlers[f"heartbeat.job.{action}"](object(), "req-1", params, "sess-1", user_id=user_id)
+    assert controller.calls[0][-1]["user_id"] == ""
+
+
 async def test_job_rpc_converts_unexpected_error_only_for_declared_actions(caplog) -> None:
     controller = _StubHeartbeatController(error=TypeError("boom"))
     channel, handlers = _job_rpc(
