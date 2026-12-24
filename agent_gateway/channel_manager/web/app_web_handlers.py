@@ -49,6 +49,7 @@ from agent_gateway.channel_manager.web.cron_access import (
     owned_job_or_none,
     ownership_request,
 )
+from agent_gateway.common.attachment_safety import is_forbidden_document
 from agent_gateway.common.config import (
     get_config,
     get_config_raw,
@@ -1976,14 +1977,13 @@ async def _upload_document_item_via_http(
     上传失败返回 ``None``（调用方保留原 base64 项）。
     """
     from agent_gateway.common.attachment_safety import (
-        is_forbidden_document,
         safe_session_dirname,
         safe_upload_filename,
     )
     from agent_gateway.routing.agent_http_bridge import upload_file_bytes_via_e2a
 
     filename = safe_upload_filename(
-        str(item.get("filename") or f"document-{index + 1}"),
+        str(item.get("filename") or item.get("name") or ""),
         fallback=f"document-{index + 1}",
     )
     if is_forbidden_document(filename=filename):
@@ -2022,10 +2022,10 @@ async def _upload_document_item_via_http(
 async def _pre_upload_attachments(
     params: dict[str, Any],
     *,
-    fields: dict[str, str | None],
+    fields: dict[str, Callable[[dict[str, Any]], bool] | None],
     upload: Callable[..., Awaitable[dict[str, Any] | None]],
 ) -> dict[str, Any]:
-    """按字段顺序共享内联预算；字段对应的类型为 None 时不筛选 type。"""
+    """按字段顺序共享内联预算；未指定筛选函数的字段处理所有字典项。"""
     from agent_gateway.common.attachment_safety import strip_data_uri_prefix
     from agent_gateway.routing.agent_http_bridge import E2A_PAYLOAD_MAX_BYTES
 
@@ -2054,26 +2054,35 @@ async def _pre_upload_attachments(
         # 上传失败时保留原 base64，由下游处理，不扣减后续条目的预算。
         return persisted if persisted is not None else item
 
-    for field, item_type in fields.items():
+    for field, matches in fields.items():
         items = params.get(field)
         if not isinstance(items, list):
             continue
         new_items: list[Any] = []
         for index, item in enumerate(items):
-            if isinstance(item, dict) and (item_type is None or item.get("type") == item_type):
+            if isinstance(item, dict) and (matches is None or matches(item)):
                 item = await _maybe_upload(item, index)
             new_items.append(item)
         params[field] = new_items
     return params
 
 
+def _is_document_media_item(item: dict[str, Any]) -> bool:
+    """与 AgentServer 的 _collect_document_items 对齐，仅在 type 缺省时按文件名判断。"""
+    item_type = item.get("type")
+    if item_type is not None:
+        return item_type == "document"
+    name = Path(str(item.get("filename") or item.get("name") or item.get("path") or "")).name.strip()
+    return name not in {"", ".", ".."} and not is_forbidden_document(filename=name)
+
+
 async def _pre_persist_large_documents(
     params: dict[str, Any], *, session_id: str | None, agent_client: Any, user_id: str | None
 ) -> dict[str, Any]:
-    """与 AgentServer 的 _collect_document_items 对齐，两个来源的超预算文档均需分块上传。"""
+    """分块上传 documents 和 media_items 中超预算的文档。"""
     return await _pre_upload_attachments(
         params,
-        fields={"documents": None, "media_items": "document"},
+        fields={"documents": None, "media_items": _is_document_media_item},
         upload=partial(
             _upload_document_item_via_http, session_id=session_id, agent_client=agent_client, user_id=user_id,
         ),
@@ -2146,7 +2155,7 @@ async def _pre_persist_large_media(
         return params
     return await _pre_upload_attachments(
         params,
-        fields={"media_items": "image"},
+        fields={"media_items": lambda item: item.get("type") == "image"},
         upload=partial(
             _upload_media_item_via_http, session_id=session_id, agent_client=agent_client, user_id=user_id,
         ),

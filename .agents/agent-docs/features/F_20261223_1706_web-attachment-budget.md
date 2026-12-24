@@ -9,7 +9,7 @@ files:
   - agent_gateway/channel_manager/web/app_web_handlers.py
   - tests/unit_tests/gateway/test_app_web_handlers.py
 designs: []
-design_note: 仅统一已有 Web 附件预处理，不改变请求、上传或持久化契约。
+design_note: 统一 Web 附件预处理，按已有文档识别规则补齐缺省类型的预算判断，不改变请求、上传或持久化契约。
 ---
 
 # Web 文档和图片预上传共用内联预算逻辑
@@ -31,3 +31,15 @@ Windows、Python 3.14.0，使用 core `c08d6f8a`、protocol `3d70ab8a` 源码。
 两个新增用例在原实现上也通过：检查跨列表共用预算、恰好用完、失败不扣减、类型过滤、无效编码、下标和对象身份。
 5 个集成用例从 Web 注册入口检查分块与最终请求顺序、内联和失败响应；使用模拟对端，未验证真实 AgentServer
 落盘或运行全仓测试。若变更开销估算、扫描字段或分块实现，需重新核对边界和下游请求。
+
+## !1253 检视修订
+
+`501ae9e71` 仅按显式类型筛选 `media_items`，缺省类型的文档既不扣减预算，也不会在超限时分块。
+对照 AgentServer `4b97dfd88` 的 `_collect_document_items` 和 `is_supported_document`，改由各字段传入筛选函数：
+文档入口接受显式 `document`，以及 `type` 缺省或为 `None` 且文件名有效、未命中禁用扩展名的项。
+按 `filename`、`name`、`path` 顺序识别；分块上传与下游存储一样用 `filename` 或 `name` 命名，仍校验归一化后的文件名。
+`documents` 列表与图片入口的筛选不变。
+
+同一环境下新增 3 个用例在修复前均失败，修复后重跑上述范围 343 通过。注册入口验证先发 `file.upload_chunk`，
+再发不含该文档 base64 的 `document.persist`；混合列表验证预算扣减及禁用扩展名、无文件名和显式图片的排除。
+对端仍为模拟，未验证真实落盘。
