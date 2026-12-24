@@ -216,6 +216,65 @@ async def test_db_store_update_keeps_identity(memory_store):
     assert (updated.group_id, updated.bot_id, updated.user_id) == ("g1", "b1", "u1")
 
 
+def _assert_second_precision(value: float | None) -> None:
+    assert value is not None
+    assert value == float(int(value))
+
+
+@pytest.mark.asyncio
+async def test_db_store_create_and_get_share_persisted_second_timestamps(memory_store):
+    store = GatewayDbCronJobStore()
+    created = await store.create_job(
+        name="喝柚子茶提醒",
+        cron_expr="0 0 9 * * ? *",
+        timezone="Asia/Shanghai",
+        description="每天早上 9 点提醒喝柚子茶",
+        targets="web",
+        group_id="g1",
+        bot_id="b1",
+        user_id="u1",
+    )
+    loaded = await store.get_job(created.id)
+    assert loaded is not None
+    _assert_second_precision(created.created_at)
+    _assert_second_precision(created.updated_at)
+    _assert_second_precision(created.next_run_at)
+    assert created.created_at == loaded.created_at
+    assert created.updated_at == loaded.updated_at
+    assert created.next_run_at == loaded.next_run_at
+    row = memory_store.rows[0]
+    assert datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00")).microsecond == 0
+    assert datetime.fromisoformat(str(row["updated_at"]).replace("Z", "+00:00")).microsecond == 0
+    if row.get("next_run_at"):
+        assert datetime.fromisoformat(str(row["next_run_at"]).replace("Z", "+00:00")).microsecond == 0
+
+
+@pytest.mark.asyncio
+async def test_db_store_update_keeps_created_at_and_returns_persisted_times(memory_store):
+    store = GatewayDbCronJobStore()
+    created = await store.create_job(
+        name="喝荔枝汁提醒",
+        cron_expr="0 0 9 * * ? *",
+        timezone="Asia/Shanghai",
+        description="每天早上 9 点提醒喝荔枝汁",
+        targets="web",
+        group_id="g1",
+        bot_id="b1",
+        user_id="u1",
+    )
+    updated = await store.update_job(created.id, {"enabled": False})
+    loaded = await store.get_job(created.id)
+    assert loaded is not None
+    assert updated.enabled is False
+    assert updated.created_at == created.created_at
+    assert updated.created_at == loaded.created_at
+    assert updated.updated_at == loaded.updated_at
+    assert updated.next_run_at == loaded.next_run_at
+    _assert_second_precision(updated.created_at)
+    _assert_second_precision(updated.updated_at)
+    _assert_second_precision(updated.next_run_at)
+
+
 def test_enterprise_registry_registers_cron_job_table():
     from agent_gateway.storage_assembly.layouts import build_gateway_store_registry
 
@@ -268,10 +327,11 @@ def test_should_use_db_schedule_follows_edition(monkeypatch):
 
 
 def test_datetime_to_db_value_is_naive_utc():
-    aware = datetime(2026, 3, 28, 1, 0, tzinfo=timezone.utc)
+    aware = datetime(2026, 3, 28, 1, 0, 0, 615928, tzinfo=timezone.utc)
     stored = datetime_to_db_value(aware)
     assert stored.tzinfo is None
     assert stored.hour == 1
+    assert stored.microsecond == 0
 
 
 @pytest.mark.asyncio
