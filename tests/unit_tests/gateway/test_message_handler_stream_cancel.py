@@ -183,6 +183,29 @@ async def test_background_cron_cleanup_preserves_newer_stream_processing(monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("enterprise", "mode", "legacy"), [
+    (True, "team", False), (False, "team", True), (True, "agent", True),
+])
+async def test_background_team_status_ownership(monkeypatch, enterprise, mode, legacy):
+    monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: enterprise)
+    handler = _TestMessageHandler.create()
+    monkeypatch.setattr(handler, "_send_processing_status", AsyncMock())
+    monkeypatch.setattr(handler, "_broadcast_task_global_running", AsyncMock())
+    envelope = e2a_from_agent_fields(
+        request_id="cron-team", channel_id="web", session_id="session", req_method=ReqMethod.CHAT_SEND,
+        params={"mode": mode}, metadata={"cron_session_stream": True}, is_stream=True,
+    )
+    await handler.register_background_stream(envelope, "session")
+    assert handler._stream_sessions["cron-team"] == "session"
+    await handler.finish_background_stream(envelope, "session")
+    assert "cron-team" not in handler._stream_sessions
+    sent = [call.kwargs["is_processing"] for call in handler._send_processing_status.await_args_list]
+    assert sent == ([True, False] if legacy else [])
+    if not legacy:
+        assert handler._broadcast_task_global_running.await_count == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("terminal_received", [False, True])
 async def test_background_cron_sends_only_one_processing_terminal(monkeypatch, terminal_received):
     handler = _TestMessageHandler.create()
