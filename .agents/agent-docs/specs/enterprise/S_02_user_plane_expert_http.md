@@ -24,8 +24,8 @@ files:
 | 类型 | spec |
 | 编号 / slug | S_02 / user_plane_expert_http |
 | 关联模块 | `agent_gateway/common`（路径表）；`agent_gateway/enterprise`（企业挂载与唯一性）；`agent_gateway/channel_manager/web`（用户面北向） |
-| 最近一次修订日期 | 2026-12-23 |
-| 关联 bugfix | [B_20261223_1507_user_plane_expert_http_conflict](../../bugfix/enterprise/B_20261223_1507_user_plane_expert_http_conflict.md) |
+| 最近一次修订日期 | 2026-12-24 |
+| 关联 feature | [F_20261224_2158_user-plane-expert-http](../../features/F_20261224_2158_user-plane-expert-http.md) |
 
 本规约定义企业版 Gateway 统一 HTTP 面上，用户面专家包专用网址与管理面模板同步网址如何共存。个人版不挂这些 HTTP 路由。
 
@@ -72,6 +72,7 @@ files:
 3. 用户面创建、删除路径不得与管理面 `POST /api/v1/agent-templates`、`DELETE /api/v1/agent-templates/{template_id}` 重合。
 4. 链路 mTLS 按是否完整匹配管理面路由判定角色。新的用户面创建、删除路径判为 `web-server`。
 5. 企业平面在挂完用户面路由后执行唯一性检查；发现重复则抛错，不回退个人版。
+6. 新增用户面 HTTP 路径前，须先与管理面已注册的 `(方法, 路径)` 比较；同名资源的写接口优先使用 `/actions/<动作>` 子路径。
 
 ## 5. 验证
 

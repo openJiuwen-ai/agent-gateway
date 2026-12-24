@@ -22,7 +22,6 @@ generated: true
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
 | [cron](#module-cron) |
-| [enterprise](#module-enterprise) |
 | [enterprise/config/effective](#module-enterprise-config-effective) |
 | [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
 | [extensions/agentos](#module-extensions-agentos) |
@@ -93,7 +92,6 @@ generated: true
 | [B_20261208_0918_welink-bindings-edition-check-at-import](channel_manager/web/B_20261208_0918_welink-bindings-edition-check-at-import.md) | B | WeLink 本地接口在并行单测中偶发被判为企业版而拒绝 | yechenzhen | 无独立 D：单模块的测试隔离缺陷修复，WeLink 本地接口的企业版判定规则没有变化，无独立设计。 |
 | [B_20261209_1436_enterprise_export_download](channel_manager/B_20261209_1436_enterprise_export_download.md) | B | 企业版资产导出下载 400/502，且 HTTP 北向仅企业版挂载 | whds5279 | 无独立 D：企业平面 download 按 token/url 分流，缺路由三元组改为 400，资产 HTTP 北向只在企业版挂载。 |
 | [B_20261220_1321_session-delete-completion](channel_manager/web/B_20261220_1321_session-delete-completion.md) | B | 会话删除失败时保留上下文，完成快照先到时仍能释放 | mingo007 | 无独立 D：修正既有会话删除结果的判断和轮询时序，不改变 RPC 或事件格式。 |
-| [B_20261223_1507_user_plane_expert_http_conflict](enterprise/B_20261223_1507_user_plane_expert_http_conflict.md) | B | 用户面创建专家被管理面路由截获导致 422 | whds5279 | 无独立 D：依据已评审修订方案，只改本分支新增且与管理面冲突的用户面路径，不改管理面同步契约。 |
 
 <a id="module-common"></a>
 
@@ -104,7 +102,6 @@ generated: true
 | [B_20261215_1553_parallel-swarmflow-round](cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
 | [B_20261217_0823_duplicate-processing-status](message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [B_20261222_1718_harmonyos-startup](startup/B_20261222_1718_harmonyos-startup.md) | B | 鸿蒙沙箱中 Gateway 配置初始化失败和单实例锁超时 | zhuyutong | 无独立 D：修复 #471 的启动故障，沿用原有配置和锁标记格式。 |
-| [B_20261223_1507_user_plane_expert_http_conflict](enterprise/B_20261223_1507_user_plane_expert_http_conflict.md) | B | 用户面创建专家被管理面路由截获导致 422 | whds5279 | 无独立 D：依据已评审修订方案，只改本分支新增且与管理面冲突的用户面路径，不改管理面同步契约。 |
 
 <a id="module-cron"></a>
 
@@ -117,14 +114,6 @@ generated: true
 | [B_20261215_1553_parallel-swarmflow-round](cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
 | [B_20261219_1749_cron-redis-publisher](cron/B_20261219_1749_cron-redis-publisher.md) | B | 定时任务直播的 Redis 发布任务在排空后退出 | mingo007 | 无独立 D：仅调整进程内串行发布任务的生命周期，不改变订阅接口和 Redis 协议。 |
 | [B_20261221_2130_cron-default-project-update](cron/B_20261221_2130_cron-default-project-update.md) | B | 默认项目下的定时任务编辑后无法保存 | zhuyutong | 无独立 D：修复默认项目回传时的校验错误，沿用既有接口和存储格式。 |
-
-<a id="module-enterprise"></a>
-
-## enterprise
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [B_20261223_1507_user_plane_expert_http_conflict](enterprise/B_20261223_1507_user_plane_expert_http_conflict.md) | B | 用户面创建专家被管理面路由截获导致 422 | whds5279 | 无独立 D：依据已评审修订方案，只改本分支新增且与管理面冲突的用户面路径，不改管理面同步契约。 |
 
 <a id="module-enterprise-config-effective"></a>
 
