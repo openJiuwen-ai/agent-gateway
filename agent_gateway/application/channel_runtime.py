@@ -3,13 +3,13 @@
 """消息通道生命周期运行记录与注册适配器。
 
 把「每族一套私有实例/task 字段」收敛为按 ChannelKey 的运行记录，供统一
-reconcile 与停止消费。本模块只含数据结构与注册语义适配，不 import 任何通道
-实现或可选 SDK，保持装配根冷启动不加载可选依赖。
+reconcile 与挂载/停止循环消费。本模块只含数据结构与注册语义适配，不 import
+任何通道实现或可选 SDK，保持装配根冷启动不加载可选依赖。
 
-三种注册语义收敛为适配器，旧 register_* 方法保留为兼容入口：
-- 共享入站：register_channel + 默认 _on_channel_message；
+三种注册适配器显式按调用方给定的 ChannelKey 调用 ChannelManager 入口：
+- 共享入站：register_channel_by_key + 默认 _on_channel_message；
 - 自带入站：register_channel_with_inbound（Web/TUI）；
-- 非消息代理：register_external_channel（ACP 等）。
+- 外部入站/代理：register_external_channel（ACP 等）。
 """
 
 from __future__ import annotations
@@ -47,12 +47,17 @@ class ChannelSpec:
 
     factory 惰性 import 并构造通道实例，返回 awaitable 以兼容 off-loop 导入。
     mount 默认继承通道目录的挂载声明，显式传入可覆盖单实例语义。
+    on_message 供 CUSTOM 入站适配器使用；on_start/on_stop 仅用于需要自定义
+    监听就绪或停机顺序的挂载项，其余实例走统一 start 任务与停止流程。
     """
 
     key: ChannelKey
     config: dict[str, Any]
     factory: Callable[[], Awaitable[Any]]
     mount: ChannelMountDeclaration | None = None
+    on_message: Callable[..., Any] | None = None
+    on_start: Callable[[ChannelRuntime], Awaitable[None]] | None = None
+    on_stop: Callable[[ChannelRuntime], Awaitable[None]] | None = None
 
     def __post_init__(self) -> None:
         if self.mount is None:
@@ -74,6 +79,17 @@ class ChannelRuntime:
     state: LifecycleState = LifecycleState.STOPPED
     last_error: str | None = None
     revision: int = 0
+    on_stop: Callable[[ChannelRuntime], Awaitable[None]] | None = None
+    adapter: ChannelLifecycleAdapter | None = None
+
+
+def constant_factory(value: Any) -> Callable[[], Awaitable[Any]]:
+    """把已构造实例包装为 ChannelSpec 所需的异步工厂。"""
+
+    async def _factory() -> Any:
+        return value
+
+    return _factory
 
 
 class ChannelLifecycleAdapter(ABC):
@@ -127,8 +143,7 @@ def adapter_for_inbound(
 ) -> ChannelLifecycleAdapter | None:
     """按挂载声明选择注册适配器；NONE 表示不注册为独立消息通道。
 
-    on_message 仅 CUSTOM 模式使用，预留给后续统一挂载循环接入自带入站通道；
-    当前生产装配仍通过 ChannelManager.register_channel_with_inbound 直连。
+    on_message 供 CUSTOM 模式（如 Web/TUI 自带入站）装配使用。
     """
     if mode is InboundMode.SHARED:
         return SharedInboundAdapter()

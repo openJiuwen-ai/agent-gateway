@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Mapping, Protocol, TypedDict
 
@@ -56,6 +57,12 @@ class SandboxCreateRequest:
     builtin: bool | None = None
     web_port: int | None = None
     trace_id: str | None = None
+    trace_env: Callable[[str | None], dict[str, str]] | None = None
+
+    def startup_env(self) -> dict[str, str] | None:
+        if self.trace_env is None:
+            return self.env_vars
+        return {**(self.env_vars or {}), **self.trace_env(None)}
 
 
 class SandboxBackend(Protocol):
@@ -119,7 +126,7 @@ class ManagedSandboxControl(ManagedControl[SandboxCreateRequest, SandboxInfo, di
         kwargs: dict[str, Any] = {
             "namespace": request.namespace, "name": request.name,
             "workspace": request.workspace, "runtime_spec": request.runtime_spec,
-            "env_vars": request.env_vars,
+            "env_vars": request.startup_env(),
         }
         if request.trace_id:
             kwargs["trace_id"] = request.trace_id

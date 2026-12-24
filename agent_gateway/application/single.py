@@ -10,11 +10,12 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 import logging
 import time
+import uuid as uuid_module
 from typing import TYPE_CHECKING, Any
-from uuid import uuid4
 
 from e2a.gateway_normalize import e2a_from_agent_fields
-
+from agent_gateway.common.protocol_methods import ReqMethod
+from agent_gateway.application.channel_mount import ChannelMountPlan
 from agent_gateway.application.connection import (
     _stop_web_runtime,
     _wait_for_web_channel_listening,
@@ -23,7 +24,6 @@ from agent_gateway.application.optional_channels import OptionalChannels
 from agent_gateway.application.services import assemble_services
 from agent_gateway.application.web import assemble_web, web_plaintext_host
 from agent_gateway.application.tui_acp import assemble_tui_acp
-from agent_gateway.common.protocol_methods import ReqMethod
 from agent_gateway.common.security.link_tls import ServerTLS
 from agent_gateway.startup.startup_context import StartupContext
 from agent_gateway.telemetry import shutdown_gateway_telemetry
@@ -45,68 +45,6 @@ def _agent_prewarm_enabled() -> bool:
     from agent_gateway.runtime.agent_prewarm import prewarm_enabled_by_env
 
     return prewarm_enabled_by_env()
-
-
-class AgentPrewarmSync:
-    """Share one debounce across startup, channel changes and local saves."""
-
-    def __init__(self, client: AgentServerClient, channel_manager: ChannelManager) -> None:
-        self._client = client
-        self._channel_manager = channel_manager
-        self._periodic: asyncio.Task[None] | None = None
-        self._pending: asyncio.Task[None] | None = None
-
-    def start(self) -> None:
-        if self._periodic is None and _agent_prewarm_enabled():
-            self._periodic = asyncio.create_task(self._run_periodic(), name="agent-prewarm-periodic-sync")
-
-    def schedule(self, name: str, *, delay_seconds: float = 1.0) -> None:
-        if not _agent_prewarm_enabled():
-            return
-        if self._pending is not None and not self._pending.done():
-            self._pending.cancel()
-        self._pending = asyncio.create_task(self._run_delayed(delay_seconds), name=name)
-
-    async def stop(self) -> None:
-        for task in (self._pending, self._periodic):
-            if task is not None:
-                task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
-
-    async def _run_periodic(self) -> None:
-        while True:
-            await asyncio.sleep(60)
-            await self._sync()
-
-    async def _run_delayed(self, delay_seconds: float) -> None:
-        with suppress(asyncio.CancelledError):
-            await asyncio.sleep(max(0.0, delay_seconds))
-            await self._sync()
-
-    async def _sync(self) -> None:
-        # The switch and registrations can change while a sync is waiting.
-        if not _agent_prewarm_enabled():
-            return
-        try:
-            channels = {
-                channel for channel in self._channel_manager.enabled_channels
-                if channel.lower() not in _AGENT_PREWARM_EXCLUDED_CHANNELS
-            }
-            envelope = e2a_from_agent_fields(
-                request_id=f"agent-prewarm-sync-{uuid4().hex[:8]}",
-                channel_id="",
-                req_method=ReqMethod.AGENT_PREWARM_SYNC,
-                params={"enabled_channels": sorted(channels)},
-            )
-            response = await self._client.send_request(envelope)
-            if not getattr(response, "ok", False):
-                logger.warning(
-                    "[App] agent.prewarm.sync failed (non-fatal): agent.prewarm.sync rejected: %s",
-                    getattr(response, "payload", None),
-                )
-        except Exception as exc:  # noqa: BLE001 - prewarming must not block Gateway configuration
-            logger.warning("[App] agent.prewarm.sync failed (non-fatal): %s", exc)
 
 
 @dataclass
@@ -182,22 +120,103 @@ async def start_web_core(
     return web_task
 
 
-async def run_single(ctx: StartupContext) -> None:
-    from agent_gateway.common.config import get_config
+class AgentPrewarmSync:
+    """合并并周期执行 agent.prewarm.sync，预热失败不阻断配置回调。"""
 
+    def __init__(self, client: AgentServerClient, channel_manager: ChannelManager) -> None:
+        self._client = client
+        self._channel_manager = channel_manager
+        self._periodic_task: asyncio.Task[None] | None = None
+        self._debounce_task: asyncio.Task[None] | None = None
+
+    async def _sync(self) -> None:
+        if not _agent_prewarm_enabled():
+            return
+        try:
+            prewarm_channels = {
+                channel
+                for channel in self._channel_manager.enabled_channels
+                if channel.lower() not in _AGENT_PREWARM_EXCLUDED_CHANNELS
+            }
+            env = e2a_from_agent_fields(
+                request_id=f"agent-prewarm-sync-{uuid_module.uuid4().hex[:8]}",
+                channel_id="",
+                req_method=ReqMethod.AGENT_PREWARM_SYNC,
+                params={"enabled_channels": sorted(prewarm_channels)},
+            )
+            resp = await self._client.send_request(env)
+            if not getattr(resp, "ok", False):
+                raise RuntimeError(
+                    f"agent.prewarm.sync rejected: {getattr(resp, 'payload', None)}"
+                )
+        except Exception as exc:  # noqa: BLE001 - prewarm never blocks Gateway config
+            logger.warning("[App] agent.prewarm.sync failed (non-fatal): %s", exc)
+
+    async def _periodic(self) -> None:
+        while True:
+            await asyncio.sleep(60)
+            await self._sync()
+
+    def start(self) -> None:
+        if self._periodic_task is None and _agent_prewarm_enabled():
+            self._periodic_task = asyncio.create_task(
+                self._periodic(), name="agent-prewarm-periodic-sync",
+            )
+
+    def schedule(self, name: str, *, delay_seconds: float = 1.0) -> None:
+        if not _agent_prewarm_enabled():
+            return
+        if self._debounce_task is not None and not self._debounce_task.done():
+            self._debounce_task.cancel()
+        self._debounce_task = asyncio.create_task(self._run_delayed(delay_seconds), name=name)
+
+    async def _run_delayed(self, delay_seconds: float) -> None:
+        with suppress(asyncio.CancelledError):
+            await asyncio.sleep(max(0.0, delay_seconds))
+            await self._sync()
+
+    async def stop(self) -> None:
+        for task in (self._debounce_task, self._periodic_task):
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+        self._debounce_task = self._periodic_task = None
+
+
+def _web_tls_contexts(ctx: StartupContext) -> tuple[str, Any, Any]:
+    # 证书先于任何连接加载，配置非法时立即终止启动。
+    web_tls = ServerTLS.from_env("web")
+    plaintext_host = web_plaintext_host(ctx.web_host, tls_enabled=web_tls.enabled)
+    web_ssl_context = web_tls.ssl_context(host=ctx.web_host)
+    # 动态代理端口面向浏览器共享证书，但不继承 19000 的可选 mTLS 要求。
+    web_proxy_listener_ssl_context = (
+        web_tls.ssl_context(host=ctx.web_host, verify_clients=False)
+        if web_ssl_context is not None
+        else None
+    )
+    return plaintext_host, web_ssl_context, web_proxy_listener_ssl_context
+
+
+async def _sync_proactive_tick_job(cron_controller: Any) -> None:
+    try:
+        from agent_gateway.common.config import get_config
+        from agent_gateway.cron.proactive_cron_sync import sync_proactive_tick_job
+
+        await sync_proactive_tick_job(cron_controller, get_config())
+    except Exception as e:  # noqa: BLE001 - 启动兜底，不阻断 Gateway 启动
+        logger.warning("[App] proactive.tick auto-register failed (non-fatal): %s", e)
+
+
+async def run_single(ctx: StartupContext) -> None:
     agent_server_url = ctx.agent_server_url
     shutdown_event = ctx.shutdown_event
     process_start_t0 = ctx.process_start_t0
-    startup_import_phases = ctx.startup_import_phases
-    config_saved_factory = ctx.config_saved_factory
-    restart_gateway = ctx.restart_gateway
-
     logger.info("[App] Gateway starting, connecting AgentServer: %s", agent_server_url)
-    for import_stage, marked_at in startup_import_phases:
+    for import_stage, marked_at in ctx.startup_import_phases:
         logger.info(
             "[App] startup import stage=%s process_elapsed=%.2fs",
-            import_stage,
-            marked_at - process_start_t0,
+            import_stage, marked_at - process_start_t0,
         )
     # 阶段耗时基准:冻结 EXE 排查启动超时要用各阶段时间戳对齐 Desktop 日志。
     startup_t0 = time.monotonic()
@@ -205,25 +224,13 @@ async def run_single(ctx: StartupContext) -> None:
     def log_startup_stage(stage: str) -> None:
         logger.info(
             "[App] startup stage=%s process_elapsed=%.2fs run_elapsed=%.2fs",
-            stage,
-            time.monotonic() - process_start_t0,
-            time.monotonic() - startup_t0,
+            stage, time.monotonic() - process_start_t0, time.monotonic() - startup_t0,
         )
 
     ctx.log_stage = log_startup_stage
     ctx.startup_t0 = startup_t0
     log_startup_stage("run_entered")
-    # Certificates load before anything connects, so bad settings stop startup.
-    web_tls = ServerTLS.from_env("web")
-    plaintext_host = web_plaintext_host(ctx.web_host, tls_enabled=web_tls.enabled)
-    web_ssl_context = web_tls.ssl_context(host=ctx.web_host)
-    # The dynamic web-proxy ports are browser-facing and share the certificate,
-    # but not 19000's optional mTLS requirement.
-    web_proxy_listener_ssl_context = (
-        web_tls.ssl_context(host=ctx.web_host, verify_clients=False)
-        if web_ssl_context is not None
-        else None
-    )
+    plaintext_host, web_ssl_context, web_proxy_listener_ssl_context = _web_tls_contexts(ctx)
     restart_request = GatewayRestartRequest()
     from agent_gateway.startup.deployment_profile import resolve_deployment_profile
 
@@ -233,27 +240,21 @@ async def run_single(ctx: StartupContext) -> None:
     if finalized_profile is None:
         raise RuntimeError("deployment profile was not finalized during service assembly")
     deployment_profile = finalized_profile
-    web_channel = web_task = tui_assembly = optional_channels = None
-    protocol_runtime_task = prewarm = None
-    config_updater = None
+    web_channel = tui_assembly = optional_channels = mount_plan = prewarm = None
+    protocol_runtime_task = config_updater = None
     restart_requested = False
     try:
         ctx.preprocessor = ctx.preprocessor.with_credential_access(services.credential_access)
         client = services.client
-        message_handler = services.message_handler
-        im_inbound = services.im_inbound
-        im_outbound = services.im_outbound
         cron_controller = services.cron_controller
-        config_updater = services.config_updater
         channel_manager = services.channel_manager
+        config_updater = services.config_updater
         prewarm = AgentPrewarmSync(client, channel_manager)
-
-        _on_config_saved = config_saved_factory(
+        _on_config_saved = ctx.config_saved_factory(
             client=client, cron_controller=cron_controller,
             schedule_agent_prewarm_sync=prewarm.schedule,
             restart_request=restart_request,
         )
-
         web_channel, homepage_request_dispatched = assemble_web(
             profile=deployment_profile, services=services, ctx=ctx,
             on_config_saved=_on_config_saved,
@@ -261,17 +262,9 @@ async def run_single(ctx: StartupContext) -> None:
             web_proxy_listener_ssl_context=web_proxy_listener_ssl_context,
             plaintext_host=plaintext_host,
         )
-        web_task = await start_web_core(web_channel, services, log_startup_stage)
-        services.start_preparation()
-        tui_assembly = await assemble_tui_acp(
-            profile=deployment_profile, services=services, ctx=ctx,
-            on_config_saved=_on_config_saved,
-        )
-        protocol_runtime = tui_assembly.protocol_runtime
-
         optional_channels = OptionalChannels(
-            channel_manager=channel_manager, message_handler=message_handler,
-            im_inbound=im_inbound, im_outbound=im_outbound,
+            channel_manager=channel_manager, message_handler=services.message_handler,
+            im_inbound=services.im_inbound, im_outbound=services.im_outbound,
             agent_server_ext=services.agent_server_ext, web_channel=web_channel,
             deployment_profile=deployment_profile,
             initial_channels_conf=ctx.initial_channels_conf,
@@ -279,52 +272,45 @@ async def run_single(ctx: StartupContext) -> None:
             schedule_agent_prewarm_sync=prewarm.schedule,
             log_stage=log_startup_stage,
         )
+        mount_plan = ChannelMountPlan(
+            owner=optional_channels, services=services, log_stage=log_startup_stage,
+        )
+        web_task = await mount_plan.mount_web_core(web_channel)
+        services.start_preparation()
+        tui_assembly = await assemble_tui_acp(
+            profile=deployment_profile, services=services, ctx=ctx,
+            on_config_saved=_on_config_saved,
+        )
+        await mount_plan.mount_protocol_channels(tui_assembly)
+        protocol_runtime = tui_assembly.protocol_runtime
         optional_channels.start_a2a()
         optional_channels.install()
-
         prewarm.start()
-
-        # 主动推荐：按 config 自动注册/删除 proactive.tick 定时 job
-        try:
-            from agent_gateway.cron.proactive_cron_sync import sync_proactive_tick_job
-            await sync_proactive_tick_job(cron_controller, get_config())
-        except Exception as e:  # noqa: BLE001  # 兜底：启动时 proactive job 注册失败不阻断 Gateway 启动
-            logger.warning("[App] proactive.tick auto-register failed (non-fatal): %s", e)
+        await _sync_proactive_tick_job(cron_controller)
         # 先同步完成监听绑定，避免 IDE/ACP 子进程在端口尚未就绪时连接导致多次重试。
         await protocol_runtime.start()
         logger.info(
-            "[App] gateway server listening (elapsed %.2fs)",
-            time.monotonic() - startup_t0,
+            "[App] gateway server listening (elapsed %.2fs)", time.monotonic() - startup_t0,
         )
         log_startup_stage("gateway_server_listening")
         protocol_runtime_task = asyncio.create_task(
-            protocol_runtime.wait_until_closed(),
-            name="tui-acp-protocol-runtime",
+            protocol_runtime.wait_until_closed(), name="tui-acp-protocol-runtime",
         )
-        if web_channel is not None:
-            logger.info(
-                "[App] started: Web %s://%s:%s%s  AgentServer: %s  Press Ctrl+C to exit. (elapsed %.2fs)",
-                "wss" if web_ssl_context is not None else "ws",
-                ctx.web_host,
-                ctx.web_port,
-                ctx.web_path,
-                agent_server_url,
-                time.monotonic() - startup_t0,
-            )
+        logger.info(
+            "[App] started: Web %s://%s:%s%s  AgentServer: %s  Press Ctrl+C to exit. (elapsed %.2fs)",
+            "wss" if web_ssl_context is not None else "ws",
+            ctx.web_host, ctx.web_port, ctx.web_path, agent_server_url,
+            time.monotonic() - startup_t0,
+        )
         log_startup_stage("ready")
-
         channel_config_task = optional_channels.schedule_initial_configuration()
-
         tasks_to_wait = [
-            task
-            for task in (protocol_runtime_task, web_task, channel_config_task)
+            task for task in (protocol_runtime_task, web_task, channel_config_task)
             if task is not None
         ]
         if tasks_to_wait:
             restart_requested = await _wait_for_gateway_tasks_or_restart(
-                tasks_to_wait,
-                restart_request,
-                shutdown_event,
+                tasks_to_wait, restart_request, shutdown_event,
             )
     except asyncio.CancelledError:
         pass
@@ -345,8 +331,8 @@ async def run_single(ctx: StartupContext) -> None:
                 pass
         if tui_assembly is not None:
             await tui_assembly.stop()
-        if web_task is not None:
-            await _stop_web_runtime(web_channel, web_task)
+        if mount_plan is not None:
+            await mount_plan.stop_web()
         if optional_channels is not None:
             await optional_channels.stop_channels()
 
@@ -355,4 +341,4 @@ async def run_single(ctx: StartupContext) -> None:
         logger.info("[App] Gateway stopped")
 
     if restart_requested:
-        restart_gateway()
+        ctx.restart_gateway()

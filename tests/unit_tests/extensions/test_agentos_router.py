@@ -289,6 +289,26 @@ def test_managed_router_defaults_to_a_data_connection() -> None:
     assert not isinstance(connection, SouthboundAgentClient)
 
 
+@pytest.mark.asyncio
+async def test_register_web_handlers_binds_container_file_client_for_agentos_router() -> None:
+    from agent_gateway.channel_manager.base import RobotMessageRouter
+    from agent_gateway.channel_manager.web.app_web_handlers import WebHandlersBindParams, _register_web_handlers
+    from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+
+    router = _router_client(FakeAdxControlClient())
+    router_channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    _register_web_handlers(WebHandlersBindParams(channel=router_channel, agent_client=router))
+    assert router_channel.container_file_client is router
+    methods = router_channel.registered_methods()
+    assert "file.raw.read" not in methods
+    assert "file.raw.write" not in methods
+    assert "file.content.write" not in methods
+
+    plain_channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    _register_web_handlers(WebHandlersBindParams(channel=plain_channel, agent_client=WebSocketConnection()))
+    assert plain_channel.container_file_client is None
+
+
 class FakeRegistryClient:
     def __init__(self) -> None:
         self.registered: list[AgentInfo] = []
@@ -979,6 +999,139 @@ async def test_webui_connection_closed_skips_non_ready_runtime(status: AgentStat
     assert response.payload == {"status": "closed"}
     assert backend.create_calls == 1
     assert backend.send_calls == 1
+    await client.shutdown()
+
+
+def _cron_sessions_delete_envelope(*, user_id: str = "u1") -> E2AEnvelope:
+    return E2AEnvelope(
+        request_id="req-cron-sessions",
+        channel="__cron__",
+        user_id=user_id,
+        session_id=None,
+        method=ReqMethod.CRON_SESSIONS_DELETE.value,
+        params={"cron_id": "job-1"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_cron_sessions_delete_does_not_cold_start_when_no_runtime() -> None:
+    """cron.sessions.delete 在没有就绪实例时不得冷启动沙箱（no-op 成功）。
+
+    A deleted account has no sandbox to hold any session. Starting one just to
+    be told there is nothing to delete would bring the sandbox back.
+    """
+    backend = FakeAdxControlClient()
+    agent_manager = AgentManager()
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
+
+    response = await client.send_request(_cron_sessions_delete_envelope())
+
+    assert response.ok
+    assert response.payload == {"status": "noop", "results": [], "failed_count": 0}
+    assert backend.create_calls == 0
+    assert await agent_manager.list_user_agents("u1") == []
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cron_sessions_delete_forwards_to_ready_runtime() -> None:
+    """cron.sessions.delete 在已有 READY builtin 时正常转发，不额外建沙箱。"""
+    backend = FakeAdxControlClient()
+    agent_manager = AgentManager()
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
+
+    await client.send_request(_envelope())
+    await asyncio.sleep(0.05)
+
+    response = await client.send_request(_cron_sessions_delete_envelope())
+
+    assert response.ok
+    assert backend.create_calls == 1
+    assert backend.send_calls == 2
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [AgentStatus.CREATING, AgentStatus.FAILED])
+async def test_cron_sessions_delete_skips_non_ready_runtime(status: AgentStatus) -> None:
+    """删除会话遇到未就绪实例时不等待、不新建，直接 no-op 成功。"""
+    backend = FakeAdxControlClient()
+    agent_manager = AgentManager()
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
+
+    await client.send_request(_envelope())
+    await asyncio.sleep(0.05)
+    agents = await agent_manager.list_user_agents("u1")
+    assert len(agents) == 1
+    agent_manager._runtimes[agents[0].key].info.status = status
+
+    response = await client.send_request(_cron_sessions_delete_envelope())
+
+    assert response.ok
+    assert response.payload == {"status": "noop", "results": [], "failed_count": 0}
+    assert backend.create_calls == 1
+    assert backend.send_calls == 1
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cron_sessions_delete_that_cannot_be_answered_is_a_routing_error() -> None:
+    """删除会话的请求定位不到实例时必须失败，不能伪装成“没有会话可删”。
+
+    The scheduler removes the cron job's record once this request succeeds, so
+    a failure must stay a failure: the job is then tried again later.
+    """
+    backend = FakeAdxControlClient()
+    client = _router_client(backend, FakeRegistryClient(), AgentManager())
+
+    response = await client.send_request(_cron_sessions_delete_envelope(user_id=""))
+
+    assert not response.ok
+    assert "user_id is required" in response.payload["error"]
+    assert backend.create_calls == 0
+    assert backend.send_calls == 0
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cron_sessions_delete_fails_when_instances_are_keyed_by_session() -> None:
+    """实例按会话划分时，不带会话的删除会话请求定位不到实例，同样必须失败。"""
+    backend = FakeAdxControlClient()
+    agent_manager = AgentManager(key_fields=("user_id", "agent_type", "session_id"))
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
+
+    await client.send_request(_envelope())
+    await asyncio.sleep(0.05)
+
+    response = await client.send_request(_cron_sessions_delete_envelope())
+
+    assert not response.ok
+    assert "session_id is required" in response.payload["error"]
+    assert backend.create_calls == 1  # The one from the chat request; nothing was started for the cleanup.
+    assert backend.send_calls == 1  # And nothing was sent to it.
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_webui_connection_closed_that_cannot_be_answered_is_still_a_noop() -> None:
+    """连接关闭通知的处理不变：定位不到实例时直接成功。"""
+    backend = FakeAdxControlClient()
+    client = _router_client(backend, FakeRegistryClient(), AgentManager())
+
+    cleanup = E2AEnvelope(
+        request_id="req-closed",
+        channel="web",
+        user_id="",
+        session_id=None,
+        method=ReqMethod.WEBUI_CONNECTION_CLOSED.value,
+        params={},
+    )
+
+    response = await client.send_request(cleanup)
+
+    assert response.ok
+    assert response.payload == {"status": "closed"}
+    assert backend.create_calls == 0
     await client.shutdown()
 
 

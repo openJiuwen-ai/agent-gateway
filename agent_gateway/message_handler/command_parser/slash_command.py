@@ -529,6 +529,26 @@ BUILTIN_COMMANDS_META: tuple[dict[str, Any], ...] = (
         "available_modes": None,
     },
     {
+        "name": "mcp",
+        "description_i18n": {
+            "zh": "list 查看 MCP 列表（含未启用）；show [名称] 查看已启用的 MCP 列表，指定名称时查看详情与工具",
+            "en": (
+                "list: view MCP servers (including disabled); show [name]: "
+                "view enabled servers, or details and tools for a named server"
+            ),
+        },
+        "usage": "/mcp [list|show [name]]",
+        "example": "/mcp show jira",
+        "kind": "built-in",
+        "takesArgs": True,
+        "scope": "agent",
+        "execution": "rpc",
+        "req_method": "command.mcp",
+        # 展示的是会话实际加载的 MCP，无会话即无意义
+        "requires_session": True,
+        "available_modes": None,
+    },
+    {
         # Web 侧复用现有 Plan 开关：面板选中后立即翻转，不向输入框插入命令。
         "name": "plan",
         "description_i18n": {

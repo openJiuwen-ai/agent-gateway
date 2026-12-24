@@ -35,25 +35,15 @@ def _template_row(slash_commands: dict) -> dict:
     return {"template_id": "tpl-1", "data": {"slash_commands": slash_commands}}
 
 
-# ── 配置读取：身份优先 / 回退 / 失败关闭 ─────────────────────
+# ── 配置读取：bot 实例解析 / 失败关闭 ─────────────────────────
 
 
 @pytest.mark.asyncio
-async def test_config_prefers_agent_template_id(monkeypatch, fetchers):
-    _set_edition(monkeypatch, True)
-    fetchers.template.return_value = _template_row({"compact": []})
-    fetchers.instance.side_effect = AssertionError("template id must skip instance lookup")
-    config = await guard.read_slash_command_config(agent_template_id="tpl-9", bot_id="bot-1")
-    assert config == {"compact": []}
-    fetchers.template.assert_awaited_once_with("tpl-9")
-
-
-@pytest.mark.asyncio
-async def test_config_falls_back_to_bot_instance(monkeypatch, fetchers):
+async def test_config_uses_bot_instance(monkeypatch, fetchers):
     _set_edition(monkeypatch, True)
     fetchers.instance.return_value = {"resource_id": "bot-1", "ref_template_id": "tpl-1"}
     fetchers.template.return_value = _template_row({"compact": []})
-    config = await guard.read_slash_command_config(agent_template_id=None, bot_id="bot-1")
+    config = await guard.read_slash_command_config(bot_id="bot-1")
     assert config == {"compact": []}
     fetchers.instance.assert_awaited_once_with("bot-1")
     fetchers.template.assert_awaited_once_with("tpl-1")
@@ -62,38 +52,36 @@ async def test_config_falls_back_to_bot_instance(monkeypatch, fetchers):
 @pytest.mark.asyncio
 async def test_config_without_identity_returns_none(monkeypatch, fetchers):
     _set_edition(monkeypatch, True)
-    assert await guard.read_slash_command_config(agent_template_id=None, bot_id=None) is None
+    assert await guard.read_slash_command_config(bot_id=None) is None
     fetchers.instance.assert_not_awaited()
     fetchers.template.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("instance_row", "template_row", "template_id"),
+    ("instance_row", "template_row"),
     [
-        (None, None, None),
-        ({"resource_id": "bot-1"}, None, None),
-        ({"ref_template_id": "tpl-1"}, None, None),
-        (None, None, "tpl-9"),
+        (None, None),
+        ({"resource_id": "bot-1"}, None),
+        ({"ref_template_id": "tpl-1"}, None),
     ],
 )
 async def test_config_missing_rows_fail_closed(
-    monkeypatch, fetchers, instance_row, template_row, template_id
+    monkeypatch, fetchers, instance_row, template_row
 ):
     _set_edition(monkeypatch, True)
     fetchers.instance.return_value = instance_row
     fetchers.template.return_value = template_row
-    config = await guard.read_slash_command_config(
-        agent_template_id=template_id, bot_id="bot-1"
-    )
+    config = await guard.read_slash_command_config(bot_id="bot-1")
     assert config is None
 
 
 @pytest.mark.asyncio
 async def test_config_fetch_exception_fail_closed(monkeypatch, fetchers):
     _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
     fetchers.template.side_effect = RuntimeError("db down")
-    config = await guard.read_slash_command_config(agent_template_id="tpl-9", bot_id=None)
+    config = await guard.read_slash_command_config(bot_id="bot-1")
     assert config is None
 
 
@@ -119,8 +107,9 @@ async def test_config_fetch_exception_fail_closed(monkeypatch, fetchers):
 )
 async def test_config_parses_slash_commands_fail_closed(monkeypatch, fetchers, data, expected):
     _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
     fetchers.template.return_value = {"template_id": "tpl-1", "data": data}
-    config = await guard.read_slash_command_config(agent_template_id="tpl-1", bot_id=None)
+    config = await guard.read_slash_command_config(bot_id="bot-1")
     assert config == expected
 
 
@@ -128,7 +117,7 @@ async def test_config_parses_slash_commands_fail_closed(monkeypatch, fetchers, d
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["command.compact", "command.compact.status"])
+@pytest.mark.parametrize("method", ["command.compact", "command.compact.status", "command.mcp"])
 async def test_personal_edition_passes_without_config(monkeypatch, fetchers, method):
     _set_edition(monkeypatch, False)
     fetchers.instance.side_effect = AssertionError("personal must not read enterprise config")
@@ -159,6 +148,7 @@ async def test_enterprise_compact_checked_controls_denial(monkeypatch, fetchers,
 @pytest.mark.asyncio
 async def test_enterprise_config_failure_denies(monkeypatch, fetchers):
     _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
     fetchers.template.side_effect = RuntimeError("db down")
     denial = await guard.enterprise_slash_command_denial(
         method="command.compact", metadata={"routing": {"bot_id": "bot-1"}}
@@ -177,25 +167,164 @@ async def test_enterprise_no_identity_denies(monkeypatch, fetchers):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["command.mcp", "commands.list", "chat.send"])
+@pytest.mark.parametrize("method", ["commands.list", "chat.send"])
 async def test_unguarded_methods_pass_without_config(monkeypatch, fetchers, method):
     _set_edition(monkeypatch, True)
-    fetchers.template.side_effect = AssertionError("batch 1 must not read config here")
+    fetchers.template.side_effect = AssertionError("unguarded methods must not read config")
     assert await guard.enterprise_slash_command_denial(method=method, metadata={}) is None
 
 
 @pytest.mark.asyncio
-async def test_denial_prefers_template_identity(monkeypatch, fetchers):
+async def test_spoofed_agent_template_id_cannot_override_bot_template(monkeypatch, fetchers):
+    """伪造 agent_template_id 不能覆盖 bot 实例行解析出的模板（执行与目录均拒绝）。"""
     _set_edition(monkeypatch, True)
-    fetchers.template.return_value = _template_row({"compact": []})
-    fetchers.instance.side_effect = AssertionError("template identity must skip instance lookup")
+    fetchers.instance.return_value = {"resource_id": "bot-1", "ref_template_id": "tpl-limited"}
+
+    async def _template(template_id: str):
+        if template_id == "tpl-enabled":
+            return _template_row({"compact": [], "mcp": ["list", "show"]})
+        if template_id == "tpl-limited":
+            return _template_row({})
+        return None
+
+    fetchers.template.side_effect = _template
     metadata = {
         "routing": {"bot_id": "bot-1"},
-        "agent_identity": {"agent_template_id": "tpl-9"},
+        "agent_identity": {"agent_template_id": "tpl-enabled"},
     }
-    denial = await guard.enterprise_slash_command_denial(method="command.compact", metadata=metadata)
+    denial = await guard.enterprise_slash_command_denial(
+        method="command.compact", metadata=metadata
+    )
+    assert denial is not None
+    assert denial[1] == "FORBIDDEN"
+    denied_mcp = await guard.enterprise_slash_command_denial(
+        method="command.mcp", metadata=metadata, params={"action": "list"}
+    )
+    assert denied_mcp is not None
+    assert denied_mcp[1] == "MCP_FORBIDDEN_ACTION"
+    out = await guard.filter_commands_for_enterprise(
+        {"commands": [{"name": "compact"}, {"name": "mcp"}]}, metadata
+    )
+    assert out == {"commands": []}
+    assert [call.args for call in fetchers.instance.await_args_list] == [
+        ("bot-1",), ("bot-1",), ("bot-1",),
+    ]
+    assert {call.args for call in fetchers.template.await_args_list} == {("tpl-limited",)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("checked", "action", "allowed"),
+    [
+        (["list", "show"], "list", True),
+        (["list", "show"], "show", True),
+        (["list", "show"], "list_tools", True),
+        (["list"], "list", True),
+        (["list"], "show", False),
+        (["list"], "list_tools", False),
+        (["show"], "show", True),
+        (["show"], "list_tools", True),
+        (["show"], "list", False),
+        (["show"], " SHOW ", True),
+        ([], "list", False),
+        (["list", "show"], "add", False),
+        (["list", "show"], "update", False),
+        (["list", "show"], "inspect_inventory", False),
+    ],
+)
+async def test_enterprise_mcp_action_checked_controls_denial(
+    monkeypatch, fetchers, checked, action, allowed
+):
+    _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
+    fetchers.template.return_value = _template_row({"mcp": checked})
+    metadata = {"routing": {"bot_id": "bot-1"}}
+    denial = await guard.enterprise_slash_command_denial(
+        method="command.mcp", metadata=metadata, params={"action": action},
+    )
+    if allowed:
+        assert denial is None
+    else:
+        assert denial is not None
+        assert denial[1] == "MCP_FORBIDDEN_ACTION"
+
+
+@pytest.mark.asyncio
+async def test_enterprise_mcp_unchecked_command_denies(monkeypatch, fetchers):
+    _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
+    fetchers.template.return_value = _template_row({"compact": []})
+    denial = await guard.enterprise_slash_command_denial(
+        method="command.mcp",
+        metadata={"routing": {"bot_id": "bot-1"}},
+        params={"action": "list"},
+    )
+    assert denial is not None
+    assert denial[1] == "MCP_FORBIDDEN_ACTION"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("checked", "action"),
+    [
+        (["add"], "add"),
+        (["list", "add"], "add"),
+        (["list", "add"], "update"),
+        (["remove"], "remove"),
+    ],
+)
+async def test_enterprise_mcp_write_action_denied_even_if_listed_in_template(
+    monkeypatch, fetchers, checked, action
+):
+    """模板异常配置里出现白名单外参数时，执行门禁仍必须拒绝写操作。"""
+    _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
+    fetchers.template.return_value = _template_row({"mcp": checked})
+    denial = await guard.enterprise_slash_command_denial(
+        method="command.mcp",
+        metadata={"routing": {"bot_id": "bot-1"}},
+        params={"action": action},
+    )
+    assert denial is not None
+    assert denial[1] == "MCP_FORBIDDEN_ACTION"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("params", [None, {}, {"action": ""}, {"name": "jira"}])
+async def test_enterprise_mcp_default_action_is_list(monkeypatch, fetchers, params):
+    _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
+    fetchers.template.return_value = _template_row({"mcp": ["list"]})
+    denial = await guard.enterprise_slash_command_denial(
+        method="command.mcp", metadata={"routing": {"bot_id": "bot-1"}}, params=params,
+    )
     assert denial is None
-    fetchers.template.assert_awaited_once_with("tpl-9")
+
+
+@pytest.mark.asyncio
+async def test_enterprise_mcp_default_action_denied_when_only_show(monkeypatch, fetchers):
+    _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
+    fetchers.template.return_value = _template_row({"mcp": ["show"]})
+    denial = await guard.enterprise_slash_command_denial(
+        method="command.mcp", metadata={"routing": {"bot_id": "bot-1"}},
+    )
+    assert denial is not None
+    assert denial[1] == "MCP_FORBIDDEN_ACTION"
+
+
+@pytest.mark.asyncio
+async def test_enterprise_mcp_config_failure_denies(monkeypatch, fetchers):
+    _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
+    fetchers.template.side_effect = RuntimeError("db down")
+    denial = await guard.enterprise_slash_command_denial(
+        method="command.mcp",
+        metadata={"routing": {"bot_id": "bot-1"}},
+        params={"action": "list"},
+    )
+    assert denial is not None
+    assert denial[1] == "MCP_FORBIDDEN_ACTION"
 
 
 # ── dispatch 集成：HTTP/WS 共用入口、个人版放行、commands.list 身份 ──
@@ -258,11 +387,51 @@ async def test_dispatch_forwards_checked_compact(monkeypatch, fetchers, dispatch
 
 
 @pytest.mark.asyncio
-async def test_dispatch_personal_forwards_without_config(monkeypatch, fetchers, dispatch_channel):
+async def test_dispatch_denies_unchecked_mcp(monkeypatch, fetchers, dispatch_channel):
+    _patch_dispatch(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
+    fetchers.template.return_value = _template_row({})
+    message = SimpleNamespace(metadata={"routing": {"bot_id": "bot-1"}})
+    await _dispatch(dispatch_channel, "command.mcp", message, {"action": "list"})
+    dispatch_channel.send_response.assert_awaited_once()
+    kwargs = dispatch_channel.send_response.await_args.kwargs
+    assert kwargs["ok"] is False
+    assert kwargs["code"] == "MCP_FORBIDDEN_ACTION"
+    dispatch_channel._on_message_cb.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_dispatch_denies_unchecked_mcp_action(monkeypatch, fetchers, dispatch_channel):
+    _patch_dispatch(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
+    fetchers.template.return_value = _template_row({"mcp": ["list"]})
+    message = SimpleNamespace(metadata={"routing": {"bot_id": "bot-1"}})
+    await _dispatch(dispatch_channel, "command.mcp", message, {"action": "show", "name": "jira"})
+    dispatch_channel.send_response.assert_awaited_once()
+    kwargs = dispatch_channel.send_response.await_args.kwargs
+    assert kwargs["ok"] is False
+    assert kwargs["code"] == "MCP_FORBIDDEN_ACTION"
+    dispatch_channel._on_message_cb.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_dispatch_forwards_checked_mcp(monkeypatch, fetchers, dispatch_channel):
+    _patch_dispatch(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
+    fetchers.template.return_value = _template_row({"mcp": ["list", "show"]})
+    message = SimpleNamespace(metadata={"routing": {"bot_id": "bot-1"}})
+    await _dispatch(dispatch_channel, "command.mcp", message, {"action": "show", "name": "jira"})
+    dispatch_channel._on_message_cb.assert_awaited_once()
+    dispatch_channel.send_response.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["command.compact", "command.mcp"])
+async def test_dispatch_personal_forwards_without_config(monkeypatch, fetchers, dispatch_channel, method):
     _patch_dispatch(monkeypatch, False)
     fetchers.template.side_effect = AssertionError("personal must not read config")
     message = SimpleNamespace(metadata={"routing": {"bot_id": "bot-1"}})
-    await _dispatch(dispatch_channel, "command.compact", message)
+    await _dispatch(dispatch_channel, method, message)
     dispatch_channel._on_message_cb.assert_awaited_once()
     dispatch_channel.send_response.assert_not_awaited()
 
@@ -394,3 +563,104 @@ async def test_catalog_and_gate_share_one_decision(monkeypatch, fetchers, checke
         {"commands": [{"name": "compact"}]}, metadata
     )
     assert (denial is None) == bool(out["commands"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mcp_checked",
+    [[], ["bogus"], ["list_tools"], ["add", "update"]],
+)
+async def test_catalog_omits_mcp_when_no_whitelisted_args_checked(
+    monkeypatch, fetchers, mcp_checked
+):
+    _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
+    fetchers.template.return_value = _template_row({"compact": [], "mcp": mcp_checked})
+    metadata = {"routing": {"bot_id": "bot-1"}}
+    out = await guard.filter_commands_for_enterprise(
+        {"commands": [{"name": "compact"}, {"name": "mcp"}]}, metadata
+    )
+    assert [c["name"] for c in out["commands"]] == ["compact"]
+    assert out["commands"][0]["allowed_args"] == []
+
+
+@pytest.mark.asyncio
+async def test_fallback_bot_template_requires_match_expr_scope(monkeypatch, fetchers):
+    """客户端声明 bot_id 回退模板时，实例行 match_expr 不匹配则失败关闭。"""
+    _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {
+        "ref_template_id": "tpl-1",
+        "match_expr": "user_id == 'alice'",
+    }
+    fetchers.template.return_value = _template_row({"compact": [], "mcp": ["list"]})
+    denied = await guard.enterprise_slash_command_denial(
+        method="command.compact",
+        metadata={"user_id": "bob", "routing": {"group_id": "g-1", "bot_id": "bot-1"}},
+    )
+    assert denied is not None
+    assert denied[1] == "FORBIDDEN"
+    denied_mcp = await guard.enterprise_slash_command_denial(
+        method="command.mcp",
+        metadata={"user_id": "bob", "routing": {"group_id": "g-1", "bot_id": "bot-1"}},
+        params={"action": "list"},
+    )
+    assert denied_mcp is not None
+    assert denied_mcp[1] == "MCP_FORBIDDEN_ACTION"
+    out = await guard.filter_commands_for_enterprise(
+        {"commands": [{"name": "compact"}, {"name": "mcp"}]},
+        {"user_id": "bob", "routing": {"group_id": "g-1", "bot_id": "bot-1"}},
+    )
+    assert out == {"commands": []}
+
+    allowed = await guard.enterprise_slash_command_denial(
+        method="command.compact",
+        metadata={"user_id": "alice", "routing": {"group_id": "g-1", "bot_id": "bot-1"}},
+    )
+    assert allowed is None
+
+
+@pytest.mark.asyncio
+async def test_fallback_bot_template_rejects_invalid_match_expr_and_group(monkeypatch, fetchers):
+    _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {
+        "ref_template_id": "tpl-1",
+        "match_expr": "not a valid expr !!!",
+    }
+    fetchers.template.return_value = _template_row({"compact": []})
+    metadata = {"user_id": "alice", "routing": {"group_id": "g-1", "bot_id": "bot-1"}}
+    assert await guard.enterprise_slash_command_denial(
+        method="command.compact", metadata=metadata
+    ) is not None
+
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
+    metadata_with_groups = {
+        "user_id": "alice",
+        "user_groups": {"g-1": "G1"},
+        "routing": {"group_id": "g-evil", "bot_id": "bot-1"},
+    }
+    assert await guard.enterprise_slash_command_denial(
+        method="command.compact", metadata=metadata_with_groups
+    ) is not None
+    assert await guard.enterprise_slash_command_denial(
+        method="command.compact",
+        metadata={**metadata_with_groups, "routing": {"group_id": "g-1", "bot_id": "bot-1"}},
+    ) is None
+
+
+@pytest.mark.asyncio
+async def test_config_bot_fallback_without_identity_fails_closed(monkeypatch, fetchers):
+    """bot_id 回退实例行时即使调用方未给身份也按空身份核对 match_expr，失败关闭。"""
+    _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {
+        "ref_template_id": "tpl-1",
+        "match_expr": "user_id == 'alice'",
+    }
+    fetchers.template.return_value = _template_row({"compact": []})
+    assert await guard.read_slash_command_config(bot_id="bot-1") is None
+    assert (
+        await guard.read_slash_command_config(
+            bot_id="bot-1",
+            match_identity={"user_id": "alice", "bot_id": "bot-1"},
+        )
+        == {"compact": []}
+    )

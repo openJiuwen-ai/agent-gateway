@@ -39,7 +39,9 @@ def traced_client(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('error', [None, 'chat.error', 'runtime.error', 'legacy'])
+@pytest.mark.parametrize('error', [
+    None, 'chat.error', 'runtime.error', 'execution.error', 'team.error', 'error', 'legacy',
+])
 async def test_stream_ends_before_yielding_complete_and_ignores_tail(monkeypatch, traced_client, error):
     client, exporter = traced_client
     parent = telemetry.start_request_trace('r', 'chat.send', channel='web', connection_id='c')
@@ -47,9 +49,11 @@ async def test_stream_ends_before_yielding_complete_and_ignores_tail(monkeypatch
                       params={'message': 'private prompt'}, user_id='private user')
     monkeypatch.setattr('agent_gateway.southbound.data.websocket._STREAM_TRAILING_MESSAGE_GRACE_SECONDS', 0.01)
 
+    event_error = error not in (None, 'legacy')
+
     async def send(payload):
         frames = [({'event_type': 'chat.delta'}, False)]
-        if error in ('chat.error', 'runtime.error'):
+        if event_error:
             frames.append(({'event_type': error, 'error': 'private detail'}, False))
         terminal = {'error': 'private detail'} if error == 'legacy' else {}
         frames.extend([(terminal, True), ({'event_type': 'chat.processing_status'}, False), ({}, True)])
@@ -61,14 +65,14 @@ async def test_stream_ends_before_yielding_complete_and_ignores_tail(monkeypatch
     with telemetry.bind_request_trace(parent):
         stream = client.send_request_stream(env)
         assert not (await anext(stream)).is_complete
-        if error in ('chat.error', 'runtime.error'):
+        if event_error:
             assert not (await anext(stream)).is_complete
         assert not exporter.get_finished_spans()
         assert (await anext(stream)).is_complete
         call, = exporter.get_finished_spans()
         assert call.name == 'gw.e2a.request'
         assert call.attributes['session_id'] == 's'
-        assert call.attributes['gateway.outcome'] == ('failed' if error else 'success')
+        assert call.attributes['gateway.outcome'] == parent.outcome == ('failed' if error else 'success')
         assert (call.status.status_code == trace.StatusCode.ERROR) == bool(error)
         assert 'private' not in call.to_json()
         assert [e.name for e in call.events].count('response.first') == 1
