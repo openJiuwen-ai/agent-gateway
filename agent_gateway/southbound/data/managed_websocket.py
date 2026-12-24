@@ -22,8 +22,8 @@ logger = logging.getLogger("agent_gateway.extensions.agentos.agentos_router.rout
 
 
 class ManagedWebSocketPool:
-    def __init__(self, factory: Callable[[], Any] = WebSocketConnection) -> None:
-        self._factory = factory
+    def __init__(self, factory: Callable[[], WebSocketConnection] | None = None) -> None:
+        self._factory = WebSocketConnection if factory is None else factory
         self._push_handler = None
         self.clients: dict[str, Any] = {}
         self.connecting: dict[str, asyncio.Future[Any]] = {}

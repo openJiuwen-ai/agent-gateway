@@ -26,7 +26,8 @@ from agent_gateway.extensions.agentos.agentos_router.agentos_authenticator impor
 from agent_gateway.extensions.agentos.agentos_router.registry_client import RegistryClient
 from agent_gateway.extensions.auth.credential_authenticator import AuthResult
 from agent_gateway.health_check import HEALTH_CHECK_CHANNEL_ID, HEALTH_CHECK_OK
-from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+from agent_gateway.southbound.data.websocket import WebSocketConnection
+from agent_gateway.southbound.orchestration.assembly import resolve_envelope_preparer
 from agent_gateway.southbound.orchestration.managed.agent_manager import (
     AgentCreateFailed,
     AgentFailure,
@@ -49,7 +50,7 @@ class AdxRouterClient(AdxFileMixin, ManagedRouter):
 
     agent_client_mode = "adx_router"
 
-    def __init__(self, config: AdxRouterConfig, *, ws_client_factory: Callable | None = None,
+    def __init__(self, config: AdxRouterConfig, *, ws_client_factory: Callable[[], WebSocketConnection] | None = None,
                  control_client: AdxControlClient | None = None,
                  registry_client: RegistryClient | None = None,
                  auth_client: AgentOSAuthenticator | None = None) -> None:
@@ -59,7 +60,7 @@ class AdxRouterClient(AdxFileMixin, ManagedRouter):
         settings = config.router
         if ws_client_factory is None:
             ws_client_factory = partial(
-                WebSocketAgentServerClient, ssl_context=self.ingress_ssl_context,
+                WebSocketConnection, ssl_context=self.ingress_ssl_context,
                 # The transport replaces the router parent with gw.agent.ws.connect.
                 # Keep only the sampled bit on the final ADX handshake too.
                 inject_handshake_trace=outbound_trace_headers,
@@ -89,6 +90,7 @@ class AdxRouterClient(AdxFileMixin, ManagedRouter):
             ssh_relay=AdxSshRelay(config, ssl_context=self.ingress_ssl_context),
             ssh_channel_endpoint=settings.ssh_channel,
             ws_client_factory=ws_client_factory,
+            prepare_envelope=resolve_envelope_preparer(),
             strict_ws_headers=True,
         )
         self._closed = True

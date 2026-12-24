@@ -133,9 +133,9 @@ from agent_gateway.extensions.agentos.agentos_router.backend import (
     deterministic_agent_instance_id,
     extract_trace_id,
 )
-from agent_gateway.routing.agent_client import WebSocketAgentServerClient
 from agent_gateway.southbound.control.managed import ManagedSandboxControl, SandboxCreateRequest
 from agent_gateway.southbound.data.managed_websocket import ManagedWebSocketPool
+from agent_gateway.southbound.data.websocket import WebSocketConnection
 from agent_gateway.telemetry import (
     TraceOperation, bind_request_trace, current_request_trace, current_trace_env,
     start_gateway_trace, trace_operation, unsampled_background_trace, bind_cleanup_trace, current_cleanup_trace,
@@ -314,7 +314,7 @@ def is_ws_connect_retryable(exc: BaseException) -> bool:
     return _is_ws_connect_retryable(exc)
 
 
-# AgentServer 请求阶段网络层错误的文本特征：WebSocketAgentServerClient 将
+# AgentServer 请求阶段网络层错误的文本特征：WebSocketConnection 将
 # 连接断开 / 收包失败 / unary 超时统一包装成 RuntimeError，只能按文本识别。
 _AGENT_NETWORK_ERROR_TEXT_TOKENS = (
     "connection closed",
@@ -402,7 +402,7 @@ def _is_agent_network_error(exc: BaseException) -> bool:
     覆盖两类场景：
     - 连接阶段：``_connect_ws_until_ready`` 重试耗尽后抛出的原始网络异常
       （ConnectionError / Timeout / OSError / 502 等）；
-    - 请求阶段：WebSocketAgentServerClient 包装的 ``RuntimeError``（连接
+    - 请求阶段：WebSocketConnection 包装的 ``RuntimeError``（连接
       断开、非流式请求超时）。
 
     业务层错误（ValueError、duplicate request_id 等非网络 RuntimeError）
@@ -742,12 +742,14 @@ class ManagedRouter(SouthboundAgentClient):
         max_instances_per_node: int = 0,
         connect_warmup_enabled: bool = True,
         auth_client: AgentOSAuthenticator | None = None,
-        ws_client_factory: Callable[[], WebSocketAgentServerClient] | None = None,
+        ws_client_factory: Callable[[], WebSocketConnection] | None = None,
         probe_settings: RuntimeProbeSettings | None = None,
         strict_ws_headers: bool = False,
+        prepare_envelope: Callable[[E2AEnvelope], Awaitable[None]] | None = None,
     ) -> None:
         self._managed_control = managed_control
         self._backend = managed_control.backend
+        self._envelope_preparer = prepare_envelope
         self._strict_ws_headers = strict_ws_headers
         self._registry = registry
         self._agent_manager = agent_manager
@@ -812,9 +814,8 @@ class ManagedRouter(SouthboundAgentClient):
         self._pre_reconnect_semaphore = asyncio.Semaphore(
             _PRE_RECONNECT_MAX_CONCURRENCY
         )
-        # create 后走 Environment frontend 的 WS 代理直连 instance（不走 invoke 链路）：
-        # instance_id(sandbox_id) → 已连接的 WebSocketAgentServerClient
-        self._ws_pool = ManagedWebSocketPool(ws_client_factory or WebSocketAgentServerClient)
+        # 按 sandbox_id 复用直连实例的 WebSocket。
+        self._ws_pool = ManagedWebSocketPool(ws_client_factory)
         self._preparation_traces: dict[str, _PreparationTrace] = {}
         # sandbox_id 集合：已确认 web 南向 running。所有访问同一沙箱的请求
         # 共享就绪结果，热了直接跳过（避免每请求一次 GET）；沙箱删除时移除。
@@ -1768,7 +1769,7 @@ class ManagedRouter(SouthboundAgentClient):
         session_id: str = "",
         agent_type: str = "",
         trace_id: str = "",
-    ) -> WebSocketAgentServerClient:
+    ) -> WebSocketConnection:
         uri = self._agent_ws_url(instance_id, agent_port)
         headers = self._managed_control.ws_headers(trace_id or None)
         return await self._ws_pool.connect_until_ready(
@@ -1820,7 +1821,7 @@ class ManagedRouter(SouthboundAgentClient):
 
     async def _get_ws_client(
         self, runtime: AgentRuntime, *, trace_id: str | None = None,
-    ) -> WebSocketAgentServerClient:
+    ) -> WebSocketConnection:
         """获取（或建立）到该 agent instance 的 WS 直连，不走 invoke 链路.
 
         create 后先 GET 等到 status=running（端口探针成功），再连 WS。
@@ -1849,7 +1850,7 @@ class ManagedRouter(SouthboundAgentClient):
             if not await self._agent_manager.is_current(runtime):
                 raise AgentDeleted("sandbox retired before connecting")
 
-        async def connect(validate_attempt) -> WebSocketAgentServerClient:
+        async def connect(validate_attempt) -> WebSocketConnection:
             preparation = self._preparation_traces.get(instance_id)
             current = current_request_trace()
             owner = preparation.operation if preparation is not None else None
@@ -2143,6 +2144,11 @@ class ManagedRouter(SouthboundAgentClient):
             reason=reason,
         )
 
+    async def _prepare_outbound_envelope(self, envelope: E2AEnvelope) -> None:
+        """Keep asynchronous business preparation outside connection acquisition and network error handling."""
+        if self._envelope_preparer is not None:
+            await self._envelope_preparer(envelope)
+
     async def _send_request_native(
         self,
         envelope: E2AEnvelope,
@@ -2194,6 +2200,7 @@ class ManagedRouter(SouthboundAgentClient):
                     f"agent_type={runtime.info.agent_type} does not use websocket; "
                     "use 3rdagent.switch / SSH",
                 )
+            await self._prepare_outbound_envelope(envelope)
             # create 后通过 ADX Ingress WS 代理直连 instance，不走 invoke。
             try:
                 ws_client = await self._get_ws_client(runtime)
@@ -2249,7 +2256,7 @@ class ManagedRouter(SouthboundAgentClient):
     async def _sync_channel_config_for_runtime(
         self,
         runtime: AgentRuntime,
-        ws_client: WebSocketAgentServerClient,
+        ws_client: WebSocketConnection,
     ) -> None:
         """Send the current channel snapshot once to a newly used builtin AS."""
         if runtime.info.agent_type != BUILTIN_AGENT_TYPE:
@@ -2276,6 +2283,7 @@ class ManagedRouter(SouthboundAgentClient):
         )
         runtime.attach_to_envelope(envelope)
         try:
+            await self._prepare_outbound_envelope(envelope)
             response = await ws_client.send_request(envelope, timeout=5.0)
         except Exception as exc:  # noqa: BLE001 - retry on the next request
             if generation == self._channel_sync_generation:
@@ -2352,6 +2360,7 @@ class ManagedRouter(SouthboundAgentClient):
                 params={"channels": changes},
             )
             runtime.attach_to_envelope(envelope)
+            await self._prepare_outbound_envelope(envelope)
             ws_client = await self._get_ws_client(runtime)
             response = await ws_client.send_request(envelope, timeout=5.0)
             if not getattr(response, "ok", False):
@@ -2410,6 +2419,7 @@ class ManagedRouter(SouthboundAgentClient):
                     "use 3rdagent.switch / SSH",
                 )
                 return
+            await self._prepare_outbound_envelope(envelope)
             # create 后通过 ADX Ingress WS 代理直连 instance，不走 invoke。
             try:
                 ws_client = await self._get_ws_client(runtime)
@@ -5498,7 +5508,7 @@ class ManagedRouter(SouthboundAgentClient):
             preparation.operation.record_outcome(outcome, reason="ws_readiness_unconfirmed")
             self._preparation_ready(instance_id, confirmed=False)
 
-    def _observe_ws_ready(self, instance_id: str, client: WebSocketAgentServerClient) -> None:
+    def _observe_ws_ready(self, instance_id: str, client: WebSocketConnection) -> None:
         confirmed = getattr(client, "server_ready", None) is not False
         if not confirmed:
             preparation = self._preparation_traces.get(instance_id)
@@ -5736,5 +5746,8 @@ class AgentOSRouterClient(ManagedRouter):
     def __init__(self, backend: AdxControlClient, registry: RegistryClient,
                  agent_manager: AgentManager, *args, **kwargs) -> None:
         from agent_gateway.extensions.adx.control_adapter import AdxControl
+        from agent_gateway.southbound.orchestration.assembly import resolve_envelope_preparer
 
+        if "prepare_envelope" not in kwargs:
+            kwargs["prepare_envelope"] = resolve_envelope_preparer()
         super().__init__(AdxControl(backend), registry, agent_manager, *args, **kwargs)
