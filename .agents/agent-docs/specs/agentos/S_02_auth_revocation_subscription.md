@@ -5,7 +5,7 @@ type: S
 author: yechenzhen
 author_email: yechenzhen1@huawei.com
 modules: [extensions/agentos]
-files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gateway/extensions/agentos/auth_revocation/event.py, agent_gateway/extensions/agentos/auth_revocation/watch.py, agent_gateway/extensions/agentos/auth_revocation/service.py, agent_gateway/extensions/agentos/auth_revocation/connections.py, agent_gateway/extensions/agentos/auth_revocation/close.py, agent_gateway/extensions/agentos/auth_revocation/jobs.py, agent_gateway/extensions/agentos/auth_revocation/cron_cleanup.py]
+files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gateway/extensions/agentos/auth_revocation/assembly.py, agent_gateway/extensions/agentos/auth_revocation/event.py, agent_gateway/extensions/agentos/auth_revocation/watch.py, agent_gateway/extensions/agentos/auth_revocation/service.py, agent_gateway/extensions/agentos/auth_revocation/connections.py, agent_gateway/extensions/agentos/auth_revocation/close.py, agent_gateway/extensions/agentos/auth_revocation/jobs.py, agent_gateway/extensions/agentos/auth_revocation/cron_cleanup.py]
 ---
 
 # AgentOS 账户吊销订阅规约
@@ -17,18 +17,18 @@ files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gate
 | 类型 | spec |
 | 编号 / slug | S_02 / auth_revocation_subscription |
 | 关联模块 | `agent_gateway/extensions/agentos/auth_revocation` |
-| 最近一次修订日期 | 2026-12-22 |
+| 最近一次修订日期 | 2026-12-24 |
 | 关联 feature | [F_20261210_1341_agentos_auth_revocation_subscription](../../features/F_20261210_1341_agentos_auth_revocation_subscription.md) |
 | 设计依据 | [D-20261210-1341-agentos-auth-revocation](../../designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
 
-本规约定义删除记录的格式、Gateway 订阅记录时的行为，以及订阅向调用方提供的判断依据。目前完成的是订阅组件本身、它接到 Web 与 web_proxy 入口的登记、转发前复核和写出检查，以及关闭连接和清理定时任务的执行器。停止实例的处理器和分发器已在仓库中（`instance_stop.py`）。把这些回调交给订阅（装配）尚未完成，这些条款在第 6 章标为待实现。
+本规约定义删除记录的格式、Gateway 订阅记录时的行为，订阅向调用方提供的判断依据，以及订阅在 Gateway 进程里的装配。订阅、两个入口的接线、关闭连接和清理定时任务的执行器、停止实例的处理器和分发器都已在仓库中，并由装配（4.2h）接到一起：在一体机运行时下，进程读完删除记录后才开始监听，收到记录后关闭连接、清理定时任务、停止实例。还没有实现的行为在第 6 章列出。
 
 ## 1. 范围、术语与适用条件
 
 ### 1.1 责任范围
 
-- **本规约管：** 记录的键和值的格式与校验；订阅的状态、代次、活性检测、暂停和恢复；失效标记的保留；订阅组件和 etcd 访问组件对调用方的接口；web_proxy 入口按失效标记进行的登记、转发前复核和写出检查。
-- **本规约不管：** 管理面如何删除用户或沙箱、写入记录；用户工作区、实例和定时任务的清理（待实现，见第 6 章）；客户端收到关闭码后的行为。
+- **本规约管：** 记录的键和值的格式与校验；订阅的状态、代次、活性检测、暂停和恢复；失效标记的保留；订阅组件和 etcd 访问组件对调用方的接口；web_proxy 入口按失效标记进行的登记、转发前复核和写出检查；订阅在进程里的装配、启动顺序和关停顺序。
+- **本规约不管：** 管理面如何删除用户或沙箱、写入记录；用户工作区的清理；客户端收到关闭码后的行为。
 
 ### 1.2 术语与适用条件
 
@@ -36,14 +36,15 @@ files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gate
 - **失效标记**：订阅在进程内为某个账户留下的记录。有失效标记的账户被报告为已失效。只有 `user` 记录会产生失效标记。
 - **代次**（`epoch`）：订阅开始一轮的累计次数。每开始一轮加一。
 - **进度确认**：etcd 对进度请求的回答，表示到某个修订号为止的变更都已经发送给本进程。
-- **适用条件**：订阅由调用方启动和停止。订阅目前没有被装配进 Gateway 进程，以下条款描述的是组件被创建并启动之后的行为。 4.2e 的入口接线通过构造参数注入，未注入时全部旁路。
+- **适用条件**：订阅只在一体机运行时装配，并且要求配置了 etcd 端点、不是企业版（4.2h）。其他部署不装配，两个入口的行为与引入之前一致。以下各节先描述组件被创建并启动之后的行为，4.2h 描述进程何时创建、启动和停止它。
 
 ### 1.3 复用与适配边界
 
 | 既有能力 / 权威规约 | 复用的契约及适用条件 | 本模块的适配责任 | 未覆盖的保证与限制入口 |
 | --- | --- | --- | --- |
 | `common/etcd/client.py` 的 `EtcdJsonClient` | 范围读取，带端点轮换和 TLS 设置 | 用它读取记录的快照；传入 `kv_client` 时端点必须一致，否则构造抛 `ValueError` | 它的 Watch 只返回键值列表，不用于本模块 |
-| etcd v3 的 JSON 网关（`/v3/watch`） | 在一个 HTTP 请求上承载一条双向的 Watch 流 | 用 aiohttp 实现这条流：请求体持续写入，响应体持续读取 | etcd 的部署需要允许这种用法，见第 6 章 |
+| etcd v3 的 gRPC `Watch` 接口 | 在一条双向流上发送订阅请求和进度请求，按顺序接收事件和进度确认 | 用 `grpc.aio` 实现这条流，请求和响应的 protobuf 编码在模块内完成，不依赖生成的桩代码。它是建立 Watch 的首选方式（4.3） | 端点带路径前缀或查询串、`https` 端点使用自定义证书配置时无法表达，改用 JSON 网关；运行环境没有安装 `grpcio` 时同样回退。还没有在真实 etcd 上运行验证 |
+| etcd v3 的 JSON 网关（`/v3/watch`） | 在一个 HTTP 请求上承载一条双向的 Watch 流 | 用 aiohttp 实现这条流：请求体持续写入，响应体持续读取。只在 gRPC 不可用的情形下使用（4.3） | etcd 的部署需要允许这种用法，见第 6 章 |
 
 ## 2. 数据结构与事实归属
 
@@ -165,7 +166,7 @@ UUID 大小写与订阅一致（归一后比较）。失效标记的删除条件
 
 ### 4.2f 关闭执行器（PR6）
 
-关闭连接要等待网络，所以不在订阅调用回调的位置进行。`ConnectionCloser(index)` 提供订阅的 `on_revoke` 回调：它只把记录里的账户交给 `BackgroundJobs` 并立即返回，关闭在该账户自己的后台任务里执行。一个账户的连接关闭得再慢，也不会推迟其他账户的记录，也不会触发订阅的看门狗。回调由装配方交给订阅，装配方同时在进程停止时调用 `drain()` 或 `aclose()`（装配批）；本组件不启动或停止订阅。
+关闭连接要等待网络，所以不在订阅调用回调的位置进行。`ConnectionCloser(index)` 提供订阅的 `on_revoke` 回调：它只把记录里的账户交给 `BackgroundJobs` 并立即返回，关闭在该账户自己的后台任务里执行。一个账户的连接关闭得再慢，也不会推迟其他账户的记录，也不会触发订阅的看门狗。回调由装配方交给订阅，装配方同时在进程停止时先调用 `drain()` 等待手头的任务，再调用 `aclose()`（见 4.2h）；本组件不启动或停止订阅。
 
 `close_account_connections(index, user_id)` 是在后台任务里执行的动作：按 4.2a 的索引取出该账户在本进程的全部连接，逐个关闭。
 
@@ -191,7 +192,7 @@ UUID 大小写与订阅一致（归一后比较）。失效标记的删除条件
 
 ### 4.2g 定时任务清理（PR7）
 
-删除定时任务要停掉正在执行的任务，并请求 AgentServer 删除它的会话，等待的是网络，所以和关闭连接一样不在订阅调用回调的位置进行。`CronCleaner(controller)` 提供订阅的 `on_revoke` 回调：它只把记录里的账户登记到自己的 `BackgroundJobs`（4.2f）并立即返回，删除在该账户的后台任务里执行。它与关闭连接各用一个 `BackgroundJobs` 实例，删除一个账户的定时任务不会等待另一个账户的连接关闭。回调由装配方交给订阅，装配方同时在进程停止时调用 `drain()` 或 `aclose()`（装配批）；本组件不启动或停止订阅。
+删除定时任务要停掉正在执行的任务，并请求 AgentServer 删除它的会话，等待的是网络，所以和关闭连接一样不在订阅调用回调的位置进行。`CronCleaner(controller)` 提供订阅的 `on_revoke` 回调：它只把记录里的账户登记到自己的 `BackgroundJobs`（4.2f）并立即返回，删除在该账户的后台任务里执行。它与关闭连接各用一个 `BackgroundJobs` 实例，删除一个账户的定时任务不会等待另一个账户的连接关闭。回调由装配方交给订阅，装配方同时在进程停止时先调用 `drain()` 等待手头的任务，再调用 `aclose()`（见 4.2h）；本组件不启动或停止订阅。
 
 `delete_account_jobs(controller, mark)` 是在后台任务里执行的动作：删除被删除账户留下的全部定时任务。
 
@@ -213,10 +214,40 @@ UUID 大小写与订阅一致（归一后比较）。失效标记的删除条件
 
 按 `user_name` 查找意味着：username 被新账户复用后，一条仍在租约内的旧记录会删掉新账户的定时任务。这与停止实例不核对归属是同一个取舍。
 
+### 4.2h 装配（PR9）
+
+`assemble_revocation(config, agent_client, cron_controller)` 把订阅和三个执行器接到一起，返回 `RevocationRuntime`；不满足启用条件时返回 `None`。`assemble_services` 调用它，结果保存在 `GatewayServices.revocation`。
+
+| 项 | 定义 |
+| --- | --- |
+| 启用条件 | 运行时是一体机（`JIUWENSWARM_RUNTIME_PROFILE=agentos`），不是企业版，并且配置了 etcd 端点（`gateway.cron.etcd_endpoints`，与定时任务存储使用同一个配置项）。三者同时满足才装配，不设单独的开关。一体机运行时没有配置端点时不装配，记录一次警告（`revocation.not_assembled`）后照常启动：没有地方读取删除记录，属于部署问题，不以此拒绝启动 |
+| etcd 端点 | 取 `gateway.cron.etcd_endpoints`，不新增地址配置。`EtcdRevocationStore` 用这些端点读取快照和建立 Watch（4.3） |
+| 回调 | `on_revoke` 依次调用 `ConnectionCloser.on_revoke`（4.2f）、`CronCleaner.on_revoke`（4.2g）和实例停止分发器；`on_sandbox_delete` 只调用实例停止分发器。三个调用都只登记后台任务并立即返回，顺序不影响结果：关闭连接、清理定时任务和停止实例同时进行。停止实例通过进程的 AgentServer 客户端（一体机下是路由器，提供 `stop_instance` 和 `stop_user_instances`）进行，清理定时任务通过进程里的定时任务控制器进行 |
+| 状态变化 | 订阅每进入一次 `ready`，装配方调用一次 `CronCleaner.retry_now()`：上一轮暂停期间没能清理完的账户，此时立即再清理一遍，不等各自的重试间隔 |
+| 入口的连接索引 | `revocation.gate` 是订阅的 `ConnectionIndex`（4.2a）。`assemble_web` 把它作为 `revocation_gate` 传给 `WebChannel`，WebSocket 入口和 web_proxy 入口共用这一个通道对象，因此共用同一个索引。没有装配时传入 `None`，两个入口的检查全部旁路 |
+| 依赖 | `grpcio` 声明为直接依赖。没有安装它时 Watch 回退到 JSON 网关（4.3），订阅照常工作 |
+
+启动和关停由进程的启动流程负责：
+
+| 时机 | 行为 |
+| --- | --- |
+| 启动 | `run_single` 在装配 Web 通道之前调用 `RevocationRuntime.start()`：启动订阅，并等待它的第一轮完成（`wait_until_ready`），最多等 30 秒（`STARTUP_READY_TIMEOUT_SECONDS`）。这段时间里没有监听端口，进程不会在不知道哪些账户已删除的情况下处理请求。就绪后记录 `revocation.ready`，启动阶段记为 `revocation_ready` |
+| 启动时读不到记录 | 30 秒内没有完成第一轮：记录错误（`revocation.start_timeout`，带等待时长和订阅给出的原因），停止订阅和执行器，`start()` 抛出 `RuntimeError`，进程启动失败。订阅自己会一直重试，这里的时限只决定启动流程等待多久 |
+| 关停 | `GatewayServices.stop()` 先停止吊销运行时，再停止定时任务和其余服务：清理会用到定时任务控制器和 AgentServer 客户端，它们此时都还在。顺序是：停止订阅（同步关闸，之后不再登记新的清理）；等待手头的清理，最多 5 秒（`SHUTDOWN_DRAIN_TIMEOUT_SECONDS`）；然后释放：取消还在进行的实例停止尝试，两个执行器的 `aclose()`。等待超时记录警告（`revocation.stop_timeout`），没有完成的清理不在这次关停里继续：记录还在 etcd 里，进程下次启动读到它时再做一遍 |
+| 关停时出错 | 吊销运行时的停止抛出异常时记录错误日志（`[App] revocation stop failed`），其余服务照常停止 |
+
+| 日志事件 | 级别 | 含义 |
+| --- | --- | --- |
+| `revocation.assembled` | 信息 | 装配完成，带端点数 |
+| `revocation.not_assembled` | 警告 | 一体机运行时没有配置 etcd 端点，删除记录不会被读取 |
+| `revocation.ready` | 信息 | 启动时第一轮已完成 |
+| `revocation.start_timeout` | 错误 | 启动时在时限内没有得到完整的记录视图，进程不启动 |
+| `revocation.stop_timeout` | 警告 | 关停时手头的清理没有在时限内结束，已放弃等待 |
+
 ### 4.3 etcd 访问 `EtcdRevocationStore` 与 `EtcdWatchStream`
 
 - **`await snapshot(prefix)`**：线性一致地读取前缀下的全部键值，返回 `EtcdRangeResult`。返回值里的修订号是快照的修订号。没有配置端点或请求失败时抛出 `EtcdError`。
-- **`open_watch(prefix, start_revision=...)`**：返回一个 `EtcdWatchStream`，用 `async with` 打开。打开时依次尝试各个端点。
+- **`open_watch(prefix, start_revision=...)`**：返回一个 `EtcdWatchStream`，用 `async with` 打开。打开时依次尝试各个端点。每个端点优先用 gRPC 建立 Watch，遇到下列情形时改用 JSON 网关：端点带路径前缀、查询串或片段（gRPC 无法表达，而它们属于端点的身份）；端点是 `https`、使用了自定义的证书配置，又没有给出 gRPC 的凭据（自定义的 `SSLContext` 无法转换成 gRPC 的凭据）；运行环境没有安装 `grpcio`。etcd 不接受 gRPC 调用时同样回退，见下表。两种传输对订阅呈现相同的消息和错误，订阅不区分它们。
 - **`stream.request_progress()`**：在同一条流上请求一次进度。立即返回，不等待回答。
 - **`stream.messages()`**：按 etcd 给出的顺序产出消息，只能迭代一次。
 
@@ -231,7 +262,8 @@ UUID 大小写与订阅一致（归一后比较）。失效标记的删除条件
 | --- | --- | --- |
 | etcd 取消了订阅，包括所需的修订号已被压缩 | 抛出 `EtcdWatchCanceled`，带有原因和压缩修订号 | 流不能再使用 |
 | etcd 结束了流 | 抛出 `EtcdWatchClosed` | 流不能再使用 |
-| 端点不可达、返回的状态码不是 200、超过 10 秒没有收到状态码，或读非 200 应答的错误体失败 | 打开失败，抛出 `EtcdError`，换下一个端点重试 | 每个端点都失败时抛出最后一个错误；失败的响应总是被关闭 |
+| 端点不可达、超过 10 秒没有收到应答；JSON 网关返回的状态码不是 200，或读非 200 应答的错误体失败；gRPC 调用出现“不可用”“未实现”以外的错误 | 打开失败，抛出 `EtcdError`，换下一个端点重试 | 每个端点都失败时抛出最后一个错误；失败的响应总是被关闭 |
+| gRPC 调用被 etcd 以“不可用”或“未实现”拒绝 | 这个端点改用 JSON 网关重试 | — |
 | 流上有无法解析的内容 | 抛出 `EtcdError` | 流不能再使用 |
 
 etcd 只在订阅已经跟上存储时才回答进度请求，否则不回答。
@@ -261,21 +293,20 @@ etcd 只在订阅已经跟上存储时才回答进度请求，否则不回答。
 
 ## 6. 适用限制与兼容性
 
-- **当前限制：接线尚未在生产装配。** PR3 已把 Web 入口、PR5 把 web_proxy 入口接到 4.2a 的索引（构造注入，默认 None 即旁路），但 `revocation_gate` 的生产装配方（订阅启动、etcd 端点）属于装配批；`revocation_gate` 为 None 时各入口行为与未引入时一致。以下能力仍待实现：
-  - 关闭连接（4.2f）和清理定时任务（4.2g）的回调已经实现，要到装配批才交给订阅：收到记录后，存量连接与在途的被代理请求、隧道目前不会被主动关闭，定时任务也不会被清理；
-  - 停止实例：处理器和分发器已在仓库中（`instance_stop.py`），`on_revoke` 的这一部分和 `on_sandbox_delete` 目前没有生产调用方；
-  - 取消本地待执行请求；
-  - 断线发现后以 1013 关闭存量连接，新请求返回 503。
+- **当前限制：订阅暂停期间，进程按暂停前的认识继续处理请求。** 订阅、两个入口的接线和三个执行器已经装配（4.2h）。订阅暂停时（etcd 不可达、Watch 断开或静默），已有的失效标记继续生效，存量连接不断开，新连接照常接入；暂停期间发生的删除，进程要到订阅恢复之后才读到。以下行为还没有实现：
+  - 暂停之后以 1013 关闭存量连接，终止相关的流，暂停超过 30 秒时新请求返回 503；
+  - 账户失效后，取消已经排队、尚未交给下游的本地请求。
+- **还没有在真实 etcd 上运行：** 订阅的首次就绪、重连和压缩，以及 gRPC 与 JSON 网关两种传输，目前只在替身和回环服务器上验证过。
 - **不再实施：写出前检查与 TUI 接线。** 一体机不向用户提供 TUI 和 ACP 入口；WebSocket 连接在账户失效后由 4.2f 关闭，关闭之后不再有写出。
 - **进度确认的前提：** etcd 没有跟上存储时不回答进度请求，订阅会在 15 秒后暂停并重新开始一轮。
 - **停止与卡死的回调：** `stop` 同步关闸。`on_revoke` 或 `on_sandbox_delete` 长时间不返回（已到达的消息超过 15 秒未被应用）同样使这一轮失败并关闸；`on_state_change` 卡住只被记录，不阻止关闸。回调因此只登记后台任务（4.2f 的 `BackgroundJobs`），不在其中等待。
-- **兼容边界：** 记录只接受 4.1 的形态。其他形态（纯 UUID、带其他字段的 JSON、urn 前缀等）被跳过并告警，对应的删除不会生效。2026-12-15 版的 `/agentos/manager/deleted-user/{username}` 前缀，以及所有删除共用一个固定键 `/agentos/manager/deletion` 的写法，都不再被读取；订阅尚未装配进生产进程，没有需要迁移的在途记录。
+- **兼容边界：** 记录只接受 4.1 的形态。其他形态（纯 UUID、带其他字段的 JSON、urn 前缀等）被跳过并告警，对应的删除不会生效。2026-12-15 版的 `/agentos/manager/deleted-user/{username}` 前缀，以及所有删除共用一个固定键 `/agentos/manager/deletion` 的写法，都不再被读取。装配之前没有进程读取过这些记录，没有需要迁移的在途记录。
 - **离线超过租期的记录读不到：** 记录只保留一个租期（`user` 记录 24 小时，`sandbox` 记录 10 分钟）。进程离线或订阅暂停的时间超过租期时，这段时间里的记录已经过期，恢复后读不到它们。被删除用户的新连接仍会被 Manager 拒绝；它的定时任务和实例不会被这个进程清理。
 - **创建中的沙箱没有 ID：** 实例层的键需要沙箱 ID，而沙箱创建完成之前它还不存在，这时管理面写不出删沙箱的记录。删除用户不受影响，账户层的键不需要沙箱 ID。
 - **处理过慢时，被打断的那一条不会补做：** 一条记录的处理超过 15 秒时订阅暂停，并从新的快照开始。排在后面的记录仍在 etcd 中，新一轮会读到并应用它们。被打断的这一条不会在这个进程里重新执行：`user` 记录的失效标记已经生效，写出仍被拦住，但回调没有登记的部分不再执行。回调已经登记的后台任务不受影响，仍会执行。调用方的回调仍应只登记任务并立即返回。
 - **重启后的重复执行：** 已应用过哪些记录只保存在进程内。进程重启后仍在租约内的记录会再触发一次回调（`user` 记录触发 `on_revoke`，`sandbox` 记录触发 `on_sandbox_delete`），调用方须保证重复执行无害。
 - **删除会话的请求不会为没有实例的用户重建沙箱：** 定时任务的会话保存在用户沙箱的 AgentServer 里，删除会话就是向它发请求。路由器对一般请求是“没有就绪的实例就创建一个”，清理类的请求例外（取消对话、连接关闭通知、删除会话）：没有就绪的实例时直接按成功返回。用户被删除时，实例停止和定时任务清理同时进行，沙箱先被释放也不会因此重建。请求无法定位实例时（信封里没有用户，或者部署按会话划分实例而这个请求不带会话），返回的是路由错误而不是成功：调度器据此保留任务记录，清理之后再试。按会话划分实例（`agent_key_fields` 含 `session_id`）的部署里，这个请求始终定位不到实例，被删除账户的任务会一直重试并告警；这类部署里的会话清理需要另行设计。
-- **对 etcd 的要求：** Watch 需要在一个 HTTP 请求上同时写入和读取。请求或响应经过会缓存整个请求体的中间件时，这种用法不能工作。
+- **对 etcd 的要求：** Watch 优先通过 gRPC 建立，Gateway 需要能直连 etcd 的 gRPC 端口。回退到 JSON 网关时，Watch 需要在一个 HTTP 请求上同时写入和读取，请求或响应经过会缓存整个请求体的中间件时，这种用法不能工作。
 
 ## 7. 关联规约与验证索引
 
@@ -294,5 +325,7 @@ etcd 只在订阅已经跟上存储时才回答进度请求，否则不回答。
 - 4.2f 后台任务（登记后立即返回、等待全部结束、同一个键同时只运行一个任务、运行期间再次登记只再执行一次、并发上限、失败隔离、关闭后不再接受任务）：`tests/unit_tests/extensions/test_agentos_auth_revocation_jobs.py`。
 - 4.2g 定时任务清理（按 username 与 UUID 查找并去重、系统删除在企业版也停止运行和删除会话、读取失败不当作没有任务、没有清理完时一直重试、账户查空后再确认一遍、失败隔离、回调先返回而删除在后台进行、运行期间再次到达的记录让该账户再清理一次、`jobs_of_user` 的身份过滤）：`tests/unit_tests/extensions/test_agentos_auth_revocation_cron_cleanup.py`。其中系统删除和读取方式用真实的 `CronController` 验证，存储和调度器为替身。
 - 删除会话的请求在没有就绪实例时不创建沙箱、实例就绪时照常转发、实例未就绪时直接成功（与取消对话、连接关闭通知相同的处理）；请求无法定位实例时返回路由错误（信封里没有用户、实例按会话划分而不带会话），连接关闭通知在同样情况下仍直接成功：`tests/unit_tests/extensions/test_agentos_router.py`，其中 ADX 控制面为替身。
+- 4.2h 装配的启用条件（一体机之外、没有 etcd 端点、企业版都不装配）、端点的来源、装配后的行为（删除账户后关闭连接、清理定时任务、停止实例；删除沙箱只停止那一个实例；新一轮就绪后清理器立即重试）、启动时等待第一轮完成和超时失败、关停的顺序与等待上限、关停后不再清理：`tests/unit_tests/extensions/test_agentos_auth_revocation_assembly.py`。其中订阅是真实对象，etcd、定时任务控制器和路由器是替身。
+- 4.2h 的三处接线（服务装配在一体机之外得到 `None`；Web 通道拿到的是装配对象的连接索引，没有装配时为 `None`；进程读完删除记录之后才装配 Web 通道并监听，读不到时不监听、启动失败）：`tests/unit_tests/gateway/test_application_assembly_contract.py`。
 - 3 的不变量、4.2 的接口、第 5 章的状态转移，以及按 `scope` 分派、不合法记录的跳过、多条记录的快照和 `sandbox` 记录的按键去重：`tests/unit_tests/extensions/test_agentos_auth_revocation_service.py`。
 - 4.3 在真实 HTTP 栈上的行为：`tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py`。它面对的是回环服务器上的替身，不是真实的 etcd。

@@ -255,6 +255,12 @@ async def run_single(ctx: StartupContext) -> None:
             schedule_agent_prewarm_sync=prewarm.schedule,
             restart_request=restart_request,
         )
+
+        # 账户吊销先于监听就绪：进程先读完 etcd 里的删除记录，再接受连接。
+        if services.revocation is not None:
+            await services.revocation.start()
+            log_startup_stage("revocation_ready")
+
         web_channel, homepage_request_dispatched = assemble_web(
             profile=deployment_profile, services=services, ctx=ctx,
             on_config_saved=_on_config_saved,
