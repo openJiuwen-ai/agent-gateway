@@ -6,6 +6,12 @@ import asyncio
 from agent_gateway.channel_manager.web.git_diff_watcher import GitDiffWatcherRegistry
 
 
+async def _assert_poll_stopped(task: asyncio.Task[None]) -> None:
+    (result,) = await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=2)
+    assert task.done()
+    assert result is None or isinstance(result, asyncio.CancelledError)
+
+
 async def test_cleanup_releases_only_unreferenced_project_polls():
     registry = GitDiffWatcherRegistry()
     first, second = object(), object()
@@ -28,15 +34,17 @@ async def test_cleanup_releases_only_unreferenced_project_polls():
             await asyncio.wait_for(event.wait(), timeout=2)
         registry.cleanup_ws(first)
         registry.cleanup_ws(first)
-        await asyncio.wait_for(asyncio.shield(tasks["private"]), timeout=2)
+        await _assert_poll_stopped(tasks["private"])
         assert registry._ws_watches == {id(second): {shared.watch_id, other.watch_id}}
         assert registry._project_watches == {"shared": {shared.watch_id}, "other": {other.watch_id}}
         assert set(registry._watches) == {shared.watch_id, other.watch_id}
         assert registry._poll_tasks == {"shared": tasks["shared"], "other": tasks["other"]}
+        assert not tasks["shared"].done()
+        assert not tasks["other"].done()
 
         registry.cleanup_project("shared")
         registry.cleanup_project("shared")
-        await asyncio.wait_for(asyncio.shield(tasks["shared"]), timeout=2)
+        await _assert_poll_stopped(tasks["shared"])
         assert registry._ws_watches == {id(second): {other.watch_id}}
         assert registry._project_watches == {"other": {other.watch_id}}
         assert registry._watches == {other.watch_id: other}
