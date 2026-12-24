@@ -476,6 +476,7 @@ async def test_message_finishes_before_background_registry_and_create(setup_rout
     create = named(exporter, 'gw.agent.create')[0]
     assert create.parent.span_id == root.span.get_span_context().span_id
     assert create.context.trace_id == root.span.get_span_context().trace_id
+    assert [event.name for event in create.events].count("agent.ready") == 1
     assert create.attributes['gateway.outcome'] == ('failed' if fail else 'success')
     assert registry.patches == (0 if fail == 'post' else 1)
     assert yuanrong.waits == (1 if fail == 'post' else 2)

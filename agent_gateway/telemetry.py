@@ -336,7 +336,7 @@ class TraceOperation:
         try:
             first_events = {
                 "response.first", "response.received", "client.first_content",
-                "client.write.first", "queue.dequeued", "response.dequeued",
+                "client.write.first", "queue.dequeued", "response.dequeued", "agent.ready",
             }
             if name in first_events and name in self._events_seen:
                 return

@@ -20,7 +20,7 @@ import uuid
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
-from functools import cache
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Coroutine, Mapping
 from uuid import UUID
@@ -4766,11 +4766,11 @@ class AgentOSRouterClient(AgentServerClient):
 
     async def _create_sandbox_for_agent(
         self, agent_info: AgentInfo, *, reuse_existing: bool, web_port: int | None = None,
-        trace_env: Callable[[], dict[str, str]] | None = None, **kwargs: Any,
+        trace_env: Callable[[str | None], dict[str, str]] | None = None, **kwargs: Any,
     ) -> SandboxInfo:
         """Allow backend-owned persistence without bypassing replacement fencing."""
         if trace_env is not None:
-            kwargs["env_vars"] = {**(kwargs.get("env_vars") or {}), **trace_env()}
+            kwargs["env_vars"] = {**(kwargs.get("env_vars") or {}), **trace_env(None)}
         return await self._backend.create_sandbox(**kwargs)
 
     def _sandbox_instance_id(self, namespace: str, name: str) -> str:
@@ -4924,16 +4924,18 @@ class AgentOSRouterClient(AgentServerClient):
         generation = agent_info.agent_id
         physical_name = self._sandbox_physical_name(agent_info)
         namespace = self._backend.agent_namespace
-        # Retirement can outlive this caller. Capture the submitter's context
-        # on first use and keep it for replays of the same create payload.
-        create_trace_env = cache(current_trace_env)
+
+        # Freeze startup context per POST key (per attempt for backends without keys).
+        # HTTP headers always follow the caller executing the request.
+        @lru_cache(maxsize=1)
+        def create_trace_env(_operation_id: str | None) -> dict[str, str]:
+            return current_trace_env()
+
         create_env_vars = {
             **(env_vars or {}),
             AGENT_GENERATION_ENV: generation,
         }
 
-        # The saved attempt can outlive its caller. Only the body is frozen:
-        # every HTTP exchange belongs to the request executing the attempt.
         async def _create_sandbox_once(request_trace_id: str | None) -> SandboxInfo:
             return await self._create_sandbox_for_agent(
                 agent_info, reuse_existing=not (lifecycle.retired_instance or lifecycle.attempt),

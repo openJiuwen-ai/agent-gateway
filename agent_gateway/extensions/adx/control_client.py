@@ -516,7 +516,7 @@ class AdxControlClient:
                              env_vars: dict | None = None, mounts: list | None = None,
                              trace_id: str | None = None, builtin: bool | None = None,
                              web_port: int | None = None,
-                             trace_env: Callable[[], dict[str, str]] | None = None) -> SandboxInfo:
+                             trace_env: Callable[[str], dict[str, str]] | None = None) -> SandboxInfo:
         trace_id = _resolve_trace_id(trace_id)
         instance = f'{namespace}-{name}'
         existing = await self._lookup(instance, trace_id=trace_id)
@@ -533,16 +533,15 @@ class AdxControlClient:
         if instance in self._deletes:
             # Confirmed absence permits a fresh create after an uncertain delete.
             self._forget_environment(instance)
-        # The preflight GET may be cancelled before any POST is attempted.
+        previous_attempt = self._creates.get(instance)
+        operation = previous_attempt[0] if previous_attempt is not None else 'create-' + uuid.uuid4().hex
         if trace_env is not None:
-            env_vars = {**(env_vars or {}), **trace_env()}
+            env_vars = {**(env_vars or {}), **trace_env(operation)}
         body = self._creation_body(namespace, name, workspace, runtime_spec, env_vars, mounts,
                                    builtin=builtin, web_port=web_port)
         digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-        previous_attempt = self._creates.get(instance)
-        attempt = self._creates.setdefault(instance, ('create-' + uuid.uuid4().hex, digest))
-        operation, original_digest = attempt
-        if digest != original_digest:
+        attempt = self._creates.setdefault(instance, (operation, digest))
+        if digest != attempt[1]:
             raise AdxControlError('Create specification changed while its outcome is unknown', code='CONFLICT')
         try:
             result = await self._request('POST', '/api/environment/v1/environments', body=body,
