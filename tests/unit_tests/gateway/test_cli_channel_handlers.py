@@ -274,6 +274,28 @@ async def test_heartbeat_cli_converts_unexpected_error_except_meta():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error, code", [(RuntimeError, "CONFLICT"), (TypeError, "INTERNAL_ERROR")])
+async def test_heartbeat_cli_keeps_response_failure_mapping_except_meta(error, code):
+    server = FakeGatewayServer()
+    controller = SimpleNamespace(delete_job=AsyncMock(return_value={}), get_meta=AsyncMock(return_value={}))
+    _register(server, heartbeat_controller=controller)
+    handlers = server.local_handlers["/tui"]
+    server.send_response = AsyncMock(side_effect=[error("send failed"), None])
+    ws = object()
+
+    await handlers["heartbeat.job.delete"](ws, "req-1", {"id": "job-1"}, "sess-1")
+
+    controller.delete_job.assert_awaited_once()
+    assert server.send_response.await_count == 2
+    server.send_response.assert_awaited_with(ws, "req-1", ok=False, error="send failed", code=code)
+
+    server.send_response = AsyncMock(side_effect=HeartbeatServiceUnavailableError("send failed"))
+    with pytest.raises(HeartbeatServiceUnavailableError, match="send failed"):
+        await handlers["heartbeat.job.meta"](ws, "req-2", {}, "sess-1")
+    server.send_response.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_register_cli_handlers_registers_local_methods():
     server = FakeGatewayServer()
     _register(server, agent_client=None, message_handler=None, on_config_saved=None)

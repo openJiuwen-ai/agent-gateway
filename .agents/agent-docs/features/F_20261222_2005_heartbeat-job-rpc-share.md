@@ -23,7 +23,7 @@ design_note: 两侧同构处理器去重，不改公开契约、错误码、payl
 `#1149` 只合并了 TUI 侧内部的前置检查与错误映射，跨渠道仍是两份实现。
 
 现在 `agent_gateway/heartbeat/job_rpc.py` 的 `make_heartbeat_job_handlers` 提供唯一实现，
-两侧注册点各约 15 行；两个渠道文件共 -603/+30 行，新增共享模块 351 行。
+两侧注册点各约 15 行；两个渠道文件共 -603/+31 行，新增共享模块 352 行。
 
 ## 渠道差异（显式参数化，未统一）
 
@@ -31,7 +31,8 @@ design_note: 两侧同构处理器去重，不改公开契约、错误码、payl
 | --- | --- | --- |
 | create 写入 | `channel_id=tui`、`source=tui_rpc` | `channel_id=web`、`source=web_rpc` |
 | 任务级写操作 user_id | 只在直接调用省略 `user_id` 参数时回退到连接身份 | 只用分发值 |
-| 未预期异常 | 除 meta 外在处理器内记 warning 并回 `INTERNAL_ERROR`（`error=str(exc)`） | 仅 create 回 `INTERNAL_ERROR`，其余上抛给 WebChannel（`handler error: ...`） |
+| 未预期的控制器异常 | 除 meta 外在处理器内记 warning 并回 `INTERNAL_ERROR`（`error=str(exc)`） | 仅 create 回 `INTERNAL_ERROR`，其余上抛给 WebChannel（`handler error: ...`） |
+| 控制器返回后组装或发送结果失败 | 除 meta 外沿用各动作的异常映射 | 原异常上抛给 WebChannel，处理器不重发 |
 | toggle 校验顺序 | 先 id 后 enabled | 先 enabled 后 id |
 
 `list` / `meta` / `get` 两侧都只用请求携带的 user_id；各动作捕获的异常集合保持原样
@@ -43,7 +44,21 @@ design_note: 两侧同构处理器去重，不改公开契约、错误码、payl
   的响应，属于行为变更而不是重构。参数化后差异集中在两处注册点，可评审。
 - **控制器解析**：沿用 `routing.route_binding.resolve_handler_ref`，每次请求重新解析，保留
   “注册后填充引用字典”与直接实例两种装配方式。
-- **成功响应位置**：仍在 try 内（TUI 既有行为）；Web 无兜底捕获时与原先一样上抛。
+- **响应异常边界**：`_run_job` 单独捕获控制器调用异常，返回结果交给 `_send_result`，包括
+  `list` 的 payload 组装和 `get` 返回空值时的 `NOT_FOUND`。只有 TUI 注册时开启
+  `map_response_errors`；`meta` 保留两侧原有的独立处理，发送失败均上抛。
+
+## !1208 检视修订：Web 发送失败不映射为控制器错误
+
+`fc7a23801` 把结果发送纳入了控制器异常捕获范围。即使 Web 没有兜底捕获，发送异常也可能命中
+各动作的已知异常，例如 `delete` 的 `RuntimeError` 被误报为 `CONFLICT`；`create` 还会对
+未预期的发送异常尝试再发一次错误响应。初版差分未注入发送故障，不能证明这条路径等价。
+
+- 两侧注册入口新增 14 项 `response_failure` 回归。共同基线 `bdf0eabe7` 全部通过，修订前
+  11 项 Web 用例失败，涉及除 `meta` 外的 9 个动作。修订后按下节环境与命令重跑 7 个文件，594 项通过。
+- 同一进程对照 `bdf0eabe7` 与本次修订的注册处理器，显式传入相同用户身份，组合 2 渠道 × 10 动作 ×
+  2 种返回值（对象或 `None`）× 8 种控制器行为 × 8 种首次发送行为（正常或抛出 7 类异常，含取消）。
+  2560 组的控制器调用、发送序列、上抛异常及 warning 文本均一致。未重跑全仓或初版差分矩阵。
 
 ## !1208 CI 修订：区分省略参数与空身份
 

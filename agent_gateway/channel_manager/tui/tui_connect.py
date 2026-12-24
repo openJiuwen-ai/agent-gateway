@@ -2108,6 +2108,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             "toggle", "preview", "run_now", "cancel",
         }),
         log_internal_error=True,
+        map_response_errors=True,
     ).items():
         channel.register_local_handler(path, method, handler)
 

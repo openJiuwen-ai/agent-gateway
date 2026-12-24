@@ -1136,6 +1136,46 @@ async def test_heartbeat_web_propagates_unexpected_error_except_create() -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "method", "result", "send_error"),
+    [
+        ("list", "list_jobs", {"jobs": []}, ValueError),
+        ("meta", "get_meta", {}, HeartbeatServiceUnavailableError),
+        ("get", "get_job", {"id": "job-1"}, KeyError),
+        ("get", "get_job", None, PermissionError),
+        ("create", "create_job", {}, ValueError),
+        ("create", "create_job", {}, TypeError),
+        ("update", "update_job", {}, PermissionError),
+        ("delete", "delete_job", {}, RuntimeError),
+        ("toggle", "toggle_job", {}, KeyError),
+        ("preview", "preview_job", {}, ValueError),
+        ("run_now", "run_now", {}, HeartbeatServiceUnavailableError),
+        ("cancel", "cancel_run", {}, KeyError),
+    ],
+)
+async def test_heartbeat_web_propagates_response_failure_without_retry(
+    action, method, result, send_error
+) -> None:
+    call = AsyncMock(return_value=result)
+    channel = _bind(heartbeat_controller=SimpleNamespace(**{method: call}))
+    failure = send_error("send failed")
+    channel.send_response = AsyncMock(side_effect=[failure, None])
+    params = {"id": "job-1", "enabled": True, "patch": {}}
+
+    with pytest.raises(send_error) as raised:
+        await channel.methods[f"heartbeat.job.{action}"](object(), "req-1", params, "sess-1")
+
+    assert raised.value is failure
+    call.assert_awaited_once()
+    channel.send_response.assert_awaited_once()
+    response = channel.send_response.await_args.kwargs
+    if result is None:
+        assert response == {"ok": False, "error": "job not found", "code": "NOT_FOUND"}
+    else:
+        assert response["ok"] is True
+
+
+@pytest.mark.asyncio
 async def test_session_delete_delegates_heartbeat_lifecycle_to_agentserver() -> None:
     class Agent:
         server_ready = True

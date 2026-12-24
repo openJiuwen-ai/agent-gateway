@@ -11,6 +11,7 @@
   回退到连接身份；分发器显式传入的 ``None`` 也是有效结果，不再回读连接；
 - 未预期异常：``internal_error_actions`` 中的动作在处理器内转成 ``INTERNAL_ERROR``
   响应（``log_internal_error`` 决定是否记 warning），其余继续上抛给渠道调度器；
+- ``map_response_errors``：仅 TUI 对非 meta 动作的结果发送异常沿用控制器错误映射；
 - ``toggle`` 的校验顺序：``toggle_checks_enabled_first`` 为真时先校验 ``enabled``
   再校验 ``id``，否则先校验 ``id``。
 """
@@ -29,6 +30,20 @@ logger = logging.getLogger(__name__)
 JobRpcHandler = Callable[..., Awaitable[None]]
 _USER_ID_UNSET = object()
 
+# 除共同的服务不可用外，各动作只映射原处理器声明的异常。
+_UPDATE_ERRORS = (KeyError, ValueError, PermissionError)
+_JOB_ERRORS = {
+    "list": (ValueError, PermissionError),
+    "get": (PermissionError, KeyError),
+    "create": (ValueError,),
+    "update": _UPDATE_ERRORS,
+    "delete": (KeyError, RuntimeError, PermissionError),
+    "toggle": _UPDATE_ERRORS,
+    "preview": _UPDATE_ERRORS,
+    "run_now": _UPDATE_ERRORS,
+    "cancel": (KeyError, PermissionError),
+}
+
 
 def make_heartbeat_job_handlers(
     channel: Any,
@@ -39,6 +54,7 @@ def make_heartbeat_job_handlers(
     actor_user_id: Callable[[Any, Any], str] | None = None,
     internal_error_actions: frozenset[str] = frozenset(),
     log_internal_error: bool = False,
+    map_response_errors: bool = False,
     toggle_checks_enabled_first: bool = False,
 ) -> dict[str, JobRpcHandler]:
     """返回 ``heartbeat.job.*`` 方法名到处理器的映射。
@@ -57,32 +73,53 @@ def make_heartbeat_job_handlers(
     async def _bad_request(ws: Any, req_id: str, error: str) -> None:
         await channel.send_response(ws, req_id, ok=False, error=error, code="BAD_REQUEST")
 
-    async def _job_error(ws: Any, req_id: str, exc: BaseException) -> None:
-        """把 heartbeat.job.* RPC 抛出的异常翻译成既有的错误响应。
-
-        各处理器捕获的异常集合保持不变（见各自的 ``except`` 元组），这里只负责
-        按异常类型回对应的 code / error；未列出的异常继续上抛。
-        """
-        if isinstance(exc, PermissionError):
+    async def _job_error(action: str, ws: Any, req_id: str, exc: Exception) -> None:
+        if isinstance(exc, HeartbeatServiceUnavailableError):
+            await _unavailable(ws, req_id, exc)
+        elif not isinstance(exc, _JOB_ERRORS[action]):
+            if action not in internal_error_actions:
+                raise exc
+            if log_internal_error:
+                logger.warning("[heartbeat.job.%s] %s", action, exc)
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
+        elif isinstance(exc, PermissionError):
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="FORBIDDEN")
         elif isinstance(exc, KeyError):
             await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
         elif isinstance(exc, ValueError):
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST")
+            await _bad_request(ws, req_id, str(exc))
         elif isinstance(exc, RuntimeError):
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="CONFLICT")
-        elif isinstance(exc, HeartbeatServiceUnavailableError):
-            await _unavailable(ws, req_id, exc)
         else:
-            raise
-
-    async def _unexpected(action: str, ws: Any, req_id: str, exc: BaseException) -> None:
-        """未预期异常：按渠道策略回 INTERNAL_ERROR，或继续上抛给渠道调度器。"""
-        if action not in internal_error_actions:
             raise exc
-        if log_internal_error:
-            logger.warning("[heartbeat.job.%s] %s", action, exc)
-        await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
+
+    async def _send_result(action: str, ws: Any, req_id: str, result: Any) -> None:
+        if action == "get" and result is None:
+            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
+            return
+        if action == "list":
+            result = {"jobs": result.get("jobs", [])}
+        elif action in {"get", "create", "update", "toggle"}:
+            result = {"job": result}
+        await channel.send_response(ws, req_id, ok=True, payload=result)
+
+    async def _run_job(
+        action: str, ws: Any, req_id: str, call: Callable[[], Awaitable[Any]]
+    ) -> None:
+        try:
+            result = await call()
+        except Exception as exc:
+            await _job_error(action, ws, req_id, exc)
+            return
+
+        # Web 由调度器处理发送故障；只有 TUI 沿用原处理器的发送异常映射。
+        if not map_response_errors:
+            await _send_result(action, ws, req_id, result)
+            return
+        try:
+            await _send_result(action, ws, req_id, result)
+        except Exception as exc:
+            await _job_error(action, ws, req_id, exc)
 
     async def _require_controller(ws: Any, req_id: str) -> Any:
         controller = resolve_handler_ref(heartbeat_controller)
@@ -110,21 +147,14 @@ def make_heartbeat_job_handlers(
         hc = await _require_controller(ws, req_id)
         if hc is None:
             return
-        try:
-            result = await hc.list_jobs(
+        await _run_job(
+            "list", ws, req_id,
+            lambda: hc.list_jobs(
                 params if isinstance(params, dict) else {},
                 access_session_id=session_id,
                 user_id=str(user_id or ""),
-            )
-            await channel.send_response(ws, req_id, ok=True, payload={"jobs": result.get("jobs", [])})
-        except ValueError as exc:
-            await _bad_request(ws, req_id, str(exc))
-        except PermissionError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="FORBIDDEN")
-        except HeartbeatServiceUnavailableError as exc:
-            await _unavailable(ws, req_id, exc)
-        except Exception as exc:
-            await _unexpected("list", ws, req_id, exc)
+            ),
+        )
 
     async def _hb_job_meta(ws, req_id, params, session_id, user_id=None):
         hc = await _require_controller(ws, req_id)
@@ -144,20 +174,14 @@ def make_heartbeat_job_handlers(
         job_id = await _job_id(ws, req_id, params)
         if job_id is None:
             return
-        try:
-            job = await hc.get_job(
+        await _run_job(
+            "get", ws, req_id,
+            lambda: hc.get_job(
                 job_id,
                 access_session_id=session_id,
                 user_id=str(user_id or ""),
-            )
-            if job is None:
-                await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-                return
-            await channel.send_response(ws, req_id, ok=True, payload={"job": job})
-        except (PermissionError, KeyError, HeartbeatServiceUnavailableError) as exc:
-            await _job_error(ws, req_id, exc)
-        except Exception as exc:
-            await _unexpected("get", ws, req_id, exc)
+            ),
+        )
 
     async def _hb_job_create(ws, req_id, params, session_id, user_id=_USER_ID_UNSET):
         hc = await _require_controller(ws, req_id)
@@ -173,15 +197,10 @@ def make_heartbeat_job_handlers(
             "session_id": session_id,
             "source": source,
         }
-        try:
-            job = await hc.create_job(create_params, user_id=_actor(ws, user_id))
-            await channel.send_response(ws, req_id, ok=True, payload={"job": job})
-        except ValueError as exc:
-            await _bad_request(ws, req_id, str(exc))
-        except HeartbeatServiceUnavailableError as exc:
-            await _unavailable(ws, req_id, exc)
-        except Exception as exc:
-            await _unexpected("create", ws, req_id, exc)
+        await _run_job(
+            "create", ws, req_id,
+            lambda: hc.create_job(create_params, user_id=_actor(ws, user_id)),
+        )
 
     async def _hb_job_update(ws, req_id, params, session_id, user_id=_USER_ID_UNSET):
         hc = await _require_controller(ws, req_id)
@@ -194,18 +213,15 @@ def make_heartbeat_job_handlers(
         if not isinstance(patch, dict):
             await _bad_request(ws, req_id, "patch must be object")
             return
-        try:
-            job = await hc.update_job(
+        await _run_job(
+            "update", ws, req_id,
+            lambda: hc.update_job(
                 job_id,
                 patch,
                 access_session_id=session_id,
                 user_id=_actor(ws, user_id),
-            )
-            await channel.send_response(ws, req_id, ok=True, payload={"job": job})
-        except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
-            await _job_error(ws, req_id, exc)
-        except Exception as exc:
-            await _unexpected("update", ws, req_id, exc)
+            ),
+        )
 
     async def _hb_job_delete(ws, req_id, params, session_id, user_id=_USER_ID_UNSET):
         hc = await _require_controller(ws, req_id)
@@ -214,17 +230,14 @@ def make_heartbeat_job_handlers(
         job_id = await _job_id(ws, req_id, params)
         if job_id is None:
             return
-        try:
-            result = await hc.delete_job(
+        await _run_job(
+            "delete", ws, req_id,
+            lambda: hc.delete_job(
                 job_id,
                 access_session_id=session_id,
                 user_id=_actor(ws, user_id),
-            )
-            await channel.send_response(ws, req_id, ok=True, payload=result)
-        except (KeyError, RuntimeError, PermissionError, HeartbeatServiceUnavailableError) as exc:
-            await _job_error(ws, req_id, exc)
-        except Exception as exc:
-            await _unexpected("delete", ws, req_id, exc)
+            ),
+        )
 
     async def _hb_job_toggle(ws, req_id, params, session_id, user_id=_USER_ID_UNSET):
         hc = await _require_controller(ws, req_id)
@@ -249,18 +262,15 @@ def make_heartbeat_job_handlers(
             if not isinstance(enabled, bool):
                 await _bad_request(ws, req_id, "enabled must be boolean")
                 return
-        try:
-            job = await hc.toggle_job(
+        await _run_job(
+            "toggle", ws, req_id,
+            lambda: hc.toggle_job(
                 job_id,
                 enabled,
                 access_session_id=session_id,
                 user_id=_actor(ws, user_id),
-            )
-            await channel.send_response(ws, req_id, ok=True, payload={"job": job})
-        except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
-            await _job_error(ws, req_id, exc)
-        except Exception as exc:
-            await _unexpected("toggle", ws, req_id, exc)
+            ),
+        )
 
     async def _hb_job_preview(ws, req_id, params, session_id, user_id=_USER_ID_UNSET):
         hc = await _require_controller(ws, req_id)
@@ -273,18 +283,15 @@ def make_heartbeat_job_handlers(
         raw_count = params.get("count")
         if isinstance(raw_count, int) and raw_count > 0:
             count = raw_count
-        try:
-            result = await hc.preview_job(
+        await _run_job(
+            "preview", ws, req_id,
+            lambda: hc.preview_job(
                 job_id,
                 count=count,
                 access_session_id=session_id,
                 user_id=_actor(ws, user_id),
-            )
-            await channel.send_response(ws, req_id, ok=True, payload=result)
-        except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
-            await _job_error(ws, req_id, exc)
-        except Exception as exc:
-            await _unexpected("preview", ws, req_id, exc)
+            ),
+        )
 
     async def _hb_job_run_now(ws, req_id, params, session_id, user_id=_USER_ID_UNSET):
         hc = await _require_controller(ws, req_id)
@@ -297,18 +304,15 @@ def make_heartbeat_job_handlers(
         if not isinstance(reschedule, bool):
             await _bad_request(ws, req_id, "reschedule must be boolean")
             return
-        try:
-            result = await hc.run_now(
+        await _run_job(
+            "run_now", ws, req_id,
+            lambda: hc.run_now(
                 job_id,
                 reschedule=reschedule,
                 access_session_id=session_id,
                 user_id=_actor(ws, user_id),
-            )
-            await channel.send_response(ws, req_id, ok=True, payload=result)
-        except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
-            await _job_error(ws, req_id, exc)
-        except Exception as exc:
-            await _unexpected("run_now", ws, req_id, exc)
+            ),
+        )
 
     async def _hb_job_cancel(ws, req_id, params, session_id, user_id=_USER_ID_UNSET):
         hc = await _require_controller(ws, req_id)
@@ -321,18 +325,15 @@ def make_heartbeat_job_handlers(
         if not isinstance(pause_schedule, bool):
             await _bad_request(ws, req_id, "pause_schedule must be boolean")
             return
-        try:
-            result = await hc.cancel_run(
+        await _run_job(
+            "cancel", ws, req_id,
+            lambda: hc.cancel_run(
                 job_id,
                 pause_schedule=pause_schedule,
                 access_session_id=session_id,
                 user_id=_actor(ws, user_id),
-            )
-            await channel.send_response(ws, req_id, ok=True, payload=result)
-        except (KeyError, PermissionError, HeartbeatServiceUnavailableError) as exc:
-            await _job_error(ws, req_id, exc)
-        except Exception as exc:
-            await _unexpected("cancel", ws, req_id, exc)
+            ),
+        )
 
     return {
         "heartbeat.job.list": _hb_job_list,
