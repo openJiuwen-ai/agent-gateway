@@ -573,10 +573,13 @@ async def test_stream_trace_waits_for_producer_and_web_writer(collector, agent_t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('method,action', [
-    ('chat.send', None), ('command.goal', 'set'), ('history.get', None),
-])
-@pytest.mark.parametrize('failure', ['send', 'cancel', 'writer', 'queue_full'])
+@pytest.mark.parametrize('method,action,failure', [
+    (method, action, failure)
+    for method, action in [('chat.send', None), ('command.goal', 'set'), ('history.get', None)]
+    for failure in ('send', 'cancel', 'writer', 'queue_full')
+] + [('chat.send', None, close) for close in (
+    'close_final', 'close_delta', 'close_team', 'close_stop', 'close_timeout', 'close_cancel',
+)])
 async def test_stream_trace_finishes_on_failure_or_cancellation(collector, agent_tracer, monkeypatch, failure, method, action):
     endpoint, requests = collector
     monkeypatch.delenv('OTEL_ENABLED', raising=False)
@@ -621,11 +624,16 @@ async def test_stream_trace_finishes_on_failure_or_cancellation(collector, agent
     manager.register_channel_with_inbound(channel, forward)
     await handler.start_forwarding()
     await manager.start_dispatch()
+    await channel.ensure_extensions(socket)
     request = {
         'type': 'req', 'id': 'failed-stream', 'method': method,
         'params': {'session_id': 'session'},
         'trace_context': {'trace_id': '11111111-1111-1111-1111-111111111111'},
     }
+    if failure.startswith('close_'):
+        request['params']['content'] = 'hello'
+        if failure != 'close_final':  # Web defaults to single Agent when mode is absent.
+            request['params']['mode'] = 'team' if failure == 'close_team' else 'agent'
     if method == 'command.goal':
         request['is_stream'] = True
         request['params']['action'] = action
@@ -636,6 +644,31 @@ async def test_stream_trace_finishes_on_failure_or_cancellation(collector, agent
         assert operation is not None and not operation.finished
         if failure == 'cancel':
             handler._stream_tasks['failed-stream'].cancel()
+        elif failure.startswith('close_'):
+            event = 'chat.delta' if failure == 'close_delta' else 'chat.final'
+            agent.release.set()
+            agent.chunk({'event_type': event, 'content': 'reply'})
+            await wait_for(lambda: any(frame.get('event') == event for frame in socket.sent))
+            stop = {'event_type': 'chat.processing_status', 'is_processing': False}
+            if failure == 'close_stop':
+                socket.fail_send = True
+                agent.chunk(stop, sequence=1)
+                await wait_for(lambda: channel._writers[socket._jiuwen_ws_id].done())
+            if failure == 'close_timeout':
+                monkeypatch.setattr('agent_gateway.routing.base_ws_channel._FINAL_TRACE_GRACE_SECONDS', 0.05)
+            await channel.unregister_ws(socket)
+            if failure == 'close_timeout':
+                await wait_for(lambda: operation.finished)
+            else:
+                assert operation.finished == (failure in ('close_delta', 'close_team'))
+            if failure == 'close_final':
+                agent.chunk(stop, sequence=1)
+            if failure == 'close_cancel':
+                handler._stream_tasks['failed-stream'].cancel()
+            else:
+                sequence = 2 if failure in ('close_final', 'close_stop') else 1
+                agent.chunk({'is_complete': True}, complete=True, sequence=sequence)
+            await wait_for(lambda: 'failed-stream' not in handler._stream_tasks)
         elif failure == 'queue_full':
             socket.block = True
             queue = channel._send_queues[socket._jiuwen_ws_id]
@@ -675,10 +708,20 @@ async def test_stream_trace_finishes_on_failure_or_cancellation(collector, agent
             assert call.parent_span_id == roots[0].span_id
             assert call.span_id.hex() == agent.envelope.traceparent.split('-')[2]
             outcome = next(a.value.string_value for a in call.attributes if a.key == 'gateway.outcome')
-            assert outcome == {'send': 'failed', 'cancel': 'cancelled'}.get(failure, 'success')
+            assert outcome == {'send': 'failed', 'cancel': 'cancelled', 'close_cancel': 'cancelled'}.get(failure, 'success')
         attributes = operation.span.attributes
-        expected = {'send': 'failed', 'cancel': 'cancelled', 'writer': 'incomplete', 'queue_full': 'incomplete'}
+        expected = {
+            'send': 'failed', 'cancel': 'cancelled', 'writer': 'incomplete', 'queue_full': 'incomplete',
+            'close_final': 'success', 'close_stop': 'success', 'close_cancel': 'cancelled',
+            'close_delta': 'incomplete', 'close_team': 'incomplete', 'close_timeout': 'incomplete',
+        }
         assert attributes['gateway.outcome'] == expected[failure]
+        assert operation.close_timer is None and not channel._request_traces
+        if failure in ('close_delta', 'close_team', 'close_timeout'):
+            assert attributes['gateway.reason'] == 'writer_stopped'
+        elif failure in ('close_final', 'close_stop'):
+            assert 'client.final_written' in {e.name for e in operation.span.events}
+            assert 'gateway.reason' not in attributes
         if failure == 'writer':
             assert attributes['gateway.reason'] in {'send_failed', 'writer_stopped'}
         elif failure == 'queue_full':

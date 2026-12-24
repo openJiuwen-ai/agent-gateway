@@ -83,10 +83,12 @@ def test_scope_isolation_and_wire_propagation():
 def test_unsampled_context_still_propagates():
     provider = TracerProvider(sampler=ALWAYS_OFF)
     telemetry._runtime = telemetry.GatewayTelemetry(tracer=provider.get_tracer("test"), provider=provider)
-    operation = telemetry.start_request_trace("r", "models.list", channel="web", connection_id="c")
+    operation = telemetry.start_request_trace("r", "chat.send", channel="web", connection_id="c")
     assert operation.trace_id != "0" * 32
     with telemetry.bind_request_trace(operation):
-        envelope = SimpleNamespace(request_id="r", channel_context={})
+        envelope = SimpleNamespace(request_id="r", channel_context={}, params={}, is_stream=True)
+        assert telemetry.AgentDeliveryTrace.start(envelope).client is None
+        assert operation.single_agent_chat
         telemetry.inject_request_trace(envelope)
     # opentelemetry-sdk>=1.45 会同时置位 W3C 的 random-trace-id 标志（0x02），
     # 未采样只看 sampled 位（0x01）是否清零。
@@ -675,9 +677,11 @@ def test_operation_parent_links_independent_root_and_scope_restoration(tracing):
             assert trace.get_current_span() is child.span
             assert child.span.attributes["user_id"] == "masked-user"
             assert child.span.attributes["session_id"] == "s"
-        with telemetry.trace_operation("gw.agent.warmup", root=True, links=[child]) as warmup:
+        control = telemetry.start_request_trace("q", "session.list", channel="web", connection_id="c")
+        with telemetry.trace_operation("gw.agent.warmup", root=True, links=[control, child]) as warmup:
             assert warmup.trace_id != parent.trace_id and warmup.span.parent is None
-            assert warmup.span.links[0].context.span_id == child.span.get_span_context().span_id
+            assert [link.context for link in warmup.span.links] == [child.span.get_span_context()]
+        control.complete()
         assert trace.get_current_span() is parent.span
         assert telemetry.current_request_trace() is parent
     parent.complete()
