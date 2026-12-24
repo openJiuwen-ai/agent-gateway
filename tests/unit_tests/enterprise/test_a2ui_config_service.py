@@ -41,3 +41,19 @@ def test_build_row_from_template_applies_defaults_and_data() -> None:
     assert row["stream_validation_enabled"] is True
     assert row["dev_smoke_tools_enabled"] is False
     assert row["data"] == {"extra_flag": True}
+
+
+def test_build_row_from_template_pins_internal_switches() -> None:
+    row = _build_row_from_template(
+        {
+            "template_id": "a2ui-2",
+            "template_name": "覆盖内部开关",
+            "a2ui_enabled": True,
+            "stream_validation_enabled": False,
+            "dev_smoke_tools_enabled": True,
+        },
+        now="2026-01-01T00:00:00Z",
+    )
+    assert row["a2ui_enabled"] is True
+    assert row["stream_validation_enabled"] is True
+    assert row["dev_smoke_tools_enabled"] is False
