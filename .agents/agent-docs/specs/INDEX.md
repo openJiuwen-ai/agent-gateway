@@ -64,6 +64,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_user_plane_auth](enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
+| [S_02_user_plane_expert_http](enterprise/S_02_user_plane_expert_http.md) | S | 企业版用户面专家包 HTTP 路径规约 | whds5279 | — |
 
 <a id="module-common"></a>
 
@@ -73,6 +74,7 @@ generated: true
 |---|---|---|---|---|
 | [S_01_harmonyos-compatibility](common/S_01_harmonyos-compatibility.md) | S | Gateway 鸿蒙沙箱启动兼容性规约 | zhuyutong | — |
 | [S_01_processing-status-dedup](message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
+| [S_02_user_plane_expert_http](enterprise/S_02_user_plane_expert_http.md) | S | 企业版用户面专家包 HTTP 路径规约 | whds5279 | — |
 
 <a id="module-cron"></a>
 
@@ -89,6 +91,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_user_plane_auth](enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
+| [S_02_user_plane_expert_http](enterprise/S_02_user_plane_expert_http.md) | S | 企业版用户面专家包 HTTP 路径规约 | whds5279 | — |
 
 <a id="module-enterprise-config-manager_config-routers"></a>
 
