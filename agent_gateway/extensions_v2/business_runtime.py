@@ -4,15 +4,15 @@
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 import logging
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from typing import Any
 
+from agent_gateway.extensions_v2._business_invocation import Invocation, current_invocation
 from agent_gateway.extensions_v2.business_models import (
     EVENT_CONTRACTS,
     EVENT_MESSAGE_NORMALIZE,
@@ -21,35 +21,12 @@ from agent_gateway.extensions_v2.business_models import (
     NormalizedMessages,
     Rejected,
 )
+from agent_gateway.extensions_v2.business_streams import release_invocation_streams
 
 logger = logging.getLogger(__name__)
 
 EVENT_IDENTITY_RESOLVE = "gateway.identity_resolve"
 
-
-@dataclass(eq=False)
-class Invocation:
-    event_type: str
-    native: Callable[[Any], Awaitable[Any]]
-    value: Any = None
-    trusted_context: Any = None
-    active: bool = True
-    task: asyncio.Task[Any] | None = None
-    bindings: dict[Any, Any] = field(default_factory=dict)
-    streams: list[Any] = field(default_factory=list)
-    operations: dict[str, tuple[Any, Callable[[Any], Awaitable[Any]]]] = field(default_factory=dict)
-    services: dict[str, Callable[[Any], Awaitable[Any]]] = field(default_factory=dict)
-
-    async def execute(self, value: Any) -> Any:
-        """Run the native conversion once, sharing the result with repeat next calls."""
-        if not self.active:
-            raise RuntimeError("business invocation has ended")
-        if self.task is None:
-            self.task = asyncio.create_task(self.native(value))
-        return await self.task
-
-
-_CURRENT: ContextVar[Invocation | None] = ContextVar("gateway_business_invocation", default=None)
 _HANDLER_OWNER: ContextVar[tuple[Any, Any] | None] = ContextVar("gateway_business_handler_owner", default=None)
 
 _NOTIFY_ACTIVE: ContextVar[bool] = ContextVar("gateway_notify_active", default=False)
@@ -57,10 +34,6 @@ _NOTIFY_ACTIVE: ContextVar[bool] = ContextVar("gateway_notify_active", default=F
 
 def _activation_released(activation: Any) -> bool:
     return bool(getattr(activation, "released", False) or getattr(activation, "_released", False))
-
-
-def current_invocation() -> Invocation | None:
-    return _CURRENT.get()
 
 
 def validate_input(event_type: str, value: Any) -> bool:
@@ -144,7 +117,7 @@ async def invoke_business(
             return Rejected("FORBIDDEN", "operation does not match the trusted invocation scope")
         invocation.operations[operation_type] = (deepcopy(operation_input), executor)
     invocation.services.update(services or {})
-    token = _CURRENT.set(invocation)
+    token = invocation.bind()
     result = None
     try:
         if runtime is None or not runtime.config.enabled or not runtime._started:
@@ -166,16 +139,11 @@ async def invoke_business(
             result = Rejected("INTERNAL_ERROR", "invalid business result")
         return result
     finally:
-        invocation.active = False
-        invocation.bindings.clear()
-        invocation.operations.clear()
-        invocation.services.clear()
+        invocation.deactivate()
         try:
-            from agent_gateway.extensions_v2.business_streams import release_invocation_streams
-
             await release_invocation_streams(invocation, result if validate_result(event_type, result) else None)
         finally:
-            _CURRENT.reset(token)
+            invocation.reset(token)
 
 
 async def execute_operation(ops: Any, event_type: str, changes: dict[str, Any]) -> Any:
