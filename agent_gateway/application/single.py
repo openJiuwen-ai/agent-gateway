@@ -9,16 +9,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 import logging
 import time
-import uuid as uuid_module
 from typing import Any
 
-from e2a.gateway_normalize import e2a_from_agent_fields
-from agent_gateway.common.protocol_methods import ReqMethod
 from agent_gateway.application.connection import (
     _stop_web_runtime,
     _wait_for_web_channel_listening,
 )
 from agent_gateway.application.optional_channels import OptionalChannels
+from agent_gateway.application.prewarm import AgentPrewarmSync
 from agent_gateway.application.services import assemble_services
 from agent_gateway.application.web import assemble_web, web_plaintext_host
 from agent_gateway.application.tui_acp import assemble_tui_acp
@@ -166,7 +164,7 @@ async def run_single(ctx: StartupContext) -> None:
         raise RuntimeError("deployment profile was not finalized during service assembly")
     deployment_profile = finalized_profile
     web_channel = web_task = tui_assembly = optional_channels = None
-    protocol_runtime_task = prewarm_sync_task = prewarm_sync_debounce_task = None
+    protocol_runtime_task = prewarm = None
     config_updater = None
     restart_requested = False
     try:
@@ -178,63 +176,15 @@ async def run_single(ctx: StartupContext) -> None:
         cron_controller = services.cron_controller
         config_updater = services.config_updater
         channel_manager = services.channel_manager
-        prewarm_sync_debounce_task: asyncio.Task[None] | None = None
-
-        async def _sync_agent_prewarm_channels() -> None:
-            if not _agent_prewarm_enabled():
-                return
-            try:
-                prewarm_channels = {
-                    channel
-                    for channel in channel_manager.enabled_channels
-                    if channel.lower() not in _AGENT_PREWARM_EXCLUDED_CHANNELS
-                }
-                env = e2a_from_agent_fields(
-                    request_id=f"agent-prewarm-sync-{uuid_module.uuid4().hex[:8]}",
-                    channel_id="",
-                    req_method=ReqMethod.AGENT_PREWARM_SYNC,
-                    params={
-                        "enabled_channels": sorted(prewarm_channels),
-                    },
-                )
-                resp = await client.send_request(env)
-                if not getattr(resp, "ok", False):
-                    raise RuntimeError(
-                        f"agent.prewarm.sync rejected: {getattr(resp, 'payload', None)}"
-                    )
-            except Exception as exc:  # noqa: BLE001 - prewarm never blocks Gateway config
-                logger.warning("[App] agent.prewarm.sync failed (non-fatal): %s", exc)
-
-        async def _periodic_agent_prewarm_sync() -> None:
-            while True:
-                await asyncio.sleep(60)
-                await _sync_agent_prewarm_channels()
-
-        def _schedule_agent_prewarm_sync(
-            name: str, *, delay_seconds: float = 1.0
-        ) -> None:
-            """Coalesce startup/config/channel churn into one settled sync."""
-            nonlocal prewarm_sync_debounce_task
-            if not _agent_prewarm_enabled():
-                return
-            previous = prewarm_sync_debounce_task
-            if previous is not None and not previous.done():
-                previous.cancel()
-
-            async def _delayed_sync() -> None:
-                try:
-                    await asyncio.sleep(max(0.0, delay_seconds))
-                    await _sync_agent_prewarm_channels()
-                except asyncio.CancelledError:
-                    return
-
-            prewarm_sync_debounce_task = asyncio.create_task(
-                _delayed_sync(), name=name
-            )
+        prewarm = AgentPrewarmSync(
+            client, channel_manager,
+            enabled=_agent_prewarm_enabled,
+            excluded_channels=_AGENT_PREWARM_EXCLUDED_CHANNELS,
+        )
 
         _on_config_saved = config_saved_factory(
             client=client, cron_controller=cron_controller,
-            schedule_agent_prewarm_sync=_schedule_agent_prewarm_sync,
+            schedule_agent_prewarm_sync=prewarm.schedule,
             restart_request=restart_request,
         )
 
@@ -260,20 +210,13 @@ async def run_single(ctx: StartupContext) -> None:
             deployment_profile=deployment_profile,
             initial_channels_conf=ctx.initial_channels_conf,
             homepage_request_dispatched=homepage_request_dispatched,
-            schedule_agent_prewarm_sync=_schedule_agent_prewarm_sync,
+            schedule_agent_prewarm_sync=prewarm.schedule,
             log_stage=log_startup_stage,
         )
         optional_channels.start_a2a()
         optional_channels.install()
 
-        prewarm_sync_task = (
-            asyncio.create_task(
-                _periodic_agent_prewarm_sync(),
-                name="agent-prewarm-periodic-sync",
-            )
-            if _agent_prewarm_enabled()
-            else None
-        )
+        prewarm.start()
 
         # 主动推荐：按 config 自动注册/删除 proactive.tick 定时 job
         try:
@@ -324,18 +267,8 @@ async def run_single(ctx: StartupContext) -> None:
             await config_updater.stop()
         if optional_channels is not None:
             await optional_channels.stop_configuration()
-        if prewarm_sync_debounce_task is not None:
-            prewarm_sync_debounce_task.cancel()
-            try:
-                await prewarm_sync_debounce_task
-            except asyncio.CancelledError:
-                pass
-        if prewarm_sync_task is not None:
-            prewarm_sync_task.cancel()
-            try:
-                await prewarm_sync_task
-            except asyncio.CancelledError:
-                pass
+        if prewarm is not None:
+            await prewarm.stop()
         if optional_channels is not None:
             await optional_channels.stop_a2a()
         if protocol_runtime_task is not None:
