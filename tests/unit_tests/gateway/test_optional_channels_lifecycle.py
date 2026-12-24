@@ -16,10 +16,12 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from agent_gateway.channel_manager.channel_manager import ChannelManager
+from agent_gateway.routing.keys import ChannelKey
 
 
 def _owner(manager=None, homepage=None, initial=None):
     from agent_gateway.application.optional_channels import OptionalChannels
+    from agent_gateway.startup.deployment_profile import resolve_deployment_profile
 
     manager = manager if manager is not None else ChannelManager(SimpleNamespace())
     if not hasattr(manager, 'pop_channels_by_id'):
@@ -35,6 +37,7 @@ def _owner(manager=None, homepage=None, initial=None):
         homepage_request_dispatched=homepage or asyncio.Event(),
         schedule_agent_prewarm_sync=Mock(),
         log_stage=Mock(),
+        deployment_profile=resolve_deployment_profile(),
     )
     owner.install()
     return owner, manager
@@ -457,6 +460,217 @@ async def test_a2a_is_lazy_single_owned_and_stopped_before_other_channels(monkey
     await owner.stop_channels()
 
 
+async def test_a2a_runtime_record_uses_precise_key_unregister(monkeypatch):
+    from agent_gateway.application.optional_channels import OptionalChannels
+    module = importlib.import_module('agent_gateway.channel_manager.protocol.a2a.a2a_connect')
+    instances = []
+
+    class Channel:
+        channel_id = 'a2a'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            self.started = asyncio.Event()
+            self.stop = AsyncMock()
+            self.on_message = Mock()
+            instances.append(self)
+
+        async def start(self):
+            self.started.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(module, 'A2AChannel', Channel)
+    monkeypatch.setenv('A2A_SERVER_ENABLED', 'true')
+    monkeypatch.setenv('A2A_SERVER_PORT', '0')
+    owner, manager = _owner()
+    key = ChannelKey('a2a', 'default')
+    sibling_key = ChannelKey('a2a', 'other')
+    sibling = SimpleNamespace(channel_id='a2a')
+    manager.register_external_channel(sibling_key, sibling)
+    owner.start_a2a()
+    await instances[0].started.wait()
+
+    assert owner._runtimes[key].channel is instances[0]
+    assert manager.get_by_key(key) is instances[0]
+    assert instances[0].on_message.call_args.args[0] == manager._on_channel_message
+
+    await owner.stop_a2a()
+    assert key not in owner._runtimes
+    assert manager.get_by_key(key) is None
+    # 按 ChannelKey 注销，不得误删同 channel_id 的其它实例键。
+    assert manager.get_by_key(sibling_key) is sibling
+
+
+async def test_a2a_stop_cancels_pending_start_task(monkeypatch):
+    from agent_gateway.application.optional_channels import OptionalChannels
+    module = importlib.import_module('agent_gateway.channel_manager.protocol.a2a.a2a_connect')
+    instances = []
+
+    class Channel:
+        channel_id = 'a2a'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            self.stop = AsyncMock()
+            self.on_message = Mock()
+            instances.append(self)
+
+        async def start(self):
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(module, 'A2AChannel', Channel)
+    monkeypatch.setenv('A2A_SERVER_ENABLED', 'true')
+    monkeypatch.setenv('A2A_SERVER_PORT', '0')
+    owner, manager = _owner()
+    owner.start_a2a()
+    start_task = owner._a2a_start_task
+    await owner.stop_a2a()
+
+    assert start_task is not None and start_task.done() and start_task.cancelled()
+    assert owner._a2a_start_task is None
+    instances[0].stop.assert_awaited_once()
+    assert ChannelKey('a2a', 'default') not in owner._runtimes
+    assert manager.get_channel('a2a') is None
+
+
+async def test_a2a_stop_uses_graceful_wait_without_timeout(monkeypatch):
+    from agent_gateway.application.optional_channels import OptionalChannels
+    module = importlib.import_module('agent_gateway.channel_manager.protocol.a2a.a2a_connect')
+    instances = []
+
+    class Channel:
+        channel_id = 'a2a'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            self._running = False
+            self.started = asyncio.Event()
+            self.stop_entered = asyncio.Event()
+            self.release_stop = asyncio.Event()
+            self.stop_completed = False
+            self.on_message = Mock()
+            instances.append(self)
+
+        async def start(self):
+            self._running = True
+            self.started.set()
+
+        async def stop(self):
+            self.stop_entered.set()
+            await self.release_stop.wait()
+            self.stop_completed = True
+
+    monkeypatch.setattr(module, 'A2AChannel', Channel)
+    monkeypatch.setenv('A2A_SERVER_ENABLED', 'true')
+    monkeypatch.setenv('A2A_SERVER_PORT', '0')
+    owner, manager = _owner()
+    captured = {}
+    original = owner._stop_channel
+
+    async def spy(channel, task, channel_name, background_wait=False, *, unregister=True, stop_timeout=10.0):
+        captured['stop_timeout'] = stop_timeout
+        await original(
+            channel, task, channel_name, background_wait,
+            unregister=unregister, stop_timeout=stop_timeout,
+        )
+
+    monkeypatch.setattr(owner, '_stop_channel', spy)
+    owner.start_a2a()
+    await asyncio.wait_for(instances[0].started.wait(), timeout=1)
+    stop_task = asyncio.create_task(owner.stop_a2a())
+    await asyncio.wait_for(instances[0].stop_entered.wait(), timeout=1)
+    await asyncio.sleep(0)
+    assert not stop_task.done()
+    instances[0].release_stop.set()
+    await asyncio.wait_for(stop_task, timeout=1)
+
+    assert captured == {'stop_timeout': None}
+    assert instances[0].stop_completed
+    assert ChannelKey('a2a', 'default') not in owner._runtimes
+    assert manager.get_by_key(ChannelKey('a2a', 'default')) is None
+
+
+@pytest.mark.parametrize('wait_start', [False, True])
+async def test_a2a_stop_preserves_instance_registered_by_other_path(monkeypatch, wait_start):
+    from agent_gateway.application.optional_channels import OptionalChannels
+    module = importlib.import_module('agent_gateway.channel_manager.protocol.a2a.a2a_connect')
+    instances = []
+
+    class Channel:
+        channel_id = 'a2a'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            self.stop = AsyncMock()
+            self.on_message = Mock()
+            instances.append(self)
+
+        async def start(self):
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(module, 'A2AChannel', Channel)
+    monkeypatch.setenv('A2A_SERVER_ENABLED', 'true')
+    monkeypatch.setenv('A2A_SERVER_PORT', '0')
+    owner, manager = _owner()
+    key = ChannelKey('a2a', 'default')
+    sibling = SimpleNamespace(channel_id='a2a')
+    manager.register_external_channel(key, sibling)
+    owner.start_a2a()
+    if wait_start:
+        await owner._a2a_start_task
+    await owner.stop_a2a()
+
+    assert manager.get_by_key(key) is sibling
+    assert key not in owner._runtimes
+    instances[0].stop.assert_awaited_once()
+
+
+async def test_start_runtime_propagates_inbound_declaration_error():
+    from dataclasses import replace
+    from agent_gateway.application.channel_runtime import ChannelSpec
+    from agent_gateway.channel_manager.catalog import InboundMode, describe
+
+    owner, _ = _owner()
+    key = ChannelKey('telegram', 'default')
+    channel = SimpleNamespace(channel_id='telegram', on_message=Mock(), stop=AsyncMock())
+    factory = AsyncMock(return_value=channel)
+    spec = ChannelSpec(
+        key=key,
+        config={},
+        factory=factory,
+        mount=replace(describe('telegram').mount, inbound_mode=InboundMode.CUSTOM),
+    )
+    with pytest.raises(ValueError, match='on_message'):
+        await owner._start_runtime(key, spec)
+    # 非法挂载声明在写入运行记录与构造通道前失败，无需调用方手工兜底清理。
+    assert key not in owner._runtimes
+    factory.assert_not_awaited()
+    channel.stop.assert_not_awaited()
+
+
+async def test_start_runtime_rolls_back_channel_and_runtime_on_register_error():
+    from agent_gateway.application.channel_runtime import ChannelSpec
+
+    owner, manager = _owner()
+    key = ChannelKey('telegram', 'default')
+    channel = SimpleNamespace(
+        channel_id='telegram',
+        on_message=Mock(side_effect=RuntimeError('wire failed')),
+        stop=AsyncMock(),
+    )
+    cleanup = Mock()
+    owner._runtime_cleanup_hooks['telegram'] = cleanup
+    spec = ChannelSpec(key=key, config={}, factory=AsyncMock(return_value=channel))
+
+    with pytest.raises(RuntimeError, match='wire failed'):
+        await owner._start_runtime(key, spec)
+
+    assert key not in owner._runtimes
+    assert manager.get_by_key(key) is None
+    channel.stop.assert_awaited_once()
+    cleanup.assert_called_once()
+
+
 @pytest.mark.parametrize('raw_timeout', ['', 'not-a-number', '0', '-1', 'nan', 'inf'])
 async def test_a2a_request_timeout_env_falls_back_to_default(monkeypatch, raw_timeout):
     module = importlib.import_module('agent_gateway.channel_manager.protocol.a2a.a2a_connect')
@@ -706,6 +920,48 @@ async def test_dropping_a_section_stops_instead_of_starting_defaults(monkeypatch
         assert not manager.get_channels_by_id('whatsapp')
     finally:
         await _close(owner)
+
+
+async def test_config_callback_preserves_detection_and_apply_order(monkeypatch):
+    owner, manager = _owner()
+    detected = []
+    applied = []
+    should_restart = owner._should_restart_channel
+
+    def detect(family, old, new):
+        detected.append(family)
+        return should_restart(family, old, new)
+
+    async def reconcile(family, *, force):
+        applied.append((family, force))
+
+    async def welink(*, force):
+        applied.append(('welink-reader', force))
+
+    async def proxy(conf):
+        applied.append(('proxy', conf['web_proxy']['enabled']))
+
+    monkeypatch.setattr(owner, '_should_restart_channel', detect)
+    monkeypatch.setattr(owner, '_reconcile', reconcile)
+    monkeypatch.setattr(owner, '_apply_welink_channel_config', welink)
+    monkeypatch.setattr(owner, '_apply_web_proxy_channel_config', proxy)
+    families = [
+        'feishu', 'feishu_enterprise', 'xiaoyi', 'dingtalk', 'welink', 'telegram',
+        'whatsapp', 'discord', 'slack', 'wecom', 'wechat', 'ssh', 'web_proxy',
+    ]
+    manager.mark_channel_restart_pending('welink')
+    manager.mark_channel_restart_pending('ssh')
+    await manager.set_config({name: {'enabled': True} for name in reversed(families) if name not in ('welink', 'ssh')})
+
+    assert detected == families
+    assert applied == [
+        ('feishu', False), ('feishu_enterprise', False), ('xiaoyi', False), ('welink-reader', True),
+        ('dingtalk', False), ('telegram', False), ('discord', False), ('slack', False),
+        ('whatsapp', False), ('wecom', False), ('wechat', False), ('ssh', True), ('proxy', True),
+    ]
+    owner._schedule_agent_prewarm_sync.assert_called_once_with(
+        'agent-prewarm-sync-after-channel-change', delay_seconds=1.0,
+    )
 
 
 async def test_force_restart_pending_rebuilds_unchanged_config(monkeypatch):
@@ -1887,20 +2143,26 @@ async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(mon
 
     events = []
     shutdown = asyncio.Event()
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
+    finalized_profile = DeploymentProfile(
+        "personal", "", "", "websocket", shared_directory_layout=True,
+        requires_initial_connection=True, agent_client_mode="websocket",
+    )
     services = SimpleNamespace(
         credential_access=object(), auth_service_provider=lambda: None, credential_update_sink=object(),
         client=object(), third_agent=object(), agent_server_ext=object(), extension_registry=object(),
         message_handler=object(), im_inbound=object(), im_outbound=object(),
         cron_scheduler=object(), cron_controller=object(), heartbeat_controller=object(),
         heartbeat_service=object(), config_updater=None, channel_manager=object(),
-        initial_channels_conf={}, full_cfg={},
+        deployment_profile=finalized_profile,
         stop=AsyncMock(side_effect=lambda: events.append('services.stop')),
         start_preparation=Mock(),
     )
     monkeypatch.setattr(single, 'assemble_services', AsyncMock(return_value=services))
     web = SimpleNamespace(stop=AsyncMock(side_effect=lambda: events.append('web.stop')))
     homepage = asyncio.Event()
-    monkeypatch.setattr(single, 'assemble_web', Mock(return_value=(web, homepage)))
+    assemble_web_mock = Mock(return_value=(web, homepage))
+    monkeypatch.setattr(single, 'assemble_web', assemble_web_mock)
 
     async def start_web(*args):
         events.append('web.ready')
@@ -1909,7 +2171,8 @@ async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(mon
     monkeypatch.setattr(single, 'start_web_core', start_web)
     runtime = SimpleNamespace(start=AsyncMock(side_effect=lambda: events.append('protocol.ready')), wait_until_closed=asyncio.Event().wait)
     tui = SimpleNamespace(protocol_runtime=runtime, stop=AsyncMock(side_effect=lambda: events.append('tui.stop')))
-    monkeypatch.setattr(single, 'assemble_tui_acp', AsyncMock(return_value=tui, side_effect=RuntimeError('TUI startup failed') if fail_tui else None))
+    assemble_tui_mock = AsyncMock(return_value=tui, side_effect=RuntimeError('TUI startup failed') if fail_tui else None)
+    monkeypatch.setattr(single, 'assemble_tui_acp', assemble_tui_mock)
     monkeypatch.setattr(config_module, 'get_config', lambda: {})
     monkeypatch.setattr(proactive_cron_sync, 'sync_proactive_tick_job', AsyncMock())
     monkeypatch.setattr(single, 'shutdown_gateway_telemetry', AsyncMock(side_effect=lambda: events.append('telemetry.stop')))
@@ -1917,10 +2180,12 @@ async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(mon
     class Channels:
         def __init__(self, *, channel_manager, message_handler, im_inbound, im_outbound,
                      agent_server_ext, web_channel, initial_channels_conf,
-                     homepage_request_dispatched, schedule_agent_prewarm_sync, log_stage):
+                     homepage_request_dispatched, schedule_agent_prewarm_sync, log_stage,
+                     deployment_profile=None):
             assert channel_manager is services.channel_manager
             assert web_channel is web
             assert homepage_request_dispatched is homepage
+            assert deployment_profile is finalized_profile
             events.append('optional.create')
 
         def start_a2a(self):
@@ -1944,17 +2209,21 @@ async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(mon
 
     monkeypatch.setattr(single, 'OptionalChannels', Channels)
     shutdown.set()
+    from agent_gateway.startup.startup_context import StartupContext
     async def run():
-        await single.run_single(
-            'ws://example/ws', '127.0.0.1', 0, '/ws', shutdown,
-            config_saved_factory=Mock(), restart_gateway=Mock(), process_start_t0=0.0,
-            startup_import_phases=[], preprocessor=SimpleNamespace(with_credential_access=lambda access: object()), connect_with_retry=AsyncMock(),
-        )
+        await single.run_single(StartupContext(
+            agent_server_url='ws://example/ws', web_host='127.0.0.1', web_port=0, web_path='/ws',
+            shutdown_event=shutdown, config_saved_factory=Mock(), restart_gateway=Mock(),
+            process_start_t0=0.0, startup_import_phases=[],
+            preprocessor=SimpleNamespace(with_credential_access=lambda access: object()),
+            connect_with_retry=AsyncMock(),
+        ))
     if fail_tui:
         with pytest.raises(RuntimeError, match='TUI startup failed'):
             await run()
         assert events == ['web.ready', 'web.stop', 'services.stop', 'telemetry.stop']
         services.stop.assert_awaited_once()
+        assert assemble_web_mock.call_args.kwargs['profile'] is finalized_profile
         return
     await run()
     assert events == [
@@ -1963,6 +2232,8 @@ async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(mon
         'optional.a2a.stop', 'tui.stop', 'web.stop', 'optional.channels.stop',
         'services.stop', 'telemetry.stop',
     ]
+    assert assemble_web_mock.call_args.kwargs['profile'] is finalized_profile
+    assert assemble_tui_mock.await_args.kwargs['profile'] is finalized_profile
 
 
 async def test_single_shutdown_still_stops_services_after_a_channel_start_failed(monkeypatch):
@@ -1975,13 +2246,14 @@ async def test_single_shutdown_still_stops_services_after_a_channel_start_failed
     shutdown = asyncio.Event()
     manager = ChannelManager(SimpleNamespace())
     manager.pop_channels_by_id = Mock(return_value=[])
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
     services = SimpleNamespace(
         credential_access=object(), auth_service_provider=lambda: None, credential_update_sink=object(),
         client=object(), third_agent=object(), agent_server_ext=SimpleNamespace(set_key_issuer=Mock()),
         extension_registry=object(), message_handler=object(), im_inbound=object(), im_outbound=object(),
         cron_scheduler=object(), cron_controller=object(), heartbeat_controller=object(),
         heartbeat_service=object(), config_updater=None, channel_manager=manager,
-        initial_channels_conf={}, full_cfg={},
+        deployment_profile=DeploymentProfile("personal", "", "", "websocket", requires_initial_connection=True),
         stop=AsyncMock(side_effect=lambda: events.append('services.stop')),
         start_preparation=Mock(),
     )
@@ -2029,13 +2301,16 @@ async def test_single_shutdown_still_stops_services_after_a_channel_start_failed
 
     monkeypatch.setattr(telegram, 'TelegramChannel', Channel)
     restart_gateway = Mock()
+    from agent_gateway.startup.startup_context import StartupContext
 
     async def run():
-        await single.run_single(
-            'ws://example/ws', '127.0.0.1', 0, '/ws', shutdown,
-            config_saved_factory=Mock(), restart_gateway=restart_gateway, process_start_t0=0.0,
-            startup_import_phases=[], preprocessor=SimpleNamespace(with_credential_access=lambda access: object()), connect_with_retry=AsyncMock(),
-        )
+        await single.run_single(StartupContext(
+            agent_server_url='ws://example/ws', web_host='127.0.0.1', web_port=0, web_path='/ws',
+            shutdown_event=shutdown, config_saved_factory=Mock(), restart_gateway=restart_gateway,
+            process_start_t0=0.0, startup_import_phases=[],
+            preprocessor=SimpleNamespace(with_credential_access=lambda access: object()),
+            connect_with_retry=AsyncMock(),
+        ))
 
     run_task = asyncio.create_task(run())
     while 'protocol.ready' not in events:

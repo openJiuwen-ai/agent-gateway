@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import logging
 import time
@@ -18,12 +18,12 @@ from agent_gateway.application.connection import (
     _stop_web_runtime,
     _wait_for_web_channel_listening,
 )
-from agent_gateway.application.inbound import MessagePreprocessor
 from agent_gateway.application.optional_channels import OptionalChannels
 from agent_gateway.application.services import assemble_services
 from agent_gateway.application.web import assemble_web, web_plaintext_host
 from agent_gateway.application.tui_acp import assemble_tui_acp
 from agent_gateway.common.security.link_tls import ServerTLS
+from agent_gateway.startup.startup_context import StartupContext
 from agent_gateway.telemetry import shutdown_gateway_telemetry
 
 logger = logging.getLogger("gateway")
@@ -95,9 +95,7 @@ async def _wait_for_gateway_tasks_or_restart(
 
 async def start_web_core(
     web_channel: Any,
-    channel_manager: Any,
-    cron_scheduler: Any,
-    config_updater: Any,
+    services: Any,
     log_stage: Callable[[str], None],
 ) -> asyncio.Task[None]:
     """Keep Web ready before dispatch, Cron, and optional TUI/ACP construction."""
@@ -105,10 +103,10 @@ async def start_web_core(
     try:
         await _wait_for_web_channel_listening(web_channel, web_task)
         log_stage("web_channel_listening")
-        await channel_manager.start_dispatch()
+        await services.channel_manager.start_dispatch()
         log_stage("message_dispatch_started")
-        if config_updater is not None:
-            await config_updater.start()
+        if services.config_updater is not None:
+            await services.config_updater.start()
         log_stage("web_core_ready")
     except BaseException:
         await _stop_web_runtime(web_channel, web_task)
@@ -116,24 +114,15 @@ async def start_web_core(
     return web_task
 
 
-async def run_single(
-        agent_server_url: str,
-        web_host: str,
-        web_port: int,
-        web_path: str,
-        shutdown_event: asyncio.Event,
-        web_ws_deflate: bool = False,
-        *,
-        config_saved_factory: Callable[..., Any],
-        restart_gateway: Callable[[], None],
-        process_start_t0: float,
-        startup_import_phases: list[tuple[str, float]],
-        preprocessor: MessagePreprocessor,
-        connect_with_retry: Callable[..., Awaitable[None]],
-        required_client_type: str | tuple[str, ...] | None = None,
-        restart_agentserver: Callable[[str | None], Awaitable[None]] | None = None,
-) -> None:
+async def run_single(ctx: StartupContext) -> None:
     from agent_gateway.common.config import get_config
+
+    agent_server_url = ctx.agent_server_url
+    shutdown_event = ctx.shutdown_event
+    process_start_t0 = ctx.process_start_t0
+    startup_import_phases = ctx.startup_import_phases
+    config_saved_factory = ctx.config_saved_factory
+    restart_gateway = ctx.restart_gateway
 
     logger.info("[App] Gateway starting, connecting AgentServer: %s", agent_server_url)
     for import_stage, marked_at in startup_import_phases:
@@ -153,46 +142,42 @@ async def run_single(
             time.monotonic() - startup_t0,
         )
 
+    ctx.log_stage = log_startup_stage
+    ctx.startup_t0 = startup_t0
     log_startup_stage("run_entered")
     # Certificates load before anything connects, so bad settings stop startup.
     web_tls = ServerTLS.from_env("web")
-    plaintext_host = web_plaintext_host(web_host, tls_enabled=web_tls.enabled)
-    web_ssl_context = web_tls.ssl_context(host=web_host)
+    plaintext_host = web_plaintext_host(ctx.web_host, tls_enabled=web_tls.enabled)
+    web_ssl_context = web_tls.ssl_context(host=ctx.web_host)
     # The dynamic web-proxy ports are browser-facing and share the certificate,
     # but not 19000's optional mTLS requirement.
     web_proxy_listener_ssl_context = (
-        web_tls.ssl_context(host=web_host, verify_clients=False)
+        web_tls.ssl_context(host=ctx.web_host, verify_clients=False)
         if web_ssl_context is not None
         else None
     )
     restart_request = GatewayRestartRequest()
+    from agent_gateway.startup.deployment_profile import resolve_deployment_profile
 
-    services = await assemble_services(
-        agent_server_url, log_stage=log_startup_stage, startup_t0=startup_t0,
-        connect_with_retry=connect_with_retry,
-        required_client_type=required_client_type,
-        restart_agentserver=restart_agentserver,
-    )
+    deployment_profile = resolve_deployment_profile()
+    services = await assemble_services(deployment_profile, ctx)
+    finalized_profile = services.deployment_profile
+    if finalized_profile is None:
+        raise RuntimeError("deployment profile was not finalized during service assembly")
+    deployment_profile = finalized_profile
     web_channel = web_task = tui_assembly = optional_channels = None
     protocol_runtime_task = prewarm_sync_task = prewarm_sync_debounce_task = None
     config_updater = None
     restart_requested = False
     try:
-        preprocessor = preprocessor.with_credential_access(services.credential_access)
+        ctx.preprocessor = ctx.preprocessor.with_credential_access(services.credential_access)
         client = services.client
-        third_agent = services.third_agent
-        agent_server_ext = services.agent_server_ext
         message_handler = services.message_handler
         im_inbound = services.im_inbound
         im_outbound = services.im_outbound
-        cron_scheduler = services.cron_scheduler
         cron_controller = services.cron_controller
-        heartbeat_controller = services.heartbeat_controller
-        heartbeat_service = services.heartbeat_service
         config_updater = services.config_updater
         channel_manager = services.channel_manager
-        initial_channels_conf = services.initial_channels_conf
-        full_cfg = services.full_cfg
         prewarm_sync_debounce_task: asyncio.Task[None] | None = None
 
         async def _sync_agent_prewarm_channels() -> None:
@@ -254,35 +239,26 @@ async def run_single(
         )
 
         web_channel, homepage_request_dispatched = assemble_web(
-            agent_client=client, message_handler=message_handler, channel_manager=channel_manager,
-            extension_registry=services.extension_registry, on_config_saved=_on_config_saved,
-            heartbeat_service=heartbeat_service, cron_controller=cron_controller,
-            heartbeat_controller=heartbeat_controller,
-            host=web_host, port=web_port, path=web_path, ws_permessage_deflate=web_ws_deflate,
-            preprocessor=preprocessor, log_stage=log_startup_stage,
-            auth_service_provider=services.auth_service_provider,
-            credential_update_sink=services.credential_update_sink,
+            profile=deployment_profile, services=services, ctx=ctx,
+            on_config_saved=_on_config_saved,
             ssl_context=web_ssl_context,
             web_proxy_listener_ssl_context=web_proxy_listener_ssl_context,
             plaintext_host=plaintext_host,
         )
-        web_task = await start_web_core(
-            web_channel, channel_manager, cron_scheduler, config_updater, log_startup_stage,
-        )
+        web_task = await start_web_core(web_channel, services, log_startup_stage)
         services.start_preparation()
         tui_assembly = await assemble_tui_acp(
-            agent_client=client, message_handler=message_handler, channel_manager=channel_manager,
-            third_agent=third_agent, on_config_saved=_on_config_saved,
-            cron_controller=cron_controller, heartbeat_controller=heartbeat_controller,
-            preprocessor=preprocessor, log_stage=log_startup_stage,
+            profile=deployment_profile, services=services, ctx=ctx,
+            on_config_saved=_on_config_saved,
         )
         protocol_runtime = tui_assembly.protocol_runtime
 
         optional_channels = OptionalChannels(
             channel_manager=channel_manager, message_handler=message_handler,
             im_inbound=im_inbound, im_outbound=im_outbound,
-            agent_server_ext=agent_server_ext, web_channel=web_channel,
-            initial_channels_conf=initial_channels_conf,
+            agent_server_ext=services.agent_server_ext, web_channel=web_channel,
+            deployment_profile=deployment_profile,
+            initial_channels_conf=ctx.initial_channels_conf,
             homepage_request_dispatched=homepage_request_dispatched,
             schedule_agent_prewarm_sync=_schedule_agent_prewarm_sync,
             log_stage=log_startup_stage,
@@ -320,9 +296,9 @@ async def run_single(
             logger.info(
                 "[App] started: Web %s://%s:%s%s  AgentServer: %s  Press Ctrl+C to exit. (elapsed %.2fs)",
                 "wss" if web_ssl_context is not None else "ws",
-                web_host,
-                web_port,
-                web_path,
+                ctx.web_host,
+                ctx.web_port,
+                ctx.web_path,
                 agent_server_url,
                 time.monotonic() - startup_t0,
             )

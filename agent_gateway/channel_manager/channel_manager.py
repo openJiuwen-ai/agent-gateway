@@ -644,13 +644,22 @@ class ChannelManager(ABC):
 
     def register_channel_by_key(self, key: ChannelKey, channel: "BaseChannel") -> None:
         """按显式 ChannelKey 注册 Channel 并接线默认入站回调。"""
+        self._register_channel_entry(key, channel, self._on_channel_message)
+        logger.info("[ChannelManager] 已注册 Channel: channel_id=%s, 当前共 %d 个", key.channel_id, len(self._channels))
+
+    def _register_channel_entry(
+        self,
+        key: ChannelKey,
+        channel: "BaseChannel",
+        on_message: Callable[["Message"], Any],
+    ) -> None:
+        """写入注册表并统一装配入站、群扇出、事件上报与附件落盘回调。"""
         self._remember_channel_order(key)
         self._channels[key] = channel
-        channel.on_message(self._on_channel_message)
+        channel.on_message(on_message)
         self._try_wire_persistent_group_fanout(channel)
         self._try_set_event_reporter(channel)
         self._try_wire_file_persist_hook(channel)
-        logger.info("[ChannelManager] 已注册 Channel: channel_id=%s, 当前共 %d 个", key.channel_id, len(self._channels))
 
     def _remember_channel_order(self, key: ChannelKey) -> None:
         """首次注册时记录顺序；同键重启保留原位置，不追加到末尾。"""
@@ -667,12 +676,7 @@ class ChannelManager(ABC):
     ) -> None:
         """登记 Channel 并使用自定义入站回调（不替换为默认 _on_channel_message）。"""
         key = key if key is not None else self.resolve_channel_key(channel)
-        self._remember_channel_order(key)
-        self._channels[key] = channel
-        channel.on_message(on_message)
-        self._try_wire_persistent_group_fanout(channel)
-        self._try_set_event_reporter(channel)
-        self._try_wire_file_persist_hook(channel)
+        self._register_channel_entry(key, channel, on_message)
 
     def _try_wire_file_persist_hook(self, channel: "BaseChannel") -> None:
         """为 IM 通道注入附件落盘钩子（Phase 3：经 E2A 落盘到目标 AgentServer）。
@@ -689,12 +693,12 @@ class ChannelManager(ABC):
         agent_client = getattr(self._message_handler, "agent_client", None)
         if agent_client is None:
             return
-        from agent_gateway.application.client_policies import select_im_attachment_guard
+        from agent_gateway.application.client_policies import select_im_attachment_guard_from_client
 
         # Bind the guard to the same client captured by the persistence hook.
         guard = self._im_attachment_guard
         if guard is None or agent_client is not self._im_attachment_client:
-            guard = select_im_attachment_guard(agent_client)
+            guard = select_im_attachment_guard_from_client(agent_client)
         # A1g：legacy 单用户也装真 hook（E2A IM_FILE_PERSIST 落 AgentServer
         # 注入目录，server 侧 docstring 明言"Gateway 不再直写"决策 D6）——
         # 本地回落仅为无 AgentServer 上下文的测试场景保留（hook 未注入时）。

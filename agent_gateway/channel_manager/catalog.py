@@ -25,7 +25,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from types import MappingProxyType
 
@@ -58,6 +58,77 @@ class ScenarioState(str, Enum):
     RESTRICTED = "restricted"      # 模板/入口存在，但有明确门禁或能力缺口
 
 
+class ConfigSource(str, Enum):
+    """通道配置来源声明。"""
+
+    FIXED = "fixed"
+    ENV = "env"
+    CHANNELS_CONFIG = "channels_config"
+
+
+class ListenOwnership(str, Enum):
+    """通道监听归属声明。"""
+
+    SELF = "self"
+    PROTOCOL_RUNTIME = "protocol_runtime"
+    EXTERNAL = "external"
+
+
+class InboundMode(str, Enum):
+    """通道入站回调装配方式声明。"""
+
+    SHARED = "shared"
+    CUSTOM = "custom"
+    EXTERNAL = "external"
+    NONE = "none"
+
+
+class StartupStage(str, Enum):
+    """通道启动阶段声明。"""
+
+    STARTUP = "startup"
+    WEB_CORE = "web_core"
+    AFTER_WEB_READY = "after_web_ready"
+    DEFERRED_CONFIG = "deferred_config"
+
+
+class StopMode(str, Enum):
+    """通道停止等待语义声明。"""
+
+    FOREGROUND = "foreground"
+    BACKGROUND = "background"
+
+
+@dataclass(frozen=True)
+class ChannelMountDeclaration:
+    """通道启动期挂载声明：只描述配置来源、监听、入站、阶段与停止语义。
+
+    当前生产消费方覆盖 inbound_mode（入站适配器选择）、stop_mode
+    （后台停止族集合）与 stop_timeout_sec（通道 stop() 等待上限，None 表示
+    不设上限等待优雅退出）。config_source、listen_ownership、startup_stage、
+    stop_family_first、isolate_instance、retry_on_failure 为后续统一挂载循环
+    预留，接入前不得据此改变现有启动、停止与失败隔离行为。
+    """
+
+    config_source: ConfigSource
+    listen_ownership: ListenOwnership
+    inbound_mode: InboundMode
+    startup_stage: StartupStage
+    stop_mode: StopMode = StopMode.FOREGROUND
+    stop_family_first: bool = False
+    isolate_instance: bool = True
+    retry_on_failure: bool = False
+    stop_timeout_sec: float | None = 10.0
+
+
+DEFAULT_CHANNEL_MOUNT = ChannelMountDeclaration(
+    config_source=ConfigSource.CHANNELS_CONFIG,
+    listen_ownership=ListenOwnership.SELF,
+    inbound_mode=InboundMode.SHARED,
+    startup_stage=StartupStage.DEFERRED_CONFIG,
+)
+
+
 @dataclass(frozen=True)
 class ChannelDescriptor:
     """一个通道族的稳定描述。
@@ -66,6 +137,7 @@ class ChannelDescriptor:
     channels 配置项时为 None（A2A 走 ``A2A_SERVER_*`` 环境变量，亦为 None）。
     instance_key 为 ChannelKey.app_id 的来源维度。registered 表示是否作为独立
     Channel 注册到 ChannelManager（Web Proxy 挂在 WebChannel 上，为 False）。
+    mount 声明启动期挂载语义，供统一挂载循环消费。
     """
 
     family: str
@@ -75,6 +147,7 @@ class ChannelDescriptor:
     capabilities: frozenset[Capability]
     scenarios: Mapping[str, ScenarioState]
     registered: bool = True
+    mount: ChannelMountDeclaration = DEFAULT_CHANNEL_MOUNT
 
     def __post_init__(self) -> None:
         # 场景映射封装为只读副本，避免共享字典被原地修改污染其他描述。
@@ -99,28 +172,57 @@ _S = ScenarioState
 _MSG = ChannelKind.MESSAGE
 _PROXY = ChannelKind.PROXY
 
+_WEB_MOUNT = ChannelMountDeclaration(
+    ConfigSource.FIXED, ListenOwnership.SELF, InboundMode.CUSTOM, StartupStage.WEB_CORE,
+    isolate_instance=False,
+)
+_TUI_MOUNT = ChannelMountDeclaration(
+    ConfigSource.FIXED, ListenOwnership.PROTOCOL_RUNTIME, InboundMode.CUSTOM,
+    StartupStage.AFTER_WEB_READY, isolate_instance=False,
+)
+_ACP_MOUNT = ChannelMountDeclaration(
+    ConfigSource.FIXED, ListenOwnership.PROTOCOL_RUNTIME, InboundMode.EXTERNAL,
+    StartupStage.AFTER_WEB_READY, isolate_instance=False,
+)
+_A2A_MOUNT = ChannelMountDeclaration(
+    ConfigSource.ENV, ListenOwnership.SELF, InboundMode.SHARED, StartupStage.STARTUP,
+    # 保留基线无超时等待：A2A 在途请求需在 uvicorn 优雅退出完成后再清理挂起请求。
+    stop_timeout_sec=None,
+)
+_IM_MOUNT = DEFAULT_CHANNEL_MOUNT
+_DINGTALK_MOUNT = replace(_IM_MOUNT, stop_mode=StopMode.BACKGROUND)
+_WELINK_MOUNT = replace(_IM_MOUNT, stop_family_first=True)
+_WEB_PROXY_MOUNT = ChannelMountDeclaration(
+    ConfigSource.CHANNELS_CONFIG, ListenOwnership.EXTERNAL, InboundMode.NONE,
+    StartupStage.DEFERRED_CONFIG,
+)
+
 # 唯一通道事实清单。覆盖现有全部北向入口，族名不重复。
 _DESCRIPTORS: tuple[ChannelDescriptor, ...] = (
     ChannelDescriptor(
         family="web", kind=_MSG, config_key="web", instance_key="default",
         capabilities=frozenset({_C.STREAMING, _C.ATTACHMENT, _C.PROACTIVE_PUSH, _C.INBOUND_AUTH}),
         scenarios={"personal": _S.CORE, "enterprise": _S.CORE, "agentos": _S.CORE},
+        mount=_WEB_MOUNT,
     ),
     ChannelDescriptor(
         family="tui", kind=_MSG, config_key=None, instance_key="default",
         capabilities=frozenset({_C.STREAMING, _C.PROACTIVE_PUSH}),
         scenarios={"personal": _S.CORE, "enterprise": _S.CONFIGURABLE, "agentos": _S.CORE},
+        mount=_TUI_MOUNT,
     ),
     ChannelDescriptor(
         family="acp", kind=_MSG, config_key=None, instance_key="default",
         capabilities=frozenset({_C.STREAMING}),
         scenarios={"personal": _S.CORE, "enterprise": _S.CONFIGURABLE, "agentos": _S.CONFIGURABLE},
+        mount=_ACP_MOUNT,
     ),
     # 普通 A2A 路径未挂载鉴权中间件，企业入站被显式禁用，故不声明 INBOUND_AUTH。
     ChannelDescriptor(
         family="a2a", kind=_MSG, config_key=None, instance_key="default",
         capabilities=frozenset({_C.STREAMING, _C.ATTACHMENT}),
         scenarios={"personal": _S.CONFIGURABLE, "enterprise": _S.RESTRICTED, "agentos": _S.CONFIGURABLE},
+        mount=_A2A_MOUNT,
     ),
     ChannelDescriptor(
         family="feishu", kind=_MSG, config_key="feishu", instance_key="app_id",
@@ -129,6 +231,7 @@ _DESCRIPTORS: tuple[ChannelDescriptor, ...] = (
             _C.PERSISTENT_DELIVERY, _C.MULTI_INSTANCE, _C.INBOUND_AUTH,
         }),
         scenarios=_IM_SCENARIOS,
+        mount=_IM_MOUNT,
     ),
     ChannelDescriptor(
         family="feishu_enterprise", kind=_MSG, config_key="feishu_enterprise", instance_key="app_id",
@@ -137,12 +240,14 @@ _DESCRIPTORS: tuple[ChannelDescriptor, ...] = (
             _C.PERSISTENT_DELIVERY, _C.MULTI_INSTANCE, _C.INBOUND_AUTH,
         }),
         scenarios=_IM_SCENARIOS,
+        mount=_IM_MOUNT,
     ),
     ChannelDescriptor(
         family="xiaoyi", kind=_MSG, config_key="xiaoyi", instance_key="agent_id",
         # 小艺不做文件回传（send_file_allowed=false），cron 推送被策略门禁拦截。
         capabilities=frozenset({_C.STREAMING, _C.MULTI_INSTANCE, _C.INBOUND_AUTH}),
         scenarios=_IM_SCENARIOS,
+        mount=_IM_MOUNT,
     ),
     ChannelDescriptor(
         family="dingtalk", kind=_MSG, config_key="dingtalk", instance_key="client_id",
@@ -151,6 +256,7 @@ _DESCRIPTORS: tuple[ChannelDescriptor, ...] = (
             _C.PERSISTENT_DELIVERY, _C.MULTI_INSTANCE, _C.INBOUND_AUTH,
         }),
         scenarios=_IM_SCENARIOS,
+        mount=_DINGTALK_MOUNT,
     ),
     ChannelDescriptor(
         family="welink", kind=_MSG, config_key="welink", instance_key="credential_id",
@@ -158,26 +264,31 @@ _DESCRIPTORS: tuple[ChannelDescriptor, ...] = (
             _C.GROUP_CHAT, _C.PERSISTENT_DELIVERY, _C.MULTI_INSTANCE, _C.INBOUND_AUTH,
         }),
         scenarios=_IM_SCENARIOS,
+        mount=_WELINK_MOUNT,
     ),
     ChannelDescriptor(
         family="telegram", kind=_MSG, config_key="telegram", instance_key="default",
         capabilities=frozenset({_C.GROUP_CHAT, _C.INBOUND_AUTH}),
         scenarios=_IM_SCENARIOS,
+        mount=_IM_MOUNT,
     ),
     ChannelDescriptor(
         family="discord", kind=_MSG, config_key="discord", instance_key="default",
         capabilities=frozenset({_C.GROUP_CHAT, _C.INBOUND_AUTH}),
         scenarios=_IM_SCENARIOS,
+        mount=_IM_MOUNT,
     ),
     ChannelDescriptor(
         family="slack", kind=_MSG, config_key="slack", instance_key="default",
         capabilities=frozenset({_C.GROUP_CHAT, _C.INBOUND_AUTH}),
         scenarios=_IM_SCENARIOS,
+        mount=_IM_MOUNT,
     ),
     ChannelDescriptor(
         family="whatsapp", kind=_MSG, config_key="whatsapp", instance_key="default",
         capabilities=frozenset({_C.STREAMING, _C.PROACTIVE_PUSH, _C.INBOUND_AUTH}),
         scenarios=_IM_SCENARIOS,
+        mount=_IM_MOUNT,
     ),
     ChannelDescriptor(
         family="wecom", kind=_MSG, config_key="wecom", instance_key="default",
@@ -185,21 +296,25 @@ _DESCRIPTORS: tuple[ChannelDescriptor, ...] = (
             _C.STREAMING, _C.ATTACHMENT, _C.GROUP_CHAT, _C.PROACTIVE_PUSH, _C.INBOUND_AUTH,
         }),
         scenarios=_IM_SCENARIOS,
+        mount=_IM_MOUNT,
     ),
     ChannelDescriptor(
         family="wechat", kind=_MSG, config_key="wechat", instance_key="default",
         capabilities=frozenset({_C.STREAMING, _C.PROACTIVE_PUSH, _C.INBOUND_AUTH}),
         scenarios=_IM_SCENARIOS,
+        mount=_IM_MOUNT,
     ),
     ChannelDescriptor(
         family="ssh", kind=_PROXY, config_key="ssh", instance_key="default",
         capabilities=frozenset({_C.INBOUND_AUTH}),
         scenarios=_PROXY_SCENARIOS,
+        mount=_IM_MOUNT,
     ),
     ChannelDescriptor(
         family="web_proxy", kind=_PROXY, config_key="web_proxy", instance_key="default",
         capabilities=frozenset({_C.INBOUND_AUTH}),
         scenarios=_PROXY_SCENARIOS,
+        mount=_WEB_PROXY_MOUNT,
         registered=False,
     ),
 )

@@ -1179,6 +1179,8 @@ async def test_session_management_unavailable_without_server(
     "method, params, payload",
     [
         ("session.list", {"limit": 5, "offset": 2}, {"sessions": [], "total": 0}),
+        ("session.message.continue_queued", {"session_id": "target"}, {"accepted": True}),
+        ("session.plan_status", {"session_id": "target"}, {"plan_mode": True}),
         ("session.rename", {"session_id": "target", "title": "New title"}, {"title": "New title"}),
         ("session.pin", {"session_id": "target", "pinned": True}, {"pinned": True, "pin_order": 1}),
     ],
@@ -1201,6 +1203,40 @@ async def test_session_management_forwards_to_server(monkeypatch, enterprise, me
     assert envelope.is_stream is False
     assert channel.responses[-1]["ok"] is True
     assert channel.responses[-1]["payload"] == payload
+
+
+@pytest.mark.parametrize("method", [
+    "project.info", "project.get_sessions", "project.get_cron_sessions",
+    "project.rename", "project.pin", "project.pinned_sessions",
+    "file.import_url", "media.discard", "document.formats",
+])
+async def test_web_unary_proxy_resolves_client_at_request_time(monkeypatch, method):
+    ref = {}
+    channel = _bind(agent_client=ref)
+    client = WebSocketAgentServerClient()
+    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
+    send = AsyncMock(return_value=SimpleNamespace(ok=False, payload={"code": "NOT_FOUND", "error": "missing"}))
+    monkeypatch.setattr(client, "send_request", send)
+    ref["value"] = client
+
+    await channel.methods[method](object(), "req", {"id": "target"}, "current", user_id="user-42")
+
+    send.assert_awaited_once()
+    envelope = send.call_args.args[0]
+    assert (envelope.method, envelope.session_id, envelope.user_id) == (method, "current", "user-42")
+    assert envelope.params == {"id": "target"}
+    assert channel.responses == [{"id": "req", "ok": False, "payload": None, "code": "NOT_FOUND", "error": "missing"}]
+
+
+@pytest.mark.parametrize("method, expected", [("project.info", {}), ("session.list", {"limit": 5})])
+async def test_web_unary_proxy_non_object_params(monkeypatch, method, expected):
+    client = WebSocketAgentServerClient()
+    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
+    send = AsyncMock(return_value=SimpleNamespace(ok=True, payload={}))
+    monkeypatch.setattr(client, "send_request", send)
+    channel = _bind(agent_client=client)
+    await channel.methods[method](object(), "req", [["limit", 5]], "current")
+    assert send.call_args.args[0].params == expected
 
 
 @pytest.mark.asyncio
@@ -1229,6 +1265,82 @@ async def test_enterprise_session_management_preserves_e2a_failures(monkeypatch,
     assert response["ok"] is False
     assert response["code"] == ("NOT_FOUND" if failure == "server-error" else "SERVICE_UNAVAILABLE")
     assert response["error"] == ("session not found" if failure == "server-error" else "disconnected")
+
+
+class _CommitOnlyCronController:
+    """Cron facade stub: project removal only drives the serialized ``commit``."""
+
+    def __init__(self) -> None:
+        self.hidden: list[str] = []
+
+    async def hide_project_jobs(self, project_id, commit=None):
+        self.hidden.append(project_id)
+        if commit is not None:
+            await commit()
+        return {"stopped_cron_jobs": 2}
+
+
+def _bind_project_remove(monkeypatch: pytest.MonkeyPatch):
+    """Bind ``project.remove`` on a ready client that records the forwarded envelope."""
+    # A deployment may switch prewarming on; the sync task it starts is not under test.
+    monkeypatch.setattr("agent_gateway.runtime.agent_prewarm.prewarm_enabled_by_env", lambda: False)
+    client = WebSocketAgentServerClient()
+    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
+    send_request = AsyncMock(return_value=SimpleNamespace(
+        ok=True, payload={"project_id": "proj-1", "hidden": True}
+    ))
+    monkeypatch.setattr(client, "send_request", send_request)
+    cron = _CommitOnlyCronController()
+    return send_request, cron, _bind(agent_client=client, cron_controller=cron)
+
+
+@pytest.mark.asyncio
+async def test_project_remove_carries_trusted_routing_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#8381: enterprise ``project.remove`` failed with "Agent routing identity is required".
+
+    The handler forwards through ``fetch_agent_unary`` inside the cron-safe
+    commit instead of ``proxy_unary_request``, so the trusted identity of the
+    Web connection has to be attached explicitly; business ``params`` are no
+    identity source.
+    """
+    from agent_gateway.southbound.orchestration.delegated.router import identity_from_envelope
+
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    send_request, cron, channel = _bind_project_remove(monkeypatch)
+    ws = SimpleNamespace(_web_routing={"user_id": "alice", "group_id": "group-1", "bot_id": "bot-1"})
+
+    await channel.methods["project.remove"](ws, "req-remove", {"project_id": "proj-1"}, "session-1", "alice")
+
+    assert cron.hidden == ["proj-1"]
+    send_request.assert_awaited_once()
+    envelope = send_request.call_args.args[0]
+    assert envelope.method == "project.remove"
+    assert envelope.params == {"project_id": "proj-1"}
+    assert identity_from_envelope(envelope) == (
+        "session-1", "group-1", "bot-1", envelope.request_id, "alice",
+    )
+    assert channel.responses[-1]["ok"] is True
+    assert channel.responses[-1]["payload"] == {
+        "project_id": "proj-1", "hidden": True, "stopped_cron_jobs": 2,
+    }
+
+
+@pytest.mark.asyncio
+async def test_project_remove_without_web_routing_invents_no_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Personal edition has no ``_web_routing``: the envelope keeps only the top-level user."""
+    from agent_gateway.extensions.runtime_management_extension.invoke_ids import routing_triple_from_envelope
+
+    monkeypatch.delenv("JIUWENSWARM_EDITION", raising=False)
+    send_request, cron, channel = _bind_project_remove(monkeypatch)
+
+    await channel.methods["project.remove"](object(), "req-remove", {"project_id": "proj-1"}, "session-1", "alice")
+
+    assert cron.hidden == ["proj-1"]
+    send_request.assert_awaited_once()
+    envelope = send_request.call_args.args[0]
+    assert envelope.params == {"project_id": "proj-1"}
+    assert routing_triple_from_envelope(envelope) == ("", "", "alice")
+    assert channel.responses[-1]["ok"] is True
 
 
 @pytest.mark.asyncio
@@ -3704,6 +3816,96 @@ async def test_document_upload_uses_e2a_for_remote_enterprise_client(monkeypatch
         channel_id="web",
         session_id="session-a",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata", [{"filename": "report.txt"}, {"type": None, "name": "report.txt"}])
+async def test_document_persist_pre_uploads_oversized_untyped_media(monkeypatch, metadata):
+    monkeypatch.setattr("agent_gateway.routing.agent_http_bridge.E2A_PAYLOAD_MAX_BYTES", 5)
+    client, send_request = _legacy_agent_client(monkeypatch)
+    send_request.return_value = SimpleNamespace(ok=True, payload={"path": "/uploads/report.txt"})
+    channel = _bind(agent_client=client)
+    item = {**metadata, "base64Data": base64.b64encode(b"report").decode("ascii")}
+
+    await channel.methods["document.persist"](object(), "save", {"media_items": [item]}, "session")
+
+    requests = [call.args[0] for call in send_request.await_args_list]
+    assert [req.method for req in requests] == ["file.upload_chunk", "document.persist"]
+    chunk, persist = requests
+    assert chunk.params["target_rel_path"] == "agent/sessions/session/uploads/report.txt"
+    assert chunk.params["data"] == item["base64Data"]
+    saved, = persist.params["media_items"]
+    assert saved["_persisted"] is True
+    assert saved["path"] == "/uploads/report.txt"
+    assert "base64Data" not in saved and "base64_data" not in saved
+
+
+@pytest.mark.asyncio
+async def test_document_pre_upload_budgets_only_supported_untyped_media(monkeypatch):
+    # After {} there is room for one byte, consumed by the path-only document.
+    monkeypatch.setattr("agent_gateway.routing.agent_http_bridge.E2A_PAYLOAD_MAX_BYTES", 3)
+    upload = AsyncMock(return_value={"_persisted": True})
+    monkeypatch.setattr(app_web_handlers, "_upload_document_item_via_http", upload)
+    media = [
+        {"filename": "blocked.EXE ", "name": "allowed.txt", "base64Data": "YQ=="},
+        {"type": "image", "filename": "photo.png", "base64Data": "YQ=="},
+        {"base64Data": "YQ=="},
+        {"path": "folder/report.txt", "base64Data": "YQ=="},
+        {"type": "document", "base64Data": "Yg=="},
+    ]
+    result = await app_web_handlers._pre_persist_large_documents(
+        {"media_items": media}, session_id="session", agent_client=None, user_id=None,
+    )
+
+    assert result["media_items"] == [*media[:-1], upload.return_value]
+    upload.assert_awaited_once_with(media[-1], b"b", index=4, session_id="session", agent_client=None, user_id=None)
+
+
+@pytest.mark.asyncio
+async def test_document_pre_upload_shares_budget_across_lists(monkeypatch):
+    # Two bytes for {}, then three inline bytes across documents and media_items.
+    monkeypatch.setattr("agent_gateway.routing.agent_http_bridge.E2A_PAYLOAD_MAX_BYTES", 5)
+    saved = {"_persisted": True, "path": "saved"}
+    upload = AsyncMock(side_effect=[None, saved])
+    monkeypatch.setattr(app_web_handlers, "_upload_document_item_via_http", upload)
+    documents = [{"base64_data": "data:text/plain;base64,YWI="}, {"base64Data": "Y2Q="}]
+    media = [
+        None,
+        {"type": "image", "base64Data": "Y2Q="},
+        {"type": "document", "base64Data": "!YQ=="},
+        {"type": "document", "base64Data": "ZQ=="},
+        {"type": "document", "base64_data": "Zg=="},
+    ]
+    params = {"documents": documents, "media_items": media}
+    result = await app_web_handlers._pre_persist_large_documents(
+        params, session_id="session", agent_client=None, user_id="user",
+    )
+
+    assert result is params
+    assert result["documents"] == documents
+    assert result["documents"][1] is documents[1]
+    assert result["media_items"] == [*media[:-1], saved]
+    assert result["media_items"] is not media
+    assert [(call.args[1], call.kwargs["index"]) for call in upload.await_args_list] == [(b"cd", 1), (b"f", 4)]
+
+
+@pytest.mark.asyncio
+async def test_image_pre_upload_counts_documents_as_overhead(monkeypatch):
+    monkeypatch.setattr("agent_gateway.routing.agent_http_bridge.E2A_PAYLOAD_MAX_BYTES", 10)
+    upload = AsyncMock(return_value={"_persisted": True})
+    monkeypatch.setattr(app_web_handlers, "_upload_media_item_via_http", upload)
+    document = {"type": "document", "base64Data": "YQ=="}
+    image = {"type": "image", "base64_data": "data:image/png;base64,Yg=="}
+    documents = [document]
+    params = {"documents": documents, "media_items": [document, image]}
+    result = await app_web_handlers._pre_persist_large_media(
+        params, session_id="session", agent_client=None, user_id="user",
+    )
+
+    assert result is params
+    assert result["documents"] is documents
+    assert result["media_items"] == [document, upload.return_value]
+    upload.assert_awaited_once_with(image, b"b", index=1, session_id="session", agent_client=None, user_id="user")
 
 
 @pytest.mark.asyncio

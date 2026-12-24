@@ -19,17 +19,24 @@ generated: true
 | [channel_manager](#module-channel_manager) |
 | [channel_manager/im_platforms](#module-channel_manager-im_platforms) |
 | [channel_manager/im_platforms/dingtalk](#module-channel_manager-im_platforms-dingtalk) |
+| [channel_manager/im_platforms/feishu](#module-channel_manager-im_platforms-feishu) |
 | [channel_manager/im_platforms/wechat](#module-channel_manager-im_platforms-wechat) |
+| [channel_manager/im_platforms/wecom](#module-channel_manager-im_platforms-wecom) |
 | [channel_manager/im_platforms/welink](#module-channel_manager-im_platforms-welink) |
+| [channel_manager/im_platforms/xiaoyi](#module-channel_manager-im_platforms-xiaoyi) |
 | [channel_manager/protocol/acp](#module-channel_manager-protocol-acp) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
+| [channel_manager/tui](#module-channel_manager-tui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
 | [config](#module-config) |
 | [config/channel](#module-config-channel) |
+| [config/enterprise/tables](#module-config-enterprise-tables) |
+| [config/permissions](#module-config-permissions) |
 | [config/user_preference](#module-config-user_preference) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
+| [enterprise/capabilities/experts](#module-enterprise-capabilities-experts) |
 | [enterprise/config/effective](#module-enterprise-config-effective) |
 | [enterprise/config/manager_config/core/quota](#module-enterprise-config-manager_config-core-quota) |
 | [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
@@ -37,22 +44,31 @@ generated: true
 | [extensions/adx](#module-extensions-adx) |
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
+| [extensions/sdk](#module-extensions-sdk) |
 | [extensions_v2](#module-extensions_v2) |
 | [extensions_v2/handler_ops](#module-extensions_v2-handler_ops) |
+| [extensions_v2/management](#module-extensions_v2-management) |
 | [heartbeat](#module-heartbeat) |
 | [hooks](#module-hooks) |
 | [message_handler](#module-message_handler) |
 | [routing](#module-routing) |
+| [runtime](#module-runtime) |
 | [runtime/cron](#module-runtime-cron) |
 | [scripts/gateway_perf](#module-scripts-gateway_perf) |
 | [southbound](#module-southbound) |
+| [southbound/control](#module-southbound-control) |
 | [southbound/data](#module-southbound-data) |
 | [southbound/orchestration](#module-southbound-orchestration) |
+| [southbound/orchestration/delegated](#module-southbound-orchestration-delegated) |
 | [southbound/orchestration/managed](#module-southbound-orchestration-managed) |
+| [southbound/orchestration/static](#module-southbound-orchestration-static) |
 | [startup](#module-startup) |
 | [storage](#module-storage) |
 | [storage/backends](#module-storage-backends) |
+| [storage/backends/db](#module-storage-backends-db) |
+| [storage_assembly](#module-storage_assembly) |
 | [telemetry.py](#module-telemetry-py) |
+| [tests/unit_tests/gateway](#module-tests-unit_tests-gateway) |
 | [transport](#module-transport) |
 | [未分类](#module-unclassified) |
 
@@ -66,6 +82,8 @@ generated: true
 | [F_20261208_1020_remove_message_forward_wrapper](features/F_20261208_1020_remove_message_forward_wrapper.md) | F | 移除冗余消息转发包装器 | Yoggaboomin | 无独立 D：本次仅移除生产路径未使用的私有包装器，无行为或契约变化。 |
 | [F_20261210_1525_unify_inbound_model_auth_preprocessing](features/F_20261210_1525_unify_inbound_model_auth_preprocessing.md) | F | 收敛入站消息 E2A_MODEL_AUTH_PARAM_KEY 剥离与预处理器成员结构 | mingo007 | 无独立 D：局部重构入站归一化与 MessagePreprocessor 成员结构，保持外部协议与 CredentialAccess 注入契约不变。 |
 | [F_20261218_2012_web_plaintext_compat](features/F_20261218_2012_web_plaintext_compat.md) | F | WebChannel 在同一端口兼容旧客户端 | zhuyutong | 无独立 D：沿用 #276 的 TLS 配置，移植 release/0.1.1 的双监听实现。 |
+| [F_20261221_1052_channel-mount-declarations](features/F_20261221_1052_channel-mount-declarations.md) | F | 通道挂载声明与回调装配收敛 | d-0771 | 无独立 D：方案二（统一启动期通道挂载模型）中与启动装配 profile 改动无冲突的通道声明、回调装配与 A2A 运行记录部分；设计依据为本地临时文档，未入库。 |
+| [F_20261223_1715_channel-config-dispatch](features/F_20261223_1715_channel-config-dispatch.md) | F | 可选渠道按构建器登记顺序应用配置 | mingo007 | 无独立 D：复用现有私有登记表，不改变配置、生命周期或渠道接口。 |
 
 <a id="module-auth"></a>
 
@@ -87,6 +105,9 @@ generated: true
 | [D-20261210-1341-agentos-auth-revocation](designs/active/D-20261210-1341-agentos-auth-revocation/design.md) | D | AgentOS 账户吊销订阅设计方案 | yechenzhen | — |
 | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) | D | 版本化下行帧的单调去重 | liangfuqi | — |
 | [F_20261217_1211_gateway_web_outbound_flow_control](features/F_20261217_1211_gateway_web_outbound_flow_control.md) | F | Gateway WebSocket 出站流控第一阶段实施记录 | yechenzhen | D-20261217-0919-gateway-web-outbound-flow-control（非本仓或待定位） |
+| [F_20261221_1052_channel-mount-declarations](features/F_20261221_1052_channel-mount-declarations.md) | F | 通道挂载声明与回调装配收敛 | d-0771 | 无独立 D：方案二（统一启动期通道挂载模型）中与启动装配 profile 改动无冲突的通道声明、回调装配与 A2A 运行记录部分；设计依据为本地临时文档，未入库。 |
+| [F_20261222_2034_im-group-progress-share](features/F_20261222_2034_im-group-progress-share.md) | F | 飞书与企微共用群内进度提示状态机 | mingo007 | 无独立 D：两侧同构状态机去重，不改提示文案、发送方式、日志与状态语义；渠道差异按参数显式保留。 |
+| [F_20261222_2200_dingtalk-media-message-share](features/F_20261222_2200_dingtalk-media-message-share.md) | F | 钉钉图片/音频/视频消息下载处理共用实现 | mingo007 | 无独立 D：单模块内部同构实现去重，公开方法签名与返回语义不变，按 jw-coding-flow 评估无需独立设计。 |
 | [B_20261208_2134_enterprise-models-catalog](bugfix/channel_manager/B_20261208_2134_enterprise-models-catalog.md) | B | 企业版 web models.list 下发幽灵模型条目 | zmingh | 无独立 D：无独立 D，方案取舍浓缩于修复与遗留节；服务端另一半修复见 jiuwenswarm 仓 B_20261208_2127。 |
 | [B_20261217_0823_duplicate-processing-status](bugfix/message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [S_01_processing-status-dedup](specs/message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
@@ -107,6 +128,14 @@ generated: true
 |---|---|---|---|---|
 | [B_20261219_1541_dingtalk-file-delivery](bugfix/channel_manager/B_20261219_1541_dingtalk-file-delivery.md) | B | 钉钉兜底文件复用原消息的投递上下文 | mingo007 | 无独立 D：在钉钉渠道内部恢复已有的兜底发送流程，沿用原有文件消息协议和上传开关。 |
 
+<a id="module-channel_manager-im_platforms-feishu"></a>
+
+## channel_manager/im_platforms/feishu
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_1414_feishu-post-decode-once](features/F_20261223_1414_feishu-post-decode-once.md) | F | 飞书富文本正文和内嵌图片复用一次解码与语言选择 | mingo007 | 无独立 D：仅复用飞书单条入站消息的解码结果，不改变协议、下载或落盘策略，无需独立设计。 |
+
 <a id="module-channel_manager-im_platforms-wechat"></a>
 
 ## channel_manager/im_platforms/wechat
@@ -114,6 +143,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261203_0953_execution-completion-marker](bugfix/message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
+
+<a id="module-channel_manager-im_platforms-wecom"></a>
+
+## channel_manager/im_platforms/wecom
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261222_1635_wecom-media-download](features/F_20261222_1635_wecom-media-download.md) | F | 企业微信按媒体类型处理附件下载 | mingo007 | 无独立 D：仅调整企微内部的媒体下载流程，按文件服务约定传递媒体类型，保留现有落盘目录。 |
 
 <a id="module-channel_manager-im_platforms-welink"></a>
 
@@ -123,6 +160,14 @@ generated: true
 |---|---|---|---|---|
 | [F_20261219_1411_welink-mention-lookup](features/F_20261219_1411_welink-mention-lookup.md) | F | WeLink 历史消息按群、发送者和正文匹配待回复任务 | mingo007 | 无独立 D：单渠道内部查询优化，保持既有消息关联规则及投递协议。 |
 | [F_20261219_2017_welink-inbound-media](features/F_20261219_2017_welink-inbound-media.md) | F | 将 WeLink 入站附件下载与文件校验移出事件循环 | mingo007 | 无独立 D：只调整 WeLink 入站附件的内部 I/O 调度和文件选择，不改 CLI、消息协议或游标提交规则。 |
+
+<a id="module-channel_manager-im_platforms-xiaoyi"></a>
+
+## channel_manager/im_platforms/xiaoyi
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_0046_xiaoyi-orphaned-helpers](features/F_20261223_0046_xiaoyi-orphaned-helpers.md) | F | 删除 XiaoYi 适配器里无调用方的响应构造与图片提取代码 | mingo007 | 无独立 D：纯删除无调用方代码，不改任何在用路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-channel_manager-protocol-acp"></a>
 
@@ -138,10 +183,24 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | D | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | Yukuan Jia | — |
 | [F_20261207_1141_ag_ui_default_access](features/F_20261207_1141_ag_ui_default_access.md) | F | AG-UI 默认启用与开放跨域访问 | Yukuan Jia | 无独立 D：本次是现有 AG-UI 入口默认行为的小范围修正，没有独立设计文档。 |
 | [F_20261211_1715_gateway_message_normalize_event](features/F_20261211_1715_gateway_message_normalize_event.md) | F | Gateway 消息规范化事件边界纵切 | GuoRen868 | 无独立 D：从既有 13 事件边界候选中抽取单个事件纵切，未单独建立设计文档；事件契约与运行时约束以 business_models.py / business_runtime.py 为准。 |
+| [F_20261218_1455_ag-ui-shared-thread-store](features/F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 | [B_20261207_2050_keepalive_before_acceptance](bugfix/ag_ui/B_20261207_2050_keepalive_before_acceptance.md) | B | AG-UI 受理确认前心跳被误判为业务事件 | Yukuan Jia | 无独立 D：单模块协议流过滤缺陷修复，不改变 AG-UI 公共请求或事件契约。 |
+| [B_20261218_1455_ag-ui-terminal-release](bugfix/ag_ui/B_20261218_1455_ag-ui-terminal-release.md) | B | AG-UI 已发送终帧时下一轮仍可能遇到线程占用 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+| [B_20261218_1725_ag-ui-claim-recovery](bugfix/ag_ui/B_20261218_1725_ag-ui-claim-recovery.md) | B | AG-UI 未派发请求的占用恢复与主备选库 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 | [S_01_http_ingress](specs/ag_ui/S_01_http_ingress.md) | S | AG-UI HTTP 入口规约 | Yukuan Jia | — |
+
+<a id="module-channel_manager-tui"></a>
+
+## channel_manager/tui
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261222_2134_tui-dispatched-user-id](features/F_20261222_2134_tui-dispatched-user-id.md) | F | TUI 本地方法统一使用分发时的用户身份 | mingo007 | 无独立 D：沿用现有本地方法分发契约，未改变握手、公开协议或任务归属规则。 |
+| [F_20261222_2316_tui-target-socket-resolution](features/F_20261222_2316_tui-target-socket-resolution.md) | F | TUI 与 base 通道共用 delivery/routing_keys 两级目标解析 | mingo007 | 无独立 D：单个私有方法抽取，行为不变、无公开契约与数据形态变化，按 jw-coding-flow 评估无需独立设计。 |
+| [F_20261223_1332_tui-forward-method-sets](features/F_20261223_1332_tui-forward-method-sets.md) | F | TUI 用纯转发清单和本地处理例外构造转发集合 | mingo007 | 无独立 D：只调整 TUI 模块内两个既有常量的构造方式，版别、转发与本地响应契约不变。 |
 
 <a id="module-channel_manager-web"></a>
 
@@ -149,14 +208,24 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | D | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | Yukuan Jia | — |
 | [F_20261204_0931_agentos_workspace_affinity](features/F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
 | [F_20261205_1754_enterprise_user_plane_auth](features/F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
 | [F_20261215_2310_builtin_system_plugins](features/F_20261215_2310_builtin_system_plugins.md) | F | Gateway 如何加载内置系统插件和普通系统插件 | lizhiyuan | 无独立 D：沿用 Gateway 扩展运行时规约，在现有加载流程中读取应用准备的安装记录。 |
 | [F_20261216_1258_enterprise-web-compact-gateway](features/F_20261216_1258_enterprise-web-compact-gateway.md) | F | 企业版 Web 斜杠命令门禁与目录过滤（批次一） | hanxinyang | 无独立 D：无独立 D：按需求实施。 |
 | [F_20261217_1211_gateway_web_outbound_flow_control](features/F_20261217_1211_gateway_web_outbound_flow_control.md) | F | Gateway WebSocket 出站流控第一阶段实施记录 | yechenzhen | D-20261217-0919-gateway-web-outbound-flow-control（非本仓或待定位） |
+| [F_20261218_1455_ag-ui-shared-thread-store](features/F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 | [F_20261218_2012_web_plaintext_compat](features/F_20261218_2012_web_plaintext_compat.md) | F | WebChannel 在同一端口兼容旧客户端 | zhuyutong | 无独立 D：沿用 #276 的 TLS 配置，移植 release/0.1.1 的双监听实现。 |
+| [F_20261221_1714_enterprise-web-mcp-gateway](features/F_20261221_1714_enterprise-web-mcp-gateway.md) | F | 企业版 Web /mcp 命令门禁、目录与路由（批次二） | hanxinyang | 无独立 D：无独立 D：按需求实施。 |
 | [F_20261222_1049_channel-get-conf-registration](features/F_20261222_1049_channel-get-conf-registration.md) | F | Web 按渠道类型注册配置读取方法 | mingo007 | 无独立 D：仅收敛已有 Web 配置读取方法的注册逻辑，RPC 契约不变。 |
 | [F_20261222_1113_channel-set-conf-registration](features/F_20261222_1113_channel-set-conf-registration.md) | F | Web 按渠道类型绑定配置写入方法 | mingo007 | 无独立 D：仅调整既有 Web 配置写入处理器的绑定方式，RPC 契约不变。 |
+| [F_20261222_2249_file-picker-dialog-tail-share](features/F_20261222_2249_file-picker-dialog-tail-share.md) | F | 文件选择器对话框后端共用输出收尾与 Linux 参数拼装 | mingo007 | 无独立 D：单模块内对话框输出收尾与 zenity / yad 参数拼装去重，函数名与入参不变，按 jw-coding-flow 评估无需独立设计。 |
+| [F_20261223_0007_web-http-outbound-release](features/F_20261223_0007_web-http-outbound-release.md) | F | Web HTTP 处理函数共用请求 Outbound 释放 | mingo007 | 无独立 D：重复的 finally 释放块收敛为共享助手，响应、释放序列与日志逐项不变、无公开契约变化，按 jw-coding-flow 评估无需独立设计。 |
+| [F_20261223_1251_web-unary-proxies](features/F_20261223_1251_web-unary-proxies.md) | F | Web 纯透传方法共用单次请求代理注册 | mingo007 | 无独立 D：仅复用 Web 内部代理注册，方法、请求和响应契约不变。 |
+| [F_20261223_1325_web-team-target-peers](features/F_20261223_1325_web-team-target-peers.md) | F | Web 响应和事件共用团队投递目标查找 | mingo007 | 无独立 D：仅统一 Web 内两处相同的目标查找，保留各自的请求优先级、未命中回退与协议。 |
+| [F_20261223_1356_web-tk-picker-child](features/F_20261223_1356_web-tk-picker-child.md) | F | Web 目录与单文件选择器共用 Linux Tk 子进程脚本 | mingo007 | 无独立 D：Web 单模块内合并两个 Tk 兜底脚本，不变更公开接口或平台选择策略，无需独立设计。 |
+| [F_20261223_1706_web-attachment-budget](features/F_20261223_1706_web-attachment-budget.md) | F | Web 文档和图片预上传共用内联预算逻辑 | mingo007 | 无独立 D：统一 Web 附件预处理，按已有文档识别规则补齐缺省类型的预算判断，不改变请求、上传或持久化契约。 |
+| [F_20261223_1752_web-session-clients](features/F_20261223_1752_web-session-clients.md) | F | Web 会话投递共用活跃连接遍历 | mingo007 | 无独立 D：仅复用 Web 内部会话连接的遍历，不改变投递策略、协议或注册表结构。 |
 | [B_20261202_1401_standalone-enable-result](bugfix/extensions_v2/B_20261202_1401_standalone-enable-result.md) | B | 独立 Gateway 扩展重新启用的加载回执 | Song Haoran | 无独立 D：修复既有启用操作的回执与实际激活语义。 |
 | [B_20261203_0953_execution-completion-marker](bugfix/message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
 | [B_20261207_1444_team-pause-stream-scope](bugfix/message_handler/B_20261207_1444_team-pause-stream-scope.md) | B | 团队暂停被拒或回包迟到时误撤接收流 | Yoggaboomin | 无独立 D：按任务中已确认的修复方案落实，沿用现有暂停事件与协议。 |
@@ -174,6 +243,9 @@ generated: true
 | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) | D | 版本化下行帧的单调去重 | liangfuqi | — |
 | [F_20261215_2310_builtin_system_plugins](features/F_20261215_2310_builtin_system_plugins.md) | F | Gateway 如何加载内置系统插件和普通系统插件 | lizhiyuan | 无独立 D：沿用 Gateway 扩展运行时规约，在现有加载流程中读取应用准备的安装记录。 |
 | [F_20261221_2102_gateway-logging-rework](features/F_20261221_2102_gateway-logging-rework.md) | F | 网关日志 | hh0205 | 无独立 D：网关与 JiuwenSwarm 使用相同的服务日志目录和消息关联字段。 |
+| [F_20261222_2134_tui-dispatched-user-id](features/F_20261222_2134_tui-dispatched-user-id.md) | F | TUI 本地方法统一使用分发时的用户身份 | mingo007 | 无独立 D：沿用现有本地方法分发契约，未改变握手、公开协议或任务归属规则。 |
+| [F_20261223_0133_local-env-staged-tip](features/F_20261223_0133_local-env-staged-tip.md) | F | 删除 local_env_config 里无写入方的 staged tip 机制 | mingo007 | 无独立 D：纯删除无调用方的两阶段 tip 机制，不改在用读写路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
+| [F_20261223_1658_model-default-inference](features/F_20261223_1658_model-default-inference.md) | F | 在已隔离的模型条目上推断默认项 | mingo007 | 无独立 D：仅调整私有推断函数的副本所有权，不改变模型配置契约。 |
 | [B_20261215_1553_parallel-swarmflow-round](bugfix/cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
 | [B_20261217_0823_duplicate-processing-status](bugfix/message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [B_20261222_1718_harmonyos-startup](bugfix/startup/B_20261222_1718_harmonyos-startup.md) | B | 鸿蒙沙箱中 Gateway 配置初始化失败和单实例锁超时 | zhuyutong | 无独立 D：修复 #471 的启动故障，沿用原有配置和锁标记格式。 |
@@ -197,6 +269,24 @@ generated: true
 |---|---|---|---|---|
 | [F_20261218_1131_channel-config-retries](features/F_20261218_1131_channel-config-retries.md) | F | 渠道配置写入共用版本冲突重试流程 | mingo007 | 无独立 D：单模块重构，保持渠道配置接口、存储格式和版本冲突规则。 |
 
+<a id="module-config-enterprise-tables"></a>
+
+## config/enterprise/tables
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | D | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | Yukuan Jia | — |
+| [F_20261218_1455_ag-ui-shared-thread-store](features/F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+| [F_20261222_2333_enterprise-table-id-column](features/F_20261222_2333_enterprise-table-id-column.md) | F | 企业版表定义共用自增整数主键列 | mingo007 | 无独立 D：声明式列定义去重，表结构逐字段不变、无公开契约与数据形态变化，按 jw-coding-flow 评估无需独立设计。 |
+
+<a id="module-config-permissions"></a>
+
+## config/permissions
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_0202_permissions-typed-writes](features/F_20261223_0202_permissions-typed-writes.md) | F | 删除 permissions_config 仓库无调用方的类型化写方法 | mingo007 | 无独立 D：纯删除零调用方的类型化写方法与其私有校验助手，不改在用路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
+
 <a id="module-config-user_preference"></a>
 
 ## config/user_preference
@@ -214,6 +304,8 @@ generated: true
 | [F_20261204_0931_agentos_workspace_affinity](features/F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
 | [F_20261219_1709_cron-replay-expiry](features/F_20261219_1709_cron-replay-expiry.md) | F | 定时任务直播按到期顺序回收空闲回放 | mingo007 | 无独立 D：仅调整进程内回放缓存的过期索引，订阅、TTL 与 Redis 契约不变。 |
 | [F_20261221_1007_cron-claim-expiry](features/F_20261221_1007_cron-claim-expiry.md) | F | 定时任务按补发截止时间回收认领记录 | mingo007 | 无独立 D：仅调整调度器进程内的到期索引；生产认领、推送和补发规则不变，非法私有输入显式失败。 |
+| [F_20261223_1302_cron-pending-wake-index](features/F_20261223_1302_cron-pending-wake-index.md) | F | Cron 按运行标识查重待执行的唤醒事件 | mingo007 | 无独立 D：仅优化调度器进程内的待执行事件查重，调度与持久化契约不变。 |
+| [F_20261223_1347_cron-event-run-state](features/F_20261223_1347_cron-event-run-state.md) | F | 定时任务唤醒和推送共用运行记录初始化 | mingo007 | 无独立 D：只复用调度器内部的运行记录查找和构造，不改事件、持久化或认领规则。 |
 | [B_20261204_1115_etcd_watch_reload_retry](bugfix/cron/B_20261204_1115_etcd_watch_reload_retry.md) | B | 恢复 etcd 定时任务监听的重载重试 | Yoggaboomin | 无独立 D：恢复此前的监听重试行为，沿用 etcd 存储已有的退避机制。 |
 | [B_20261204_1517_workspace_result_push_retry](bugfix/cron/B_20261204_1517_workspace_result_push_retry.md) | B | workspace 归属查询失败后重试推送定时任务结果 | Yoggaboomin | 无独立 D：修复既有 workspace 归属过滤中的漏推，沿用当前调度队列，无独立设计。 |
 | [B_20261215_1553_parallel-swarmflow-round](bugfix/cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
@@ -229,7 +321,17 @@ generated: true
 |---|---|---|---|---|
 | [D-20261205-1646-enterprise-user-plane-auth](designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) | D | 企业版用户面认证与准入收进 Gateway 设计方案 | yechenzhen | — |
 | [F_20261205_1754_enterprise_user_plane_auth](features/F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
+| [F_20261222_2113_template-create-share](features/F_20261222_2113_template-create-share.md) | F | 14 个企业模板服务共用 create 落库外壳 | mingo007 | 无独立 D：同构 create 流程去重，保留校验顺序、模块内取仓库、落库语义与返回形状；创建日志按检视意见使用仓库名。 |
+| [F_20261222_2216_quota-policy-tx-share](features/F_20261222_2216_quota-policy-tx-share.md) | F | 团队配额与 swarmflow 策略语句共用执行骨架 | mingo007 | 无独立 D：同包内两个服务的同构事务骨架去重，方法签名、SQL 与异常语义不变，按 jw-coding-flow 评估无需独立设计。 |
 | [S_01_user_plane_auth](specs/enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
+
+<a id="module-enterprise-capabilities-experts"></a>
+
+## enterprise/capabilities/experts
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_1552_adx-websocket-connection](features/F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 
 <a id="module-enterprise-config-effective"></a>
 
@@ -254,6 +356,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | D | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | Yukuan Jia | — |
 | [B_20261209_1710_user-plane-no-organization-admission](bugfix/enterprise/user_plane_auth/B_20261209_1710_user-plane-no-organization-admission.md) | B | 不属于任何组织的用户被 Gateway 的组织归属核对拒绝 | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
 
 <a id="module-extensions"></a>
@@ -271,6 +374,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261221_1037_adx-managed-client](features/F_20261221_1037_adx-managed-client.md) | F | 一体机 ADX 南向客户端合并 | zhuyutong | 无独立 D：沿用 GitCode issue 452 已确认的局部重构方案，未另建仓内设计。 |
+| [F_20261223_1552_adx-websocket-connection](features/F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 | [S_02_adx-managed-client](specs/southbound/S_02_adx-managed-client.md) | S | 一体机 ADX 托管客户端规约 | zhuyutong | — |
 
 <a id="module-extensions-agentos"></a>
@@ -293,7 +397,16 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261205_1754_enterprise_user_plane_auth](features/F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
+| [F_20261218_1455_ag-ui-shared-thread-store](features/F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 | [S_01_user_plane_auth](specs/enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
+
+<a id="module-extensions-sdk"></a>
+
+## extensions/sdk
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261222_2259_sdk-catalogue-dict-prune](features/F_20261222_2259_sdk-catalogue-dict-prune.md) | F | SDK 目录卡片与详情共用空字段裁剪规则 | mingo007 | 无独立 D：两个公开 SPI 模块里 4 处逐字相同的裁剪循环收敛为 base 的一个私有助手，输出与键序不变，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-extensions_v2"></a>
 
@@ -303,6 +416,7 @@ generated: true
 |---|---|---|---|---|
 | [F_20261211_1715_gateway_message_normalize_event](features/F_20261211_1715_gateway_message_normalize_event.md) | F | Gateway 消息规范化事件边界纵切 | GuoRen868 | 无独立 D：从既有 13 事件边界候选中抽取单个事件纵切，未单独建立设计文档；事件契约与运行时约束以 business_models.py / business_runtime.py 为准。 |
 | [F_20261215_2310_builtin_system_plugins](features/F_20261215_2310_builtin_system_plugins.md) | F | Gateway 如何加载内置系统插件和普通系统插件 | lizhiyuan | 无独立 D：沿用 Gateway 扩展运行时规约，在现有加载流程中读取应用准备的安装记录。 |
+| [F_20261223_0150_orphaned-hub-client](features/F_20261223_0150_orphaned-hub-client.md) | F | 删除已无调用方的 Gateway SkillHub 客户端模块 | mingo007 | 无独立 D：纯删除无调用方的模块与其单测，不改在用路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
 | [B_20261202_1401_standalone-enable-result](bugfix/extensions_v2/B_20261202_1401_standalone-enable-result.md) | B | 独立 Gateway 扩展重新启用的加载回执 | Song Haoran | 无独立 D：修复既有启用操作的回执与实际激活语义。 |
 | [B_20261221_1623_theme-surface-slots](bugfix/extensions_v2/B_20261221_1623_theme-surface-slots.md) | B | 外观包无法设置侧栏、悬停和对话气泡的颜色 | Song Haoran | 无独立 D：在 S_08 已有的 tokens 白名单上增加变量，配色部件与快照格式不变；产品取舍记录在本文。 |
 
@@ -313,6 +427,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_02_adx-managed-client](specs/southbound/S_02_adx-managed-client.md) | S | 一体机 ADX 托管客户端规约 | zhuyutong | — |
+
+<a id="module-extensions_v2-management"></a>
+
+## extensions_v2/management
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_1804_extension-record-updates](features/F_20261223_1804_extension-record-updates.md) | F | 扩展安装状态更新只声明变化字段 | mingo007 | 无独立 D：仅在扩展管理内部复用冻结记录，不改变共享文件格式、持锁范围或激活规则。 |
 
 <a id="module-heartbeat"></a>
 
@@ -338,11 +460,15 @@ generated: true
 |---|---|---|---|---|
 | [D-20261210-0927-gateway-forwarding-perf](designs/active/D-20261210-0927-gateway-forwarding-perf/design.md) | D | Gateway 转发性能基线设计 | Yoggaboomin | — |
 | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) | D | 版本化下行帧的单调去重 | liangfuqi | — |
+| [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | D | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | Yukuan Jia | — |
 | [F_20261211_1715_gateway_message_normalize_event](features/F_20261211_1715_gateway_message_normalize_event.md) | F | Gateway 消息规范化事件边界纵切 | GuoRen868 | 无独立 D：从既有 13 事件边界候选中抽取单个事件纵切，未单独建立设计文档；事件契约与运行时约束以 business_models.py / business_runtime.py 为准。 |
+| [F_20261218_1455_ag-ui-shared-thread-store](features/F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 | [F_20261222_2138_message-handler-team-ptc-guards](features/F_20261222_2138_message-handler-team-ptc-guards.md) | F | message_handler 的 team 与 PTC 守卫共用实现 | mingo007 | 无独立 D：两族守卫的同构实现去重，保留同名方法与签名，判定、应答、trace 与日志不变。 |
+| [F_20261223_1402_message-mode-rejection-events](features/F_20261223_1402_message-mode-rejection-events.md) | F | Team 与 PTC 模式拒绝回包共用事件发布逻辑 | mingo007 | 无独立 D：MessageHandler 内部复用四条模式拒绝路径的回包逻辑，判断顺序和事件契约不变，无需独立设计。 |
 | [B_20261203_0953_execution-completion-marker](bugfix/message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
 | [B_20261207_1444_team-pause-stream-scope](bugfix/message_handler/B_20261207_1444_team-pause-stream-scope.md) | B | 团队暂停被拒或回包迟到时误撤接收流 | Yoggaboomin | 无独立 D：按任务中已确认的修复方案落实，沿用现有暂停事件与协议。 |
 | [B_20261217_0823_duplicate-processing-status](bugfix/message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
+| [B_20261220_1152_persistent-round-terminal](bugfix/message_handler/B_20261220_1152_persistent-round-terminal.md) | B | 持久团队流第二轮结束状态被上一轮去重记录拦截 | wangxiaolong100 | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [S_01_processing-status-dedup](specs/message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
 
 <a id="module-routing"></a>
@@ -353,11 +479,26 @@ generated: true
 |---|---|---|---|---|
 | [D-20261210-0927-gateway-forwarding-perf](designs/active/D-20261210-0927-gateway-forwarding-perf/design.md) | D | Gateway 转发性能基线设计 | Yoggaboomin | — |
 | [D-20261210-1341-agentos-auth-revocation](designs/active/D-20261210-1341-agentos-auth-revocation/design.md) | D | AgentOS 账户吊销订阅设计方案 | yechenzhen | — |
+| [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | D | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | Yukuan Jia | — |
 | [F_20261204_0931_agentos_workspace_affinity](features/F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
 | [F_20261217_1211_gateway_web_outbound_flow_control](features/F_20261217_1211_gateway_web_outbound_flow_control.md) | F | Gateway WebSocket 出站流控第一阶段实施记录 | yechenzhen | D-20261217-0919-gateway-web-outbound-flow-control（非本仓或待定位） |
+| [F_20261218_1455_ag-ui-shared-thread-store](features/F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 | [F_20261218_1510_session-subscription-index](features/F_20261218_1510_session-subscription-index.md) | F | 共享会话按订阅编号和连接定位注销目标 | mingo007 | 无独立 D：仅调整进程内订阅表的查找与清理方式，沿用现有注册、退出和投递契约。 |
 | [F_20261219_1952_ws-routing-membership](features/F_20261219_1952_ws-routing-membership.md) | F | 按 WebSocket 连接索引逻辑路由 | mingo007 | 无独立 D：只调整共享通道的逻辑路由索引，不改物理寻址、出站队列或协议。 |
 | [F_20261219_2024_interaction-single-scan](features/F_20261219_2024_interaction-single-scan.md) | F | 用一次目录扫描完成待回复追问查找和过期清理 | mingo007 | 无独立 D：优化 PendingInteraction 的内部读取路径，保留生产调用接口，不修改追问文件格式或渠道投递协议。 |
+| [F_20261222_2134_tui-dispatched-user-id](features/F_20261222_2134_tui-dispatched-user-id.md) | F | TUI 本地方法统一使用分发时的用户身份 | mingo007 | 无独立 D：沿用现有本地方法分发契约，未改变握手、公开协议或任务归属规则。 |
+| [F_20261222_2316_tui-target-socket-resolution](features/F_20261222_2316_tui-target-socket-resolution.md) | F | TUI 与 base 通道共用 delivery/routing_keys 两级目标解析 | mingo007 | 无独立 D：单个私有方法抽取，行为不变、无公开契约与数据形态变化，按 jw-coding-flow 评估无需独立设计。 |
+| [F_20261223_1316_tui-disconnect-holder-checks](features/F_20261223_1316_tui-disconnect-holder-checks.md) | F | TUI 断连取消检查按会话复用持有状态 | mingo007 | 无独立 D：仅在一次同步过滤中复用查询结果，不改变协议、会话归属或延迟取消策略。 |
+| [F_20261223_1552_adx-websocket-connection](features/F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
+| [B_20261218_1725_ag-ui-claim-recovery](bugfix/ag_ui/B_20261218_1725_ag-ui-claim-recovery.md) | B | AG-UI 未派发请求的占用恢复与主备选库 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+
+<a id="module-runtime"></a>
+
+## runtime
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_0216_runtime-event-dataclass](features/F_20261223_0216_runtime-event-dataclass.md) | F | 删除 runtime/events 中零消费方的 RuntimeEvent 数据类 | mingo007 | 无独立 D：纯删除零消费方的数据类与其工厂方法，保留在用常量，不改在用路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-runtime-cron"></a>
 
@@ -366,6 +507,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261219_1738_cron-etcd-migration-delta](features/F_20261219_1738_cron-etcd-migration-delta.md) | F | 定时任务只回写需要迁移且版本未变的 etcd 记录 | mingo007 | 无独立 D：沿用现有模式推断和版本条件写接口，不改变任务格式或公开契约。 |
+| [F_20261223_1744_cron-job-builder](features/F_20261223_1744_cron-job-builder.md) | F | Cron 统一使用 build_cron_job 构建任务 | mingo007 | 无独立 D：移除文件后端的 build_job 浅封装，共享构建函数更名为 build_cron_job；参数契约和存储格式不变。 |
 
 <a id="module-scripts-gateway_perf"></a>
 
@@ -383,12 +525,22 @@ generated: true
 |---|---|---|---|---|
 | [D-20261210-0927-gateway-forwarding-perf](designs/active/D-20261210-0927-gateway-forwarding-perf/design.md) | D | Gateway 转发性能基线设计 | Yoggaboomin | — |
 
+<a id="module-southbound-control"></a>
+
+## southbound/control
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261218_1455_ag-ui-shared-thread-store](features/F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+| [B_20261218_1725_ag-ui-claim-recovery](bugfix/ag_ui/B_20261218_1725_ag-ui-claim-recovery.md) | B | AG-UI 未派发请求的占用恢复与主备选库 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+
 <a id="module-southbound-data"></a>
 
 ## southbound/data
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [F_20261223_1552_adx-websocket-connection](features/F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 | [B_20261209_1436_enterprise_export_download](bugfix/channel_manager/B_20261209_1436_enterprise_export_download.md) | B | 企业版资产导出下载 400/502，且 HTTP 北向仅企业版挂载 | whds5279 | 无独立 D：企业平面 download 按 token/url 分流，缺路由三元组改为 400，资产 HTTP 北向只在企业版挂载。 |
 | [B_20261221_1122_team-catalog-quota-deleted-session](bugfix/southbound/B_20261221_1122_team-catalog-quota-deleted-session.md) | B | 企业版团队目录态 team.list 被网关亲和号带入会话分支 | zmingh | 无独立 D：无独立 D，跨两仓定点修复；Worker 侧分发与生命周期守卫见 jiuwenswarm B_20261221_1122_team-catalog-quota-deleted-session。 |
 
@@ -400,9 +552,21 @@ generated: true
 |---|---|---|---|---|
 | [D-20261204-1625-agentos-instance-admission](designs/active/D-20261204-1625-agentos-instance-admission/design.md) | D | AgentOS 单节点实例上限生命周期准入设计方案 | ruiqiang2 | — |
 | [F_20261204_1705_agentos-instance-admission](features/F_20261204_1705_agentos-instance-admission.md) | F | AgentOS 单节点实例生命周期准入 | ruiqiang2 | [D-20261204-1625-agentos-instance-admission](designs/active/D-20261204-1625-agentos-instance-admission/design.md) |
+| [F_20261223_1552_adx-websocket-connection](features/F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
+| [F_20261224_1000_enterprise-static-websocket](features/F_20261224_1000_enterprise-static-websocket.md) | F | 企业版固定地址直连复用 Static 编排 | zhuyutong | 无独立 D：按 GitCode 议题 477 已确认的第二阶段计划实施，复用第一阶段的预处理函数，未另建独立设计。 |
 | [B_20261218_1027_agent-image-not-found](bugfix/southbound/B_20261218_1027_agent-image-not-found.md) | B | 第三方 Agent 镜像缺失被标记为可重试 | zhuyutong | 无独立 D：修正创建前的错误分类，沿用现有运行时清理机制。 |
 | [B_20261221_1734_afs-workspace-affinity](bugfix/southbound/B_20261221_1734_afs-workspace-affinity.md) | B | AFS 工作区软链接解析后 ADX 跳过归属查询 | linkuan | 无独立 D：按 Issue 464 恢复 ADX 已有的工作区路径约定。 |
 | [S_01_agentos-instance-admission](specs/southbound/S_01_agentos-instance-admission.md) | S | AgentOS 实例创建准入规约 | ruiqiang2 | — |
+| [S_03_static-client](specs/southbound/S_03_static-client.md) | S | 固定目标 WebSocket 客户端规约 | zhuyutong | — |
+
+<a id="module-southbound-orchestration-delegated"></a>
+
+## southbound/orchestration/delegated
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261218_1455_ag-ui-shared-thread-store](features/F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+| [B_20261218_1725_ag-ui-claim-recovery](bugfix/ag_ui/B_20261218_1725_ag-ui-claim-recovery.md) | B | AG-UI 未派发请求的占用恢复与主备选库 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 
 <a id="module-southbound-orchestration-managed"></a>
 
@@ -410,7 +574,17 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [F_20261223_1552_adx-websocket-connection](features/F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 | [S_02_adx-managed-client](specs/southbound/S_02_adx-managed-client.md) | S | 一体机 ADX 托管客户端规约 | zhuyutong | — |
+
+<a id="module-southbound-orchestration-static"></a>
+
+## southbound/orchestration/static
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261224_1000_enterprise-static-websocket](features/F_20261224_1000_enterprise-static-websocket.md) | F | 企业版固定地址直连复用 Static 编排 | zhuyutong | 无独立 D：按 GitCode 议题 477 已确认的第二阶段计划实施，复用第一阶段的预处理函数，未另建独立设计。 |
+| [S_03_static-client](specs/southbound/S_03_static-client.md) | S | 固定目标 WebSocket 客户端规约 | zhuyutong | — |
 
 <a id="module-startup"></a>
 
@@ -436,6 +610,25 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261219_1726_yaml-write-snapshot](features/F_20261219_1726_yaml-write-snapshot.md) | F | 文件后端在单次写锁内复用 YAML 文档 | mingo007 | 无独立 D：仅调整文件后端持锁读写的内部数据传递，不改存储协议和文件格式。 |
+| [F_20261222_1444_file-partition-scan](features/F_20261222_1444_file-partition-scan.md) | F | 文件后端逐分区扫描，减少分页和写前定位的内存占用 | mingo007 | 无独立 D：单模块内部优化，不改变存储协议、文件格式或写锁语义。 |
+
+<a id="module-storage-backends-db"></a>
+
+## storage/backends/db
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_1819_db-list-column-readers](features/F_20261223_1819_db-list-column-readers.md) | F | 数据库列表读取按查询复用列信息和方言 | mingo007 | 无独立 D：仅优化 DB 后端一次列表查询内的行转换，保持存储契约、字段类型和写入逻辑。 |
+
+<a id="module-storage_assembly"></a>
+
+## storage_assembly
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | D | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | Yukuan Jia | — |
+| [F_20261218_1455_ag-ui-shared-thread-store](features/F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+| [B_20261218_1725_ag-ui-claim-recovery](bugfix/ag_ui/B_20261218_1725_ag-ui-claim-recovery.md) | B | AG-UI 未派发请求的占用恢复与主备选库 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 
 <a id="module-telemetry-py"></a>
 
@@ -444,6 +637,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261221_2102_gateway-logging-rework](features/F_20261221_2102_gateway-logging-rework.md) | F | 网关日志 | hh0205 | 无独立 D：网关与 JiuwenSwarm 使用相同的服务日志目录和消息关联字段。 |
+
+<a id="module-tests-unit_tests-gateway"></a>
+
+## tests/unit_tests/gateway
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261221_1052_channel-mount-declarations](features/F_20261221_1052_channel-mount-declarations.md) | F | 通道挂载声明与回调装配收敛 | d-0771 | 无独立 D：方案二（统一启动期通道挂载模型）中与启动装配 profile 改动无冲突的通道声明、回调装配与 A2A 运行记录部分；设计依据为本地临时文档，未入库。 |
 
 <a id="module-transport"></a>
 

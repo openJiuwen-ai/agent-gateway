@@ -4,10 +4,17 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from agent_gateway.channel_manager.catalog import (
+    DEFAULT_CHANNEL_MOUNT,
     Capability,
     ChannelDescriptor,
     ChannelKind,
+    ChannelMountDeclaration,
+    ConfigSource,
+    InboundMode,
+    ListenOwnership,
     ScenarioState,
+    StartupStage,
+    StopMode,
     describe,
     iter_descriptors,
     resolve_family,
@@ -30,6 +37,15 @@ def test_catalog_covers_all_families_without_duplicates():
     assert len(families) == len(set(families)), "族名不得重复"
 
 
+def test_descriptor_positional_registered_and_default_mount_stay_compatible():
+    d = ChannelDescriptor(
+        "legacy", ChannelKind.MESSAGE, None, "default",
+        frozenset(), {"personal": ScenarioState.CONFIGURABLE}, False,
+    )
+    assert d.registered is False
+    assert d.mount is DEFAULT_CHANNEL_MOUNT
+
+
 def test_descriptor_fields_are_well_formed():
     for d in iter_descriptors():
         assert isinstance(d, ChannelDescriptor)
@@ -40,6 +56,42 @@ def test_descriptor_fields_are_well_formed():
         assert all(isinstance(s, ScenarioState) for s in d.scenarios.values())
         assert d.instance_key
         assert d.config_key is None or isinstance(d.config_key, str)
+
+
+def test_descriptor_mount_declarations_cover_startup_paths():
+    for d in iter_descriptors():
+        assert isinstance(d.mount, ChannelMountDeclaration), d.family
+        assert isinstance(d.mount.config_source, ConfigSource), d.family
+        assert isinstance(d.mount.listen_ownership, ListenOwnership), d.family
+        assert isinstance(d.mount.inbound_mode, InboundMode), d.family
+        assert isinstance(d.mount.startup_stage, StartupStage), d.family
+        assert isinstance(d.mount.stop_mode, StopMode), d.family
+        assert d.mount.stop_timeout_sec is None or isinstance(d.mount.stop_timeout_sec, float), d.family
+
+    web = describe("web").mount
+    assert (web.config_source, web.listen_ownership, web.inbound_mode, web.startup_stage) == (
+        ConfigSource.FIXED, ListenOwnership.SELF, InboundMode.CUSTOM, StartupStage.WEB_CORE,
+    )
+    tui = describe("tui").mount
+    assert tui.listen_ownership is ListenOwnership.PROTOCOL_RUNTIME
+    assert tui.inbound_mode is InboundMode.CUSTOM
+    acp = describe("acp").mount
+    assert acp.listen_ownership is ListenOwnership.PROTOCOL_RUNTIME
+    assert acp.inbound_mode is InboundMode.EXTERNAL
+    a2a = describe("a2a").mount
+    assert a2a.config_source is ConfigSource.ENV
+    assert a2a.inbound_mode is InboundMode.SHARED
+    assert a2a.startup_stage is StartupStage.STARTUP
+    # A2A 保留基线无超时优雅退出等待，避免截断在途请求。
+    assert a2a.stop_timeout_sec is None
+    web_proxy = describe("web_proxy").mount
+    assert web_proxy.inbound_mode is InboundMode.NONE
+    assert web_proxy.listen_ownership is ListenOwnership.EXTERNAL
+
+    background = {d.family for d in iter_descriptors() if d.mount.stop_mode is StopMode.BACKGROUND}
+    assert background == {"dingtalk"}
+    family_first = {d.family for d in iter_descriptors() if d.mount.stop_family_first}
+    assert family_first == {"welink"}
 
 
 def test_descriptor_is_frozen():

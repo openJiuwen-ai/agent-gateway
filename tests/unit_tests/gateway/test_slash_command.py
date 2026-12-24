@@ -381,31 +381,35 @@ def test_first_batch_registry_ids() -> None:
 def test_web_slash_picker_command_contract() -> None:
     commands = list_builtin_commands({"work_mode": "code.normal"})["commands"]
     assert [command["name"] for command in commands] == [
-        "fork", "compact", "plan", "goal", "persist", "extension",
+        "fork", "compact", "mcp", "plan", "goal", "persist", "extension",
     ]
     assert commands[0]["usage"] == "/fork"
     assert commands[0]["req_method"] == "session.fork"
     assert commands[0]["requires_session"] is True
     assert commands[1]["req_method"] == "command.compact"
-    assert commands[2]["execution"] == "chat.send_with_mode"
-    assert commands[2]["takesArgs"] is False
-    assert commands[2]["usage"] == "/plan"
-    assert commands[2]["example"] is None
-    assert commands[2]["plan_entry_source"] == "slash_command"
-    assert commands[3]["usage"] == "/goal [set <目标>|pause|resume|clear]"
-    assert commands[3]["takesArgs"] is True
-    assert commands[3]["req_method"] == "command.goal"
-    assert commands[3]["requires_session"] is False
-    assert commands[4]["usage"] == "/persist <任务>"
-    assert commands[4]["execution"] == "session.create"
+    assert commands[2]["usage"] == "/mcp [list|show [name]]"
+    assert commands[2]["takesArgs"] is True
+    assert commands[2]["req_method"] == "command.mcp"
+    assert commands[2]["requires_session"] is True
+    assert commands[3]["execution"] == "chat.send_with_mode"
+    assert commands[3]["takesArgs"] is False
+    assert commands[3]["usage"] == "/plan"
+    assert commands[3]["example"] is None
+    assert commands[3]["plan_entry_source"] == "slash_command"
+    assert commands[4]["usage"] == "/goal [set <目标>|pause|resume|clear]"
+    assert commands[4]["takesArgs"] is True
+    assert commands[4]["req_method"] == "command.goal"
     assert commands[4]["requires_session"] is False
+    assert commands[5]["usage"] == "/persist <任务>"
+    assert commands[5]["execution"] == "session.create"
+    assert commands[5]["requires_session"] is False
     assert (
-        commands[5]["usage"]
+        commands[6]["usage"]
         == "/extension [install <ZIP 路径>|query [package_id]|uninstall <package_id>|reload <package_id>]"
     )
-    assert commands[5]["execution"] == "client"
-    assert commands[5]["takesArgs"] is True
-    assert commands[5]["requires_session"] is False
+    assert commands[6]["execution"] == "client"
+    assert commands[6]["takesArgs"] is True
+    assert commands[6]["requires_session"] is False
 
 
 def test_web_slash_picker_descriptions_are_bilingual_and_backward_compatible() -> None:
@@ -413,6 +417,7 @@ def test_web_slash_picker_descriptions_are_bilingual_and_backward_compatible() -
     expected_legacy_descriptions = [
         "分叉当前会话并切换到副本",
         "压缩对话历史，保留摘要以节省上下文",
+        "list 查看 MCP 列表（含未启用）；show [名称] 查看已启用的 MCP 列表，指定名称时查看详情与工具",
         "切换计划模式（只读规划 → 审批 → 执行）",
         "设置、查看、暂停、恢复或清除持续目标",
         "开启永续会话并开始任务（仅限新会话，创建后不可更改）",

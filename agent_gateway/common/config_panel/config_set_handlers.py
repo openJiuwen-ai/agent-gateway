@@ -381,11 +381,18 @@ async def config_get_handler(channel: Any, ws: Any, req_id: str) -> None:
     # Authoritative swarmflow gate for the web landing page: the welcome
     # session has no metadata snapshot, so the web client derives toggle
     # visibility from this key. resolve_swarmflow is a synchronous process-store
-    # lookup, so it runs via to_thread off the event loop with an empty
-    # OwnerIdentity (unconditional policies only, same semantics as the
-    # recovery path). The enterprise import degrades like the a2ui overlay
-    # above: a missing bundle means the keys are simply not emitted. Community
-    # editions never emit the key — clients treat a missing key as allowed.
+    # lookup, so it runs via to_thread off the event loop. The identity comes
+    # from the connection's verified handshake scope (``_web_routing``, same
+    # source as _selected_enterprise_bot_id) and carries the full policy
+    # triple — user_id / group_id / bot_id, matching the management plane's
+    # matching dimensions: an empty OwnerIdentity only ever hits unconditional
+    # policies, so every conditional policy (e.g. ``user_id in ('test')``)
+    # failed the landing-page gate closed for the subjects it named
+    # (issue #8769). Connections without a verified scope degrade to the empty
+    # identity (unconditional-only), and any resolution error fails closed.
+    # The enterprise import degrades like the a2ui overlay above: a missing
+    # bundle means the keys are simply not emitted. Community editions never
+    # emit the key — clients treat a missing key as allowed.
     try:
         from agent_gateway.enterprise.edition import is_enterprise
     except Exception:  # noqa: BLE001 - enterprise bundle absent: degrade, keep the panel alive
@@ -397,7 +404,13 @@ async def config_get_handler(channel: Any, ws: Any, req_id: str) -> None:
             from agent_gateway.enterprise.team.quota_policy import OwnerIdentity
             from agent_gateway.enterprise.team.swarmflow_policy import resolve_swarmflow
 
-            policy = await _asyncio.to_thread(resolve_swarmflow, OwnerIdentity())
+            routing = getattr(ws, "_web_routing", None) or {}
+            identity = OwnerIdentity(
+                user_id=str(routing.get("user_id") or "").strip(),
+                group_id=str(routing.get("group_id") or "").strip(),
+                bot_id=str(routing.get("bot_id") or "").strip(),
+            )
+            policy = await _asyncio.to_thread(resolve_swarmflow, identity)
             if not isinstance(policy, dict):
                 logger.warning(
                     "[config_panel] swarmflow policy resolve returned %s; failing closed",

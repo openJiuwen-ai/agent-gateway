@@ -30,7 +30,9 @@ def is_runtime_agent_client(client: Any) -> bool:
     return getattr(client, "agent_client_mode", None) == "runtime"
 
 
-def validate_agent_client_configuration(config: dict[str, Any], *, mode: str) -> None:
+def validate_agent_client_configuration(
+    config: dict[str, Any], *, mode: str, enterprise: bool | None = None,
+) -> None:
     """在扩展加载前拒绝不成立/互相冲突的客户端选择。
 
     两类错误都在启动期暴露，而不是等第一个请求才失败：
@@ -45,14 +47,44 @@ def validate_agent_client_configuration(config: dict[str, Any], *, mode: str) ->
             raise AgentClientModeError(
                 f"GATEWAY_AGENT_CLIENT_MODE=runtime conflicts with gateway.agent_client.type={selected}"
             )
-        from agent_gateway.enterprise.edition import is_enterprise
+        if enterprise is None:
+            from agent_gateway.enterprise.edition import is_enterprise
 
-        if not is_enterprise():
+            enterprise = is_enterprise()
+        if not enterprise:
             raise AgentClientModeError(
                 "GATEWAY_AGENT_CLIENT_MODE=runtime 仅支持企业版，启动失败。"
                 "个人版没有 config.*/models.* 的南向端点，配置面板会不可用；"
                 "请改用默认 websocket 模式（不设置该环境变量）。"
             )
+
+
+def _validate_agent_client_declaration(
+    extension: Any,
+    *,
+    selected_type: str,
+    required_type: str | tuple[str, ...] | None,
+    get_client: Callable[[], Any],
+) -> None:
+    registered = extension.metadata.id if extension is not None else "none"
+    if required_type is None and registered == "openjiuwen_runtime_management":
+        # The registry installs this override only for an explicit runtime mode.
+        if get_client() is not None:
+            return
+    requirements = (required_type,) if isinstance(required_type, str) else required_type
+    if requirements is None and selected_type == "websocket":
+        return
+    expected = requirements or (selected_type,)
+    if (
+        extension is None
+        or selected_type not in expected
+        or registered != selected_type
+        or get_client() is None
+    ):
+        raise RuntimeError(
+            f"Configured AgentServerClient {' or '.join(expected)} is not registered (selected: {selected_type}, "
+            f"registered: {registered}). Check gateway.agent_client.type and extension loading logs."
+        )
 
 
 def _validate_agent_client_registration(
@@ -63,20 +95,12 @@ def _validate_agent_client_registration(
 ) -> None:
     gateway = (config or {}).get("gateway") or {}
     selected = str((gateway.get("agent_client") or {}).get("type") or "websocket").strip().lower()
-    registered = extension.metadata.id if extension is not None else "none"
-    if required_type is None and registered == "openjiuwen_runtime_management":
-        # The registry installs this override only for an explicit runtime mode.
-        if extension.get_client() is not None:
-            return
-    requirements = (required_type,) if isinstance(required_type, str) else required_type
-    if requirements is None and selected == "websocket":
-        return
-    expected = requirements or (selected,)
-    if extension is None or selected not in expected or registered != selected or extension.get_client() is None:
-        raise RuntimeError(
-            f"Configured AgentServerClient {' or '.join(expected)} is not registered (selected: {selected}, "
-            f"registered: {registered}). Check gateway.agent_client.type and extension loading logs."
-        )
+    _validate_agent_client_declaration(
+        extension,
+        selected_type=selected,
+        required_type=required_type,
+        get_client=lambda: extension.get_client() if extension is not None else None,
+    )
 
 
 def resolve_agent_server_client(

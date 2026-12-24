@@ -72,3 +72,16 @@ mode 的两处取法也保持基线语义：判定用 `str(...).strip().lower()`
 - 日志记录的 `filename` / `lineno` / `funcName` 从各族的拒绝方法变为共享方法；logger 名、级别、
   消息文本与格式化参数不变。
 - 四个调用点仍是逐族 `if` 串行判断，未改成表驱动；本轮只去重实现，不改守卫顺序与结构。
+
+## !1215 同步 develop 后的修订
+
+`develop@0f93ec76f` 已通过 [!1245 的实施记录](F_20261223_1402_message-mode-rejection-events.md)
+所述的 `_publish_mode_rejection` 统一四种回包。保留该方法及四个拒绝入口，不再另建
+`_reject_unknown_mode_send` 和 `_reject_non_stream_send`。本 PR 只合并两族的未知模式判断和
+非流式判断，保留四个判定入口、原检查顺序和 PTC 非流式应答回归用例。
+
+Windows、Python 3.14，加载 core `c08d6f8a` 和 protocol `3d70ab8a`。四个判定入口覆盖已知模式、
+别名、未知前缀、缺失字段、非字典参数、不同请求方法与流式开关，合并结果与 `0f93ec76f`、
+原分支 `b1edfff1a` 的 2960 组结果一致。复跑上述四个单测文件及 `test_message_handler_mode.py`、
+`test_message_handler_processing_status.py`，221 项通过；`tests/integration/gateway/test_gateway_message_trace.py`
+另有 66 项通过。本次未重跑全仓测试或外部 AgentServer 联调。

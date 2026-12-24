@@ -7,13 +7,16 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agent_gateway.common.expert_packages import (
     HEADER_NAME,
     METADATA_KEY,
     encode_expert_packages_header,
 )
+
+if TYPE_CHECKING:
+    from e2a.models import E2AEnvelope
 
 # 组 HTTP 头期间持有刚展开的专家包。None 表示这次发送没有绑定。
 _OUTBOUND: ContextVar[list[dict[str, Any]] | None] = ContextVar(
@@ -45,6 +48,15 @@ def apply_packages_to_envelope(envelope: Any, packages: list[dict[str, Any]]) ->
     copied = dict(ctx) if isinstance(ctx, dict) else {}
     copied[METADATA_KEY] = list(packages)
     envelope.channel_context = copied
+
+
+async def stamp_expert_packages(envelope: E2AEnvelope) -> None:
+    """按本次请求的机器人绑定覆盖专家包，无绑定时也要清除客户端传入的值。"""
+    from agent_gateway.common.request_identity import web_routing_identity
+    from agent_gateway.enterprise.capabilities.experts.bound_packages import packages_for_bot
+
+    bot_id = web_routing_identity(envelope.channel_context).get("bot_id", "")
+    apply_packages_to_envelope(envelope, await packages_for_bot(bot_id))
 
 
 def attach_expert_packages_header(headers: dict[str, str]) -> None:

@@ -10,6 +10,7 @@ from __future__ import annotations
 import pytest
 
 from agent_gateway.common import config
+from agent_gateway.common.model_catalog import ModelCatalog
 
 
 class _FakeCrypto:
@@ -39,6 +40,50 @@ def fake_crypto(monkeypatch):
     crypto = _FakeCrypto()
     monkeypatch.setattr(config, "get_crypto_provider", lambda: crypto)
     return crypto
+
+
+def test_default_models_preserve_positions_and_isolate_nested_settings(fake_crypto):
+    first = _entry_with_key("enc(old)")
+    first["model_client_config"].update(model_name="a", custom_headers={"X-Test": "old"})
+    first["model_config_obj"] = {"stop": ["end"]}
+    defaults = [
+        first,
+        None,
+        {"model_client_config": {"model_name": "b"}, "is_default": False},
+        {"model_client_config": {"model_name": "a"}, "is_default": 1},
+        {"model_client_config": {"model_name": "b"}},
+        {"model_client_config": {"model_name": "a"}, "is_default": True},
+        {"model_client_config": {"model_name": "a"}, "is_default": True},
+    ]
+    result = config.get_default_models({"models": {"defaults": defaults}})
+
+    assert result[1] is None
+    assert [entry["is_default"] for entry in result if entry] == [False, True, False, False, True, False]
+    assert result[0]["model_client_config"]["api_key"] == "old"
+    assert fake_crypto.decrypt_calls == ["enc(old)"]
+    result[0]["model_client_config"]["custom_headers"]["X-Test"] = "new"
+    result[0]["model_config_obj"]["stop"].append("more")
+    assert first["model_client_config"]["custom_headers"] == {"X-Test": "old"}
+    assert first["model_client_config"]["api_key"] == "enc(old)"
+    assert first["model_config_obj"]["stop"] == ["end"]
+    assert "is_default" not in first
+
+
+def test_catalog_keeps_agentos_out_of_default_selection_on_decrypt_failure(fake_crypto, monkeypatch):
+    def fail(_value):
+        raise ValueError("unavailable")
+
+    monkeypatch.setattr(fake_crypto, "decrypt", fail)
+    primary = _entry_with_key("enc(old)")
+    primary["model_client_config"]["model_name"] = "shared"
+    backup = {"model_id": "mdl_2", "model_client_config": {"model_name": "shared"}, "is_default": True}
+    catalog = ModelCatalog({"models": {"defaults": [primary], "agentos": [backup]}})
+
+    assert [(row["model_id"], row["is_default"]) for row in catalog.list_public_models()] == [
+        ("mdl_1", True), ("mdl_2", False),
+    ]
+    assert catalog.get_model("mdl_1")["entry"]["model_client_config"]["api_key"] == "enc(old)"
+    assert backup["is_default"] is True
 
 
 class TestModelResourceHelpers:

@@ -685,15 +685,19 @@ def test_build_cli_route_binding_creates_route_and_install_hook():
 
     assert binding.path == "/tui"
     assert binding.channel_id == "tui"
-    assert "chat.send" in binding.forward_methods
-    assert "history.get" in binding.forward_methods
+    with_local_handler = {
+        "chat.send", "chat.interrupt", "chat.resume", "chat.user_answer", "chat.swarmflow_reply", "history.get",
+    }
+    assert binding.forward_no_local_handler_methods <= binding.forward_methods
+    assert binding.forward_methods - binding.forward_no_local_handler_methods == with_local_handler
     assert "team.mq.publish" in binding.forward_methods
     assert "team.mq.publish" in binding.forward_no_local_handler_methods
     assert binding.install is not None
 
     binding.install(server)
     handlers = server.local_handlers["/tui"]
-    for method in ("config.get", "config.validate_model", "session.list", "chat.send"):
+    assert with_local_handler <= handlers.keys()
+    for method in ("config.get", "config.validate_model", "session.list"):
         assert method in handlers
 
 

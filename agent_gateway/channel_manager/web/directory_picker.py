@@ -15,6 +15,7 @@ import logging
 import os
 import shutil
 import sys
+from enum import Enum
 from pathlib import Path
 
 from agent_gateway.channel_manager.web.dialog_capture import (
@@ -171,18 +172,17 @@ def _try_yad_file(initial_dir: str, title: str) -> str | None:
     return _normalize_selected(decode_dialog_stdout(completed, failure_label="yad failed"))
 
 
-def _try_tkinter_subprocess(initial_dir: str) -> str | None:
-    """在独立子进程中跑 tkinter，保证 Tk 位于该进程主线程。
+class _TkPickerMode(Enum):
+    DIRECTORY = "DIR"
+    FILE = "FILE"
 
-    可安全从 ``asyncio.to_thread`` 工作线程调用，适用于 Ubuntu 等未安装
-    zenity/kdialog、但已安装 ``python3-tk`` 的桌面环境。
-    """
+
+def _run_tkinter_picker(initial_dir: str, title: str, *, mode: _TkPickerMode) -> str | None:
+    """在子进程主线程创建 Tk，允许从 asyncio.to_thread 工作线程调用。"""
     env = os.environ.copy()
-    # The child writes the selected path to stdout; pin its stream encoding so
-    # the parent can decode it deterministically (see the run() call below).
     env["PYTHONIOENCODING"] = "utf-8"
-    env["JIUWEN_DIR_PICKER_INITIAL"] = initial_dir
-    env["JIUWEN_DIR_PICKER_TITLE"] = _DIALOG_TITLE
+    env[f"JIUWEN_{mode.value}_PICKER_INITIAL"] = initial_dir
+    env[f"JIUWEN_{mode.value}_PICKER_TITLE"] = title
     script = r"""
 import os, sys
 try:
@@ -192,8 +192,9 @@ except Exception as exc:
     sys.stderr.write(f"tkinter unavailable: {exc}\n")
     sys.exit(2)
 
-initial = os.environ.get("JIUWEN_DIR_PICKER_INITIAL") or str(os.path.expanduser("~"))
-title = os.environ.get("JIUWEN_DIR_PICKER_TITLE") or "Select Directory"
+mode = sys.argv[1]
+initial = os.environ.get(f"JIUWEN_{mode}_PICKER_INITIAL") or os.path.expanduser("~")
+title = os.environ.get(f"JIUWEN_{mode}_PICKER_TITLE") or ("Select Directory" if mode == "DIR" else "Select File")
 root = tk.Tk()
 root.withdraw()
 try:
@@ -206,12 +207,10 @@ try:
         root.focus_force()
     except Exception:
         pass
-    selected = filedialog.askdirectory(
-        parent=root,
-        initialdir=initial,
-        mustexist=True,
-        title=title,
-    )
+    if mode == "DIR":
+        selected = filedialog.askdirectory(parent=root, initialdir=initial, mustexist=True, title=title)
+    else:
+        selected = filedialog.askopenfilename(parent=root, initialdir=initial, title=title)
 finally:
     try:
         root.destroy()
@@ -223,66 +222,7 @@ if selected:
     sys.exit(0)
 sys.exit(1)
 """
-    completed = run_dialog_capture(
-        [sys.executable, "-c", script],
-        # PYTHONIOENCODING above makes the child encode its stdout as UTF-8.
-        env=env,
-    )
-    return _normalize_selected(decode_dialog_stdout(completed, failure_label="tkinter subprocess failed"))
-
-
-def _try_tkinter_file_subprocess(initial_dir: str, title: str) -> str | None:
-    """Run tkinter in a separate process so Tk is created on that process main thread."""
-    env = os.environ.copy()
-    # The child writes the selected path to stdout; pin its stream encoding so
-    # the parent can decode it deterministically (see the run() call below).
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["JIUWEN_FILE_PICKER_INITIAL"] = initial_dir
-    env["JIUWEN_FILE_PICKER_TITLE"] = title
-    script = r"""
-import os, sys
-try:
-    import tkinter as tk
-    from tkinter import filedialog
-except Exception as exc:
-    sys.stderr.write(f"tkinter unavailable: {exc}\n")
-    sys.exit(2)
-
-initial = os.environ.get("JIUWEN_FILE_PICKER_INITIAL") or str(os.path.expanduser("~"))
-title = os.environ.get("JIUWEN_FILE_PICKER_TITLE") or "Select File"
-root = tk.Tk()
-root.withdraw()
-try:
-    try:
-        root.attributes("-topmost", True)
-    except Exception:
-        pass
-    try:
-        root.lift()
-        root.focus_force()
-    except Exception:
-        pass
-    selected = filedialog.askopenfilename(
-        parent=root,
-        initialdir=initial,
-        title=title,
-    )
-finally:
-    try:
-        root.destroy()
-    except Exception:
-        pass
-
-if selected:
-    sys.stdout.write(selected)
-    sys.exit(0)
-sys.exit(1)
-"""
-    completed = run_dialog_capture(
-        [sys.executable, "-c", script],
-        # PYTHONIOENCODING above makes the child encode its stdout as UTF-8.
-        env=env,
-    )
+    completed = run_dialog_capture([sys.executable, "-c", script, mode.value], env=env)
     return _normalize_selected(decode_dialog_stdout(completed, failure_label="tkinter subprocess failed"))
 
 
@@ -294,7 +234,7 @@ def _select_directory_linux(initial_dir: str) -> str | None:
             ("kdialog", "kdialog", lambda: _try_kdialog(initial_dir)),
             ("yad", "yad", lambda: _try_yad(initial_dir)),
             # Ubuntu 桌面通常有 python3-tk；即使没有 zenity 也可弹窗
-            ("tkinter", None, lambda: _try_tkinter_subprocess(initial_dir)),
+            ("tkinter", None, lambda: _run_tkinter_picker(initial_dir, _DIALOG_TITLE, mode=_TkPickerMode.DIRECTORY)),
         ),
         picker_label="directory picker",
         fallback_hint="fallback to typing an absolute path in the UI",
@@ -311,7 +251,7 @@ def _select_file_linux(initial_dir: str, title: str) -> str | None:
             ("zenity", "zenity", lambda: _try_zenity_file(initial_dir, title)),
             ("kdialog", "kdialog", lambda: _try_kdialog_file(initial_dir, title)),
             ("yad", "yad", lambda: _try_yad_file(initial_dir, title)),
-            ("tkinter", None, lambda: _try_tkinter_file_subprocess(initial_dir, title)),
+            ("tkinter", None, lambda: _run_tkinter_picker(initial_dir, title, mode=_TkPickerMode.FILE)),
         ),
         picker_label="file picker",
         fallback_hint="fallback to typing an absolute path in the UI",

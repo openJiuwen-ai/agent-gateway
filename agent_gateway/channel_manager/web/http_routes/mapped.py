@@ -1058,6 +1058,13 @@ _COMMAND_ROUTES: tuple[WebHttpMappedRoute, ...] = (
         path_to_param={"session_id": "session_id", "operation_id": "operation_id"},
         bind_session_param=True,
     ),
+    WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/commands/mcp", "command.mcp",
+        "commands", "查看会话可用的 MCP 服务和工具",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+        bind_session_param=True,
+    ),
 )
 
 WORKSPACE_ROUTES: tuple[WebHttpMappedRoute, ...] = (

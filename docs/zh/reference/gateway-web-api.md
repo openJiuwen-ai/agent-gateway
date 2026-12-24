@@ -614,8 +614,8 @@ COMPLETED ──resume──► invalid_state（终态不可恢复）；ACTIVE �
 
 ### 4.7 command.btw / command.compact / command.compact.status / command.mcp / command.workflows
 
-> **网关处理**：**透传**——params 原样转发（仅附录 F.2 通用归一化）。
-均为白名单转发、非流式 res（除非显式 `is_stream`）。以下契约依据 AgentServer 仓 develop@475e3a3b64 核对；`command.compact` 企业版 web 异步分支与 `command.compact.status` 为批次一新增，依据批次一分支核对（见各小节标注）。
+> **网关处理**：白名单转发、params 原样转发（仅附录 F.2 通用归一化）；`command.compact*` 与 `command.mcp` 企业版在转发前另有模板门禁（见各小节）。
+均为非流式 res（除非显式 `is_stream`）。以下契约依据 AgentServer 仓 develop@475e3a3b64 核对；`command.compact` 企业版 web 异步分支与 `command.compact.status` 为批次一新增、`command.mcp` 企业版门禁与只读分支为批次二新增，依据对应分支核对（见各小节标注）。
 
 #### command.btw
 
@@ -631,9 +631,9 @@ COMPLETED ──resume──► invalid_state（终态不可恢复）；ACTIVE �
 
 > **网关处理**：**透传**——params 原样转发（仅附录 F.2 通用归一化）；企业版在转发前过斜杠命令门禁（见下）。
 - **参数**：`mode`（缺省 "agent"）。
-- **企业版门禁（批次一）**：按 Agent 模板 `data.slash_commands` 勾选放行——未勾选 `compact` 返回 `ok:false code:"FORBIDDEN"`（HTTP 403）；身份只取进站已采信的 metadata 投影（`agent_identity.agent_template_id` 优先，`routing.bot_id` 回退实例行 `ref_template_id`），不读客户端 params；配置缺失或读取失败按未勾选处理（失败关闭）。个人版不拦截。
+- **企业版门禁（批次一/二）**：按 Agent 模板 `data.slash_commands` 勾选放行——未勾选 `compact` 返回 `ok:false code:"FORBIDDEN"`（HTTP 403）；身份只按 metadata 路由 `routing.bot_id` 查实例行 `ref_template_id` 解析模板，按实例行 `match_expr` 核对路由身份、带认证组织列表时核对 `group_id` 归属，失败关闭；不读客户端 params，metadata 中的 `agent_identity.agent_template_id` 仅作下游展示透传、不参与授权。配置缺失或读取失败按未勾选处理。个人版不拦截。
 - **响应（同步契约：个人版 / TUI / ACP / 非 web 通道）**：`{result:"compressed"|"noop"|…, stats, summary?, compact_summary?}`；成功压缩时推 `context.compression_state` 与 `context.usage` 事件并写历史；异常 `ok:false {error}` 无 code。
-- **响应（企业版 web 异步分支，批次一）**：立即返回 `{operation_id:"cmp_<uuid>", status:"accepted"}`，后台执行压缩；进行中重复提交幂等（返回同一任务）；终态写 `context.compact_task` 历史记录，状态经 `command.compact.status` 轮询。异步契约依据 jiuwenswarm 批次一分支 `feat/web-mcp-compact@64ce4e3ca`（跨仓 PR #12644，须同版本发布）核对，非 develop 基线。
+- **响应（企业版 web 异步分支，批次一）**：立即返回 `{operation_id:"cmp_<uuid>", status:"accepted"}`，后台执行压缩；进行中重复提交幂等（返回同一任务）；终态（成功/失败/后台任务取消）写 `context.compact_task` 历史记录，状态经 `command.compact.status` 轮询。异步契约依据 jiuwenswarm 批次一分支 `feat/web-mcp-compact@64ce4e3ca`（跨仓 PR #12644，须同版本发布）核对，非 develop 基线。
 
 #### command.compact.status
 
@@ -644,22 +644,24 @@ COMPLETED ──resume──► invalid_state（终态不可恢复）；ACTIVE �
 | `session_id` | string | 是 | 目标会话（HTTP 取自路径） |
 | `operation_id` | string | 是 | 提交时返回的任务 id（HTTP 取自路径） |
 
-- **响应**：进行中 `{operation_id, status:"accepted"|"running"}`；成功 `{operation_id, status:"succeeded", result, stats}`；失败 `{operation_id, status:"failed", error:{code:"INTERNAL_ERROR", message}}`；未知 id 或 AgentServer 重启后登记丢失 `{operation_id, status:"failed", reason:"lost", error:{code:"INTERNAL_ERROR"}}`（任务登记在 AgentServer 内存，不落库）。
+- **响应**：进行中 `{operation_id, status:"accepted"|"running"}`；成功 `{operation_id, status:"succeeded", result, stats}`；失败 `{operation_id, status:"failed", error:{code:"INTERNAL_ERROR", message}}`；未知 id、已淘汰或 AgentServer 重启后登记丢失 `{operation_id, status:"failed", reason:"lost", error:{code:"INTERNAL_ERROR"}}`（任务登记在 AgentServer 内存，终态条目上限 1024，新会话登记超限时淘汰最早终态记录、进行中任务不淘汰，不落库）。
 - **错误**：门禁 `FORBIDDEN`（HTTP 403）；`AGENT_SERVER_TIMEOUT`（HTTP 504）；`SERVICE_UNAVAILABLE`（503）。
 
 #### command.mcp
 
-> **网关处理**：**透传**——params 原样转发（仅附录 F.2 通用归一化）。
+> **网关处理**：**白名单转发**（无本地 handler），南向 `POST /sessions/{session_id}/commands/mcp`；企业版在转发前过斜杠命令门禁（见下）。
 | 参数 | 类型 | 必填 | 默认/校验 | 说明 |
 |------|------|------|----------|------|
-| `action` | string | 否 | 缺省 "list"；枚举 list/show/add/update/enable/disable/remove(=delete)/list_tools/oauth_callback，非法 → `MCP_BAD_REQUEST` | — |
+| `action` | string | 否 | 缺省 "list"；枚举 list/show/add/update/enable/disable/remove(=delete)/list_tools/oauth_callback，非法 → `MCP_BAD_REQUEST`（企业版 web 入口会先被前置门禁拦截，白名单外 action 返回 `MCP_FORBIDDEN_ACTION`/403） | — |
 | `name` | string | 条件 | **show 缺省=列 enabled 项**；enable/disable/remove/delete/list_tools **必填**（缺失 → `MCP_BAD_REQUEST`）；add/update 亦必填 | — |
 | `transport` | string | add/update 必填 | stdio/sse/http/streamable-http/streamable_http | — |
 | `command` | string | stdio 必填 | 非空；args/cwd/env 可选 | — |
 | `url` | string | http 族必填 | 非空；headers/timeout_s 可选 | — |
 | `enabled` | bool | 否 | 缺省 true | — |
 
-- **响应**：list `{type:"list", items, cache?}`；show `{type:"detail", item, tool_count}`（两级探测）；add/update 预检+落 config.yaml → `{type:"added"/"updated"}` 或失败 `{type:"add_failed"/"update_failed", name, error}`；enable/disable/remove `{type:..., name, applied, item, error?}`；list_tools `{type:"tools", tools, server_name}`。卡片敏感字段一律脱敏。错误：`MCP_NOT_FOUND`/`MCP_BAD_REQUEST`/`MCP_INTERNAL`。
+- **企业版门禁（批次二）**：`params.action` 先 strip/lower 归一化，缺省 `list`；`required = "show"`（`action=list_tools` 时）否则为 action；`required` 必须同时在 Web 可勾选参数清单 `("list", "show")` 与模板 `data.slash_commands.mcp` 中，否则返回 `ok:false code:"MCP_FORBIDDEN_ACTION"`（HTTP 403）。写操作（add/update/enable/disable/remove/delete/inspect_inventory 等）不在可勾选清单中，即使异常模板配置里出现也一律拒绝。身份判定与 `command.compact` 相同（按 `routing.bot_id` 实例行解析模板，含 `match_expr`/组织归属核对；`agent_template_id` 不参与授权）；配置缺失/读取失败失败关闭；个人版不拦截。
+- **响应（企业版 web 只读分支，批次二）**：只支持 `list`（含缺省）、`show`、`list_tools`——`list` 返回 `{type:"list", items, cache?}`（全部可见候选，含未启用项）；`show` 返回已启用项列表或 `{type:"detail", item, tool_count, tools?}`；`list_tools` 返回 `{type:"tools", tools, server_name}`。白名单外或未勾选的 action（含拼写错误、未知值及写操作）由前置门禁统一返回 `MCP_FORBIDDEN_ACTION`（HTTP 403），请求不会到达下游；`MCP_BAD_REQUEST` 仅用于已通过门禁的受支持只读 action 在下游参数校验失败（如 `list_tools` 缺 `name`）。错误：门禁 `MCP_FORBIDDEN_ACTION`；下游 `MCP_NOT_FOUND`/`MCP_BAD_REQUEST`/`MCP_INTERNAL`/`MCP_CONFIG_UNAVAILABLE`。
+- **响应（个人版 / 非 web 通道）**：list `{type:"list", items, cache?}`；show `{type:"detail", item, tool_count}`（两级探测）；add/update 预检+落 config.yaml → `{type:"added"/"updated"}` 或失败 `{type:"add_failed"/"update_failed", name, error}`；enable/disable/remove `{type:..., name, applied, item, error?}`；list_tools `{type:"tools", tools, server_name}`。卡片敏感字段一律脱敏。错误：`MCP_NOT_FOUND`/`MCP_BAD_REQUEST`/`MCP_INTERNAL`。
 
 #### command.workflows
 
@@ -719,7 +721,7 @@ chat.processing_status {is_processing:false, is_complete:true}
 
 - 内容流事件（delta/reasoning/final）为裁剪档投影：`{session_id, content}` + 白名单键（`role`、`member_name`、`team_name`、`request_id`、`source` 等，§3.3）。
 - 控制事件（tool_call/tool_result/processing_status/error/ask_user_question 等）全量透传。
-- 例外：`chat.processing_status` 与 `runtime.snapshot` 在网关出站口按会话投影 revision 去重（见 §4.9.8），但**只投给 Web 消费方**（`channel_id=web` 且无 `fan_out_targets`）的帧不参与，Web 客户端自身已按 revision 单调更新。其它投递按 `(事件, session, 投递作用域)` 只放行更高 revision 的帧；同一 `(session, request, 投递作用域)` 的权威终态（`is_processing=false` 且 `is_complete=true`）只放行一次，同一 request 重新变忙（`is_processing=true`）时撤销；缺 revision 的帧与裸 false 帧一律放行。追加型消费方（飞书等把每条状态帧渲染成一条消息的渠道）因此不再重复渲染。
+- 例外：`chat.processing_status` 与 `runtime.snapshot` 在网关出站口按会话投影 revision 去重（见 §4.9.8），但**只投给 Web 消费方**（`channel_id=web` 且无 `fan_out_targets`）的帧不参与，Web 客户端自身已按 revision 单调更新。其它投递按 `(事件, session, 投递作用域)` 只放行更高 revision 的帧；同一 `(session, request, 投递作用域)` 的权威终态（`is_processing=false` 且 `is_complete=true`）每轮只放行一次；缺 revision 的帧不推进水位，裸 false 不参与终态去重。追加型消费方（飞书等把每条状态帧渲染成一条消息的渠道）因此不再重复渲染。
 - `chat.tool_call` 带 `tool_call.arguments` 与 `reasoning_content`；`chat.tool_result` 的 `rendered_result` 即模型实际看到的工具返回文本。
 - `context.usage` 事件持久化前端用量到 `context_usage.jsonl`（10MB 轮转 ×3，`web_connect.py:150-153,1808-1860`）。
 
@@ -760,7 +762,7 @@ AgentServer 的三条生产者路径（Front / Worker / Supervisor）都会把�
 | 适用范围 | 仅 `chat.processing_status` 与 `runtime.snapshot`；其它事件类型零开销直通。只投给 Web 消费方（`channel_id=web` 且无 `fan_out_targets`）的状态帧整体绕过，保留 Front 恢复回放与 Web 状态恢复通道 |
 | 水位主键 | `(事件类型, session_id, 投递作用域)`；投递作用域取 `app_id`，缺省回退 `channel_id`，`metadata.delivery_scope` 非空时再追加一段，保证同一 session fan-out 到多渠道 / 多 app / 会话主链路与 `session_live` 旁路时不互相遮挡 |
 | 放行条件 | revision **严格高于**该主键已发布的水位；缺失 / 非法（bool、负数、非整值、字符串）时放行且不推进水位 |
-| 终态去重 | `is_processing=false` 且 `is_complete=true` 的权威终态，按 `(session_id, request_id, 投递作用域)` 只放行一次；同一 request 的 `is_processing=true` 帧放行时撤销该登记（续跑 / 补问 / team 常驻流跨轮复用）；帧内无 `request_id`（如 cron 收尾补帧）不参与 |
+| 终态去重 | `is_processing=false` 且 `is_complete=true` 的权威终态，按 `(session_id, request_id, 投递作用域)` 每轮只放行一次；同键通过版本校验的非回放 `chat.processing_status` 忙态允许下一次结束（无版本忙态仅在尚无版本水位时生效）；帧内无 `request_id`（如 cron 收尾补帧）不参与 |
 | 不参与去重 | 裸 false（`is_processing=false` 但 `is_complete` 不为 true）——它表示「单个执行结束」，team 并行成员各发一条 |
 | 推进时机 | 只由**已实际发布**的帧推进，不按 `session.get_metadata` 的快照 revision 推进 |
 | 失败处理 | 判定内部异常按放行处理并告警，绝不静默吞帧 |
@@ -1850,15 +1852,16 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 | `.../subjects/{subject_id}/records` | `since_revision`、`limit`（默认 1000，1–1000） | 记录引用 + 去重 sequences/blobs；404 subject not found |
 | `.../traces/{trace_id}/spans/{span_id}/raw` | 路径参数（trace 32 hex、span 16 hex） | 原始 OTLP JSON；404 span not found |
 
-### 9.4 /api/v1/commands*（斜杠命令，批次一）
+### 9.4 /api/v1/commands*（斜杠命令）
 
-随企业版 `/api/v1` mapped 面挂载（`enterprise/plane.py` → `register_web_http_api_routes`；路由表 `http_routes/mapped.py:_COMMAND_ROUTES` 双版本均含命令行，个人版无该 HTTP 挂载面，WS 方法仍可用）。与 WS 方法共用 `invoke.py` 统一入站管道（§1.3），响应为统一 res 外壳的 JSON 投影；错误码 → HTTP 状态：`FORBIDDEN`→403、`METHOD_NOT_FOUND`→404、`SERVICE_UNAVAILABLE`→503、`AGENT_SERVER_TIMEOUT`→504。
+随企业版 `/api/v1` mapped 面挂载（`enterprise/plane.py` → `register_web_http_api_routes`；路由表 `http_routes/mapped.py:_COMMAND_ROUTES` 双版本均含命令行，个人版无该 HTTP 挂载面，WS 方法仍可用）。与 WS 方法共用 `invoke.py` 统一入站管道（§1.3），响应为统一 res 外壳的 JSON 投影；错误码 → HTTP 状态：`FORBIDDEN`→403、`MCP_FORBIDDEN_ACTION`→403、`MCP_BAD_REQUEST`→400、`MCP_NOT_FOUND`→404、`MCP_INTERNAL`→500、`MCP_CONFIG_UNAVAILABLE`→503、`METHOD_NOT_FOUND`→404、`SERVICE_UNAVAILABLE`→503、`AGENT_SERVER_TIMEOUT`→504。
 
 | 路由 | 方法 | 请求 | 成功响应 | 说明 |
 |------|------|------|---------|------|
-| `/api/v1/commands` | GET | query 仅 `work_mode`（可选）；**不绑定会话**（不占会话名额） | `{commands:[…]}`（§10.4 commands.list 契约） | 企业版按模板勾选过滤并附 `allowed_args`；身份只取受信 metadata 投影（受信头 `X-Agent-Template-Id`/`X-Bot-Id` 等），客户端 query/body 的身份键不参与；配置缺失/读取失败 → `{commands:[]}`（失败关闭）；个人版不过滤 |
+| `/api/v1/commands` | GET | query 仅 `work_mode`（可选）；**不绑定会话**（不占会话名额） | `{commands:[…]}`（§10.4 commands.list 契约） | 企业版按模板勾选过滤并附 `allowed_args`；身份只按 metadata 路由 `routing.bot_id` 查实例行解析模板（按实例行 `match_expr`/组织归属核对；`agent_identity.agent_template_id` 仅透传、不参与授权），客户端 query/body 的身份键不参与；配置缺失/读取失败 → `{commands:[]}`（失败关闭）；个人版不过滤 |
 | `/api/v1/sessions/{session_id}/commands/compact` | POST | 路径 `session_id`；body 为 RPC params（可选 JSON 对象，如 `mode`） | 企业版 web：`{operation_id, status:"accepted"}`（异步，§4.7） | 企业版门禁：模板未勾选 `compact` → 403 `FORBIDDEN`；配置缺失/读取失败同样拒绝（失败关闭） |
 | `/api/v1/sessions/{session_id}/commands/compact/{operation_id}` | GET | 路径 `session_id`、`operation_id` | `{operation_id, status, …}`（§4.7 command.compact.status） | 同一份门禁；未知/重启丢失 → `status:"failed", reason:"lost"`；AgentServer 超时 → 504 |
+| `/api/v1/sessions/{session_id}/commands/mcp` | POST | 路径 `session_id`；body 为 RPC params（`action` 缺省 `list`，`name` 等） | `{type:"list"\|"detail"\|"tools", …}`（§4.7 command.mcp） | 企业版门禁：action 未在模板 `mcp` 勾选、不在 Web 白名单 `("list","show")` 或配置缺失 → 403 `MCP_FORBIDDEN_ACTION`；企业版 web 仅支持只读 action `list`/`show`/`list_tools` |
 
 > 英文参考：[Web Slash Command API](../../en/reference/web-slash-commands.md)。
 
@@ -2285,7 +2288,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 
 | `memory.forbidden.get/set` **E2A 代理** | get 无参；set 透传 params（非对象 `BAD_REQUEST`） | 分流：AgentOS → E2A；legacy/无 client → 本地读写 config `memory.forbidden_memory_definition` 段 |
 | `hooks.list` **纯本地** | 无（E2A 分支固定发 `{}`） | 分流：legacy/无 client → 本地读 config.yaml；其余 → E2A。本地响应 `{events:[{name, total_hooks, matchers:[...]}], disable_all_hooks, source:"config.yaml"}`（覆盖全部 17 个 HookEvent） |
-| `commands.list` **纯本地** | `work_mode`（string 可选——按命令 `available_modes` 过滤） | 纯本地静态元数据（刻意不转发）：`{commands:[{name, usage, example, kind:"built-in", takesArgs, scope, execution, requires_session, available_modes, description(中文), description_i18n:{zh,en}}]}`。**企业版（批次一）**：按 Agent 模板 `slash_commands` 勾选过滤——只保留已勾选且有 Web 执行入口的命令（批次一仅 `compact`），每项附 `allowed_args`（模板勾选参数 ∩ Web 入口参数；compact 入口参数批次一为空 → 恒 `[]`）；身份只取受信 metadata 投影（与执行门禁同一份判定，客户端 params 的 `agent_template_id`/`bot_id` 不参与）；配置缺失/读取失败返回 `{commands:[]}`（失败关闭）。个人版不过滤、无 `allowed_args`。HTTP 面见 §9.4 |
+| `commands.list` **纯本地** | `work_mode`（string 可选——按命令 `available_modes` 过滤） | 纯本地静态元数据（刻意不转发）：`{commands:[{name, usage, example, kind:"built-in", takesArgs, scope, execution, requires_session, available_modes, description(中文), description_i18n:{zh,en}}]}`。**企业版**：按 Agent 模板 `slash_commands` 勾选过滤——只保留已勾选且有 Web 执行入口的命令（`compact`、`mcp`），每项附 `allowed_args`（模板勾选参数 ∩ Web 入口参数；`compact` 入口参数为空 → 恒 `[]`；`mcp` 入口参数为 `("list","show")`，交集为空的按参数授权命令不返回）；身份只按 metadata 路由 `routing.bot_id` 查实例行解析模板（与执行门禁同一份判定，按实例行 `match_expr` 核对路由身份、带认证组织列表时核对 `group_id` 归属；`agent_identity.agent_template_id` 仅透传、不参与授权，客户端 params 的 `agent_template_id`/`bot_id` 不参与）；配置缺失/读取失败返回 `{commands:[]}`（失败关闭）。个人版不过滤、无 `allowed_args`。HTTP 面见 §9.4 |
 
 #### path.get / set / select_directory / select_files / select_file
 
@@ -5258,7 +5261,7 @@ ws.addEventListener('open', async () => {
 | `command.compact` | **透传**（企业版前置门禁） | params 逐键原样（仅 F.2 通用归一化）；企业版未勾选模板 `compact` → FORBIDDEN；企业版 web 响应为异步任务（§4.7） |
 | `command.compact.status` | **透传**（企业版前置门禁） | 白名单转发无本地 handler；南向 GET 状态查询；TUI 转发集合不含（§4.7） |
 | `command.goal` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
-| `command.mcp` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
+| `command.mcp` | **透传**（企业版前置门禁） | params 逐键原样（仅 F.2 通用归一化）；企业版 action 未在模板 `mcp` 勾选或不在 Web 白名单 `("list","show")` → `MCP_FORBIDDEN_ACTION`；企业版 web 仅支持只读 action（§4.7） |
 | `command.workflows` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
 | `commands.list` | 纯本地 | 网关内执行，不触达 AgentServer；企业版按模板勾选过滤 + `allowed_args`，失败关闭空目录（§10.4/§9.4） |
 | `config.get` | E2A 代理（本地 handler 构造请求） | A4g：个人版恒 E2A；登录会话 id 随请求注入 |
