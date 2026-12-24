@@ -91,6 +91,8 @@ from agent_gateway.extensions.agentos.agentos_router.backend import (
     AgentTimeoutError,
     deterministic_agent_instance_id,
 )
+from agent_gateway.southbound.client import SouthboundAgentClient
+from agent_gateway.southbound.data.websocket import WebSocketConnection
 
 
 def _ssh_channel(
@@ -280,6 +282,13 @@ def _router_client(
     )
 
 
+def test_managed_router_defaults_to_a_data_connection() -> None:
+    router = _router_client(FakeAdxControlClient(), ws_client_factory=None)
+    connection = router._ws_pool._factory()
+    assert isinstance(connection, WebSocketConnection)
+    assert not isinstance(connection, SouthboundAgentClient)
+
+
 class FakeRegistryClient:
     def __init__(self) -> None:
         self.registered: list[AgentInfo] = []
@@ -387,6 +396,27 @@ def _envelope(*, agent_type: str | None = None) -> E2AEnvelope:
         session_id="sess-1",
         params=params,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_preparation_timeout_releases_runtime_without_retiring_it(stream: bool) -> None:
+    backend = FakeAdxControlClient()
+    prepare = AsyncMock(side_effect=TimeoutError("preparation failed"))
+    router = _router_client(backend, prepare_envelope=prepare)
+    try:
+        with pytest.raises(TimeoutError, match="preparation failed"):
+            if stream:
+                await anext(router._send_request_stream_native(_envelope()))
+            else:
+                await router._send_request_native(_envelope())
+
+        runtime = await router._agent_manager.get_agent("u1", "jiuwenswarm")
+        assert runtime is not None and runtime.is_ready() and runtime.task_count == 0
+        assert backend.send_calls == 0
+        prepare.assert_awaited_once()
+    finally:
+        await router.disconnect()
 
 
 @pytest.mark.asyncio
@@ -4268,7 +4298,7 @@ class SendFailsWsClient(FakeAgentWsClient):
 
 
 def test_is_agent_network_error_classifies_transport_failures() -> None:
-    # 请求阶段被 WebSocketAgentServerClient 包装的网络错误
+    # 请求阶段被 WebSocketConnection 包装的网络错误
     assert _is_agent_network_error(
         RuntimeError("AgentServer WebSocket connection closed")
     )
