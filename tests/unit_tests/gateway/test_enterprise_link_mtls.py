@@ -100,6 +100,14 @@ async def test_enforced_web_channel_uses_mtls_on_the_shared_port(
             assert (await client.post("/api/v1/agent-templates", json={})).status_code == 403
             assert (await client.patch("/api/v1/agent-templates/template-1", json={})).status_code == 403
             assert (await client.delete("/api/v1/agent-templates/template-1")).status_code == 403
+            assert (
+                await client.post("/api/v1/agent-templates/actions/create", json={})
+            ).status_code == 200
+            assert (
+                await client.post(
+                    "/api/v1/agent-templates/template-1/actions/delete", json={},
+                )
+            ).status_code == 200
             assert (await client.get("/api/v1/workspace-quota/usage")).status_code == 403
             async with client.stream(
                 "POST", "/api/v1/chat/completions", json={"session_id": "web_test", "query": "ping"},
@@ -118,6 +126,14 @@ async def test_enforced_web_channel_uses_mtls_on_the_shared_port(
         ) as client:
             assert (await client.get("/api/v1/workspace-quota/usage")).status_code == 200
             assert (await client.get("/api/v1/agent-templates")).status_code == 403
+            assert (
+                await client.post("/api/v1/agent-templates/actions/create", json={})
+            ).status_code == 403
+            assert (
+                await client.post(
+                    "/api/v1/agent-templates/template-1/actions/delete", json={},
+                )
+            ).status_code == 403
         async with httpx.AsyncClient(
             base_url=base_url, verify=ssl.create_default_context(cafile=web.ca_file), trust_env=False,
         ) as client:
@@ -128,7 +144,13 @@ async def test_enforced_web_channel_uses_mtls_on_the_shared_port(
                 pytest.fail("the enterprise mTLS listener upgraded to WebSocket")
         assert upgrade.value.status_code == 404
 
-    assert user_rpc.await_count == 2
+    assert user_rpc.await_count == 4
+    assert [call.args[2] for call in user_rpc.await_args_list] == [
+        "agent_templates.list",
+        "agent_templates.show",
+        "agent_templates.create",
+        "agent_templates.delete",
+    ]
     dispatch.assert_awaited_once()
     websocket_handler.assert_not_awaited()
     quota_usage.assert_awaited_once()
