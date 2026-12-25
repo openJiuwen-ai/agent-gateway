@@ -159,6 +159,10 @@ ACP 按 `sessionId` 管理在途提示。同一连接上的不同会话可以并
 `gw.session.message` → `gw.e2a.request` → AgentServer 执行 Span。
 频道配置同步等派生请求复用已有的 `gw.agent.request`。两类调用均可按 `rpc.system=e2a` 和 `rpc.method` 查询。
 
+单次响应调用的 `response_wait_timeout_ms` 表示 E2A 客户端等待响应的时限。若调用方的期限先到，
+客户端的等待会被取消，Span 可能显示 `cancelled`。失败或超时时，`error.type` 记录异常类名或
+`chat.error`、`runtime.error`、`agent_response` 等响应分类，不记录错误正文。
+
 投递计时包含等待发送锁、写入和等待响应。单次请求在解析响应后结束，流式请求记录首帧事件
 `response.first`，在首个 `is_complete=true` 的完成帧结束。迟到帧的等待时间不计入投递耗时。
 入口 Span 继续记录客户端写回。未采样的请求保留未采样标记。没有关联的 Gateway 请求时，
