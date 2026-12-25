@@ -149,6 +149,33 @@ def test_personal_http_rpc_dispatch_validation_and_errors(
     oversized = b'{"method":"echo","params":{"x":"' + (b"a" * (MAX_PLUGIN_RPC_BODY_BYTES + 16)) + b'"}}'
     assert client.post("/api/application-plugins/demo-rpc/rpc", content=oversized).status_code == 413
 
+    assert client.post(
+        "/api/application-plugins/demo-rpc/rpc",
+        content=b"{}",
+        headers={"Content-Length": str(MAX_PLUGIN_RPC_BODY_BYTES + 1)},
+    ).status_code == 413
+
+
+def test_http_rpc_enforces_origin_check_against_cross_site_posts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENT_GATEWAY_ENABLE_ORIGIN_CHECK", "1")
+    monkeypatch.setattr(application_host, "user_plane_enabled", lambda: False)
+    plugin = _RpcPlugin()
+    client = _build_client(plugin)
+
+    blocked = client.post(
+        "/api/application-plugins/demo-rpc/rpc",
+        content='{"method":"echo","params":{}}',
+        headers={
+            "Content-Type": "text/plain",
+            "Origin": "https://evil.example",
+            "Sec-Fetch-Site": "cross-site",
+        },
+    )
+    assert blocked.status_code == 403
+    assert plugin.calls == []
+
 
 def test_disabled_plugin_rejects_http_rpc(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(application_host, "user_plane_enabled", lambda: False)

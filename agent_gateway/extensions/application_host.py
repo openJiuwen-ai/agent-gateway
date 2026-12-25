@@ -7,6 +7,7 @@ from typing import Any, Iterable
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
+from agent_gateway.channel_manager.web.web_http_proxy import validate_http_origin
 from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled
 from agent_gateway.extensions.registry import ExtensionRegistry
 from agent_gateway.extensions.sdk.application_plugin import (
@@ -137,6 +138,28 @@ async def _decide_plugin_http_identity(
     return JSONResponse({"detail": verdict.message}, status_code=verdict.status), None
 
 
+async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
+    """Read request body up to ``max_bytes``, rejecting oversized payloads early with 413."""
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared = int(content_length.strip())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="invalid Content-Length header") from exc
+        if declared < 0:
+            raise HTTPException(status_code=400, detail="invalid Content-Length header")
+        if declared > max_bytes:
+            raise HTTPException(status_code=413, detail="request body too large")
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail="request body too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def mount_application_plugin_http_routes(
     app: FastAPI,
     registry: ExtensionRegistry | None,
@@ -147,6 +170,9 @@ def mount_application_plugin_http_routes(
 
     @app.post(f"{APPLICATION_PLUGIN_API_PREFIX}/{{plugin_id}}/rpc")
     async def application_plugin_rpc(plugin_id: str, request: Request) -> Response:
+        origin_error = validate_http_origin(request)
+        if origin_error is not None:
+            return origin_error
         rejection, identity = await _decide_plugin_http_identity(request)
         if rejection is not None:
             return rejection
@@ -156,9 +182,7 @@ def mount_application_plugin_http_routes(
                 status_code=404,
                 detail="application plugin HTTP RPC is unavailable",
             )
-        raw_body = await request.body()
-        if len(raw_body) > MAX_PLUGIN_RPC_BODY_BYTES:
-            raise HTTPException(status_code=413, detail="request body too large")
+        raw_body = await _read_bounded_body(request, MAX_PLUGIN_RPC_BODY_BYTES)
         try:
             payload = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
