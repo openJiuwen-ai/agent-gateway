@@ -161,7 +161,7 @@ UUID 大小写与订阅一致（归一后比较）。失效标记的删除条件
 | 检查点 | 调用条件 | 结果 | 副作用与异常 |
 | --- | --- | --- | --- |
 | 转发前登记与复核 | HTTP 在 `_prepare_http` 鉴权之后、解析沙箱之前；WebSocket 隧道在 `_proxy_ws` 鉴权之后 | `register(uuid, 请求或隧道)` 返回 `False`（账户已失效）时，HTTP 回 403 `{"error": "account revoked", "code": "FORBIDDEN"}`，隧道以 1008 `account revoked` 关闭 | 不解析沙箱，不向上游发出请求 |
-| 不可用时的请求与隧道 | 与“转发前登记与复核”相同的位置，先于它检查 | gate 不可用时（4.2i），HTTP 回 503 `{"error": "account status unavailable", "code": "SERVICE_UNAVAILABLE"}`，隧道以 1013 `account status unavailable` 关闭 | 不登记，不解析沙箱，不向上游发出请求 |
+| 不可用时的请求与隧道 | 与“转发前登记与复核”相同的位置，先于它检查 | gate 不可用时（4.2i），HTTP 回 503 `{"error": "account status unavailable", "code": "SERVICE_UNAVAILABLE"}`，新隧道在握手被接受之前以拒绝应答回 HTTP 503（与 Web 入口一致：被接受之前的 `websocket.close` 会被服务端当作 HTTP 403） | 不登记，不解析沙箱，不向上游发出请求 |
 | HTTP 应答复核 | `_proxy_http` 读完上游应答、交给客户端之前 | 复核失效时不把上游内容交给客户端，改回 403；gate 不可用时改回 503 | 沙箱持有与登记照常释放 |
 | 流式应答的写出前复核 | `_proxy_http` 收到上游应答、确定是流式应答之后、交给客户端之前 | 复核失效时不开始流，改回 403，与非流式应答一致；gate 不可用时改回 503 | 关闭上游连接；沙箱持有与登记照常释放 |
 | HTTP 流式复核 | 流式应答每写出一块之前 | 复核失效，或 gate 变为不可用后停止写出，应答结束 | 流结束时释放沙箱持有与登记 |
@@ -258,12 +258,12 @@ UUID 大小写与订阅一致（归一后比较）。失效标记的删除条件
 
 | 项 | 定义 |
 | --- | --- |
-| 计时 | 从订阅离开 `ready` 的第一次状态通知开始；之后每一轮失败都不重新计时，直到某一轮进入 `ready`。进程启动时第一轮尚未完成的时间同样计入，但那时还没有监听端口（4.2h） |
+| 计时 | 从订阅离开 `ready` 的第一次状态通知开始；之后每一轮失败都不重新计时，直到某一轮进入 `ready`。只在进程开始服务之后武装：启动阶段的第一轮不是暂停，它的超时按启动超时报告（4.2h） |
 | 超过时限 | 记录错误（`revocation.paused_too_long`，带时限和暂停开始时的原因）；把连接索引标为不可用（`set_available(False)`）；在后台任务里以 1013 `account status unavailable` 关闭索引里登记的全部连接（`close_all_connections`）。关闭的规则与 4.2f 相同：没有 `close` 的登记对象跳过，单个连接关闭失败或超过 5 秒只记录警告（`revocation.unavailable_close_failed`、`revocation.unavailable_close_timed_out`），结束时记录数量（`revocation.unavailable_closed`）。暂停继续下去时不重复执行 |
-| 不可用期间 | 入口的行为见 4.2b 和 4.2e：新握手回 HTTP 503，直接交给入口的已接受连接以 1013 关闭，WebSocket 上的请求回 `SERVICE_UNAVAILABLE`；被代理的 HTTP 请求回 503，隧道以 1013 关闭，进行中的流式应答和隧道停止交付 |
+| 不可用期间 | 入口的行为见 4.2b 和 4.2e：新握手回 HTTP 503，直接交给入口的已接受连接以 1013 关闭，WebSocket 上的请求回 `SERVICE_UNAVAILABLE`；被代理的 HTTP 请求回 503，新隧道在握手被接受之前以 HTTP 503 结束，进行中的流式应答和隧道停止交付 |
 | 关闭的范围 | 关闭的是索引里登记的连接，也就是带有账户身份的连接。没有登记身份的连接不会被关闭，它们上面的请求同样被拒绝 |
 | 恢复 | 订阅重新进入 `ready`：取消计时，把索引标回可用，记录信息（`revocation.available`）。被关闭的连接由客户端重连，进程不代为恢复 |
-| 关停 | 计时随进程停止而取消；为暂停执行的关闭任务也被取消，连接由各入口在关停时关闭 |
+| 关停 | 先解除计时（并离开服务状态），再停订阅：订阅停止时通知的最后一次暂停不武装计时，已有的计时也不会在等待订阅停止的期间到期；为暂停执行的关闭任务也被取消，连接由各入口在关停时关闭 |
 | 30 秒之内 | 暂停没有超过时限时，对客户端没有可见影响。这段时间里发生的删除要到订阅恢复之后才生效 |
 | 客户端 | 1013 和 503 表示稍后重试：客户端保留凭据，退避后重连。1008 则不同，收到它之后客户端应清除凭据 |
 
@@ -348,9 +348,9 @@ etcd 只在订阅已经跟上存储时才回答进度请求，否则不回答。
 - 4.2g 定时任务清理（按 username 与 UUID 查找并去重、系统删除在企业版也停止运行和删除会话、读取失败不当作没有任务、没有清理完时一直重试、账户查空后再确认一遍、失败隔离、回调先返回而删除在后台进行、运行期间再次到达的记录让该账户再清理一次、`jobs_of_user` 的身份过滤）：`tests/unit_tests/extensions/test_agentos_auth_revocation_cron_cleanup.py`。其中系统删除和读取方式用真实的 `CronController` 验证，存储和调度器为替身。
 - 删除会话的请求在没有就绪实例时不创建沙箱、实例就绪时照常转发、实例未就绪时直接成功（与取消对话、连接关闭通知相同的处理）；请求无法定位实例时返回路由错误（信封里没有用户、实例按会话划分而不带会话），连接关闭通知在同样情况下仍直接成功：`tests/unit_tests/extensions/test_agentos_router.py`，其中 ADX 控制面为替身。
 - 4.2h 装配的启用条件（一体机之外、没有 etcd 端点、企业版都不装配）、端点的来源、装配后的行为（删除账户后关闭连接、清理定时任务、停止实例；删除沙箱只停止那一个实例；新一轮就绪后清理器立即重试）、启动时等待第一轮完成和超时失败、关停的顺序与等待上限、关停后不再清理：`tests/unit_tests/extensions/test_agentos_auth_revocation_assembly.py`。其中订阅是真实对象，etcd、定时任务控制器和路由器是替身。
-- 4.2i 与 4.2a 的可用状态：索引默认可用、由装配方改写，`all_connections()` 的顺序；暂停在时限内结束时没有任何变化；超过时限后索引标为不可用、全部已登记连接以 1013 关闭并记录原因；订阅重新就绪后恢复可用；计时从第一次暂停开始、不因重试而重新开始；暂停持续时不重复关闭；进程停止时取消计时：`tests/unit_tests/extensions/test_agentos_auth_revocation_connections.py`、`tests/unit_tests/extensions/test_agentos_auth_revocation_close.py`、`tests/unit_tests/extensions/test_agentos_auth_revocation_assembly.py`。
+- 4.2i 与 4.2a 的可用状态：索引默认可用、由装配方改写，`all_connections()` 的顺序；暂停在时限内结束时没有任何变化；超过时限后索引标为不可用、全部已登记连接以 1013 关闭并记录原因；订阅重新就绪后恢复可用；计时从第一次暂停开始、不因重试而重新开始；暂停持续时不重复关闭；进程停止时取消计时，订阅停止期间计时不武装也不到期，启动阶段的第一轮不算暂停：`tests/unit_tests/extensions/test_agentos_auth_revocation_connections.py`、`tests/unit_tests/extensions/test_agentos_auth_revocation_close.py`、`tests/unit_tests/extensions/test_agentos_auth_revocation_assembly.py`。
 - 4.2b 在不可用期间的行为：握手在被接受之前回 503；直接交给入口的连接以 1013 关闭且不登记；WebSocket 和 HTTP 入口的请求回 `SERVICE_UNAVAILABLE`，不论连接是否带有身份：`tests/unit_tests/channel/test_web_revocation_gate.py`。
-- 4.2e 在不可用期间的行为：HTTP 请求回 503 且不解析沙箱；等待上游应答和流式应答开始之前的复核改回 503；流式应答和隧道在不可用后停止交付；新隧道以 1013 关闭：`tests/unit_tests/channel/test_web_proxy_revocation_gate.py`。
+- 4.2e 在不可用期间的行为：HTTP 请求回 503 且不解析沙箱；等待上游应答和流式应答开始之前的复核改回 503；流式应答和隧道在不可用后停止交付；新隧道在握手被接受之前以拒绝应答回 503：`tests/unit_tests/channel/test_web_proxy_revocation_gate.py`。
 - 4.2h 的三处接线（服务装配在一体机之外得到 `None`；Web 通道拿到的是装配对象的连接索引，没有装配时为 `None`；进程读完删除记录之后才装配 Web 通道并监听，读不到时不监听、启动失败）：`tests/unit_tests/gateway/test_application_assembly_contract.py`。
 - 3 的不变量、4.2 的接口、第 5 章的状态转移，以及按 `scope` 分派、不合法记录的跳过、多条记录的快照和 `sandbox` 记录的按键去重：`tests/unit_tests/extensions/test_agentos_auth_revocation_service.py`。
 - 4.3 在真实 HTTP 栈上的行为：`tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py`。它面对的是回环服务器上的替身，不是真实的 etcd。

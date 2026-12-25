@@ -184,8 +184,12 @@ class _WebSocket:
         self.client_state = SimpleNamespace(name="CONNECTED")
         self.accepted = False
         self.closed: tuple[int, str] | None = None
+        self.denied: Any = None
         self.sent: list[str] = []
         self._inbound: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    async def send_denial_response(self, response: Any) -> None:
+        self.denied = response
 
     async def accept(self) -> None:
         self.accepted = True
@@ -528,8 +532,10 @@ async def test_a_stream_is_refused_when_the_pause_outlasts_the_tolerance_before_
 
 
 async def test_a_tunnel_is_refused_with_1013_while_the_gate_is_unavailable() -> None:
-    # 1013 is "try again later": the client keeps its credentials, unlike
-    # after the 1008 of a deleted account.
+    # The handshake is not accepted yet, and a close before accept reaches the
+    # client as an HTTP 403 (uvicorn turns the websocket.close into one), which
+    # a client reads as final. The refusal is an HTTP 503 instead, like the
+    # web entry: "try again later", the client keeps its credentials.
     gate = RecordingGate()
     _unavailable(gate)
     channel, forwarded = _channel(gate, ws=_WsSession(_UpstreamWebSocket(["x"])))
@@ -537,7 +543,9 @@ async def test_a_tunnel_is_refused_with_1013_while_the_gate_is_unavailable() -> 
 
     await _proxy_ws(channel, websocket, agent_type="openclaw", tail="")
 
-    assert websocket.closed == (1013, "account status unavailable")
+    assert websocket.denied is not None
+    assert websocket.denied.status_code == 503
+    assert websocket.closed is None  # Not accepted, so there is no close frame.
     assert not websocket.accepted
     assert forwarded == []
     assert gate.registered == []

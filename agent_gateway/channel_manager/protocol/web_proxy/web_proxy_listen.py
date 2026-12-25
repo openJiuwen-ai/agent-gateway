@@ -944,10 +944,14 @@ async def _proxy_ws(
         await websocket.close(code=1008, reason="user_id is required")
         return
     # 用户删除吊销：已删除账户的隧道不建立；登记保持到隧道结束。
-    # 订阅暂停过久时不建立任何隧道：以 1013（Try Again Later）关闭，客户端稍后重连。
+    # 订阅暂停过久时不建立任何隧道。accept 之前以 1013 close 会被 uvicorn 变成
+    # HTTP 403（客户端可能因此清凭据），所以用拒绝应答回 503，与 Web 入口一致。
     if _gate_unavailable(channel):
         logger.warning("[WebProxy] tunnel refused while account status is unavailable agent=%s", agent_type)
-        await websocket.close(code=1013, reason="account status unavailable")
+        try:
+            await websocket.send_denial_response(_unavailable_response())
+        except Exception:
+            logger.debug("[WebProxy] denial response ignored", exc_info=True)
         return
     if not _register_proxied(channel, iam_user_id, websocket):
         logger.warning("[WebProxy] tunnel from revoked account refused agent=%s", agent_type)

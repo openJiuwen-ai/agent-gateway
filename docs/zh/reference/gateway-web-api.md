@@ -107,7 +107,7 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 
 **账户删除后的吊销（AgentOS 多用户部署）**：管理面删除用户后，Gateway 关闭该用户已经建立的全部 WebSocket，关闭码 1008、原因 `account revoked`；该用户的新连接在握手时以同样的关闭码拒绝，连接上尚未处理的请求回 `FORBIDDEN`（`account revoked`）。客户端收到 1008 `account revoked` 后应清除本地凭据并回到登录页。被删除账户在删除之前发起的被代理 HTTP 请求回 403，流式应答和 WebSocket 隧道在删除之后停止交付。
 
-Gateway 订阅删除记录的通道中断超过 30 秒时，它无法确认哪些账户仍然有效，于是暂停服务：全部 WebSocket 以 1013 `account status unavailable` 关闭，新握手返回 HTTP 503，连接上的请求回 `SERVICE_UNAVAILABLE`，被代理的请求回 503、流式应答和隧道停止交付。通道恢复后服务自动恢复。客户端收到 1013 或 503 时应保留凭据，按退避策略重连。
+Gateway 订阅删除记录的通道中断超过 30 秒时，它无法确认哪些账户仍然有效，于是暂停服务：全部 WebSocket 以 1013 `account status unavailable` 关闭，新握手（包括第三方 Agent 网页的隧道握手）返回 HTTP 503，连接上的请求回 `SERVICE_UNAVAILABLE`，被代理的请求回 503、流式应答和隧道停止交付。通道恢复后服务自动恢复。客户端收到 1013 或 503 时应保留凭据，按退避策略重连。
 
 **握手成功后**：Gateway 以 query 中的 `app_id`（默认 `default`）/`mode`（默认 `agent`）/`agent_id`（默认 `default`）/`session_id`（缺省合成 `sess_<hex时间戳>_<6hex>`，`web_connect.py:1931-1936`）构造 5 维 `RoutingKey(user_id, channel_id, app_id, AgentRef(mode,id), session_id)` 并注册连接（`web_connect.py:1368-1404`）。AgentServer 就绪时前端立即收到 `connection.ack` 事件（§3.6）。
 
@@ -320,7 +320,7 @@ Gateway 订阅删除记录的通道中断超过 30 秒时，它无法确认哪�
 | 重连 | 新 ws_id；前端指数退避重连（1s 起、上限 30s、最大次数限制；`webClient.ts:538-548`），pending 请求全部以 `WS_DISCONNECTED` 拒绝；重连后主要靠 `history.get` 恢复上下文（§4.10） |
 | 前端请求超时 | 15s 默认超时以 `REQUEST_TIMEOUT`（可重试）拒绝 pending promise——仅影响前端等待，不影响后端执行 |
 | is_stream 请求 | `command.goal` set/resume 等正常路径无 res 的流式请求，前端用 fire-and-forget 发送、不注册 pending（`webClient.ts:332-365`） |
-| 服务暂停 | AgentOS 多用户部署下，Gateway 无法确认账户状态时（删除记录的订阅中断超过 30 秒），全部 WebSocket 以 1013 `account status unavailable` 关闭，新握手返回 HTTP 503；恢复后客户端重连即可（§2.1）。管理面删除用户后，该用户的连接以 1008 `account revoked` 关闭 |
+| 服务暂停 | AgentOS 多用户部署下，Gateway 无法确认账户状态时（删除记录的订阅中断超过 30 秒），全部 WebSocket 以 1013 `account status unavailable` 关闭，新握手与隧道握手返回 HTTP 503；恢复后客户端重连即可（§2.1）。管理面删除用户后，该用户的连接以 1008 `account revoked` 关闭 |
 
 ---
 

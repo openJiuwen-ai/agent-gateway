@@ -614,3 +614,59 @@ async def test_stopping_cancels_the_clock_of_a_pause(monkeypatch: pytest.MonkeyP
     await asyncio.sleep(0.3)
 
     assert runtime.gate.is_available
+
+
+async def test_a_pause_does_not_run_out_while_the_subscription_stops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The clock is disarmed before the subscription's own stop is awaited,
+    # so a pause that would run out during that wait does not: no
+    # "paused too long" of a process that is on its way out.
+    monkeypatch.setattr(assembly, "PAUSE_TOLERANCE_SECONDS", 0.05)
+    store = _Store()
+    runtime = _runtime(store)
+    connection = _Connection()
+    await runtime.start()
+    runtime.gate.register(ALICE, connection)
+    _paused(runtime, SubscriptionState.PAUSED, 2, "stream closed")
+    # The subscription's stop holds: the real one can wait for the stream's
+    # end, which is when the subscription notifies its own last pause.
+    real_stop = runtime.subscription.stop
+
+    async def held_stop() -> None:
+        _paused(runtime, SubscriptionState.PAUSED, 2, "stopped")
+        await asyncio.sleep(0.2)  # Longer than the tolerance.
+
+    runtime.subscription.stop = held_stop  # type: ignore[method-assign]
+
+    try:
+        await runtime.stop()
+    finally:
+        runtime.subscription.stop = real_stop  # type: ignore[method-assign]
+    await asyncio.sleep(0.1)
+
+    assert runtime.gate.is_available
+    assert connection.closed == []
+
+
+async def test_a_round_before_serving_is_not_a_pause(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Startup waits for the first round with the same thirty seconds as the
+    # pause tolerance, and its failures notify the same states. Those rounds
+    # are not pauses: startup refusing to serve is reported as the startup
+    # timeout, not as a pause that ran out.
+    monkeypatch.setattr(assembly, "STARTUP_READY_TIMEOUT_SECONDS", 0.15)
+    monkeypatch.setattr(assembly, "PAUSE_TOLERANCE_SECONDS", 0.05)
+    runtime = _runtime(_UnreachableStore())
+
+    with (
+        caplog.at_level(logging.ERROR, logger=assembly.logger.name),
+        pytest.raises(RuntimeError, match="revocation subscription is not ready"),
+    ):
+        await runtime.start()
+    await asyncio.sleep(0.1)
+
+    assert "revocation.start_timeout" in caplog.text
+    assert "revocation.paused_too_long" not in caplog.text
+    assert runtime.gate.is_available  # Never stopped serving: it never served.

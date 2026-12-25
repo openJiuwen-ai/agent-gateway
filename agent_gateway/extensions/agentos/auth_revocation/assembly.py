@@ -88,6 +88,7 @@ class RevocationRuntime:
         self._pause_timer: asyncio.TimerHandle | None = None
         self._pause_reason = ""  # Why the pause began; a retry in between must not blur it.
         self._closing_for_pause: asyncio.Task[None] | None = None
+        self._serving = False  # Set by ``start``; the first round is not a pause.
 
     @property
     def gate(self) -> ConnectionIndex[Any]:
@@ -104,7 +105,9 @@ class RevocationRuntime:
         Raises ``RuntimeError`` when the first round has not completed within
         :data:`STARTUP_READY_TIMEOUT_SECONDS`. The process then does not
         start: it would serve requests without knowing which accounts are
-        deleted.
+        deleted. The first round is not a pause: the clock of a pause is
+        armed only once the process has served, so a startup timeout never
+        doubles as a pause that has run out.
         """
         await self._subscription.start()
         if not await self._subscription.wait_until_ready(STARTUP_READY_TIMEOUT_SECONDS):
@@ -115,21 +118,28 @@ class RevocationRuntime:
             )
             await self.stop()
             raise RuntimeError(f"revocation subscription is not ready: {reason}")
+        self._serving = True  # From here on a round that fails is a pause of a serving process.
         log_agentos(logger, logging.INFO, "revocation.ready")
 
     async def stop(self) -> None:
         """End the subscription, wait for the cleanup in flight, then release the rest.
 
         Safe to call more than once. The subscription goes first, so that it
-        schedules no cleanup after this point. The marks it holds stay in
-        effect, and the cleanup already scheduled still runs.
+        schedules no cleanup after this point, and the clock of a pause is
+        disarmed before anything is awaited: a pause that outlasts its
+        tolerance does not stop serving on the way out. The marks it holds
+        stay in effect, and the cleanup already scheduled still runs.
 
         The wait is bounded by :data:`SHUTDOWN_DRAIN_TIMEOUT_SECONDS`. What
         has not finished by then is released: the executors cancel it, and
         its record is read again the next time the process starts.
         """
-        await self._subscription.stop()
+        # Ending the subscription notifies a last pause of its own; disarmed
+        # here, that notification cannot arm a new clock, and one already
+        # running cannot run out while the subscription's stop is awaited.
+        self._serving = False
         self._cancel_pause_timer()
+        await self._subscription.stop()
         closing_for_pause, self._closing_for_pause = self._closing_for_pause, None
         if closing_for_pause is not None:
             # The entries close their connections themselves when the process stops.
@@ -165,11 +175,13 @@ class RevocationRuntime:
     def _on_state_change(self, state: SubscriptionState, epoch: int, reason: str) -> None:
         if state is SubscriptionState.READY:
             self._on_ready()
-        elif self._index.is_available and self._pause_timer is None:
+        elif self._serving and self._index.is_available and self._pause_timer is None:
             # The clock of a pause starts when the subscription leaves ``ready``
             # and runs through every later round that fails, until one succeeds.
             # Once it has run out the process is already not serving; nothing
-            # is left to arm.
+            # is left to arm. A round before ``start`` returns is not a pause:
+            # startup itself refuses to serve until the first round completes,
+            # so its timeout is the one that should be read (检视意见).
             self._pause_reason = reason
             self._pause_timer = asyncio.get_running_loop().call_later(
                 PAUSE_TOLERANCE_SECONDS, self._on_pause_too_long,
