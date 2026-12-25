@@ -6,6 +6,12 @@
 
 网关组件日志写入 `logs/gateway/agent_gateway/gateway.log`（滚动文件）；组件按 logger 名划分，另产出 `channel.log`、`agent_server.log`、`full.log`、`permissions.log`。
 
+独立部署时，每个组件文件默认在 20 MiB 轮转，保留最近 20 份归档。`logging.gateway` 段的 `max_bytes` 和 `backup_count` 可以覆盖全局轮转设置。`max_bytes` 为正整数，单位是字节。`backup_count` 为非负整数，`0` 表示关闭轮转。修改后重启网关。文件轮转使用 Gateway 锁定的 Agent Core 版本所提供的 `LogManager` API。安装的 Core 缺少文件日志接口时，Gateway 组件日志输出到控制台。
+
+归档名使用轮转时的机器本地时间，格式为 `<文件名>_YYYYMMDD_HHMMSS.log`，例如 `gateway_20261222_090000.log`。保留份数只统计符合该格式的归档，超额归档按文件修改时间从旧到新清理。已有的编号归档留在原处。组件日志和 Runtime SDK 日志直接在当前文件上协调追加和轮转。归档或截断失败时保留当前日志。
+
+用量文件 `context_usage.jsonl` 独立轮转，使用固定的 10 MiB 阈值，最多保留 3 份编号归档（`.1` 至 `.3`）。
+
 与 JiuWenSwarm 一起安装时，Gateway 处理消息期间写出的日志由 JiuWenSwarm 写进它的 `logs/gateway/gateway.log`。这些行的关联键一栏带有当前消息的会话 id 和请求 id，取自消息的 `session_id` 和 `id`。
 
 日志级别在 `logging` 段配置。网关先看自己的 `config-gateway.yaml`，那里没写的再看和 JiuWenSwarm 共用的 `config.yaml`；两处都写了时以 `config-gateway.yaml` 为准：
@@ -22,7 +28,9 @@
 
 环境变量 `LOG_LEVEL` 只覆盖**控制台**级别，不改变组件日志文件的级别。
 
-`agent_server`、`permissions` 也可以写在 `server` 一段里；`gateway`、`channel` 写成目录那一段时，级别写在段里面。
+使用 `logging.gateway.level` 为网关文件设置默认级别，使用 `logging.gateway.files` 覆盖单个文件的级别。这里的 `agent_server.log` 和 `permissions.log` 属于 Gateway，设置放在 `logging.gateway.files`。键可带 `.log` 后缀，例如 `runtime.log` 或 `full.log`。
+
+同一个配置文件里，只有缺少对应的 `logging.gateway.files` 设置时，Gateway 才读取旧的文件级别。升级时，可以将 `logging.server.agent_server`、`logging.server.permissions` 和 `logging.runtime.openjiuwen_runtime` 分别移到 `logging.gateway.files` 下的 `agent_server.log`、`permissions.log` 和 `runtime.log`。同一文件的级别在两份配置中都有设置时，以 `config-gateway.yaml` 为准。
 
 企业版的 `permissions` 独立级别在 YAML 中配置。管理面更新其他日志级别时，已配置的 `permissions` 级别继续生效。
 
@@ -30,7 +38,11 @@
 
 网关自带的两份配置模板里不再带级别，新安装时只改 `config.yaml` 就能管到网关自己的日志。已有的 `config-gateway.yaml` 里如果写着这些级别，以它为准，`config.yaml` 里的级别对网关自己的日志不起作用；把 `config-gateway.yaml` 里 `logging` 段的这些级别删掉以后，才会跟着 `config.yaml` 走。
 
-日志的位置也在 `logging` 段改：`unified_dir` 是所有日志的目录；`gateway`、`runtime` 可以各写一段，段里的 `dir` 是这个目录的位置。位置同样先看 `config-gateway.yaml`，那里没有写时，看和 JiuWenSwarm 共用的 `config.yaml`。写法和规则见 JiuwenSwarm 的日志文档。
+`logging.unified_dir` 设置日志根目录，`logging.gateway.dir` 可以指定网关的自定义位置。路径末尾已有 `gateway` 时直接使用，否则补上 `gateway`。位置优先从 `config-gateway.yaml` 读取，缺省时读取和 JiuwenSwarm 共用的 `config.yaml`。
+
+网关进程的 Runtime SDK 和 E2A 协议库日志都写到网关目录下的 `runtime.log`，组件文件在同一服务目录下的 `agent_gateway/` 子目录。同一份配置中，文件级别优先读取 `logging.gateway.files` 里的 `runtime.log`，缺省时读取旧的 `logging.runtime.openjiuwen_runtime`。如果两份配置都没有设置该文件的级别，则依次取 `logging.gateway.level` 和 `logging.level`，默认 `INFO`。轮转的 `max_bytes` 和 `backup_count` 分别优先取 `logging.gateway` 段的值，再取全局值，默认 20 MiB 和 20 份。
+
+Core 文件处理器挂载失败时，Gateway 会尝试通过 Runtime SDK 自带的文件处理器，将这两类日志写到数据目录下的 `logs/runtime/openjiuwen_runtime.log`。这个回退文件按 Runtime SDK 自己的规则轮转。
 
 进程在首次使用时读取日志目录配置。修改目录后重启服务，新的位置才会生效。
 
@@ -43,18 +55,7 @@
 
 排障需要这些明细时，把 `config.yaml` 中 `logging.gateway` 调为 `DEBUG`。注意 `LOG_LEVEL` 只影响控制台，不会打开组件日志文件的 DEBUG 记录；DEBUG 会恢复全部热路径日志，峰值流量下日志量很大，建议只在排障窗口临时开启。
 
-### 接线现状（独立部署）
-
-`setup_gateway_logger` 只配置 `gateway` 这棵 logger 树。当前仅 `app_gateway` 使用
-`logging.getLogger("gateway")`；`message_handler`、`routing/agent_client`、
-`web/web_connect`、`routing/base_ws_channel` 等模块使用 `getLogger(__name__)`
-（即 `agent_gateway.*` 名），独立部署下尚未挂接到该树。因此：
-
-- 这些模块的日志不会写入 `gateway.log` / 组件控制台，`logging.gateway` 调为
-  `DEBUG` 目前只恢复 `app_gateway` 一处的热路径明细；「每条流的完成 / 取消
-  INFO」等同样暂不可见。
-- 该接线缺口为拆仓遗留问题；修复后本契约按上文完整生效。共同安装（母仓
-  `setup_logger` 已配置根 logger 树）的场景不受此影响，级别契约照常可用。
+独立部署时，`setup_gateway_logger` 将 `agent_gateway.*` 接到 `gateway`，消息处理、南向转发和 WebSocket 等模块的日志遵循同一套 Gateway 文件和控制台级别。
 
 ## 相关
 
