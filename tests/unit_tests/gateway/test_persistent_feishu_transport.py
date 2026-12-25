@@ -794,7 +794,7 @@ async def test_gateway_push_returns_correlated_platform_receipt(event_type, meth
     )
     await handler._handle_agent_server_push(wire)
     if event_type == "jiuwenmate.group.inspect":
-        await asyncio.gather(*handler._feishu_group_inspect_tasks)
+        await asyncio.gather(*handler._fire_and_forget_tasks)
     ack = handler.agent_client.send_request.await_args.args[0]
     assert ack.method == method
     if event_type == "jiuwenmate.group.inspect":
