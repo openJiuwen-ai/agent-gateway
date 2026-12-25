@@ -186,6 +186,7 @@ class WebSocketConnection:
         self._cleanup_tasks: set[asyncio.Task] = set()
         # receiver 致命错误（连接断开 / ping 超时 / 发送失败）后的断连通知回调
         self._on_disconnect: Callable[[BaseException], Awaitable[None]] | None = None
+        self._disconnect_tasks: set[asyncio.Task[None]] = set()
 
     runtime_state_handler: Callable[[dict[str, Any], bool], None] | None = None
     admit_request: Callable[[], bool] | None = None
@@ -203,8 +204,8 @@ class WebSocketConnection:
 
         receiver 捕获 ConnectionClosed / PayloadTooBig，或发送路径捕获
         ConnectionClosed / OSError 后触发；正常 ``disconnect()``（取消
-        receiver 任务）不触发。回调以 fire-and-forget 任务派发，异常被
-        吞掉记日志，不影响 receiver / 发送路径。
+        receiver 任务）不触发。回调由连接持有，异常被吞掉记日志，不影响
+        receiver / 发送路径；``disconnect()`` 返回前会等待已派发的回调完成。
         """
         self._on_disconnect = handler
 
@@ -573,13 +574,16 @@ class WebSocketConnection:
                 )
 
         try:
-            asyncio.create_task(_run())
+            task = asyncio.create_task(_run())
         except RuntimeError:
             # 无运行中的事件循环（同步关停路径）：无处派发，静默放弃
             logger.warning(
                 "[WebSocketConnection] 断连回调无处派发（无运行中的事件循环）: %s",
                 type(exc).__name__,
             )
+            return
+        self._disconnect_tasks.add(task)
+        task.add_done_callback(self._disconnect_tasks.discard)
 
     async def disconnect(self) -> None:
         # 停止接收任务
@@ -629,7 +633,22 @@ class WebSocketConnection:
             self._server_ready = False
             self._agent_ready = False
             self._readiness_state = None
+        await self._drain_disconnect_tasks()
         logger.info("[WebSocketConnection] 已断开")
+
+    async def _drain_disconnect_tasks(self) -> None:
+        current = asyncio.current_task()
+        while True:
+            tasks = [
+                task
+                for task in self._disconnect_tasks
+                if task is not current
+            ]
+            if not tasks:
+                return
+            await asyncio.shield(
+                asyncio.gather(*tasks, return_exceptions=True)
+            )
 
     async def _clear_push_tasks(self) -> None:
         tasks = [task for task in self._server_push_tails.values()
