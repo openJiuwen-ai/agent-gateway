@@ -41,6 +41,9 @@ logger = logging.getLogger(__name__)
 _TOKEN_RETRY_SECONDS = 30.0
 # Swarm membership checks can run three CLI calls, each with a 30-second limit.
 _LIFECYCLE_ACK_TIMEOUT_SECONDS = 120.0
+# Shared upper bound for the cancellation waits in stop(); a callback that ignores
+# cancellation must not keep shutdown waiting forever.
+_STOP_CANCEL_TIMEOUT_SECONDS = 5.0
 
 # Reuse compiled patterns on the chat.final fallback-file path.
 _WORKSPACE_FILENAME_PATTERN = re.compile(
@@ -772,7 +775,7 @@ class DingTalkChannel(BaseChannel):
         if self._stream_task and not self._stream_task.done():
             self._stream_task.cancel()
             try:
-                await asyncio.wait_for(self._stream_task, timeout=5.0)
+                await asyncio.wait_for(self._stream_task, timeout=_STOP_CANCEL_TIMEOUT_SECONDS)
             except asyncio.TimeoutError:
                 logger.warning("等待钉钉 Stream 任务取消超时")
             except asyncio.CancelledError:
@@ -782,11 +785,30 @@ class DingTalkChannel(BaseChannel):
         self._stream_task = None
 
         # Drain owned callbacks before their HTTP and SDK dependencies disappear.
-        pending_tasks = tuple(self._background_tasks)
-        for task in pending_tasks:
+        # Callbacks can still be scheduled while earlier ones unwind, so keep
+        # cancelling until nothing is left or the shared cancel budget is spent.
+        deadline = time.monotonic() + _STOP_CANCEL_TIMEOUT_SECONDS
+        while True:
+            pending_tasks = tuple(self._background_tasks)
+            if not pending_tasks:
+                break
+            for task in pending_tasks:
+                task.cancel()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            _done, still_pending = await asyncio.wait(pending_tasks, timeout=remaining)
+            if still_pending:
+                break
+
+        # Late arrivals and callbacks that ignore cancellation must not keep
+        # running against the dependencies closed below.
+        leftover_tasks = tuple(self._background_tasks)
+        for task in leftover_tasks:
             task.cancel()
-        if pending_tasks:
-            await asyncio.gather(*pending_tasks, return_exceptions=True)
+        unfinished = sum(1 for task in leftover_tasks if not task.done())
+        if unfinished:
+            logger.warning("等待钉钉后台任务取消超时，残留 %d 个任务", unfinished)
         self._background_tasks.clear()
 
         # 关闭 WebSocket 连接
