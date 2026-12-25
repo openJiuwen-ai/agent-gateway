@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 from agent_gateway.common.retry import jittered_delay
@@ -21,13 +22,18 @@ from agent_gateway.telemetry import TraceOperation, current_request_trace, recor
 logger = logging.getLogger("agent_gateway.extensions.agentos.agentos_router.router_client")
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class _ConnectionAttempt:
+    future: asyncio.Future[Any]
+    owner: TraceOperation | None
+
+
 class ManagedWebSocketPool:
     def __init__(self, factory: Callable[[], WebSocketConnection] | None = None) -> None:
         self._factory = WebSocketConnection if factory is None else factory
         self._push_handler = None
         self.clients: dict[str, Any] = {}
-        self.connecting: dict[str, asyncio.Future[Any]] = {}
-        self._traces: dict[str, TraceOperation] = {}
+        self.connecting: dict[str, _ConnectionAttempt] = {}
         self._lock = asyncio.Lock()
 
     def is_connecting(self, instance_id: str) -> bool:
@@ -103,25 +109,20 @@ class ManagedWebSocketPool:
             cached = self.clients.get(instance_id)
             if cached is not None:
                 return cached
-            inflight = self.connecting.get(instance_id)
-            leader = inflight is None
-            if leader:
-                inflight = asyncio.get_running_loop().create_future()
-                inflight.add_done_callback(self._consume)
-                self.connecting[instance_id] = inflight
-                owner = current_request_trace()
-                if owner is not None:
-                    self._traces[instance_id] = owner
-            else:
-                owner = self._traces.get(instance_id)
+            attempt = self.connecting.get(instance_id)
+            leader = attempt is None
+            if attempt is None:
+                attempt = _ConnectionAttempt(asyncio.get_running_loop().create_future(), current_request_trace())
+                attempt.future.add_done_callback(self._consume)
+                self.connecting[instance_id] = attempt
 
         if not leader:
             with trace_operation("gw.agent.ws.wait", attributes={"instance_id": instance_id},
-                                 links=[owner] if owner is not None else None):
-                return await asyncio.shield(inflight)
+                                 links=[attempt.owner] if attempt.owner is not None else None):
+                return await asyncio.shield(attempt.future)
 
         async def validate_attempt() -> None:
-            if self.connecting.get(instance_id) is not inflight:
+            if self.connecting.get(instance_id) is not attempt:
                 raise retired_error()
             await validate()
 
@@ -132,9 +133,8 @@ class ManagedWebSocketPool:
                 await validate_attempt()
                 self.clients[instance_id] = client
                 self.connecting.pop(instance_id, None)
-                self._traces.pop(instance_id, None)
-                if not inflight.done():
-                    inflight.set_result(client)
+                if not attempt.future.done():
+                    attempt.future.set_result(client)
             return client
         except (Exception, asyncio.CancelledError) as exc:
             if client is not None:
@@ -143,12 +143,12 @@ class ManagedWebSocketPool:
                 except BaseException:
                     logger.warning("[AgentOS] agent.ws.leader.cleanup_fail sandbox_id=%s", instance_id, exc_info=True)
             async with self._lock:
-                if self.connecting.get(instance_id) is inflight:
+                if self.connecting.get(instance_id) is attempt:
                     self.connecting.pop(instance_id, None)
-                    self._traces.pop(instance_id, None)
-                if not inflight.done():
-                    inflight.set_exception(RuntimeError("ws connect leader cancelled")
-                                           if isinstance(exc, asyncio.CancelledError) else exc)
+                if not attempt.future.done():
+                    attempt.future.set_exception(
+                        RuntimeError("ws connect leader cancelled") if isinstance(exc, asyncio.CancelledError) else exc
+                    )
             on_failure(exc)
             raise
 
@@ -164,10 +164,9 @@ class ManagedWebSocketPool:
         key = str(instance_id)
         async with self._lock:
             client = self.clients.pop(key, None)
-            inflight = self.connecting.pop(key, None)
-            self._traces.pop(key, None)
-        if inflight is not None and not inflight.done():
-            inflight.cancel()
+            attempt = self.connecting.pop(key, None)
+        if attempt is not None:
+            attempt.future.cancel()
         if client is None:
             record_cleanup_result("ws.close", "skipped", reason="no_client")
             return
@@ -187,12 +186,10 @@ class ManagedWebSocketPool:
         async with self._lock:
             clients = list(self.clients.items())
             self.clients.clear()
-            inflight = list(self.connecting.values())
+            attempts = list(self.connecting.values())
             self.connecting.clear()
-            self._traces.clear()
-        for future in inflight:
-            if not future.done():
-                future.cancel()
+        for attempt in attempts:
+            attempt.future.cancel()
         for instance_id, client in clients:
             with trace_operation("gw.agent.ws.close", attributes={"instance_id": instance_id, "source": "shutdown"},
                                  root=True) as operation:
