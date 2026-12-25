@@ -114,6 +114,7 @@ generated: true
 | [F_20261222_2005_heartbeat-job-rpc-share](features/F_20261222_2005_heartbeat-job-rpc-share.md) | F | TUI 与 Web 共用 heartbeat.job.* RPC 适配 | mingo007 | 无独立 D：两侧同构处理器去重，不改公开契约、错误码、payload 与异常语义；渠道差异按参数显式保留。 |
 | [F_20261222_2034_im-group-progress-share](features/F_20261222_2034_im-group-progress-share.md) | F | 飞书与企微共用群内进度提示状态机 | mingo007 | 无独立 D：两侧同构状态机去重，不改提示文案、发送方式、日志与状态语义；渠道差异按参数显式保留。 |
 | [F_20261222_2200_dingtalk-media-message-share](features/F_20261222_2200_dingtalk-media-message-share.md) | F | 钉钉图片/音频/视频消息下载处理共用实现 | mingo007 | 无独立 D：单模块内部同构实现去重，公开方法签名与返回语义不变，按 jw-coding-flow 评估无需独立设计。 |
+| [F_20261225_1226_channel-manager-background-task-ownership](features/F_20261225_1226_channel-manager-background-task-ownership.md) | F | ChannelManager 统一持有并收尾回调任务 | mingo007 | 无独立 D：仅统一 ChannelManager 内既有入站消息和连接事件回调的任务所有权，不改变回调内容或对外协议，无需独立设计。 |
 | [B_20261208_2134_enterprise-models-catalog](bugfix/channel_manager/B_20261208_2134_enterprise-models-catalog.md) | B | 企业版 web models.list 下发幽灵模型条目 | zmingh | 无独立 D：无独立 D，方案取舍浓缩于修复与遗留节；服务端另一半修复见 jiuwenswarm 仓 B_20261208_2127。 |
 | [B_20261217_0823_duplicate-processing-status](bugfix/message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [S_01_processing-status-dedup](specs/message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
