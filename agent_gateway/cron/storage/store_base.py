@@ -16,7 +16,6 @@ class CronJobStoreBackend(Protocol):
     """
 
     supports_watch: bool
-    migrate_legacy_model_selection: bool
 
     async def list_jobs(self, *, strict: bool = False) -> list[CronJob]:
         ...

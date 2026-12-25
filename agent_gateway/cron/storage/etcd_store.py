@@ -42,7 +42,6 @@ class EtcdCronJobStore:
     """
 
     supports_watch = True
-    migrate_legacy_model_selection = False
 
     def __init__(
         self,

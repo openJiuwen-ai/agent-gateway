@@ -46,7 +46,6 @@ class FileCronJobStore:
     """
 
     supports_watch = False
-    migrate_legacy_model_selection = True
 
     def __init__(
         self,

@@ -219,7 +219,6 @@ class GatewayDbCronJobStore:
     """企业 cron 权威：``cron_job`` 表，按 ``job_id`` 定位。"""
 
     supports_watch = False
-    migrate_legacy_model_selection = False
 
     def __init__(self) -> None:
         self._lock = asyncio.Lock()

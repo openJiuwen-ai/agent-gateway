@@ -43,7 +43,23 @@ store 也不会再触发只适用于个人文件任务的模型选择迁移。
 
 ## 与设计的偏差
 
-无。
+初始实施与设计一致。检视修订后的偏差见"检视修订"一节。
+
+## 检视修订（2026-12-25）
+
+MR !1312 检视意见要求直接判断 store 类型，不新增 `migrate_legacy_model_selection` 成员变量。
+
+- 变更：`CronJobStoreBackend` 协议与文件、etcd、企业数据库三类 store 移除
+  `migrate_legacy_model_selection`；`assemble_services()` 改为
+  `isinstance(cron_store, FileCronJobStore)`，`FileCronJobStore` 从 `agent_gateway.cron` 导入。
+- 当前有效范围：文件存储执行启动迁移；etcd、企业数据库及其他 store 不迁移。`CronStartup` 的
+  `migrate_legacy_model_selection` 参数与启动屏障行为不变。
+- 与设计的关系：设计 `D-20261225-1152-cron-store-migration-capability` 第 3 节选择协议能力声明并
+  明确排除 `isinstance`；本次按检视意见改为类型判断，设计正文未改写，需回 `jw-design` 更新或替代。
+- 拒绝的方案：保留协议能力成员——检视意见要求移除，三类 store 的取值也是同一事实，成员只扩大协议面；
+  为每个 store 写独立类型分支——一次 `isinstance` 即可覆盖，未知类型默认不迁移。
+- 测试：装配用例改用真实 `FileCronJobStore` / `GatewayDbCronJobStore` 实例并保留传入值断言；
+  工厂与数据库 store 用例移除能力属性断言。
 
 ## 实际执行与证据
 
@@ -51,6 +67,9 @@ store 也不会再触发只适用于个人文件任务的模型选择迁移。
 | --- | --- | --- | --- | --- |
 | 2026-12-25；V-01、V-02、V-03 | 工作区候选；Windows、Python 3.14 | `python -m pytest tests/unit_tests/gateway/test_cron_factory.py tests/unit_tests/gateway/test_cron_db_store.py tests/unit_tests/gateway/test_control_startup_priority.py tests/unit_tests/gateway/test_startup_review_regressions.py --no-cov -q -o log_cli=false -k "factory or empty_cron or legacy_cron or failed_migration or request_timeout or cancelled_waiter or disabled_legacy or scheduler_failure or closed_startup"` | 20 passed，44 deselected；覆盖三类 store 的能力值、迁移启动顺序、重试、超时、取消和禁用的直接启动 | 未执行真实文件/etcd/数据库进程级迁移 |
 | 2026-12-25；V-04 | 工作区候选；Windows、Python 3.14 | 运行新增的装配捕获用例 `test_service_assembly_preserves_selection_storage_order_and_single_instances` | 未通过：基线在导入 `auth_revocation.service` 时触发 Python 3.14 对 `finally` 内 `return` 的语法拒绝；该代码不在本次差异中 | 需在 CI 的受支持 Python 版本或基线修复后重验 |
+| 2026-12-25；R-01 | 检视修订候选；Windows、Python 3.14 | 与 V-01～V-03 相同的 `-k` 定向命令 | 20 passed，44 deselected；与初始实施一致 | 未执行真实文件/etcd/数据库进程级迁移 |
+| 2026-12-25；R-02 | 检视修订候选与基线 `4de530f18`；Windows、Python 3.14 | `python -m pytest tests/unit_tests/gateway/test_cron_*.py test_startup_review_regressions.py test_control_startup_priority.py test_application_assembly_contract.py --no-cov -q` | 候选与基线同为 6 failed、693 passed，失败集合一致，无新增失败 | 6 项为基线既有失败，含装配用例的 Python 3.14 语法阻断 |
+| 2026-12-25；R-03 | 检视修订候选；Windows、Python 3.14 | 直接构造三类 store 校验 `isinstance(cron_store, FileCronJobStore)` 与属性移除 | file=True、etcd=False、db=False；三类 store 均无 `migrate_legacy_model_selection` 属性 | 装配用例端到端断言仍被基线语法问题阻断，需 CI 验证 |
 
 ### 可见行为、副作用与证据有效范围
 
@@ -75,3 +94,4 @@ store 也不会再触发只适用于个人文件任务的模型选择迁移。
 | 遗留项 | 未处理原因 / 性质 | 影响与现有处置 | 后续入口 / 条件及所需验证 |
 | --- | --- | --- | --- |
 | 本地 Python 3.14 无法执行部分基线装配测试 | 既有环境兼容问题，不在本次范围 | 新增装配断言暂由 CI 或兼容 Python 版本验证 | 基线修复或使用兼容解释器后重跑 V-04 |
+| 设计 `D-20261225-1152-cron-store-migration-capability` 与当前实现不一致 | 设计第 3 节选择协议能力声明并明确排除 `isinstance`，本次按检视意见改为类型判断 | 设计正文未改写，避免把实施结果回填设计；当前契约以 `S_01_cron-store-capabilities` 为准 | 回 `jw-design` 更新或替代该设计后重新同步索引 |

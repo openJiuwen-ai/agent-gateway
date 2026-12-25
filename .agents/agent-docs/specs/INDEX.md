@@ -42,7 +42,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
-| [S_01_cron-store-capabilities](runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移能力 | mingo007 | — |
+| [S_01_cron-store-capabilities](runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移判定 | mingo007 | — |
 
 <a id="module-channel_manager"></a>
 
@@ -93,7 +93,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
-| [S_01_cron-store-capabilities](runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移能力 | mingo007 | — |
+| [S_01_cron-store-capabilities](runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移判定 | mingo007 | — |
 | [S_01_workspace_placement](agentos/S_01_workspace_placement.md) | S | 一体机 workspace 归属规约 | Yoggaboomin | — |
 
 <a id="module-enterprise"></a>
@@ -160,7 +160,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
-| [S_01_cron-store-capabilities](runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移能力 | mingo007 | — |
+| [S_01_cron-store-capabilities](runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移判定 | mingo007 | — |
 
 <a id="module-southbound-data"></a>
 

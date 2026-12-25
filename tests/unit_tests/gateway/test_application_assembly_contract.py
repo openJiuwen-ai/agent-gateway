@@ -789,6 +789,8 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     from agent_gateway.application import cron_startup
     from agent_gateway.common import config, external_providers
     from agent_gateway import cron, enterprise as enterprise_module, health_check, heartbeat, cleanup
+    from agent_gateway.cron import FileCronJobStore
+    from agent_gateway.cron.storage.db_store import GatewayDbCronJobStore
     from agent_gateway.extensions import registry, manager
     from agent_gateway.extensions import redis
     from agent_gateway.storage_assembly import setup
@@ -895,9 +897,10 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
         def __init__(self, *args, **kwargs):
             cron_startup_kwargs.append(kwargs)
             self.wait_ready = AsyncMock()
+            self.stop = AsyncMock()
 
     monkeypatch.setattr(cron_startup, 'CronStartup', CapturedCronStartup)
-    store = SimpleNamespace(migrate_legacy_model_selection=not enterprise)
+    store = GatewayDbCronJobStore() if enterprise else FileCronJobStore(path=Path("cron_jobs.json"))
     monkeypatch.setattr(cron, 'create_gateway_cron_store', AsyncMock(return_value=store))
     monkeypatch.setattr(model_migration, 'migrate_legacy_cron_selections', AsyncMock())
     scheduler = SimpleNamespace(
