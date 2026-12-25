@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
+import inspect
 import logging
 import os
 import time
@@ -24,6 +25,37 @@ from agent_gateway.common.log_sanitize import mask_sensitive
 from agent_gateway.telemetry import configure_gateway_telemetry
 
 logger = logging.getLogger("gateway")
+
+_ASSEMBLY_ROLLBACK_ORDER = (
+    "background.cleanup",
+    "background.hold",
+    "revocation",
+    "cron_startup",
+    "cron",
+    "health",
+    "forwarding",
+    "extensions",
+    "registry.close",
+    "registry.reset",
+    "client",
+    "storage",
+)
+
+
+async def _rollback_service_assembly(
+    cleanups: dict[str, Callable[[], Any]],
+) -> None:
+    """Release every resource acquired before a failed service assembly."""
+    for name in _ASSEMBLY_ROLLBACK_ORDER:
+        cleanup = cleanups.get(name)
+        if cleanup is None:
+            continue
+        try:
+            result = cleanup()
+            if inspect.isawaitable(result):
+                await result
+        except Exception:  # noqa: BLE001 - preserve the startup failure
+            logger.exception("[App] service assembly rollback failed: %s", name)
 
 
 class MessageHandlerCredentialUpdateSink:
@@ -146,6 +178,19 @@ async def assemble_services(
     profile: DeploymentProfile,
     ctx: StartupContext,
 ) -> GatewayServices:
+    cleanups: dict[str, Callable[[], Any]] = {}
+    try:
+        return await _assemble_services(profile, ctx, cleanups)
+    except BaseException:
+        await _rollback_service_assembly(cleanups)
+        raise
+
+
+async def _assemble_services(
+    profile: DeploymentProfile,
+    ctx: StartupContext,
+    cleanups: dict[str, Callable[[], Any]],
+) -> GatewayServices:
     from agent_gateway.channel_manager.channel_manager import ChannelManager
     from agent_gateway.cleanup import start_background_cleanup
     from agent_gateway.common.config import get_config
@@ -182,27 +227,14 @@ async def assemble_services(
         config={},
         logger=logger,
     )
-    extension_manager = None
-    try:
-        extension_manager = ExtensionManager(registry=extension_registry)
-        log_stage("extension_manager_created")
-        await extension_manager.load_all_extensions()
-    except BaseException:
-        try:
-            if extension_manager is not None:
-                try:
-                    await extension_manager.shutdown_all_extensions()
-                except Exception:
-                    logger.exception("[App] extension shutdown after load failure failed")
-            close_registry = getattr(extension_registry, "aclose", None)
-            if callable(close_registry):
-                try:
-                    await close_registry()
-                except Exception:
-                    logger.exception("[App] extension registry close after load failure failed")
-        finally:
-            ExtensionRegistry.reset_instance()
-        raise
+    cleanups["registry.reset"] = ExtensionRegistry.reset_instance
+    close_registry = getattr(extension_registry, "aclose", None)
+    if callable(close_registry):
+        cleanups["registry.close"] = close_registry
+    extension_manager = ExtensionManager(registry=extension_registry)
+    cleanups["extensions"] = extension_manager.shutdown_all_extensions
+    log_stage("extension_manager_created")
+    await extension_manager.load_all_extensions()
     logger.info(
         "[App] extensions loaded: %d (elapsed %.2fs)",
         len(extension_manager.list_extensions()),
@@ -216,12 +248,16 @@ async def assemble_services(
 
     if profile.is_enterprise:
         from agent_gateway.extensions.redis import init_gateway_redis_from_config
-        from agent_gateway.storage_assembly.setup import start_gateway_storage
+        from agent_gateway.storage_assembly.setup import (
+            start_gateway_storage,
+            teardown_gateway_storage_repositories,
+        )
 
         try:
             full_cfg = get_config()
             await init_gateway_redis_from_config(dict(full_cfg or {}))
             storage_ctx = await start_gateway_storage(full_cfg)
+            cleanups["storage"] = lambda: teardown_gateway_storage_repositories(storage_ctx)
         except Exception:
             logger.exception(
                 "[App] enterprise Gateway storage wiring failed; aborting startup"
@@ -259,6 +295,7 @@ async def assemble_services(
         ssl_context=agent_server_ssl_context,
         restart_agentserver=restart_agentserver,
     )
+    cleanups["client"] = client.disconnect
     log_deployment_profile_drift(profile, client)
     if agent_server_ext is not None:
         logger.info("[App] using extension AgentServerClient: %s", agent_server_ext.metadata.name)
@@ -288,13 +325,6 @@ async def assemble_services(
     except BaseException:
         connection_task.cancel()
         await asyncio.gather(connection_task, web_import_task, return_exceptions=True)
-        await client.disconnect()
-        await extension_manager.shutdown_all_extensions()
-        await extension_registry.aclose()
-        ExtensionRegistry.reset_instance()
-        if storage_ctx is not None:
-            from agent_gateway.storage_assembly.setup import teardown_gateway_storage_repositories
-            await teardown_gateway_storage_repositories(storage_ctx)
         raise
     log_stage("agent_server_connected")
 
@@ -309,6 +339,7 @@ async def assemble_services(
         client,
         session_login_bindings=session_login_bindings,
     )
+    cleanups["forwarding"] = message_handler.stop_forwarding
     message_handler.set_credential_access(credential_access)
     credential_update_sink = MessageHandlerCredentialUpdateSink(message_handler)
     await message_handler.start_forwarding()
@@ -327,6 +358,7 @@ async def assemble_services(
         agent_client=client,
         message_handler=message_handler,
     )
+    cleanups["cron"] = cron_scheduler.stop
     cron_scheduler.set_credential_access(credential_access)
     cron_controller = CronController.get_instance(store=cron_store, scheduler=cron_scheduler)
     cron_controller.set_credential_access(credential_access)
@@ -339,12 +371,15 @@ async def assemble_services(
     revocation = assemble_revocation(
         config=get_config(), agent_client=client, cron_controller=cron_controller,
     )
+    if revocation is not None:
+        cleanups["revocation"] = revocation.stop
     from agent_gateway.cron.factory import load_cron_store_settings
 
     cron_startup = CronStartup(
         cron_store, cron_scheduler, cron_controller, client,
         migrate_file=load_cron_store_settings(get_config()).backend == "file",
     )
+    cleanups["cron_startup"] = cron_startup.stop
     cron_controller.bind_startup_waiter(cron_startup.wait_ready)
     message_handler.set_cron_controller(cron_controller)
     # gateway 自有的 cron 工厂注册进注入点：common 的 model_resource 处理
@@ -420,6 +455,7 @@ async def assemble_services(
         heartbeat_config,
         message_handler=message_handler,
     )
+    cleanups["health"] = heartbeat_service.stop
     await heartbeat_service.start()
     log_stage("heartbeat_started")
 
@@ -431,7 +467,16 @@ async def assemble_services(
         run_abandoned_hold_release_loop(),
         name="abandoned-hold-release",
     )
+    async def stop_task(task: asyncio.Task) -> None:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    cleanups["background.hold"] = lambda: stop_task(_hold_release_task)
     _cleanup_task = start_background_cleanup()
+    cleanups["background.cleanup"] = lambda: stop_task(_cleanup_task)
 
     ctx.initial_channels_conf = channels_cfg if isinstance(channels_cfg, dict) else {}
     # Optional integrations are applied after the Web/Cron core is available.
