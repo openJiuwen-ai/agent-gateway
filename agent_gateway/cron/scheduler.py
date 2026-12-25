@@ -54,6 +54,10 @@ logger = logging.getLogger(__name__)
 # stale verdict.
 _PROJECT_ADMISSION_TOMBSTONE_TTL_SECONDS = 125.0
 
+# 停机时等待辅助后台任务退出的上限。超时只告警并继续关闭存储与外部连接，
+# 避免一个不响应取消的副作用把整个停机流程挂住。
+_BACKGROUND_DRAIN_TIMEOUT_SECONDS = 5.0
+
 
 def _cron_routing_metadata(
     job: CronJob,
@@ -449,6 +453,8 @@ class CronSchedulerService:
         self._store_poll_interval: float = 5.0  # seconds
         self._boot_time: float = now_fn()
         self._watch_task: asyncio.Task | None = None
+        self._background_tasks: set[asyncio.Task] = set()
+        self._stopping = False
         # 任务编号 -> (到期时间, 还在等的会话)。人还没点完时，到点不再开一轮。
         # 三份网关同时在跑，本机这份记不住别的机器上停住的题，所以再抄一份到 Redis。
         self._permission_hold: dict[str, tuple[float, str]] = {}
@@ -724,10 +730,13 @@ class CronSchedulerService:
 
     def _schedule_hold_redis_write(self, job_id: str, session_id: str, ttl: int) -> None:
         try:
-            loop = asyncio.get_running_loop()
+            asyncio.get_running_loop()
         except RuntimeError:
             return
-        loop.create_task(self._redis_write_permission_hold(job_id, session_id, ttl))
+        self._spawn_background_task(
+            self._redis_write_permission_hold(job_id, session_id, ttl),
+            name="cron-permission-hold-write",
+        )
 
     async def _redis_write_permission_hold(
         self, job_id: str, session_id: str, ttl: int,
@@ -772,11 +781,12 @@ class CronSchedulerService:
         self, job_id: str, *, session_id: str = "",
     ) -> None:
         try:
-            loop = asyncio.get_running_loop()
+            asyncio.get_running_loop()
         except RuntimeError:
             return
-        loop.create_task(
-            self._redis_clear_permission_hold(job_id, session_id=session_id)
+        self._spawn_background_task(
+            self._redis_clear_permission_hold(job_id, session_id=session_id),
+            name="cron-permission-hold-clear",
         )
 
     async def _redis_clear_permission_hold(
@@ -813,10 +823,47 @@ class CronSchedulerService:
 
     def _schedule_hold_redis_clear_by_session(self, session_id: str) -> None:
         try:
-            loop = asyncio.get_running_loop()
+            asyncio.get_running_loop()
         except RuntimeError:
             return
-        loop.create_task(self._redis_clear_permission_hold_by_session(session_id))
+        self._spawn_background_task(
+            self._redis_clear_permission_hold_by_session(session_id),
+            name="cron-permission-hold-clear-session",
+        )
+
+    def _spawn_background_task(
+        self, coro: Any, *, name: str | None = None,
+    ) -> asyncio.Task | None:
+        """Retain auxiliary scheduler work until shutdown rejects or drains it."""
+        if getattr(self, "_stopping", False):
+            coro.close()
+            return None
+        task = asyncio.create_task(coro, name=name)
+        tasks = getattr(self, "_background_tasks", None)
+        if tasks is None:
+            tasks = self._background_tasks = set()
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        return task
+
+    async def _drain_background_tasks(self) -> None:
+        owned = getattr(self, "_background_tasks", None)
+        if not owned:
+            return
+        pending_tasks = tuple(owned)
+        for task in pending_tasks:
+            if not task.done():
+                task.cancel()
+        _, still_pending = await asyncio.wait(
+            pending_tasks, timeout=_BACKGROUND_DRAIN_TIMEOUT_SECONDS,
+        )
+        if still_pending:
+            logger.warning(
+                "[Cron] %d auxiliary task(s) still running after %.1fs; continuing shutdown",
+                len(still_pending),
+                _BACKGROUND_DRAIN_TIMEOUT_SECONDS,
+            )
+        owned.clear()
 
     async def _redis_clear_permission_hold_by_session(self, session_id: str) -> None:
         if not self._redis_hold_required():
@@ -903,10 +950,16 @@ class CronSchedulerService:
                     finished_job_ids.add(job_id)
                 job = self._jobs.get(state.job_id)
                 if job is not None and _is_web_cron_job(job):
-                    asyncio.create_task(self._notify_web_run(job, state, phase="finished"))
+                    self._spawn_background_task(
+                        self._notify_web_run(job, state, phase="finished"),
+                        name="cron-permission-resume-notify",
+                    )
         # 审批续跑收尾：擦掉 active_session，避免多副本 list 一直当「进行中」
         for job_id in finished_job_ids:
-            asyncio.create_task(self.clear_active_exec_session(job_id))
+            self._spawn_background_task(
+                self.clear_active_exec_session(job_id),
+                name="cron-permission-resume-clear-session",
+            )
         self.release_permission_hold_for_session(sid)
 
     def _active_session_tasks(self, session_id: str, user_id: str | None) -> Iterator[asyncio.Task]:
@@ -1132,6 +1185,7 @@ class CronSchedulerService:
     async def start(self) -> None:
         if self._running:
             return
+        self._stopping = False
         self._running = True
         # 以真正进入启动流程的时刻重置 boot_time：__init__ 到 start() 之间
         # 可能超过 grace 窗口（初始化耗时长），此时崩溃重启后的首次 reload
@@ -1175,6 +1229,7 @@ class CronSchedulerService:
             logger.warning("[Cron] store watch exited: %s", exc)
 
     async def stop(self) -> None:
+        self._stopping = True
         self._running = False
         if self._watch_task is not None:
             self._watch_task.cancel()
@@ -1190,6 +1245,7 @@ class CronSchedulerService:
             except asyncio.CancelledError:
                 pass
             self._task = None
+        await self._drain_background_tasks()
         closer = getattr(self._store, "aclose", None)
         if closer is not None:
             try:
@@ -1304,7 +1360,7 @@ class CronSchedulerService:
                 )
                 task.cancel()
                 # 向 AgentServer 发送 fire-and-forget 中断请求，让后端真正停止 LLM 处理
-                asyncio.create_task(
+                self._spawn_background_task(
                     self._cancel_agent_session(state),
                     name=f"cron-ghost-cancel-{state.job_id}",
                 )
