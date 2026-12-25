@@ -13,8 +13,7 @@ from e2a.models import E2AEnvelope
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.wire_codec import encode_agent_response_for_wire, encode_agent_chunk_for_wire
 from agent_gateway import telemetry
-from agent_gateway.routing.agent_client import DuplicateRequestIdError, WebSocketAgentServerClient
-from agent_gateway.southbound.data.websocket import RequestNotSentError
+from agent_gateway.southbound.data.websocket import DuplicateRequestIdError, RequestNotSentError, WebSocketConnection
 
 
 def capture_spans(runtime):
@@ -29,7 +28,7 @@ def traced_client(monkeypatch):
     monkeypatch.delenv('OTEL_ENABLED', raising=False)
     monkeypatch.delenv('OTEL_TRACES_SAMPLER', raising=False)
     runtime = telemetry.configure_gateway_telemetry({'telemetry': {'enabled': True, 'exporter': 'none'}})
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     client._server_ready = True
     client._ws = type('Socket', (), {'closed': False})()
     try:
@@ -199,7 +198,7 @@ async def test_wire_context_and_scope_cleanup(monkeypatch, stream, derived):
     envelope = E2AEnvelope(request_id='child' if derived else 'parent', method='chat.send', channel='web',
                            channel_context=channel_context.copy(), params={'message': 'hello'},
                            traceparent=original_traceparent)
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     client._server_ready = True
     captured = {}
 
@@ -265,7 +264,7 @@ async def test_send_failure_is_not_a_successful_send(monkeypatch):
     runtime = telemetry.configure_gateway_telemetry({'telemetry': {'enabled': True, 'exporter': 'none'}})
     exporter = capture_spans(runtime)
     operation = telemetry.start_request_trace('r', 'chat.send', channel='web', connection_id='c')
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     client._server_ready = True
     class Socket:
         closed = False
@@ -294,7 +293,7 @@ async def test_send_failure_is_not_a_successful_send(monkeypatch):
 async def test_disabled_transport_preserves_envelope_and_cleanup(monkeypatch, stream, traceparent):
     monkeypatch.setattr(telemetry, '_runtime', None)
     monkeypatch.delenv('OTEL_ENABLED', raising=False)
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     client._server_ready = True
     captured = {}
     class Socket:
@@ -335,7 +334,7 @@ async def test_unary_timeout_cleans_queue_and_reports_timeout(monkeypatch):
     runtime = telemetry.configure_gateway_telemetry({'telemetry': {'enabled': True, 'exporter': 'none'}})
     exporter = capture_spans(runtime)
     operation = telemetry.start_request_trace('r', 'chat.send', channel='web', connection_id='c')
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     client._server_ready = True
     class Socket:
         closed = False
@@ -363,7 +362,7 @@ async def test_stream_producer_cancelled_error_reaches_consumer(monkeypatch):
     monkeypatch.delenv('OTEL_ENABLED', raising=False)
     runtime = telemetry.configure_gateway_telemetry({'telemetry': {'enabled': True, 'exporter': 'none'}})
     operation = telemetry.start_request_trace('r', 'chat.send', channel='web', connection_id='c')
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     client._server_ready = True
     class Socket:
         closed = False
@@ -386,7 +385,7 @@ async def test_stream_close_cancels_blocked_producer_and_ends_child(monkeypatch)
     monkeypatch.delenv('OTEL_ENABLED', raising=False)
     runtime = telemetry.configure_gateway_telemetry({'telemetry': {'enabled': True, 'exporter': 'none'}})
     parent = telemetry.start_request_trace('parent', 'chat.send', channel='web', connection_id='c')
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     client._server_ready = True
     observed = {}
     class Socket:
@@ -417,7 +416,7 @@ async def test_traced_stream_waits_for_consumer_before_advancing(monkeypatch):
     monkeypatch.delenv('OTEL_ENABLED', raising=False)
     runtime = telemetry.configure_gateway_telemetry({'telemetry': {'enabled': True, 'exporter': 'none'}})
     operation = telemetry.start_request_trace('r', 'chat.send', channel='web', connection_id='c')
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     advanced = []
     async def source(_envelope):
         for value in range(3):

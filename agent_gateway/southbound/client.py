@@ -2,8 +2,8 @@
 
 """AgentServerClient - 与 AgentServer 通信的客户端接口（南北向契约）。
 
-本契约以 Gateway 为唯一实现；母仓 ``jiuwenswarm.common.client.agent_client``
-保留转发别名。实现方（WebSocket / AgentOS Router 等）各自持有。
+扩展可直接实现 AgentServerClient。Static、Managed 和 Delegated 通过
+SouthboundAgentClient 复用业务分发，并分别实现单次和流式发送。
 """
 
 from __future__ import annotations
@@ -138,6 +138,20 @@ class SouthboundAgentClient(AgentServerClient):
     shared_directory_layout = False
     requires_initial_connection = False
     managed_routing = False
+
+    @abstractmethod
+    async def _send_request_native(
+        self, envelope: E2AEnvelope, *, timeout: float | None = None,
+    ) -> AgentResponse:
+        """Execute a unary request after common business dispatch."""
+        ...
+
+    @abstractmethod
+    def _send_request_stream_native(
+        self, envelope: E2AEnvelope,
+    ) -> AsyncIterator[AgentResponseChunk]:
+        """Return the asynchronous iterator consumed by common stream dispatch."""
+        ...
 
     @staticmethod
     def _dispatch_input(envelope: E2AEnvelope, *, mode: str, timeout: float | None = None) -> DispatchInput:

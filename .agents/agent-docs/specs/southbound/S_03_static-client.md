@@ -14,7 +14,12 @@ files: [agent_gateway/southbound/orchestration/assembly.py, agent_gateway/southb
 
 - `resolve_agent_server_client` 保留模式校验和扩展优先级。显式 Runtime 缺少合法扩展时启动失败。内置 WebSocket 工厂仅在选择固定目标时执行，两个版本都使用 `StaticAgentClient`。
 - 固定客户端按启动时的 `DeploymentProfile` 选择共享目录、进程恢复和预处理。个人版共享目录，有回调时可恢复本地进程，不查企业绑定。企业版不共享目录，不安装本地重启回调。
-- 两个版本保留首连、TLS、心跳、就绪状态、按需重连、服务端推送和取消清理。扩展返回的客户端保留原对象和声明的能力，旧兼容类仍按原有规则处理远程目录。
+- 两个版本保留首连、TLS、心跳、就绪状态、按需重连、服务端推送和取消清理。扩展返回的客户端保留原对象和声明的能力。部署画像读取客户端声明的 `shared_directory_layout`，缺省为不共享。装配不按客户端类型覆盖该属性。
+
+## 连接与编排
+
+- `WebSocketConnection` 只承担传输职责，不继承客户端契约，不提供业务预处理钩子。排队写入前和取得写锁后均校验连接状态，避免在新连接上发送上一代尚未发出的请求。
+- `StaticAgentClient` 与 Managed、Delegated 一样继承 `SouthboundAgentClient`，必须提供单次和流式两个原生发送方法。直接实现 `AgentServerClient` 的扩展不受该约束。
 
 ## 发送
 

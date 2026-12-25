@@ -30,8 +30,8 @@ from agent_gateway.channel_manager.web.app_web_handlers import (
 from agent_gateway.common.config_panel import config_set_handlers as _gw_config_set_handlers
 from agent_gateway.cron.controller import CronController
 from agent_gateway.heartbeat import HeartbeatServiceUnavailableError
-from agent_gateway.routing.agent_client import WebSocketAgentServerClient
 from agent_gateway.routing.keys import AgentRef, RoutingKey
+from agent_gateway.southbound.orchestration.static.client import build_static_client
 
 
 @pytest.fixture
@@ -99,6 +99,18 @@ class FakeWebChannel:
         self.cleared.append(session_id)
 
 
+def _ready_shared_client(send_request: AsyncMock | None = None) -> SimpleNamespace:
+    if send_request is None:
+        send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload={}))
+    return SimpleNamespace(
+        server_ready=True, agent_ready=True, shared_directory_layout=True, send_request=send_request,
+    )
+
+
+def _offline_local_client():
+    return build_static_client("ws://agentserver:18092", shared_directory_layout=True)
+
+
 def _bind(channel: FakeWebChannel | None = None, **kwargs) -> FakeWebChannel:
     channel = channel or FakeWebChannel()
     _register_web_handlers(WebHandlersBindParams(channel=channel, **kwargs))
@@ -120,11 +132,9 @@ async def test_multimodal_uses_existing_config_routing_and_preserves_payload(mon
     from e2a.constants import E2A_AUTH_SESSION_PARAM_KEY
 
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: enterprise)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     payload = {"code": "MM_CONFIRM_REQUIRED", "affected_tools": ["vision"]}
     send = AsyncMock(return_value=SimpleNamespace(ok=False, payload=payload))
-    monkeypatch.setattr(client, "send_request", send)
+    client = _ready_shared_client(send)
     proxy = AsyncMock(wraps=e2a_proxy.proxy_unary_request)
     monkeypatch.setattr(e2a_proxy, "proxy_unary_request", proxy)
     channel = _bind(agent_client=client)
@@ -270,10 +280,8 @@ async def test_personal_locale_with_client_routes_to_agent_server(monkeypatch, m
 
     monkeypatch.setattr(app_web_handlers, "get_config", fail_local)
     monkeypatch.setattr(app_web_handlers, "update_preferred_language_in_config", fail_local)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     send = AsyncMock(return_value=SimpleNamespace(ok=True, payload={"preferred_language": "en"}))
-    monkeypatch.setattr(client, "send_request", send, raising=False)
+    client = _ready_shared_client(send)
     channel = _bind(agent_client=client)
     await channel.methods[method](object(), "req", {"preferred_language": " EN "}, "sess", "user")
     envelope = send.await_args.args[0]
@@ -1279,7 +1287,7 @@ async def test_session_management_unavailable_without_server(
 ) -> None:
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: enterprise)
     clients = {
-        "legacy": WebSocketAgentServerClient(),
+        "legacy": _offline_local_client(),
         "remote": _OfflineRemoteAgentClient(),
         "missing": None,
     }
@@ -1303,10 +1311,8 @@ async def test_session_management_unavailable_without_server(
 )
 async def test_session_management_forwards_to_server(monkeypatch, enterprise, method, params, payload):
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: enterprise)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload=payload))
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     channel = _bind(agent_client=client)
     await channel.methods[method](object(), "req-session", params, "current", "user-42")
     send_request.assert_awaited_once()
@@ -1326,13 +1332,11 @@ async def test_session_management_forwards_to_server(monkeypatch, enterprise, me
     "project.rename", "project.pin", "project.pinned_sessions",
     "file.import_url", "media.discard", "document.formats",
 ])
-async def test_web_unary_proxy_resolves_client_at_request_time(monkeypatch, method):
+async def test_web_unary_proxy_resolves_client_at_request_time(method):
     ref = {}
     channel = _bind(agent_client=ref)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     send = AsyncMock(return_value=SimpleNamespace(ok=False, payload={"code": "NOT_FOUND", "error": "missing"}))
-    monkeypatch.setattr(client, "send_request", send)
+    client = _ready_shared_client(send)
     ref["value"] = client
 
     await channel.methods[method](object(), "req", {"id": "target"}, "current", user_id="user-42")
@@ -1345,11 +1349,9 @@ async def test_web_unary_proxy_resolves_client_at_request_time(monkeypatch, meth
 
 
 @pytest.mark.parametrize("method, expected", [("project.info", {}), ("session.list", {"limit": 5})])
-async def test_web_unary_proxy_non_object_params(monkeypatch, method, expected):
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
+async def test_web_unary_proxy_non_object_params(method, expected):
     send = AsyncMock(return_value=SimpleNamespace(ok=True, payload={}))
-    monkeypatch.setattr(client, "send_request", send)
+    client = _ready_shared_client(send)
     channel = _bind(agent_client=client)
     await channel.methods[method](object(), "req", [["limit", 5]], "current")
     assert send.call_args.args[0].params == expected
@@ -1360,14 +1362,12 @@ async def test_web_unary_proxy_non_object_params(monkeypatch, method, expected):
 @pytest.mark.parametrize("failure", ["server-error", "disconnect"])
 async def test_enterprise_session_management_preserves_e2a_failures(monkeypatch, method, failure):
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: True)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     send_request = AsyncMock(return_value=SimpleNamespace(
         ok=False, payload={"error": "session not found", "code": "NOT_FOUND"}
     ))
     if failure == "disconnect":
         send_request.side_effect = ConnectionError("disconnected")
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     channel = _bind(agent_client=client)
     await channel.methods[method](
         object(),
@@ -1400,12 +1400,10 @@ def _bind_project_remove(monkeypatch: pytest.MonkeyPatch):
     """Bind ``project.remove`` on a ready client that records the forwarded envelope."""
     # A deployment may switch prewarming on; the sync task it starts is not under test.
     monkeypatch.setattr("agent_gateway.runtime.agent_prewarm.prewarm_enabled_by_env", lambda: False)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     send_request = AsyncMock(return_value=SimpleNamespace(
         ok=True, payload={"project_id": "proj-1", "hidden": True}
     ))
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     cron = _CommitOnlyCronController()
     return send_request, cron, _bind(agent_client=client, cron_controller=cron)
 
@@ -1532,7 +1530,7 @@ async def test_cron_job_list_scopes_identity_by_edition(monkeypatch, edition, us
     manager.configs["feishu"] = {"apps": [{"app_id": "bot"}, {"app_id": "team-bot", "persistent_agent_id": "team"}]}
     client = (
         SimpleNamespace(auth_enabled=True)
-        if browser in {"verified", "iam-username"} else WebSocketAgentServerClient()
+        if browser in {"verified", "iam-username"} else _offline_local_client()
     )
     _bind(channel=channel, agent_client=client, channel_manager=manager, cron_controller=controller)
     remote_host = "remote.example.invalid"
@@ -1801,7 +1799,7 @@ async def test_path_set_reloads_config_and_resets_agent_browser_runtime(
 ) -> None:
     # 企业版 + legacy 共享目录：保留本地写回与 runtime 重启语义。
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: True)
-    agent_client = WebSocketAgentServerClient()
+    agent_client = _offline_local_client()
     saved_configs: list[dict] = []
     lifecycle_calls: list[tuple[str, object]] = []
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
@@ -1856,7 +1854,7 @@ async def test_path_set_refuses_jev_without_its_key_and_changes_nothing(
 ) -> None:
     # 企业版 + legacy 共享目录：本地校验 hybrid 模式缺 key 时拒绝写回。
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: True)
-    agent_client = WebSocketAgentServerClient()
+    agent_client = _offline_local_client()
     writes: list[object] = []
     monkeypatch.delenv("TEST_JEV_UI_KEY", raising=False)
     monkeypatch.setattr(app_web_handlers, "update_browser_in_config", writes.append)
@@ -1919,8 +1917,6 @@ async def test_personal_legacy_path_get_proxies_to_agent_server(monkeypatch) -> 
     # AgentServer——config.save_all 已写 AgentServer 侧环境，读取跟随同一侧
     # 才能看到已保存的 Jev key（修复保存成功后显示"未配置"）。
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: False)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     payload = {
         "chrome_path": "/usr/bin/chromium",
         "headless": False,
@@ -1928,7 +1924,7 @@ async def test_personal_legacy_path_get_proxies_to_agent_server(monkeypatch) -> 
         "jev_key_configured": True,
     }
     send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload=payload))
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     channel = _bind(agent_client=client)
     await channel.methods["path.get"](object(), "req-path-get", {}, "sess-1")
     send_request.assert_awaited_once()
@@ -1944,11 +1940,9 @@ async def test_personal_legacy_path_set_proxies_to_agent_server(monkeypatch) -> 
     # on_done 维护回调（清 AgentServer config 缓存、重启浏览器 runtime）
     # 仍随成功响应触发。
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: False)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     payload = {"chrome_path": "/usr/bin/chromium", "headless": False, "jev_key_configured": True}
     send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload=payload))
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     cache_clear = AsyncMock()
     runtime_restart = AsyncMock()
     monkeypatch.setattr(app_web_handlers, "_clear_agent_config_cache", cache_clear)
@@ -2017,7 +2011,7 @@ async def test_personal_unready_legacy_client_contract(monkeypatch) -> None:
     # - release/0.1.0：基线早于该契约，未 ready 一律视为不可用 →
     #   SERVICE_UNAVAILABLE。两侧都与 config.* 的处理一致。
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: False)
-    client = WebSocketAgentServerClient()  # 未 _apply_connection_ack，server_ready=False
+    client = _offline_local_client()
     assert client.server_ready is False
     has_reconnect_contract = hasattr(type(client), "can_reconnect")
     if has_reconnect_contract:
@@ -2142,10 +2136,8 @@ async def test_enterprise_e2a_models_list_uses_gateway_manager_catalog(monkeypat
         "agent_gateway.enterprise.config.effective.loader.load_effective_enterprise_config",
         _fake_load,
     )
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     send_request = AsyncMock()
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     channel = _bind(agent_client=client)
     await channel.methods["models.list"](object(), "req-ent-e2a-models", {}, "session-1")
     resp = channel.responses[-1]
@@ -2205,10 +2197,8 @@ async def test_enterprise_e2a_models_list_manager_failure_does_not_fall_back(mon
         "agent_gateway.enterprise.config.effective.loader.load_effective_enterprise_config",
         _broken_load,
     )
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload={"models": []}))
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     channel = _bind(agent_client=client)
     await channel.methods["models.list"](object(), "req-ent-e2a-fail", {}, "session-1")
     resp = channel.responses[-1]
@@ -2229,10 +2219,8 @@ async def test_enterprise_e2a_models_list_unready_or_empty_catalog_errors(monkey
     from agent_gateway.enterprise.config.effective.schemas import TemplateRefSlot
 
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: True)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload={"models": []}))
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     channel = _bind(agent_client=client)
 
     async def _none_load(_request, _slots):
@@ -2257,15 +2245,13 @@ async def test_enterprise_e2a_models_list_unready_or_empty_catalog_errors(monkey
 @pytest.mark.asyncio
 async def test_personal_legacy_models_list_still_proxies_to_agent_server(monkeypatch) -> None:
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: False)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     payload = {
         "model_source": "agent_server",
         "active_model": "personal-from-yaml",
         "models": [{"model_name": "personal-from-yaml"}],
     }
     send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload=payload))
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     channel = _bind(agent_client=client)
     await channel.methods["models.list"](object(), "req-personal", {}, "session-1")
     send_request.assert_awaited_once()
@@ -2279,11 +2265,9 @@ async def test_personal_legacy_models_list_still_proxies_to_agent_server(monkeyp
 @pytest.mark.asyncio
 async def test_personal_legacy_memory_forbidden_get_proxies_to_agent_server(monkeypatch) -> None:
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: False)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     payload = {"enabled": True, "patterns": ["secret"], "description": {"zh": "x"}}
     send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload=payload))
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     channel = _bind(agent_client=client)
     await channel.methods["memory.forbidden.get"](object(), "req-memory-get", {}, "session-1")
     send_request.assert_awaited_once()
@@ -2295,11 +2279,9 @@ async def test_personal_legacy_memory_forbidden_get_proxies_to_agent_server(monk
 @pytest.mark.asyncio
 async def test_personal_legacy_memory_forbidden_set_proxies_to_agent_server(monkeypatch) -> None:
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: False)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     payload = {"ok": True}
     send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload=payload))
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     channel = _bind(agent_client=client)
     params = {"enabled": True, "patterns": ["secret"]}
     await channel.methods["memory.forbidden.set"](
@@ -2344,8 +2326,7 @@ async def test_models_delete_forwards_without_reference_gate(monkeypatch) -> Non
     from agent_gateway.routing import e2a_proxy
 
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: False)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
+    client = _ready_shared_client()
     fetch = AsyncMock()
     proxy = AsyncMock()
     monkeypatch.setattr(e2a_proxy, "fetch_agent_unary", fetch)
@@ -2366,8 +2347,7 @@ async def test_models_delete_forwards_without_reference_gate(monkeypatch) -> Non
 async def test_hooks_list_degrades_when_agent_is_unavailable(monkeypatch) -> None:
     from agent_gateway.routing import e2a_proxy
 
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
+    client = _ready_shared_client()
     fetch = AsyncMock(return_value=(False, {"error": "down"}))
     monkeypatch.setattr(e2a_proxy, "fetch_agent_unary", fetch)
     channel = _bind(agent_client=client)
@@ -2388,8 +2368,7 @@ async def test_hooks_list_degrades_when_agent_is_unavailable(monkeypatch) -> Non
 async def test_hooks_list_degrades_on_non_dict_agent_payload(monkeypatch) -> None:
     from agent_gateway.routing import e2a_proxy
 
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
+    client = _ready_shared_client()
     fetch = AsyncMock(return_value=(True, "not-a-dict"))
     monkeypatch.setattr(e2a_proxy, "fetch_agent_unary", fetch)
     client_ref = {}
@@ -2414,8 +2393,7 @@ async def test_models_delete_uses_connection_auth_session(monkeypatch) -> None:
     from agent_gateway.routing import e2a_proxy
 
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: False)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
+    client = _ready_shared_client()
     proxy = AsyncMock()
     monkeypatch.setattr(e2a_proxy, "proxy_unary_request", proxy)
     channel = _bind(agent_client=client)
@@ -2747,17 +2725,10 @@ async def test_external_cli_prune_path_histories_drops_only_confirmed_misses(mon
     assert channel.responses[-1]["code"] == "BAD_REQUEST"
 
 
-def _legacy_agent_client(monkeypatch):
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
-    send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload={}))
-    monkeypatch.setattr(client, "send_request", send_request)
-    return client, send_request
-
-
 @pytest.mark.asyncio
 async def test_config_save_all_nested_shape_triggers_install_gate(monkeypatch):
-    client, send_request = _legacy_agent_client(monkeypatch)
+    client = _ready_shared_client()
+    send_request = client.send_request
     monkeypatch.setattr(
         app_web_handlers,
         "_ensure_codex_dependency_available_or_start_install",
@@ -2782,7 +2753,8 @@ async def test_config_save_all_nested_shape_triggers_install_gate(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_install_gate_team_collision_top_level_wins(monkeypatch):
-    client, send_request = _legacy_agent_client(monkeypatch)
+    client = _ready_shared_client()
+    send_request = client.send_request
     ensure_calls: list[None] = []
     monkeypatch.setattr(
         app_web_handlers,
@@ -2813,7 +2785,8 @@ async def test_install_gate_team_collision_top_level_wins(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_config_set_starts_codex_dependency_install_without_saving_codex(monkeypatch):
-    client, send_request = _legacy_agent_client(monkeypatch)
+    client = _ready_shared_client()
+    send_request = client.send_request
     monkeypatch.setattr(
         app_web_handlers,
         "_ensure_codex_dependency_available_or_start_install",
@@ -2837,7 +2810,8 @@ async def test_config_set_starts_codex_dependency_install_without_saving_codex(m
 
 @pytest.mark.asyncio
 async def test_config_set_saves_claude_while_codex_dependency_is_installing(monkeypatch):
-    client, send_request = _legacy_agent_client(monkeypatch)
+    client = _ready_shared_client()
+    send_request = client.send_request
     monkeypatch.setattr(
         app_web_handlers,
         "_ensure_codex_dependency_available_or_start_install",
@@ -3958,8 +3932,8 @@ async def test_document_upload_uses_e2a_for_remote_enterprise_client(monkeypatch
 @pytest.mark.parametrize("metadata", [{"filename": "report.txt"}, {"type": None, "name": "report.txt"}])
 async def test_document_persist_pre_uploads_oversized_untyped_media(monkeypatch, metadata):
     monkeypatch.setattr("agent_gateway.routing.agent_http_bridge.E2A_PAYLOAD_MAX_BYTES", 5)
-    client, send_request = _legacy_agent_client(monkeypatch)
-    send_request.return_value = SimpleNamespace(ok=True, payload={"path": "/uploads/report.txt"})
+    send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload={"path": "/uploads/report.txt"}))
+    client = _ready_shared_client(send_request)
     channel = _bind(agent_client=client)
     item = {**metadata, "base64Data": base64.b64encode(b"report").decode("ascii")}
 
@@ -4450,14 +4424,12 @@ async def test_task_asr_rejects_invalid_config_protocol(monkeypatch, payload):
 
 
 @pytest.mark.asyncio
-async def test_memory_portal_open_forwards_to_agentserver_with_trusted_connection_identity(monkeypatch):
+async def test_memory_portal_open_forwards_to_agentserver_with_trusted_connection_identity():
     from e2a.constants import E2A_AUTH_SESSION_PARAM_KEY
 
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     payload = {"status": "ready", "mode": "sdk", "url": "http://127.0.0.1:12345/portal/#access=synthetic"}
     send = AsyncMock(return_value=SimpleNamespace(ok=True, payload=payload))
-    monkeypatch.setattr(client, "send_request", send)
+    client = _ready_shared_client(send)
     channel = _bind(agent_client=client)
     ws = SimpleNamespace(_jiuwen_auth_session="authenticated-session")
     await channel.methods["memory.portal.open"](

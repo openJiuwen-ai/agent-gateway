@@ -49,7 +49,7 @@ def test_gateway_package_import_stays_lazy() -> None:
 def test_lazy_reexports_remain_usable() -> None:
     code = (
         "from agent_gateway import (\n"
-        "    AgentServerClient, WebSocketAgentServerClient, ChannelManager,\n"
+        "    AgentServerClient, ChannelManager,\n"
         "    GatewayHealthCheckService, HEALTH_CHECK_CHANNEL_ID,\n"
         "    HealthCheckConfig, IHealthCheck, MessageHandler,\n"
         ")\n"

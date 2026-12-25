@@ -19,8 +19,9 @@ from agent_gateway.channel_manager.tui.tui_connect import (
 )
 from agent_gateway.common.config_panel import tui_models_handlers
 from agent_gateway.heartbeat import HeartbeatServiceUnavailableError
-from agent_gateway.routing.agent_client import WebSocketAgentServerClient
 from agent_gateway.routing.protocol_runtime import ProtocolRuntime, ProtocolRuntimeConfig
+from agent_gateway.southbound.client import SouthboundAgentClient
+from agent_gateway.southbound.orchestration.static.client import build_static_client
 
 
 class FakeGatewayServer:
@@ -161,8 +162,8 @@ def _register(server, **kwargs):
     register_cli_handlers(CliHandlersBindParams(channel=server, path="/tui", **kwargs))
 
 
-def _offline_local_client() -> WebSocketAgentServerClient:
-    return WebSocketAgentServerClient()
+def _offline_local_client() -> SouthboundAgentClient:
+    return build_static_client("ws://agentserver:18092", shared_directory_layout=True)
 
 
 def _assert_control_method_unavailable(server: FakeGatewayServer) -> None:

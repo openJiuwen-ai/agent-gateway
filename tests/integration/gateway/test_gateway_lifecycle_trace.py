@@ -16,7 +16,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from websockets.legacy.server import serve
 
 from agent_gateway import telemetry
-from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+from agent_gateway.southbound.data.websocket import WebSocketConnection
 from agent_gateway.extensions.agentos.agentos_router.registry_client import RegistryClient, RegistryConfig
 
 
@@ -150,7 +150,7 @@ async def test_preparation_headers_reach_real_websocket_handshake(prep_tracing):
         await socket.wait_closed()
 
     server = await serve(handler, "127.0.0.1", 0)
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     try:
         with telemetry.bind_request_trace(parent):
             await client.connect(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}",

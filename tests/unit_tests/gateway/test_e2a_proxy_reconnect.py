@@ -11,7 +11,7 @@ from websockets.exceptions import ConnectionClosedError
 from e2a.agent_models import AgentResponse
 from e2a.wire_codec import encode_agent_response_for_wire
 from e2a.message import ReqMethod
-from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+from agent_gateway.southbound.data.websocket import WebSocketConnection
 from agent_gateway.routing.e2a_proxy import fetch_agent_unary, proxy_unary_request
 
 
@@ -119,7 +119,7 @@ def _connection_identity(call):
 
 @pytest.mark.parametrize("entry", ["proxy", "fetch"])
 async def test_proxy_recovers_after_disconnect_without_replaying_requests(transport, entry):
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     try:
         await client.connect("ws://agentserver:18092", extra_headers={"Authorization": "Bearer test"})
         assert (await invoke(client, entry))[0]
@@ -158,7 +158,7 @@ async def test_real_server_restart_recovers_through_proxy(entry):
                 response_id=request["request_id"],
             )))
 
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     try:
         async with serve(server, "127.0.0.1", 0, process_request=authenticate) as listener:
             port = listener.sockets[0].getsockname()[1]
@@ -180,7 +180,7 @@ async def test_real_server_restart_recovers_through_proxy(entry):
 
 
 async def test_inflight_request_is_not_replayed_after_disconnect(transport):
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     try:
         await client.connect("ws://agentserver:18092")
         socket = transport.sockets[0]
@@ -203,7 +203,7 @@ async def test_inflight_request_is_not_replayed_after_disconnect(transport):
 
 @pytest.mark.parametrize("entry", ["proxy", "fetch"])
 async def test_proxy_retries_on_next_request_after_connection_refused(transport, entry):
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     try:
         await client.connect("ws://agentserver:18092")
         await drop(client, transport.sockets[0])
@@ -221,7 +221,7 @@ async def test_proxy_retries_on_next_request_after_connection_refused(transport,
 
 @pytest.mark.parametrize("entry", ["proxy", "fetch"])
 async def test_explicit_disconnect_after_transport_loss_disables_reconnect(transport, entry):
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     await client.connect("ws://agentserver:18092")
     await drop(client, transport.sockets[0])
     await client.disconnect()
@@ -232,7 +232,7 @@ async def test_explicit_disconnect_after_transport_loss_disables_reconnect(trans
 
 
 async def test_concurrent_proxy_requests_wait_for_one_reconnect_handshake(transport):
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     tasks = []
     try:
         await client.connect("ws://agentserver:18092")
@@ -261,7 +261,7 @@ async def test_concurrent_proxy_requests_wait_for_one_reconnect_handshake(transp
 
 @pytest.mark.parametrize("entry", ["proxy", "fetch"])
 async def test_reconnect_timeout_closes_partial_socket_and_allows_next_request(transport, entry):
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     try:
         await client.connect("ws://agentserver:18092")
         await drop(client, transport.sockets[0])
@@ -278,7 +278,7 @@ async def test_reconnect_timeout_closes_partial_socket_and_allows_next_request(t
 
 
 async def test_initial_connect_is_not_duplicated_by_proxy_requests(transport, monkeypatch):
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     connecting = asyncio.Event()
     release = asyncio.Event()
     original_connect = transport.connect
@@ -307,7 +307,7 @@ async def test_initial_connect_is_not_duplicated_by_proxy_requests(transport, mo
 
 
 async def test_second_cancellation_during_cleanup_preserves_reconnect(transport):
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     request = None
     try:
         await client.connect("ws://agentserver:18092")
@@ -342,7 +342,7 @@ async def test_second_cancellation_during_cleanup_preserves_reconnect(transport)
 
 
 async def test_failed_initial_connect_leaves_retries_to_startup(transport):
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     try:
         transport.error = ConnectionRefusedError("not started")
         with pytest.raises(ConnectionRefusedError):

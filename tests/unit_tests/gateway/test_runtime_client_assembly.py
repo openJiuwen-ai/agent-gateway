@@ -18,17 +18,16 @@ from agent_gateway.extensions.manager import ExtensionManager
 from agent_gateway.extensions.registry import ExtensionRegistry
 
 
-def _profile(*, enterprise: bool = False, client_mode: str = "", shared_directory_layout: bool | None = None):
+def _profile(*, enterprise: bool = False, client_mode: str = ""):
     from agent_gateway.startup.deployment_profile import DeploymentProfile
 
-    shared = not enterprise if shared_directory_layout is None else shared_directory_layout
     return DeploymentProfile(
         edition="enterprise" if enterprise else "personal",
         runtime_profile="",
         client_mode=client_mode,
         agent_client_type="websocket",
         managed_routing=False,
-        shared_directory_layout=shared,
+        shared_directory_layout=not enterprise,
         requires_initial_connection=True,
         agent_client_mode="websocket",
     )
@@ -130,19 +129,15 @@ def test_extension_static_client_preserves_declared_layout(enterprise, shared_di
 
 
 @pytest.mark.parametrize("enterprise", [False, True])
-def test_extension_legacy_websocket_client_uses_remote_layout(enterprise):
-    from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+def test_extension_static_client_defaults_to_remote_layout(enterprise):
+    from agent_gateway.southbound.orchestration.static.client import build_static_client
     from agent_gateway.southbound.orchestration.client import assemble_client
 
-    client = WebSocketAgentServerClient()
-    assert client.shared_directory_layout is True
+    uri = "ws://agent:18092"
+    client = build_static_client(uri)
     extension = SimpleNamespace(get_client=lambda: client)
     assembled = assemble_client(
-        extension,
-        profile=_profile(
-            enterprise=enterprise, client_mode="websocket", shared_directory_layout=False,
-        ),
-        uri="ws://agent:18092",
+        extension, profile=_profile(enterprise=enterprise, client_mode="websocket"), uri=uri,
     )
 
     assert assembled is client
