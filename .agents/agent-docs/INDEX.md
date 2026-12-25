@@ -336,6 +336,7 @@ generated: true
 | [F_20261223_1347_cron-event-run-state](features/F_20261223_1347_cron-event-run-state.md) | F | 定时任务唤醒和推送共用运行记录初始化 | mingo007 | 无独立 D：只复用调度器内部的运行记录查找和构造，不改事件、持久化或认领规则。 |
 | [F_20261224_1721_cron-layered-store-factory](features/F_20261224_1721_cron-layered-store-factory.md) | F | Cron 目录分层与统一存储工厂实施与决策归档 | d-0771 | 无独立 D：基于已确认的目录分层、工厂收敛与接口兼容方案实施，未在仓内另建独立设计提案。 |
 | [F_20261224_1936_cron-session-activity](features/F_20261224_1936_cron-session-activity.md) | F | Cron 会话忙态和取消清理共用活动任务筛选规则 | mingo007 | 无独立 D：仅统一调度器内已有的用户、会话和任务存活判断，不改公开接口、取消流程或数据形态。 |
+| [F_20261225_1618_cron-controller-input-preparation](features/F_20261225_1618_cron-controller-input-preparation.md) | F | Cron 控制器创建与更新输入准备拆分实施记录 | d-0771 | 无独立 D：按已确认的定时任务控制器输入准备与写后出口拆分方案实施，未在仓内另建独立设计提案。 |
 | [B_20261204_1115_etcd_watch_reload_retry](bugfix/cron/B_20261204_1115_etcd_watch_reload_retry.md) | B | 恢复 etcd 定时任务监听的重载重试 | Yoggaboomin | 无独立 D：恢复此前的监听重试行为，沿用 etcd 存储已有的退避机制。 |
 | [B_20261204_1517_workspace_result_push_retry](bugfix/cron/B_20261204_1517_workspace_result_push_retry.md) | B | workspace 归属查询失败后重试推送定时任务结果 | Yoggaboomin | 无独立 D：修复既有 workspace 归属过滤中的漏推，沿用当前调度队列，无独立设计。 |
 | [B_20261215_1553_parallel-swarmflow-round](bugfix/cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
