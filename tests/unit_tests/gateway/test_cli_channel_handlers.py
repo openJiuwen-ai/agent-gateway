@@ -199,6 +199,102 @@ async def test_heartbeat_cli_reports_unavailable_and_missing_job_codes():
     assert server.responses[-1]["code"] == "SERVICE_UNAVAILABLE"
 
 
+class _RecordingHeartbeatController:
+    """记录 heartbeat.job.* 调用；error 存在时每次调用都抛出。"""
+
+    def __init__(self, *, error: BaseException | None = None):
+        self.calls: list[tuple] = []
+        self.error = error
+
+    async def _call(self, name, *args, **kwargs):
+        self.calls.append((name, *args, kwargs))
+        if self.error is not None:
+            raise self.error
+        return {"job": {"id": "job-1"}, "jobs": []}
+
+    async def get_meta(self, **kwargs):
+        return await self._call("get_meta", **kwargs)
+
+    async def get_job(self, job_id, **kwargs):
+        return await self._call("get_job", job_id, **kwargs)
+
+    async def update_job(self, job_id, patch, **kwargs):
+        return await self._call("update_job", job_id, patch, **kwargs)
+
+    async def toggle_job(self, job_id, enabled, **kwargs):
+        return await self._call("toggle_job", job_id, enabled, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_cli_job_writes_fall_back_to_connection_user():
+    server = FakeGatewayServer()
+    controller = _RecordingHeartbeatController()
+    _register(server, heartbeat_controller=controller)
+    handlers = server.local_handlers["/tui"]
+    ws = SimpleNamespace(_gateway_user_id="conn-user")
+
+    await handlers["heartbeat.job.update"](
+        ws, "update-1", {"id": "job-1", "patch": {}}, "session-current"
+    )
+    await handlers["heartbeat.job.get"](ws, "get-1", {"id": "job-1"}, "session-current")
+
+    assert controller.calls[0][-1]["user_id"] == "conn-user"
+    assert controller.calls[1][-1]["user_id"] == ""
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_cli_reports_missing_id_before_enabled_type():
+    server = FakeGatewayServer()
+    controller = _RecordingHeartbeatController()
+    _register(server, heartbeat_controller=controller)
+
+    await server.local_handlers["/tui"]["heartbeat.job.toggle"](
+        object(), "toggle-1", {"enabled": "yes"}, "session-current"
+    )
+
+    assert controller.calls == []
+    assert server.responses[-1]["code"] == "BAD_REQUEST"
+    assert server.responses[-1]["error"] == "id is required"
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_cli_converts_unexpected_error_except_meta():
+    server = FakeGatewayServer()
+    _register(server, heartbeat_controller=_RecordingHeartbeatController(error=TypeError("boom")))
+    handlers = server.local_handlers["/tui"]
+
+    await handlers["heartbeat.job.update"](
+        object(), "update-1", {"id": "job-1", "patch": {}}, "session-current"
+    )
+    assert server.responses[-1]["code"] == "INTERNAL_ERROR"
+    assert server.responses[-1]["error"] == "boom"
+
+    with pytest.raises(TypeError):
+        await handlers["heartbeat.job.meta"](object(), "meta-1", {}, "session-current")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error, code", [(RuntimeError, "CONFLICT"), (TypeError, "INTERNAL_ERROR")])
+async def test_heartbeat_cli_keeps_response_failure_mapping_except_meta(error, code):
+    server = FakeGatewayServer()
+    controller = SimpleNamespace(delete_job=AsyncMock(return_value={}), get_meta=AsyncMock(return_value={}))
+    _register(server, heartbeat_controller=controller)
+    handlers = server.local_handlers["/tui"]
+    server.send_response = AsyncMock(side_effect=[error("send failed"), None])
+    ws = object()
+
+    await handlers["heartbeat.job.delete"](ws, "req-1", {"id": "job-1"}, "sess-1")
+
+    controller.delete_job.assert_awaited_once()
+    assert server.send_response.await_count == 2
+    server.send_response.assert_awaited_with(ws, "req-1", ok=False, error="send failed", code=code)
+
+    server.send_response = AsyncMock(side_effect=HeartbeatServiceUnavailableError("send failed"))
+    with pytest.raises(HeartbeatServiceUnavailableError, match="send failed"):
+        await handlers["heartbeat.job.meta"](ws, "req-2", {}, "sess-1")
+    server.send_response.assert_awaited_once()
+
+
 @pytest.mark.asyncio
 async def test_register_cli_handlers_registers_local_methods():
     server = FakeGatewayServer()
