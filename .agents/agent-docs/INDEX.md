@@ -655,6 +655,8 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261218_1202_section-write-snapshot](features/F_20261218_1202_section-write-snapshot.md) | F | 配置段写入复用同一次读取的正文、主键和版本 | mingo007 | 无独立 D：配置仓储内部读写路径优化，并为无主键 YAML 替换补充存储层快照条件删除；无独立设计。 |
+| [F_20261225_1311_storage-scheduled-awaitable-ownership](features/F_20261225_1311_storage-scheduled-awaitable-ownership.md) | F | 存储桥接调度任务所有权 | mingo007 | 无独立 D：单个共享桥接入口的引用生命周期修复，不改变线程模型、调用接口或持久化格式，因此无需独立设计。 |
+| [S_01_async-bridge](specs/storage/S_01_async-bridge.md) | S | 同步存储调用桥接规约 | mingo007 | — |
 
 <a id="module-storage-backends"></a>
 

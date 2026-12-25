@@ -32,6 +32,7 @@ generated: true
 | [southbound/orchestration/managed](#module-southbound-orchestration-managed) |
 | [southbound/orchestration/static](#module-southbound-orchestration-static) |
 | [startup](#module-startup) |
+| [storage](#module-storage) |
 
 <a id="module-channel_manager"></a>
 
@@ -182,3 +183,11 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_harmonyos-compatibility](common/S_01_harmonyos-compatibility.md) | S | Gateway 鸿蒙沙箱启动兼容性规约 | zhuyutong | — |
+
+<a id="module-storage"></a>
+
+## storage
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_01_async-bridge](storage/S_01_async-bridge.md) | S | 同步存储调用桥接规约 | mingo007 | — |
