@@ -726,6 +726,48 @@ def _make_scheduler(store, handler=None, agent_client=None, now_fn=None):
     )
 
 
+@pytest.mark.asyncio
+async def test_cron_session_activity_and_cancellation_share_live_owner_scope(tmp_path):
+    svc = _make_scheduler(CronJobStore(path=tmp_path / "jobs.json"))
+    gate = asyncio.Event()
+    for rid in ("first", "second", "other_user", "other_session", "finished", "pending", "missing", "done"):
+        svc.runs[rid] = CronRunState(
+            run_id=rid, job_id="job", wake_at_iso="", push_at_iso="",
+            exec_user_id="bob" if rid == "other_user" else " alice ",
+            exec_session_id="elsewhere" if rid == "other_session" else " session ",
+            status="pending" if rid == "pending" else "running",
+            finished_at=0.0 if rid == "finished" else None,
+        )
+        if rid != "missing":
+            svc.run_tasks[rid] = asyncio.create_task(asyncio.sleep(0) if rid == "done" else gate.wait())
+    try:
+        await svc.run_tasks["done"]
+        assert not svc.is_session_processing("session")
+        assert await svc.finish_cancelled_session_runs("session") == 0
+        assert svc.is_session_processing(" session", user_id="alice ")
+        assert await svc.finish_cancelled_session_runs("session ", user_id=" alice") == 2
+        assert {rid for rid, task in svc.run_tasks.items() if task.cancelled()} == {"first", "second"}
+        assert not svc.is_session_processing("session", user_id="alice")
+        assert await svc.finish_cancelled_session_runs("session", user_id="alice") == 0
+        assert svc.is_session_processing("session", user_id="bob")
+        assert svc.is_session_processing("elsewhere", user_id="alice")
+    finally:
+        gate.set()
+        await asyncio.gather(*svc.run_tasks.values(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cron_session_activity_counts_current_run_but_cancel_skips_it(tmp_path):
+    svc = _make_scheduler(CronJobStore(path=tmp_path / "jobs.json"))
+    svc.runs["run"] = CronRunState(
+        run_id="run", job_id="job", wake_at_iso="", push_at_iso="",
+        exec_session_id="session", status="running",
+    )
+    svc.run_tasks["run"] = asyncio.current_task()
+    assert svc.is_session_processing("session")
+    assert await svc.finish_cancelled_session_runs("session") == 0
+
+
 # ── project_execution_allowed ────────────────────────────────────────────────
 
 

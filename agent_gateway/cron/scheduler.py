@@ -6,6 +6,7 @@ import itertools
 import json
 import logging
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -908,11 +909,11 @@ class CronSchedulerService:
             asyncio.create_task(self.clear_active_exec_session(job_id))
         self.release_permission_hold_for_session(sid)
 
-    def is_session_processing(self, session_id: str, user_id: str | None = None) -> bool:
-        """Return whether this owner's execution session has an active cron run."""
+    def _active_session_tasks(self, session_id: str, user_id: str | None) -> Iterator[asyncio.Task]:
+        """Select live waiters for one owner and execution session before any cancellation."""
         target_session_id = str(session_id or "").strip()
         if not target_session_id:
-            return False
+            return
         owner = str(user_id or "").strip()
         for run_id, state in self._runs.items():
             if str(state.exec_session_id or "").strip() != target_session_id:
@@ -923,30 +924,20 @@ class CronSchedulerService:
                 continue
             task = self._run_tasks.get(run_id)
             if task is not None and not task.done():
-                return True
-        return False
+                yield task
+
+    def is_session_processing(self, session_id: str, user_id: str | None = None) -> bool:
+        """Return whether this owner's execution session has an active cron run."""
+        return next(self._active_session_tasks(session_id, user_id), None) is not None
 
     async def finish_cancelled_session_runs(self, session_id: str, user_id: str | None = None) -> int:
         """Release local waiters after the AgentServer confirmed cancellation."""
-        target_session_id = str(session_id or "").strip()
-        if not target_session_id:
-            return 0
-        owner = str(user_id or "").strip()
         current_task = asyncio.current_task()
-        tasks = []
-        for run_id, state in list(self._runs.items()):
-            if str(state.exec_session_id or "").strip() != target_session_id:
-                continue
-            if str(state.exec_user_id or "").strip() != owner:
-                continue
-            if state.status != "running" or state.finished_at is not None:
-                continue
-            task = self._run_tasks.get(run_id)
-            # Team timeout cleanup can call MessageHandler from its own run.
-            # Its caller already owns finalization and must not cancel itself.
-            if task is not None and task is not current_task and not task.done():
-                task.cancel()
-                tasks.append(task)
+        # Team timeout cleanup can call MessageHandler from its own run.
+        # Its caller already owns finalization and must not cancel itself.
+        tasks = [task for task in self._active_session_tasks(session_id, user_id) if task is not current_task]
+        for task in tasks:
+            task.cancel()
         if tasks:
             _, pending = await asyncio.wait(tasks, timeout=10)
             if pending:
