@@ -3,13 +3,16 @@
 """企业版专家包上传窄门禁：只处理 ``assets.stage_url`` 与 ``assets.import``。
 
 非企业版直接放行。``kind`` 缺失或不在专家/专家团范围内时直接拒绝，不查
-管理面。开关查询失败关闭。HTTP 与 WS 共用同一入口。
+管理面；放行时 ``params["kind"]`` 改写为规范值。开关查询失败关闭。HTTP 与
+WS 共用同一入口。
 """
 
 from __future__ import annotations
 
 import logging
 from typing import Any
+
+from agent_gateway.common.expert_packages import canonical_kind
 
 logger = logging.getLogger(__name__)
 
@@ -24,26 +27,11 @@ UPLOAD_POLICY_UNAVAILABLE = "ASSET_UPLOAD_POLICY_UNAVAILABLE"
 KIND_REQUIRED = "ASSET_KIND_REQUIRED"
 KIND_NOT_ALLOWED = "ASSET_KIND_NOT_ALLOWED"
 
-_ALLOWED_KINDS = frozenset({"agent_template", "agent_group"})
-_KIND_ALIASES = {
-    "agent_templates": "agent_template",
-    "agent-template": "agent_template",
-    "agent_groups": "agent_group",
-    "agent-group": "agent_group",
-}
-
 _POLICY_CODE_MAP = {
     "SKILL_UPLOAD_UNAUTHORIZED": UPLOAD_UNAUTHORIZED,
     "SKILL_UPLOAD_FORBIDDEN": UPLOAD_FORBIDDEN,
     "SKILL_UPLOAD_POLICY_UNAVAILABLE": UPLOAD_POLICY_UNAVAILABLE,
 }
-
-
-def _normalize_kind(raw: Any) -> str:
-    if not isinstance(raw, str):
-        return ""
-    key = raw.strip().lower()
-    return _KIND_ALIASES.get(key, key)
 
 
 async def enterprise_expert_upload_denial(
@@ -65,12 +53,13 @@ async def enterprise_expert_upload_denial(
         raw_kind = params.get("kind") if isinstance(params, dict) else None
         if raw_kind is None or (isinstance(raw_kind, str) and not raw_kind.strip()):
             return ("enterprise assets.import requires kind", KIND_REQUIRED)
-        kind = _normalize_kind(raw_kind)
-        if kind not in _ALLOWED_KINDS:
+        kind = canonical_kind(raw_kind) if isinstance(raw_kind, str) else None
+        if kind is None:
             return (
                 "enterprise assets.import only allows agent_template or agent_group",
                 KIND_NOT_ALLOWED,
             )
+        params["kind"] = kind
 
     from agent_gateway.enterprise.capabilities.skill_upload.policy import (
         SkillUploadPolicyError,

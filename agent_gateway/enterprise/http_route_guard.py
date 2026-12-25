@@ -7,18 +7,9 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from typing import Any
 
+from agent_gateway.common.http_paths import normalize_route_path
+
 _SKIP_METHODS = frozenset({"HEAD", "OPTIONS"})
-
-
-def normalize_http_path(path: str) -> str:
-    """路径参数名不参与冲突判定，与 mapped 路由表口径一致。"""
-    parts: list[str] = []
-    for part in path.split("/"):
-        if part.startswith("{") and part.endswith("}"):
-            parts.append("{}")
-        else:
-            parts.append(part)
-    return "/".join(parts)
 
 
 def join_http_path(prefix: str, path: str) -> str:
@@ -64,7 +55,7 @@ def duplicate_http_routes(app: Any) -> list[tuple[str, str]]:
     seen: dict[tuple[str, str], str] = {}
     duplicates: list[tuple[str, str]] = []
     for method, path in iter_http_method_paths(getattr(app, "routes", ())):
-        key = (method, normalize_http_path(path))
+        key = (method, normalize_route_path(path))
         if key in seen:
             duplicates.append(key)
             continue

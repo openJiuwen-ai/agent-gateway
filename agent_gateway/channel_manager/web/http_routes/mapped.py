@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 from agent_gateway.common.enterprise_methods import ENTERPRISE_TEAM_CONTROL_METHODS
+from agent_gateway.common.http_paths import normalize_route_path
 from agent_gateway.common.request_method import ASSET_PUBLISH_PATHS
 
 
@@ -1245,20 +1246,10 @@ def validate_mapped_routes(routes: Sequence[WebHttpMappedRoute] | None = None) -
     """Fail fast on duplicate HTTP surfaces (path param names ignored)."""
     seen: set[tuple[str, str]] = set()
     for route in routes if routes is not None else MAPPED_ROUTES:
-        key = (route.http_method, _normalize_path_key(route.path))
+        key = (route.http_method, normalize_route_path(route.path))
         if key in seen:
             raise ValueError(f"duplicate Web HTTP route {route.http_method} {route.path}")
         seen.add(key)
-
-
-def _normalize_path_key(path: str) -> str:
-    parts: list[str] = []
-    for part in path.split("/"):
-        if part.startswith("{") and part.endswith("}"):
-            parts.append("{}")
-        else:
-            parts.append(part)
-    return "/".join(parts)
 
 
 def _catalog_row_from_route(route: WebHttpMappedRoute, *, group: str) -> dict[str, Any]:

@@ -54,8 +54,8 @@ files:
 企业版下，HTTP 与 WebSocket 入口在转发 `assets.stage_url` 和 `assets.import` 到 AgentServer 前，统一经过 `upload_guard.enterprise_expert_upload_denial(...)`：
 
 1. **非企业版**：直接放行。
-2. **`kind` 白名单（仅 `assets.import`）**：缺失或为空返回 `ASSET_KIND_REQUIRED`（400）；规范化后不在 `{"agent_template", "agent_group"}` 内返回 `ASSET_KIND_NOT_ALLOWED`（403），不查管理面。
-3. **模板开关与 Fail-Closed**：校验 `Authorization`（`Bearer ...`）、`cluster_id`、`agent_template_id` 齐全，向管理面查询上下文布尔字段 `allow_local_expert_upload`；缺失凭据或查询异常一律拒绝。
+2. **`kind` 白名单（仅 `assets.import`）**：缺失或为空返回 `ASSET_KIND_REQUIRED`（400）；按公共层 `common/expert_packages.canonical_kind` 规范化（只认 `agent_template(s)` / `agent_group(s)`，区分大小写，不认连字符），不命中返回 `ASSET_KIND_NOT_ALLOWED`（403），不查管理面；命中时把 `params["kind"]` 改写为单数规范值再转发。
+3. **模板开关与 Fail-Closed**：凭据与用户面门禁同源（HTTP 取 `platform_credential`：`Authorization` 头优先，否则 cookie `openjiuwen_user_access_token`）；校验凭据（`Bearer ...`）、`cluster_id`、`agent_template_id` 齐全，向管理面查询上下文布尔字段 `allow_local_expert_upload`；缺失凭据或查询异常一律拒绝。
 4. **HTTP 状态码映射（`web_http_routes.py`）**：
    - `400`：`ASSET_INVALID_PACKAGE`、`ASSET_UNSAFE_PATH`、`ASSET_CREDENTIAL_DETECTED`、`ASSET_KIND_REQUIRED`
    - `401`：`ASSET_UPLOAD_UNAUTHORIZED`
