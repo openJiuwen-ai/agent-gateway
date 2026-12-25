@@ -837,10 +837,15 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
             assert ssl_context is None
             events.append('client.created')
             self.connect = AsyncMock(side_effect=lambda uri: events.append('client.connected'))
+            self.disconnect = AsyncMock()
             self.set_or_update_server_config = Mock()
             self.shared_directory_layout = shared_directory_layout
     monkeypatch.setattr(static_client, 'build_static_client', StaticClient)
-    selected = SimpleNamespace(connect=AsyncMock(side_effect=lambda uri: events.append('extension.connected')), set_or_update_server_config=Mock())
+    selected = SimpleNamespace(
+        connect=AsyncMock(side_effect=lambda uri: events.append('extension.connected')),
+        disconnect=AsyncMock(),
+        set_or_update_server_config=Mock(),
+    )
     config_updater = object()
     create_config_updater = Mock(return_value=config_updater)
     extension = SimpleNamespace(
@@ -854,10 +859,22 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     monkeypatch.setattr(third_agent, 'get_unsupported_third_agent', lambda: third)
     extensions = SimpleNamespace(get_agent_server_client_extension=lambda: extension, get_third_agent_extension=lambda: None)
     monkeypatch.setattr(registry.ExtensionRegistry, 'create_instance', Mock(return_value=extensions))
-    extension_manager = SimpleNamespace(load_all_extensions=AsyncMock(side_effect=lambda: events.append('extensions')), list_extensions=lambda: [])
+    extension_manager = SimpleNamespace(
+        load_all_extensions=AsyncMock(side_effect=lambda: events.append('extensions')),
+        list_extensions=lambda: [],
+        shutdown_all_extensions=AsyncMock(),
+    )
     monkeypatch.setattr(manager, 'ExtensionManager', Mock(return_value=extension_manager))
 
-    handler = SimpleNamespace(set_credential_access=Mock(side_effect=lambda value: events.append('credentials.bound')), start_forwarding=AsyncMock(side_effect=lambda: events.append('forwarding')), set_inbound_pipeline=Mock(), set_outbound_pipeline=Mock(), set_cron_controller=Mock(), set_channel_manager=Mock())
+    handler = SimpleNamespace(
+        set_credential_access=Mock(side_effect=lambda value: events.append('credentials.bound')),
+        start_forwarding=AsyncMock(side_effect=lambda: events.append('forwarding')),
+        stop_forwarding=AsyncMock(),
+        set_inbound_pipeline=Mock(),
+        set_outbound_pipeline=Mock(),
+        set_cron_controller=Mock(),
+        set_channel_manager=Mock(),
+    )
     bindings_seen = []
     def create_handler(client, *, session_login_bindings):
         events.append('handler.created')
@@ -874,7 +891,11 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     store = object()
     monkeypatch.setattr(cron, 'create_gateway_cron_store', AsyncMock(return_value=store))
     monkeypatch.setattr(model_migration, 'migrate_legacy_cron_selections', AsyncMock())
-    scheduler = SimpleNamespace(set_credential_access=Mock(), start=AsyncMock())
+    scheduler = SimpleNamespace(
+        set_credential_access=Mock(),
+        start=AsyncMock(),
+        stop=AsyncMock(),
+    )
     scheduler_factory = Mock(return_value=scheduler)
     monkeypatch.setattr(cron, 'CronSchedulerService', scheduler_factory)
     controller = SimpleNamespace(set_credential_access=Mock(), set_on_channels_changed=Mock(), bind_agent_client=Mock(), bind_startup_waiter=Mock())
@@ -886,7 +907,10 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     monkeypatch.setattr(session_metadata_remote, 'bind_agent_client', session_bind)
     monkeypatch.setattr(mcp_remote, 'bind_agent_client', mcp_bind)
     monkeypatch.setattr(heartbeat, 'HeartbeatControllerProxy', Mock(return_value=object()))
-    probe = SimpleNamespace(start=AsyncMock(side_effect=lambda: events.append('health')))
+    probe = SimpleNamespace(
+        start=AsyncMock(side_effect=lambda: events.append('health')),
+        stop=AsyncMock(),
+    )
     monkeypatch.setattr(health_check, 'GatewayHealthCheckService', Mock(return_value=probe))
     async def background():
         await asyncio.Event().wait()
@@ -901,6 +925,11 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
         shutdown_event=asyncio.Event(), config_saved_factory=Mock(), restart_gateway=Mock(),
         process_start_t0=0.0, startup_import_phases=[], preprocessor=Mock(),
         connect_with_retry=retry, log_stage=events.append, startup_t0=0.0,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "agent_gateway.extensions.agentos.auth_revocation",
+        SimpleNamespace(assemble_revocation=lambda **_kwargs: None),
     )
     value = await services.assemble_services(profile, ctx)
     if extension_client:
@@ -953,6 +982,257 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
         for task in (value._hold_release_task, value._cleanup_task):
             task.cancel()
         await asyncio.gather(value._hold_release_task, value._cleanup_task, return_exceptions=True)
+
+
+def _stub_service_assembly(
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[str],
+    *,
+    fail_health_start: bool = False,
+    fail_channel_manager: bool = False,
+    fail_forwarding_stop: bool = False,
+):
+    background_tasks: list[asyncio.Task] = []
+    from agent_gateway.application import services
+    from agent_gateway.common import config, external_providers
+    from agent_gateway import cron, health_check, heartbeat, cleanup
+    from agent_gateway.extensions import manager, registry
+    from agent_gateway.extensions import redis
+    from agent_gateway.storage_assembly import setup
+    from agent_gateway.routing import third_agent, session_metadata_remote, mcp_remote
+    from agent_gateway.southbound.orchestration import assembly as southbound_assembly
+    from agent_gateway.message_handler import message_handler
+    from agent_gateway.channel_manager import channel_manager
+    from agent_gateway.im_pipeline import inbound as im_inbound, outbound as im_outbound
+    from agent_gateway.enterprise.team import abandoned_hold
+    from agent_gateway.application import preparation
+    from agent_gateway.cron import factory as cron_factory
+    from agent_gateway.startup import deployment_profile
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
+    from agent_gateway.startup.startup_context import StartupContext
+
+    create_task = services.asyncio.create_task
+
+    def track_background_task(coro, **kwargs):
+        task = create_task(coro, **kwargs)
+        name = kwargs.get("name")
+        if name in {"abandoned-hold-release", "background-cleanup"}:
+            background_tasks.append(task)
+        return task
+
+    monkeypatch.setattr(services.asyncio, "create_task", track_background_task)
+    snapshots = {"channels": {}, "health_check": {"every": 60}}
+    monkeypatch.setattr(config, "get_config", lambda: snapshots)
+    monkeypatch.setattr(services, "_load_gateway_runtime_config", lambda _handler: (snapshots, snapshots["health_check"], {}))
+    monkeypatch.setattr(services, "configure_gateway_telemetry", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(deployment_profile, "finalize_deployment_profile", lambda profile, **_kwargs: profile)
+    monkeypatch.setattr(deployment_profile, "log_deployment_profile_drift", lambda *_args, **_kwargs: None)
+
+    registry_value = SimpleNamespace(
+        has_deferred_callbacks=False,
+        get_agent_server_client_extension=lambda: None,
+        get_third_agent_extension=lambda: None,
+        aclose=AsyncMock(side_effect=lambda: events.append("registry.close")),
+    )
+    monkeypatch.setattr(registry.ExtensionRegistry, "create_instance", Mock(return_value=registry_value))
+    monkeypatch.setattr(
+        registry.ExtensionRegistry,
+        "reset_instance",
+        Mock(side_effect=lambda: events.append("registry.reset")),
+    )
+    extension_manager = SimpleNamespace(
+        load_all_extensions=AsyncMock(),
+        list_extensions=lambda: [],
+        shutdown_all_extensions=AsyncMock(side_effect=lambda: events.append("extensions.shutdown")),
+    )
+    monkeypatch.setattr(manager, "ExtensionManager", Mock(return_value=extension_manager))
+
+    storage = object()
+    monkeypatch.setattr(redis, "init_gateway_redis_from_config", AsyncMock())
+    monkeypatch.setattr(setup, "start_gateway_storage", AsyncMock(return_value=storage))
+    monkeypatch.setattr(
+        setup,
+        "teardown_gateway_storage_repositories",
+        AsyncMock(side_effect=lambda _value: events.append("storage.teardown")),
+    )
+
+    client = SimpleNamespace(
+        connect=AsyncMock(),
+        disconnect=AsyncMock(side_effect=lambda: events.append("client.disconnect")),
+        set_or_update_server_config=Mock(),
+    )
+    monkeypatch.setattr(southbound_assembly, "assemble_client", lambda *_args, **_kwargs: client)
+    monkeypatch.setattr(southbound_assembly, "start_client", AsyncMock())
+    monkeypatch.setattr(third_agent, "get_unsupported_third_agent", lambda: object())
+    monkeypatch.setattr(preparation, "preload_web_modules", lambda: None)
+
+    async def stop_forwarding():
+        events.append("forwarding.stop")
+        if fail_forwarding_stop:
+            raise RuntimeError("forwarding stop failed")
+
+    handler = SimpleNamespace(
+        set_credential_access=Mock(),
+        start_forwarding=AsyncMock(side_effect=lambda: events.append("forwarding.start")),
+        stop_forwarding=AsyncMock(side_effect=stop_forwarding),
+        set_inbound_pipeline=Mock(),
+        set_outbound_pipeline=Mock(),
+        set_cron_controller=Mock(),
+        set_channel_manager=Mock(),
+    )
+    monkeypatch.setattr(message_handler, "MessageHandler", Mock(return_value=handler))
+    monkeypatch.setattr(im_inbound, "IMInboundPipeline", Mock(return_value=object()))
+    monkeypatch.setattr(im_outbound, "IMOutboundPipeline", Mock(return_value=object()))
+
+    scheduler = SimpleNamespace(
+        set_credential_access=Mock(),
+        start=AsyncMock(),
+        stop=AsyncMock(side_effect=lambda: events.append("cron.stop")),
+    )
+    monkeypatch.setattr(cron, "create_gateway_cron_store", AsyncMock(return_value=object()))
+    monkeypatch.setattr(cron, "CronSchedulerService", Mock(return_value=scheduler))
+    controller = SimpleNamespace(
+        set_credential_access=Mock(),
+        bind_agent_client=Mock(),
+        bind_startup_waiter=Mock(),
+    )
+    monkeypatch.setattr(cron.CronController, "get_instance", Mock(return_value=controller))
+    monkeypatch.setitem(
+        sys.modules,
+        "agent_gateway.extensions.agentos.auth_revocation",
+        SimpleNamespace(assemble_revocation=lambda **_kwargs: None),
+    )
+    monkeypatch.setattr(cron_factory, "load_cron_store_settings", lambda _config: SimpleNamespace(backend="file"))
+    monkeypatch.setattr(external_providers, "register", Mock())
+    monkeypatch.setattr(session_metadata_remote, "bind_agent_client", Mock())
+    monkeypatch.setattr(mcp_remote, "bind_agent_client", Mock())
+    monkeypatch.setattr(heartbeat, "HeartbeatControllerProxy", Mock(return_value=object()))
+
+    health = SimpleNamespace(
+        start=AsyncMock(side_effect=RuntimeError("health failed") if fail_health_start else None),
+        stop=AsyncMock(side_effect=lambda: events.append("health.stop")),
+    )
+    monkeypatch.setattr(health_check, "GatewayHealthCheckService", Mock(return_value=health))
+
+    async def hold_forever():
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(abandoned_hold, "run_abandoned_hold_release_loop", hold_forever)
+
+    def start_background_cleanup():
+        task = asyncio.create_task(hold_forever())
+        background_tasks.append(task)
+        return task
+
+    monkeypatch.setattr(cleanup, "start_background_cleanup", start_background_cleanup)
+
+    if fail_channel_manager:
+        monkeypatch.setattr(
+            channel_manager,
+            "ChannelManager",
+            Mock(side_effect=RuntimeError("channel manager failed")),
+        )
+    else:
+        monkeypatch.setattr(channel_manager, "ChannelManager", Mock(return_value=SimpleNamespace()))
+
+    profile = DeploymentProfile(
+        edition="enterprise",
+        runtime_profile="",
+        client_mode="",
+        agent_client_type="websocket",
+        managed_routing=False,
+        shared_directory_layout=False,
+        requires_initial_connection=True,
+        agent_client_mode="websocket",
+    )
+    ctx = StartupContext(
+        agent_server_url="ws://example/ws",
+        web_host="127.0.0.1",
+        web_port=0,
+        web_path="/ws",
+        shutdown_event=asyncio.Event(),
+        config_saved_factory=Mock(),
+        restart_gateway=Mock(),
+        process_start_t0=0.0,
+        startup_import_phases=[],
+        preprocessor=Mock(),
+        connect_with_retry=AsyncMock(),
+        log_stage=lambda _stage: None,
+        startup_t0=0.0,
+    )
+    return services, profile, ctx, background_tasks
+
+
+async def test_service_assembly_rolls_back_resources_when_health_start_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    services, profile, ctx, _background_tasks = _stub_service_assembly(
+        monkeypatch, events, fail_health_start=True,
+    )
+
+    with pytest.raises(RuntimeError, match="health failed"):
+        await services.assemble_services(profile, ctx)
+
+    assert events == [
+        "forwarding.start",
+        "cron.stop",
+        "health.stop",
+        "forwarding.stop",
+        "extensions.shutdown",
+        "registry.close",
+        "registry.reset",
+        "client.disconnect",
+        "storage.teardown",
+    ]
+
+
+async def test_service_assembly_cancels_background_tasks_when_final_service_creation_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    services, profile, ctx, background_tasks = _stub_service_assembly(
+        monkeypatch, events, fail_channel_manager=True,
+    )
+
+    with pytest.raises(RuntimeError, match="channel manager failed"):
+        await services.assemble_services(profile, ctx)
+
+    assert events[-8:] == [
+        "cron.stop",
+        "health.stop",
+        "forwarding.stop",
+        "extensions.shutdown",
+        "registry.close",
+        "registry.reset",
+        "client.disconnect",
+        "storage.teardown",
+    ]
+    assert len(background_tasks) == 2
+    assert all(task.cancelled() for task in background_tasks)
+
+
+async def test_service_assembly_rollback_preserves_original_error_when_cleanup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    services, profile, ctx, _background_tasks = _stub_service_assembly(
+        monkeypatch,
+        events,
+        fail_health_start=True,
+        fail_forwarding_stop=True,
+    )
+
+    with pytest.raises(RuntimeError, match="health failed"):
+        await services.assemble_services(profile, ctx)
+
+    assert events[-5:] == [
+        "extensions.shutdown",
+        "registry.close",
+        "registry.reset",
+        "client.disconnect",
+        "storage.teardown",
+    ]
 
 
 async def test_service_shutdown_retains_original_order_and_tolerates_storage_teardown_failure(monkeypatch: pytest.MonkeyPatch) -> None:

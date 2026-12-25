@@ -63,7 +63,11 @@ async def test_standalone_startup_rejects_websocket_fallback_when_router_is_requ
     monkeypatch.setattr(enterprise, "is_enterprise", lambda: False)
     extensions = SimpleNamespace(get_agent_server_client_extension=lambda: None)
     monkeypatch.setattr(registry.ExtensionRegistry, "create_instance", lambda **kwargs: extensions)
-    extension_manager = SimpleNamespace(load_all_extensions=AsyncMock(), list_extensions=lambda: [])
+    extension_manager = SimpleNamespace(
+        load_all_extensions=AsyncMock(),
+        list_extensions=lambda: [],
+        shutdown_all_extensions=AsyncMock(),
+    )
     monkeypatch.setattr(manager, "ExtensionManager", lambda **kwargs: extension_manager)
     monkeypatch.setattr(
         static_client, "build_static_client",
