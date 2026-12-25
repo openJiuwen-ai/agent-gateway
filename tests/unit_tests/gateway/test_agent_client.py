@@ -118,6 +118,9 @@ class AgentClientHarness(WebSocketConnection):
     async def stop_receiver_after_fatal_error_for_test(self, exc: BaseException) -> None:
         await self._stop_receiver_after_fatal_error(exc)
 
+    def get_disconnect_tasks_for_test(self) -> set[asyncio.Task]:
+        return self._disconnect_tasks
+
 
 class ReconnectingAgentClientHarness(AgentClientHarness):
     def __init__(self) -> None:
@@ -135,6 +138,87 @@ class ReconnectingAgentClientHarness(AgentClientHarness):
 def test_agent_client_uses_shared_websocket_limit():
     assert not hasattr(agent_client, "_WS_MAX_SIZE")
     assert agent_client.AGENT_WS_MAX_MESSAGE_BYTES == AGENT_WS_MAX_MESSAGE_BYTES
+
+
+@pytest.mark.asyncio
+async def test_disconnect_waits_for_owned_disconnect_callback() -> None:
+    client = AgentClientHarness()
+    client.set_ws_for_test(PushFramesWebSocket())
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def on_disconnect(_exc: BaseException) -> None:
+        started.set()
+        await release.wait()
+        finished.set()
+
+    client.set_disconnect_handler(on_disconnect)
+    await client.stop_receiver_after_fatal_error_for_test(
+        ConnectionClosedError(None, None),
+    )
+    await started.wait()
+    callback = next(iter(client.get_disconnect_tasks_for_test()))
+
+    disconnect = asyncio.create_task(client.disconnect())
+    await asyncio.sleep(0)
+    assert not disconnect.done()
+
+    release.set()
+    await disconnect
+    assert callback.done()
+    assert finished.is_set()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_handler_can_disconnect_without_waiting_for_itself() -> None:
+    client = AgentClientHarness()
+    client.set_ws_for_test(PushFramesWebSocket())
+    started = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def on_disconnect(_exc: BaseException) -> None:
+        started.set()
+        await client.disconnect()
+        finished.set()
+
+    client.set_disconnect_handler(on_disconnect)
+    await client.stop_receiver_after_fatal_error_for_test(
+        ConnectionClosedError(None, None),
+    )
+    await started.wait()
+    await asyncio.wait_for(finished.wait(), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_disconnect_does_not_cancel_disconnect_callback() -> None:
+    client = AgentClientHarness()
+    client.set_ws_for_test(PushFramesWebSocket())
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def on_disconnect(_exc: BaseException) -> None:
+        started.set()
+        await release.wait()
+        finished.set()
+
+    client.set_disconnect_handler(on_disconnect)
+    await client.stop_receiver_after_fatal_error_for_test(
+        ConnectionClosedError(None, None),
+    )
+    await started.wait()
+    callback = next(iter(client.get_disconnect_tasks_for_test()))
+
+    disconnect = asyncio.create_task(client.disconnect())
+    await asyncio.sleep(0)
+    disconnect.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await disconnect
+    assert not callback.cancelled()
+
+    release.set()
+    await asyncio.wait_for(finished.wait(), timeout=1)
 
 
 @pytest.mark.asyncio
