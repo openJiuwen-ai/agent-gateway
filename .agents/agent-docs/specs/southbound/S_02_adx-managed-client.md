@@ -25,7 +25,8 @@ files:
 
 ## 渠道运行时绑定
 
-- Web/TUI 注册完成后，应用装配层通过 `application/channel_mount.py` 中的 `bind_channel_runtime()` 为客户端安装交互通道握手认证，并绑定渠道订阅与快照函数；`southbound` 不导入 `channel_manager` 实现。
+- Web/TUI 注册完成后，应用装配层通过 `application/channel_mount.py` 中的 `bind_channel_runtime()` 为客户端安装交互通道握手认证，并绑定渠道订阅与快照函数。
+- `ManagedRouter` 仅从 `channel_manager` 导入 `base.ChannelType`，沿用 Web/TUI 连接预热规则，不直接导入渠道管理器或 Web 快照函数。
 - `ManagedRouter.bind_channel_runtime()` 只接收事件订阅函数和渠道快照的选择/合并函数，不引入额外策略类型或模块。快照选择与合并规则仍由渠道模块维护，托管路由只负责按注入函数发送、失败计数、配置代次和 sandbox 标记。
 - ADX 通过独立的 `attach_web_channel()` 挂载容器文件能力，不再覆盖渠道管理器 setter。
 - 只实现旧 `set_channel_manager()` 的扩展客户端继续由应用装配层回退调用；同时实现新旧能力的客户端只走新入口，避免重复订阅。

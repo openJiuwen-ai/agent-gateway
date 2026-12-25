@@ -39,7 +39,7 @@ designs: [D-20261225-1045-managed-router-channel-boundary]
 - `ManagedRouter.bind_channel_runtime()` 直接接收 `select_snapshot` 与 `merge_snapshot` 两个函数，不新增策略类型或南向模块。初次同步和全局扇出改为调用注入函数；未绑定时初次同步跳过、显式同步返回 `False`。
 - 应用层 `bind_channel_runtime()` 并入既有 `application/channel_mount.py`，不新增应用层模块：存在新绑定时先给 Web/TUI 安装认证，再提交订阅函数和快照函数；否则若存在旧 `set_channel_manager()` 则原样调用。新能力优先，避免同时实现两种能力的客户端重复订阅。
 - `ChannelMountPlan` 在 `CLIENT_SUBSCRIBED` 前置条件调用统一绑定入口，保持 Web/TUI 注册先于订阅的原始顺序。
-- `ManagedRouter` 删除北向导入和旧 setter；事件类型过滤继续使用事件契约值，不依赖渠道枚举类。
+- `ManagedRouter` 移除 `ChannelManager` 和 Web 快照函数的直接导入及旧 setter。按 !1311 检视意见，连接预热沿用 `ChannelType.WEB.value` 和 `ChannelType.CLI.value`，不重复定义事件值。
 - ADX 不再覆盖旧 setter，提供的 `attach_web_channel()` 只保留容器文件客户端挂载。它是应用层可检测的窄能力，不参与事件订阅或快照函数绑定。
 
 ## 与设计的偏差
@@ -62,16 +62,18 @@ PR !1311 检视意见要求两个新增模块都不保留：应用层绑定函�
 | 2026-12-25；检视意见修复后定向回归 | PR 分支工作区（`codex/managed-router-channel-boundary`，在 head `12b14a23f` 上按检视意见修改）；Windows，仓库 `.venv` Python 3.14.0 | `pytest tests/unit_tests/gateway/test_channel_runtime_binding.py tests/unit_tests/gateway/test_channel_sync.py tests/unit_tests/extensions/test_adx_control_files.py --no-cov -q -o log_cli=false` | 54 passed，1 failed | 唯一失败为 `test_nonrecursive_mkdir_preserves_filesystem_contract`，需要系统 `sh`，当前 Windows 无此命令 |
 | 2026-12-25；检视意见修复后扩展回归 | 同上 | 上述用例加 `tests/unit_tests/gateway/test_channel_runtime.py`、`tests/unit_tests/extensions/test_agentos_handshake_identity.py`、`tests/unit_tests/gateway/test_application_assembly_contract.py`，并 `--deselect` 依赖 `sh` 的用例 | 157 passed，4 failed，1 deselected | 4 项失败均为 `test_service_assembly_preserves_selection_storage_order_and_single_instances`；在未改动的 PR head 上同样失败，原因是 Python 3.14 将 `extensions/agentos/auth_revocation/service.py` 中 `finally` 内 `return` 的 SyntaxWarning 升级为错误，与本次改动无关 |
 | 2026-12-25；检视意见修复后结构守卫 | 同上 | 源码扫描 `southbound` 对 `channel_manager` 的导入；`python scripts/check_no_jiuwenswarm_import.py` | `southbound` 无 `channel_manager` 导入；无新增 `jiuwenswarm` 引用 | 基线仍保留 6 处 `jiuwenswarm` 引用 |
+| 2026-12-25；恢复枚举后 D-MRB-V-05 | `c1a526b83` 上的修订；Windows，Python 3.14.0 | `pytest tests/unit_tests/extensions/test_agentos_router.py -k 'warm or disconnect or delayed_cleanup or channel_event' --no-cov -o log_cli=false -q` | 35 passed，覆盖 Web/TUI 预热、SSH 不预热、断连和重连清理 | 238 deselected |
+| 2026-12-25；恢复枚举后绑定与依赖回归 | 同上，测试进程 PATH 加入 Git for Windows 的 `bin` 目录 | 上述通道与 ADX 回归的五个文件，加 D-MRB-V-04 挂载失败用例和 `tests/unit_tests/extensions/test_southbound_route_contract.py` | 153 passed，包括依赖 `sh` 的文件系统用例；托管路由的渠道导入仅有 `base.ChannelType` | 未运行全仓测试 |
 
 ### 可见行为、副作用与证据有效范围
 
 渠道快照请求字段、发送时机、失败计数和配置代次由原有测试验证；ADX 文件路由测试验证 Web 通道仍取得容器文件客户端。绑定层测试从 `ChannelMountPlan` 的真实前置条件进入，并分别验证新路径、旧客户端回退和无能力 no-op。
 
-未在 Windows 上验证依赖 `sh` 与符号链接权限的测试，这些测试不涉及本次绑定方向。未执行全仓测试和真实 ADX 联调；候选相关接口、渠道挂载顺序或快照规则变化时需要重跑上述验证。
+依赖 `sh` 的用例已在 Windows 上通过，未复测需要符号链接权限的用例。未执行全仓测试和真实 ADX 联调；候选相关接口、渠道挂载顺序或快照规则变化时需要重跑上述验证。
 
 ## 验证结论
 
-- 已证明范围：应用层新路径完成认证、订阅与快照函数注入；旧客户端入口保留；未绑定快照函数不发快照；现有渠道同步与握手认证行为通过定向回归；南向静态依赖已切断。
+- 已证明范围：应用层新路径完成认证、订阅与快照函数注入；旧客户端入口保留；未绑定快照函数不发快照；渠道同步、握手认证和预热行为通过定向回归；托管路由仅直接引用渠道类型枚举。
 - 未覆盖或未通过的承诺：无已知候选回归未通过；环境相关测试未获得本地通过证据。
 - 可支持的交付判断：设计定义的本地行为验证范围已满足，仍需进入只读检视和远端流水线验证。
 
@@ -85,6 +87,6 @@ PR !1311 检视意见要求两个新增模块都不保留：应用层绑定函�
 
 | 遗留项 | 未处理原因 / 性质 | 影响与现有处置 | 后续入口 / 条件及所需验证 |
 | --- | --- | --- | --- |
-| 本地环境缺少 `sh`、符号链接权限及部分上游扩展模块 | 本地 Windows 环境限制，范围外 | 相关基线测试无法在本机完成；不影响本次定向逻辑证据 | 在具备完整依赖和权限的 CI/开发环境运行相邻扩测 |
+| 本地环境缺少符号链接权限及部分上游扩展模块 | 本地 Windows 环境限制，范围外 | 相关基线测试无法在本机完成；不影响本次定向逻辑证据 | 在具备完整依赖和权限的 CI/开发环境运行相邻扩测 |
 | `test_application_assembly_contract` 的 4 项装配顺序用例在本机失败 | Python 3.14 将 `auth_revocation/service.py` 中 `finally` 内 `return` 的 SyntaxWarning 升级为错误；未改动的 PR head 上同样失败 | 与本次改动无关；本次未修改该模块及其导入链 | 在目标 Python 版本或修复该语法告警后重跑该文件 |
 | 未进行真实 ADX 联调 | 本次只调整装配边界，不改变传输协议 | 实例、WS、快照失败路径由现有单测覆盖 | 发布流水线或 ADX 集成环境运行连接、文件与快照链路 |

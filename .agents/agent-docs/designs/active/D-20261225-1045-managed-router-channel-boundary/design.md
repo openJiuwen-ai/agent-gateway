@@ -91,7 +91,7 @@ flowchart LR
 
 - 选择与依据：北向继续拥有“哪些渠道字段应发给 AgentServer”的规则，装配层把现有选择/合并函数直接注入 `ManagedRouter.bind_channel_runtime()`。南向不新增策略值类型，也不为它新增模块（按 2026-12-25 检视意见“不新增文件”及实施选择修订）。
 - 代价与成立条件：未绑定快照函数的托管客户端不执行渠道快照同步。应用装配在协议入口可用前完成绑定，因此默认生产路径不存在该窗口。
-- 实现体现：`ManagedRouter` 删除北向导入；首次同步和全局扇出只调用注入的选择/合并函数，现有代次、失败计数和发送结构保持不变。
+- 实现体现：`ManagedRouter` 不再直接导入 `ChannelManager` 和 Web 快照函数；首次同步和全局扇出只调用注入的选择/合并函数，现有代次、失败计数和发送结构保持不变。
 - 相关候选：R-02。
 - 确认依据：待本次设计确认。
 
@@ -99,7 +99,7 @@ flowchart LR
 
 - 选择与依据：连接事件会增减用户连接数、取消延迟清理、触发预热并改变 sandbox 同步状态，这些状态与托管实例生命周期同址。只注入“如何订阅”，不把事件消费逻辑移回渠道层。
 - 代价与成立条件：托管路由仍理解事件字段；它不认识产生事件的渠道类。事件契约变化会同时影响事件生产者和消费测试，这是现有跨边界协议。
-- 实现体现：`bind_channel_runtime()` 接收一个订阅函数并注册现有事件处理器。
+- 实现体现：`bind_channel_runtime()` 接收一个订阅函数并注册现有事件处理器。连接预热沿用 `ChannelType.WEB.value` 和 `ChannelType.CLI.value`，不另写渠道字符串。
 - 相关候选：R-01。
 - 确认依据：待本次设计确认。
 
@@ -204,7 +204,7 @@ AgentServer 发送协议不变。仍使用 `ReqMethod.JIUWENMATE_CHANNEL_CONFIG_
 | 实施项 | 模块 / 文件或符号 | 修改内容 | 前置与验证 |
 | --- | --- | --- | --- |
 | I-01 | `application/channel_mount.py` 内的应用层绑定函数 | 在 `CLIENT_SUBSCRIBED` 调用能力选择；安装握手认证、订阅并注入快照函数 | 不新增应用层模块；对应绑定兼容测试 |
-| I-02 | `southbound/orchestration/managed/router.py` | 删除北向导入和旧 setter；新增绑定接口接收快照函数并供两条快照路径使用 | 不新增南向策略模块；I-01 可同时接线；渠道同步回归 |
+| I-02 | `southbound/orchestration/managed/router.py` | 保留 `ChannelType`，删除渠道管理器、快照函数的直接导入和旧 setter；新增绑定接口接收快照函数并供两条快照路径使用 | 不新增南向策略模块；I-01 可同时接线；渠道同步回归 |
 | I-03 | `extensions/adx/router_client.py` | 删除 `ChannelManager` 导入和旧 setter override | 继承新能力；ADX 装配测试 |
 | I-04 | 渠道同步、挂载、ADX 测试 | 注入快照函数、保留旧客户端回退、验证依赖守卫 | 所有行为场景 |
 
@@ -232,7 +232,7 @@ AgentServer 发送协议不变。仍使用 `ReqMethod.JIUWENMATE_CHANNEL_CONFIG_
 | D-MRB-V-03 | 未绑定或已绑定快照函数 | 调用首次同步与全局同步 | 未绑定不发包并返回 `False`；绑定后选择/合并结果、重试、失败上限与代次语义同基线 | `test_channel_sync` 行为测试 |
 | D-MRB-V-04 | ADX 客户端经真实装配入口 | 执行客户端构造和 `AgentOSRouter` 绑定链 | 不再需要 ADX override；使用继承的新能力 | 扩展装配单测 |
 | D-MRB-V-05 | 服务端关闭或连接事件到达 | 注入订阅回调并发送 connected/disconnected | 用户连接计数、预热和延迟清理行为不变 | 托管路由生命周期单测 |
-| D-MRB-V-06 | 静态依赖检查 | AST/源码依赖测试扫描 `southbound` | 不导入 `channel_manager`；北向快照规则仅向下注入 | 仓库定向守卫 |
+| D-MRB-V-06 | 静态依赖检查 | AST 测试扫描托管路由 `router.py` | 从 `channel_manager` 仅导入 `base.ChannelType`；北向快照规则仅向下注入 | 仓库定向守卫 |
 
 开发还必须运行挂载生命周期、ADX、渠道同步和装配契约的相关单测，并在依赖关系或同步状态变化时重跑对应场景。
 
@@ -252,6 +252,7 @@ AgentServer 发送协议不变。仍使用 `ReqMethod.JIUWENMATE_CHANNEL_CONFIG_
 | --- | --- | --- | --- | --- |
 | 2026-12-25 | mingo007（用户） | 初始方案 | 批准进入 `jw-dev` | 确认采用应用层绑定与南向策略注入方案，开始实施 |
 | 2026-12-25 | mingo007（用户） | PR !1311 检视意见 | 两个新增模块都不保留 | 应用层绑定函数并入既有 `application/channel_mount.py`，删除 `channel_client_binding.py`；删除 `channel_snapshot.py`。去掉 `ChannelSnapshotPolicy`、改为 `ManagedRouter.bind_channel_runtime()` 直接接收选择/合并函数是实施选择，理由是应用层装配不必为注入规则再导入南向类型；检视意见只约束不新增文件。据此修订 D-02、5.1、5.2、5.3、5.4 与 I-01/I-02；实施与验证事实记录在对应 feature |
+| 2026-12-25 | mingo007（用户） | PR !1311 连接预热检视 | 保留原预热名单 | 渠道事件值沿用共享枚举；依赖检查仍禁止直接导入渠道管理器和快照实现。 |
 
 ## 11. 参考与交接
 

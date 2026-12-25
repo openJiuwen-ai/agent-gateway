@@ -119,7 +119,7 @@ async def test_channel_mount_uses_the_application_binding_boundary() -> None:
     assert bind.call_args.kwargs["subscribe_events"] is state.subscribe
 
 
-def test_managed_router_has_no_northbound_channel_imports() -> None:
+def test_managed_router_only_imports_channel_type_from_channel_manager() -> None:
     source_path = (
         Path(__file__).resolve().parents[3]
         / "agent_gateway"
@@ -134,10 +134,11 @@ def test_managed_router_has_no_northbound_channel_imports() -> None:
         if isinstance(node, ast.Import):
             imported.extend(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
-            imported.append(node.module)
+            imported.extend(f"{node.module}.{alias.name}" for alias in node.names)
 
-    assert not [
+    channel_imports = [
         name
         for name in imported
         if name == "agent_gateway.channel_manager" or name.startswith("agent_gateway.channel_manager.")
     ]
+    assert channel_imports == ["agent_gateway.channel_manager.base.ChannelType"]

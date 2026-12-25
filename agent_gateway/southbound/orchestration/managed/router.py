@@ -24,6 +24,7 @@ from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 from e2a.message import ReqMethod
 
+from agent_gateway.channel_manager.base import ChannelType
 from agent_gateway.common.retry import jittered_delay
 from agent_gateway.southbound.client import SouthboundAgentClient
 from agent_gateway.southbound.orchestration.managed.agent_manager import (
@@ -253,7 +254,9 @@ USER_DIRECTORY_ENV_KEY = "JIUWENSWARM_USER_DIRECTORY"
 
 _TEAM_MODES = frozenset({"team", "code.team", "team.plan"})
 # Web/TUI 握手成功后预热内置沙箱；SSH/IM 等不走 agentserver WS，不预热。
-_CONNECT_WARMUP_CHANNELS = frozenset({"web", "tui"})
+_CONNECT_WARMUP_CHANNELS = frozenset(
+    {ChannelType.WEB.value, ChannelType.CLI.value}
+)
 
 # create 后先 GET 等到 status=running（端口探针成功），再连 WS。
 # 探针刚过时代理仍可能 502，故保留 deadline 内重试。
