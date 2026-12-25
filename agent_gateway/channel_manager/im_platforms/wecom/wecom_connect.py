@@ -137,6 +137,7 @@ class WecomChannel(BaseChannel):
         self._stream_completed_requests: set[str] = set()
         self._message_storage = MessageStore()
         self._im_platform_adapter: Any = im_platform_adapter
+        self._ack_tasks: set[asyncio.Task[None]] = set()
         # 文件服务
         self._file_service: Any = None
         # IM 附件落盘钩子（Phase 3）
@@ -350,6 +351,30 @@ class WecomChannel(BaseChannel):
                 logger.info("[WecomChannel] 群确认已发送: chat_id=%s text=%s", group_chat_id, ack_text[:50])
         except Exception as e:
             logger.warning("[WecomChannel] 后台群确认发送失败: %s", e)
+
+    def _spawn_ack_task(
+        self,
+        coro: Any,
+        *,
+        name: str,
+    ) -> asyncio.Task[None] | None:
+        """Retain an acknowledgement until completion or channel shutdown."""
+        if self._stopping:
+            coro.close()
+            return None
+        task = asyncio.create_task(coro, name=name)
+        self._ack_tasks.add(task)
+        task.add_done_callback(self._ack_tasks.discard)
+        return task
+
+    async def _drain_ack_tasks(self) -> None:
+        while self._ack_tasks:
+            tasks = tuple(self._ack_tasks)
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._ack_tasks.difference_update(tasks)
 
     def _should_send_group_progress_hint(self, metadata: dict[str, Any]) -> bool:
         """仅对群聊消息展示轻量处理进度。仅在数字分身模式下启用。"""
@@ -1220,11 +1245,17 @@ class WecomChannel(BaseChannel):
                 logger.info("[WecomChannel] 发送消息: chatid=%s len=%d", chatid, len(content))
 
             if msg.group_digital_avatar and self._should_send_interaction_ack(meta):
-                asyncio.create_task(self._send_interaction_ack(meta))
+                self._spawn_ack_task(
+                    self._send_interaction_ack(meta),
+                    name="wecom-interaction-ack",
+                )
             elif msg.group_digital_avatar and self._should_send_group_ack(meta):
                 group_chat_id = str(meta.get("wecom_chat_id") or "").strip()
                 if group_chat_id and group_chat_id != chatid:
-                    asyncio.create_task(self._send_group_ack(meta, content))
+                    self._spawn_ack_task(
+                        self._send_group_ack(meta, content),
+                        name="wecom-group-ack",
+                    )
 
             if self.config.group_digital_avatar:
                 try:
@@ -1356,6 +1387,7 @@ class WecomChannel(BaseChannel):
         self._stream_completed_requests.clear()
 
         self._group_progress.cancel_all()
+        await self._drain_ack_tasks()
 
         if self._connect_task:
             self._connect_task.cancel()
