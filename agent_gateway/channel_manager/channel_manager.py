@@ -902,13 +902,12 @@ class ChannelManager(ABC):
         return task
 
     async def _drain_background_tasks(self) -> None:
-        timeout = _BACKGROUND_TASK_DRAIN_TIMEOUT_SECONDS
         while self._background_tasks:
             tasks = tuple(self._background_tasks)
             for task in tasks:
                 if not task.done():
                     task.cancel()
-            done, pending = await asyncio.wait(tasks, timeout=timeout)
+            done, pending = await asyncio.wait(tasks, timeout=_BACKGROUND_TASK_DRAIN_TIMEOUT_SECONDS)
             self._background_tasks.difference_update(done)
             # 取走已结束任务的异常，避免 "Task exception was never retrieved"。
             await asyncio.gather(*done, return_exceptions=True)
@@ -916,7 +915,8 @@ class ChannelManager(ABC):
                 # 未响应取消的回调继续登记（保留强引用），下次停机再收尾。
                 logger.warning(
                     "[ChannelManager] %d 个回调任务未在 %ss 内结束，保留登记并继续停机: %s",
-                    len(pending), timeout, sorted(task.get_name() for task in pending),
+                    len(pending), _BACKGROUND_TASK_DRAIN_TIMEOUT_SECONDS,
+                    sorted(task.get_name() for task in pending),
                 )
                 return
 
