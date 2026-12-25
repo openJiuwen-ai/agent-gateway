@@ -316,3 +316,34 @@ async def test_user_ids_lists_accounts_with_connections_sorted(
 
     assert index.user_ids() == (ALICE, BOB)
     assert index.connections("nobody") == ()
+
+
+async def test_all_connections_lists_every_account_in_a_stable_order(
+    running: tuple[RevocationSubscription, FakeStore, ConnectionIndex[Any]],
+) -> None:
+    # Accounts come in the order of ``user_ids``, and each account's
+    # connections in registration order: what the close-everything action
+    # walks when the subscription has been paused for too long.
+    _subscription, _store, index = running
+    first, second, third = object(), object(), object()
+
+    index.register(BOB, third)
+    index.register(ALICE, first)
+    index.register(ALICE, second)
+
+    assert index.all_connections() == (first, second, third)
+
+
+async def test_the_index_is_available_until_the_assembler_says_otherwise(
+    running: tuple[RevocationSubscription, FakeStore, ConnectionIndex[Any]],
+) -> None:
+    # The index carries the fact, not the policy: the assembler clears it
+    # when the tolerance for a pause runs out, and sets it again once the
+    # subscription is ready.
+    _subscription, _store, index = running
+
+    assert index.is_available is True
+    index.set_available(False)
+    assert index.is_available is False
+    index.set_available(True)
+    assert index.is_available is True

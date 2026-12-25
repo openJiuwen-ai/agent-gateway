@@ -25,14 +25,18 @@ deletion records.
 from __future__ import annotations
 
 from agent_gateway.extensions.agentos.auth_revocation.assembly import (
+    PAUSE_TOLERANCE_SECONDS,
     SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
     STARTUP_READY_TIMEOUT_SECONDS,
     RevocationRuntime,
     assemble_revocation,
 )
 from agent_gateway.extensions.agentos.auth_revocation.close import (
+    UNAVAILABLE_CLOSE_CODE,
+    UNAVAILABLE_CLOSE_REASON,
     ConnectionCloser,
     close_account_connections,
+    close_all_connections,
 )
 from agent_gateway.extensions.agentos.auth_revocation.cron_cleanup import (
     CONFIRM_DELAY_SECONDS,
@@ -88,14 +92,18 @@ __all__ = [
     "EtcdWatchStalled",
     "EtcdWatchStream",
     "MARK_LEASE_SECONDS",
+    "PAUSE_TOLERANCE_SECONDS",
     "RETRY_DELAYS_SECONDS",
     "RevocationSubscription",
     "SubscriptionState",
     "RevocationRuntime",
     "SHUTDOWN_DRAIN_TIMEOUT_SECONDS",
     "STARTUP_READY_TIMEOUT_SECONDS",
+    "UNAVAILABLE_CLOSE_CODE",
+    "UNAVAILABLE_CLOSE_REASON",
     "assemble_revocation",
     "close_account_connections",
+    "close_all_connections",
     "delete_account_jobs",
     "instance_deletion_key",
     "is_deletion_key",

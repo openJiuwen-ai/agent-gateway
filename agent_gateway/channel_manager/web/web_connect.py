@@ -3343,6 +3343,18 @@ class WebChannel(BaseWsChannel):
         # 放在 gateway.connect 放行之后：被扩展拒绝的连接在此摘除引用，
         # 不会在索引里留下永不释放的登记（检视意见）。
         gate = self._revocation_gate
+        # 订阅暂停过久时本进程不再处理请求：已接受的连接以 1013 关闭（Try Again
+        # Later），客户端保留凭据、退避后重连。经 FastAPI 入口进来的握手在 accept
+        # 之前已经以 503 结束（web_channel_app），这里兜住直接调用本方法的入口。
+        if gate is not None and not gate.is_available:
+            logger.warning(
+                "[WebChannel] connection refused while account status is unavailable path=%s remote=%s",
+                request_path,
+                remote,
+            )
+            await self.unregister_ws(ws)
+            await ws.close(code=1013, reason="account status unavailable")
+            return
         gate_uuid = getattr(ws, "authenticated_user_id", None) if gate is not None else None
         if gate is not None and gate_uuid:
             if not gate.register(gate_uuid, ws):
@@ -3739,6 +3751,19 @@ class WebChannel(BaseWsChannel):
         # 否则 gateway.request 扩展可抢先给出成功应答，绕过账户已删除的
         # 拒绝（检视意见）。HTTP 侧在 dispatch_web_request 入口复核。
         gate = self._revocation_gate
+        # 订阅暂停过久：存量连接由装配方统一以 1013 关闭，关闭之前到达的请求不处理。
+        # 不限于已登记身份的连接：这时拒绝的原因与账户无关。
+        if gate is not None and not gate.is_available:
+            # 每个请求记录一条，暂停期间请求可能很多，所以用 info；暂停本身只记录一次。
+            logger.info(
+                "[WebChannel] request denied while account status is unavailable method=%s request_id=%s",
+                method,
+                req_id,
+            )
+            await self.send_response(
+                ws, req_id, ok=False, error="account status unavailable", code="SERVICE_UNAVAILABLE",
+            )
+            return
         ws_uuid = getattr(ws, _WEB_REVOKATION_UUID_ATTR, None) if gate is not None else None
         if gate is not None and ws_uuid and gate.is_revoked(ws_uuid):
             logger.warning(

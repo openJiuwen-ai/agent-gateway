@@ -580,8 +580,26 @@ def _proxied_account_revoked(channel: Any, iam_user_id: str) -> bool:
     return bool(gate is not None and iam_user_id and gate.is_revoked(iam_user_id))
 
 
+def _gate_unavailable(channel: Any) -> bool:
+    """Whether the process stopped serving because its subscription was paused for too long.
+
+    Unlike a revocation this is not about the account behind the request:
+    nothing is forwarded or delivered, whoever asks, until the gate is
+    available again.
+    """
+    gate = getattr(channel, "_revocation_gate", None)
+    return bool(gate is not None and not gate.is_available)
+
+
 def _revoked_account_response() -> JSONResponse:
     return JSONResponse(status_code=403, content={"error": "account revoked", "code": "FORBIDDEN"})
+
+
+def _unavailable_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={"error": "account status unavailable", "code": "SERVICE_UNAVAILABLE"},
+    )
 
 
 async def _resolve_web_proxy_identity(
