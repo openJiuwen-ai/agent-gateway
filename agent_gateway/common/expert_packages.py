@@ -18,16 +18,6 @@ METADATA_KEY = "expert_packages"
 HEADER_NAME = "X-Jiuwenswarm-Expert-Packages"
 MAX_EXPERT_PACKAGES_JSON_BYTES = 16 * 1024
 
-# 企业版目录不展示的 Hub asset id。公共层只保留这一份，不判断产品形态。
-HIDDEN_HUB_ASSET_IDS = frozenset(
-    {
-        "794db1bfe8884d6897d62d3584894a59",  # 鸿蒙 App 开发专家
-        "f633b145c3ab4e42b89e36fa369b2c00",  # 健康生活顾问
-        "32c223d69b834c35b40bc3935c6f9f67",  # 旅游规划专家团
-        "359f38ea0e77416b8d96d23ae2c12be5",  # 身材管理专家团
-    }
-)
-
 _CANONICAL_KINDS = {
     "agent_template": "agent_template",
     "agent_templates": "agent_template",

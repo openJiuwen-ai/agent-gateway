@@ -50,6 +50,24 @@ _NORTHBOUND: dict[str, dict] = {
         "path_to_param": {"id": "id"},
         "accept_body": True,
     },
+    "agent_templates.create": {
+        "summary": "创建专家包",
+        "query_keys": (),
+        "path_to_param": {},
+        "accept_body": True,
+    },
+    "agent_templates.update": {
+        "summary": "更新专家包",
+        "query_keys": (),
+        "path_to_param": {"id": "id"},
+        "accept_body": True,
+    },
+    "agent_templates.delete": {
+        "summary": "删除专家包",
+        "query_keys": (),
+        "path_to_param": {"id": "id"},
+        "accept_body": True,
+    },
     "agent_groups.list": {
         "summary": "列出可见的专家团",
         "query_keys": (
@@ -61,12 +79,6 @@ _NORTHBOUND: dict[str, dict] = {
     },
     "agent_groups.create": {
         "summary": "创建专家团",
-        "query_keys": (),
-        "path_to_param": {},
-        "accept_body": True,
-    },
-    "agent_groups.import_local": {
-        "summary": "从本地路径导入专家团",
         "query_keys": (),
         "path_to_param": {},
         "accept_body": True,

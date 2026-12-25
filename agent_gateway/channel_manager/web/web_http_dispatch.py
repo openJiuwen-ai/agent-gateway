@@ -674,6 +674,8 @@ async def dispatch_http_request(
         metadata=_ext_attach(_meta, ext=ext),
     )
 
+    from agent_gateway.enterprise.user_plane_auth.identity_center import platform_credential
+
     await invoke_web_request(
         channel,
         method=method,
@@ -682,7 +684,7 @@ async def dispatch_http_request(
         outbound=outbound,
         session_id=session_id,
         user_message=user_message,
-        authorization=read_header_value(hdrs, "authorization") or None,
+        authorization=platform_credential(hdrs) or None,
         cluster_id=_cluster_id_cookie(hdrs) or None,
     )
     return outbound, req_id, session_id

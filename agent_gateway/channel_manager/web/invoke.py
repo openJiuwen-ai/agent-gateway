@@ -199,6 +199,9 @@ async def _invoke_handler(
 from agent_gateway.enterprise.capabilities.skill_upload.guard import (  # noqa: E402
     enterprise_skill_upload_denial,
 )
+from agent_gateway.enterprise.capabilities.experts.upload_guard import (  # noqa: E402
+    enterprise_expert_upload_denial,
+)
 
 
 async def dispatch_web_request(
@@ -264,6 +267,26 @@ async def dispatch_web_request(
         error, code = denial
         logger.warning(
             "[WebChannel] skill upload denied method=%s request_id=%s code=%s",
+            method,
+            request_id,
+            code,
+        )
+        await channel.send_response(
+            outbound, request_id, ok=False, error=error, code=code,
+        )
+        return
+
+    denial = await enterprise_expert_upload_denial(
+        method=method,
+        params=params,
+        authorization=authorization,
+        cluster_id=cluster_id,
+        agent_template_id=agent_template_id,
+    )
+    if denial is not None:
+        error, code = denial
+        logger.warning(
+            "[WebChannel] expert upload denied method=%s request_id=%s code=%s",
             method,
             request_id,
             code,
