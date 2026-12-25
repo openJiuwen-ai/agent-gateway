@@ -373,11 +373,10 @@ async def _assemble_services(
     )
     if revocation is not None:
         cleanups["revocation"] = revocation.stop
-    from agent_gateway.cron.factory import load_cron_store_settings
 
     cron_startup = CronStartup(
         cron_store, cron_scheduler, cron_controller, client,
-        migrate_file=load_cron_store_settings(get_config()).backend == "file",
+        migrate_legacy_model_selection=cron_store.migrate_legacy_model_selection,
     )
     cleanups["cron_startup"] = cron_startup.stop
     cron_controller.bind_startup_waiter(cron_startup.wait_ready)

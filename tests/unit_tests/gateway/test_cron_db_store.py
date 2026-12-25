@@ -319,6 +319,7 @@ async def test_gateway_factory_picks_store(monkeypatch):
         {"gateway": {"cron": {"store_backend": "etcd"}}}
     )
     assert isinstance(enterprise, GatewayDbCronJobStore)
+    assert enterprise.migrate_legacy_model_selection is False
 
     monkeypatch.delenv("GATEWAY_DB_HOST", raising=False)
     with pytest.raises(RuntimeError, match="数据库地址"):

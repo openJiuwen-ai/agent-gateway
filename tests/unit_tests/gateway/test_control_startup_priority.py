@@ -156,7 +156,8 @@ async def test_empty_cron_does_not_query_worker(monkeypatch) -> None:
     monkeypatch.setattr(remote_model_catalog, "fetch_agent_model_rows", fetch)
     scheduler = SimpleNamespace(start=AsyncMock())
     startup = CronStartup(SimpleNamespace(list_jobs=AsyncMock(return_value=[])), scheduler,
-                          SimpleNamespace(mutation_lock=asyncio.Lock()), object(), migrate_file=True)
+                          SimpleNamespace(mutation_lock=asyncio.Lock()), object(),
+                          migrate_legacy_model_selection=True)
     await startup.wait_ready()
     fetch.assert_not_awaited()
     scheduler.start.assert_awaited_once()
@@ -185,7 +186,9 @@ async def test_legacy_cron_migrates_before_dispatch_without_locking_catalog_requ
     monkeypatch.setattr(remote_model_catalog, "fetch_agent_model_rows", fetch)
     migration = AsyncMock(side_effect=migrate)
     monkeypatch.setattr(model_migration, "migrate_legacy_cron_selections", migration)
-    startup = CronStartup(store, scheduler, controller, object(), migrate_file=True)
+    startup = CronStartup(
+        store, scheduler, controller, object(), migrate_legacy_model_selection=True,
+    )
     startup.start()
     await asyncio.sleep(0.01)
     scheduler.start.assert_not_awaited()
@@ -212,7 +215,8 @@ async def test_legacy_cron_shutdown_never_starts_unmigrated_jobs(monkeypatch) ->
     job = SimpleNamespace(model_selection=None, model_name="legacy")
     scheduler = SimpleNamespace(start=AsyncMock())
     startup = CronStartup(SimpleNamespace(list_jobs=AsyncMock(return_value=[job])), scheduler,
-                          SimpleNamespace(mutation_lock=asyncio.Lock()), object(), migrate_file=True)
+                          SimpleNamespace(mutation_lock=asyncio.Lock()), object(),
+                          migrate_legacy_model_selection=True)
     startup.start()
     await started.wait()
     await startup.stop()

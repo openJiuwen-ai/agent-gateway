@@ -14,6 +14,7 @@ generated: true
 
 | 模块 |
 |---|
+| [application](#module-application) |
 | [channel_manager](#module-channel_manager) |
 | [channel_manager/im_platforms/wecom](#module-channel_manager-im_platforms-wecom) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
@@ -27,12 +28,21 @@ generated: true
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
 | [extensions_v2/handler_ops](#module-extensions_v2-handler_ops) |
 | [message_handler](#module-message_handler) |
+| [runtime/cron](#module-runtime-cron) |
 | [southbound/data](#module-southbound-data) |
 | [southbound/orchestration](#module-southbound-orchestration) |
 | [southbound/orchestration/managed](#module-southbound-orchestration-managed) |
 | [southbound/orchestration/static](#module-southbound-orchestration-static) |
 | [startup](#module-startup) |
 | [storage](#module-storage) |
+
+<a id="module-application"></a>
+
+## application
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_01_cron-store-capabilities](runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移能力 | mingo007 | — |
 
 <a id="module-channel_manager"></a>
 
@@ -83,6 +93,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [S_01_cron-store-capabilities](runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移能力 | mingo007 | — |
 | [S_01_workspace_placement](agentos/S_01_workspace_placement.md) | S | 一体机 workspace 归属规约 | Yoggaboomin | — |
 
 <a id="module-enterprise"></a>
@@ -142,6 +153,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_processing-status-dedup](message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
+
+<a id="module-runtime-cron"></a>
+
+## runtime/cron
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_01_cron-store-capabilities](runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移能力 | mingo007 | — |
 
 <a id="module-southbound-data"></a>
 

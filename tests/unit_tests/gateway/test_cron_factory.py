@@ -15,6 +15,7 @@ def _cron_cfg(**kwargs: object) -> dict:
 async def test_factory_default_returns_file_store():
     store = await create_gateway_cron_store({"gateway": {}})
     assert isinstance(store, FileCronJobStore)
+    assert store.migrate_legacy_model_selection is True
 
 
 @pytest.mark.asyncio
@@ -36,6 +37,7 @@ async def test_factory_etcd_without_endpoints_does_not_fallback_to_file():
     )
     assert isinstance(store, EtcdCronJobStore)
     assert not isinstance(store, FileCronJobStore)
+    assert store.migrate_legacy_model_selection is False
     jobs = await store.list_jobs()
     assert jobs == []
 
