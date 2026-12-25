@@ -3327,7 +3327,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 
 #### agent_templates.create
 
-> **网关处理**：**透传**——params 原样转发（仅附录 F.2 通用归一化）。
+> **网关处理**：**透传**——params 原样转发（仅附录 F.2 通用归一化）。企业版用户面 HTTP 映射为 `POST /api/v1/agent-templates/actions/create`，与管理面同步接口 `POST /api/v1/agent-templates` 分离。
 | 参数 | 类型 | 必填 | 默认/校验 | 说明 |
 |------|------|------|----------|------|
 | `id` | string | 是 | 包名校验（违规为普通 ValueError，**非 AGENT_GROUP_\* 码**） | 模板 ID |
@@ -3341,7 +3341,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 
 #### agent_templates.update / delete
 
-> **网关处理**：**透传**——params 原样转发（仅附录 F.2 通用归一化）。
+> **网关处理**：**透传**——params 原样转发（仅附录 F.2 通用归一化）。企业版用户面 HTTP 映射：`update` 为 `PUT /api/v1/agent-templates/{id}`，`delete` 为 `POST /api/v1/agent-templates/{id}/actions/delete`。管理面同步仍使用 `PATCH` / `DELETE /api/v1/agent-templates/{template_id}`。
 | 方法 | 参数 | 说明 |
 |------|------|------|
 | `update` | `id`（只认 id）+ 同 create 的全部可选字段（全量覆写 persona/skills/manifest） | **仅 local 包可改**（marketplace source≠local 拒绝"only local packages can be edited"）；分发层先卸载运行会话中的模板实例使更新立即生效。响应 `{}` |
@@ -3362,8 +3362,33 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 > **网关处理**：**透传**——params 原样转发（仅附录 F.2 通用归一化）。
 | 方法 | 参数 | 说明 |
 |------|------|------|
-| `install` | `id` | **connector 就绪门**（EPM:3220-3243）：manifest 声明的 connector 任一未 connected → `ok:false + {error, pending_connectors:[...]}`（**响应体而非异常**，不落 marketplace）；通过后 installed=true；**整体 120s 超时**（超时报"安装超时，请稍后重试"）。企业隐藏/白名单门在安装前。external harness 包另校验：manifest 不得含 tools/rails/subagents |
+| `install` | `id` | **connector 就绪门**（EPM:3220-3243）：manifest 声明的 connector 任一未 connected → `ok:false + {error, pending_connectors:[...]}`（**响应体而非异常**，不落 marketplace）；通过后 installed=true；**整体 120s 超时**（超时报"安装超时，请稍后重试"）。企业白名单门在安装前。external harness 包另校验：manifest 不得含 tools/rails/subagents |
 | `uninstall` | `id`（name 别名仅用于运行实例定位） | 先卸载运行会话实例；仅查 local/built_in；connector MCP 记录不回收。**响应**：声明过 connector → `{"notice":"本装备依赖的 connector 仍保持连接，可在 MCP 管理页断开"}`，否则 `{}` |
+
+#### assets.stage_url / assets.import（企业版专家包上传）
+
+> **网关处理**：企业版 HTTP 与 WebSocket 入口在转发前执行专家包上传门禁（`enterprise/capabilities/experts/upload_guard.py`），通过后透传。个人版不执行门禁。HTTP 映射：`assets.stage_url` 为 `POST /api/v1/assets/actions/stage-url`，`assets.import` 为 `POST /api/v1/assets/import`。
+
+| 方法 | 参数 | 说明 |
+|------|------|------|
+| `stage_url` | `url`（本租户 OBS 预签名 URL）、`name`（文件名，非法文件名拒绝） | 仅企业版。AgentServer 只读取本租户对象前缀下的对象，写入受控暂存根。**响应**：`{path}`，供 `assets.import` 使用 |
+| `import` | `path`（暂存路径）、`kind` | 企业版 `kind` **必填**，仅允许 `agent_template` / `agent_group`，且须与包内容一致。**响应**：`{kind, id, pending_connectors?}` |
+
+- **门禁顺序**：`assets.import` 先校验 `kind`（不查管理面）；再按 `Authorization`、`cluster_id`、`agent_template_id` 向管理面查询 Agent 上下文开关 `allow_local_expert_upload`，失败关闭。
+- **错误码**：
+
+| code | HTTP | 触发条件 |
+|------|------|---------|
+| `ASSET_KIND_REQUIRED` | 400 | 企业版 `assets.import` 未带 `kind` |
+| `ASSET_KIND_NOT_ALLOWED` | 403 | `kind` 不是专家/专家团，或与包内容不一致 |
+| `ASSET_UPLOAD_DISABLED` | 403 | 当前 Agent 模板未开启 `upload_local_expert` |
+| `ASSET_UPLOAD_UNAUTHORIZED` | 401 | 管理面拒绝用户凭据 |
+| `ASSET_UPLOAD_FORBIDDEN` | 403 | 用户无权访问该 Agent 上下文 |
+| `ASSET_UPLOAD_POLICY_UNAVAILABLE` | 503 | 凭据或上下文缺失，或管理面不可达、响应非法 |
+| `ASSET_INVALID_PACKAGE` / `ASSET_UNSAFE_PATH` / `ASSET_CREDENTIAL_DETECTED` | 400 | 包结构非法 / 路径或 URL 越界 / 包内含凭据 |
+| `ASSET_ALREADY_EXISTS` | 409 | 同 ID 资产已存在 |
+| `ASSET_BUILTIN_READ_ONLY` | 403 | 与内置资产 ID 相同 |
+| `ASSET_LIMIT_EXCEEDED` | 413 | 超过体积或文件数限制 |
 
 #### plugin_packages.*
 
