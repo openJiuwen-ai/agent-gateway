@@ -2611,6 +2611,8 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 
 #### skills.import_local
 
+技能包格式错误（`SKILL_INVALID_PACKAGE`）和 `SKILL.md` 元数据错误（`SKILL_INVALID_METADATA`）均返回 HTTP 400。响应保留业务错误码、错误消息、`error.details` 和 `request_id`，便于调用方提示用户修正技能包。
+
 > **网关处理**：**透传**——params 原样转发（仅附录 F.2 通用归一化）。
 | 参数 | 类型 | 必填 | 默认/校验 | 说明 |
 |------|------|------|----------|------|
