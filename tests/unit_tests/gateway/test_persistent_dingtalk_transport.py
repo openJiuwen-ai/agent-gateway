@@ -388,6 +388,36 @@ async def test_claimed_route_rejects_whitelist_and_robot_identity_mismatch():
     callback.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_stop_drains_owned_background_tasks_before_closing_http():
+    channel = _channel()
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    http_closed_after_cancel = []
+
+    async def callback(_event):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    async def close_http():
+        http_closed_after_cancel.append(cancelled.is_set())
+
+    channel.set_persistent_inbound_callback(callback)
+    channel._http.aclose.side_effect = close_http
+    channel.enqueue_persistent_event(_callback())
+    task = next(iter(channel._background_tasks))
+    await started.wait()
+
+    await channel.stop()
+
+    assert task.done()
+    assert http_closed_after_cancel == [True]
+    assert not channel._background_tasks
+
+
 def test_routing_keys_keep_the_default_app_on_the_legacy_key():
     router = MagicMock(spec=RobotMessageRouter)
     ordinary = DingTalkChannel(DingTalkConfig(client_id="ordinary"), router)

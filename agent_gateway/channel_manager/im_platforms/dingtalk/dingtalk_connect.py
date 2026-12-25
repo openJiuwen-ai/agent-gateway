@@ -781,6 +781,14 @@ class DingTalkChannel(BaseChannel):
                 logger.warning(f"等待钉钉 Stream 任务取消时出错: {e}")
         self._stream_task = None
 
+        # Drain owned callbacks before their HTTP and SDK dependencies disappear.
+        pending_tasks = tuple(self._background_tasks)
+        for task in pending_tasks:
+            task.cancel()
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+        self._background_tasks.clear()
+
         # 关闭 WebSocket 连接
         if self._client and hasattr(self._client, 'websocket') and self._client.websocket:
             try:
@@ -809,11 +817,6 @@ class DingTalkChannel(BaseChannel):
         if self._http:
             await self._http.aclose()
             self._http = None
-
-        # 取消未完成的后台任务
-        for task in self._background_tasks:
-            task.cancel()
-        self._background_tasks.clear()
 
     def _is_token_valid(self) -> bool:
         """检查当前令牌是否有效"""
