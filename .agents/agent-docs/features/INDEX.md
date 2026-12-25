@@ -36,6 +36,7 @@ generated: true
 | [enterprise](#module-enterprise) |
 | [enterprise/capabilities/experts](#module-enterprise-capabilities-experts) |
 | [enterprise/config/effective](#module-enterprise-config-effective) |
+| [enterprise/config/manager_config](#module-enterprise-config-manager_config) |
 | [enterprise/config/manager_config/core/quota](#module-enterprise-config-manager_config-core-quota) |
 | [extensions/adx](#module-extensions-adx) |
 | [extensions/agentos](#module-extensions-agentos) |
@@ -288,6 +289,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261218_1121_effective-config-ttl](F_20261218_1121_effective-config-ttl.md) | F | 企业生效配置缓存按写入时间回收过期项 | mingo007 | 无独立 D：单模块内部重构，沿用已有 TTL、并发查询与失效语义。 |
+
+<a id="module-enterprise-config-manager_config"></a>
+
+## enterprise/config/manager_config
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261225_1315_runtime-config-refresh-task-ownership](F_20261225_1315_runtime-config-refresh-task-ownership.md) | F | 运行时配置刷新任务所有权 | mingo007 | 无独立 D：单个企业通知模块的引用生命周期修复，不改变防抖、协议或 HTTP 调用，因此无需独立设计。 |
 
 <a id="module-enterprise-config-manager_config-core-quota"></a>
 
