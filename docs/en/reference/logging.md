@@ -32,6 +32,8 @@ The two configuration templates shipped with Gateway no longer carry levels, so 
 
 The location of the logs is also set in the `logging` section: `unified_dir` is the directory of all logs, and `gateway` and `runtime` can each be a section whose `dir` is the location of that directory. The location is also read from `config-gateway.yaml` first, then from the `config.yaml` shared with JiuwenSwarm for what that file does not set. See the JiuwenSwarm log documentation for the form and the rules.
 
+In both files, `logging.unified_dir`, `logging.gateway.dir`, and `logging.runtime.dir` accept double-quoted Windows paths such as `"D:\jiuwenswarm\logs"` and `"\\server\share\logs"`. Single quotes, forward slashes, and YAML-escaped backslashes also work.
+
 The process reads log directory settings on first use. Restart the service after changing a log directory to apply the new location.
 
 ## Hot-path logging contract

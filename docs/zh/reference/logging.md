@@ -32,6 +32,8 @@
 
 日志的位置也在 `logging` 段改：`unified_dir` 是所有日志的目录；`gateway`、`runtime` 可以各写一段，段里的 `dir` 是这个目录的位置。位置同样先看 `config-gateway.yaml`，那里没有写时，看和 JiuWenSwarm 共用的 `config.yaml`。写法和规则见 JiuwenSwarm 的日志文档。
 
+这两个配置文件的 `logging.unified_dir`、`logging.gateway.dir` 和 `logging.runtime.dir` 都兼容双引号内的 Windows 路径，例如 `"D:\jiuwenswarm\logs"` 和 `"\\server\share\logs"`。单引号、正斜杠和按 YAML 规则转义的反斜杠写法也可以使用。
+
 进程在首次使用时读取日志目录配置。修改目录后重启服务，新的位置才会生效。
 
 ## 热路径日志契约
