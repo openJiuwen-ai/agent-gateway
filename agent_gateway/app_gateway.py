@@ -42,6 +42,7 @@ from agent_gateway.common.protocol_methods import ReqMethod
 # --- Early --dotenv parsing (before jiuwenswarm imports) ---
 from agent_gateway.startup.bootstrap import (
     apply_group_environment,
+    configure_process_file_logging,
     configure_process_logging,
     initialize_early_environment,
     prepare_group_workspace,
@@ -363,6 +364,8 @@ def main() -> None:
             # Early parsing failed - instance not found or workspace missing
             # Error was already printed by parse_dotenv_early()
             raise SystemExit(1)
+
+    configure_process_file_logging()
 
     # Everything below that uses the execution SDK (the registries, the extensions)
     # logs through it. Its logging has to be configured before the first of them

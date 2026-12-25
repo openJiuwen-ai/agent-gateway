@@ -99,26 +99,117 @@ def test_group_environment_preserves_explicit_capabilities(tmp_path: Path, monke
     assert stages == ["runtime_environment_applied"]
 
 
-def test_process_logging_writes_in_selected_workspace(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("base_level", "gateway_levels", "file_level"),
+    [
+        ("INFO", "    level: ERROR\n    files:\n      runtime.log: WARNING\n", "WARNING"),
+        ("WARNING", "", "WARNING"),
+        ("INFO", "    level: ERROR\n    files:\n      runtime.log: INFO\n", "INFO"),
+    ],
+)
+def test_process_logging_writes_in_selected_workspace(
+    tmp_path: Path, base_level: str, gateway_levels: str, file_level: str,
+) -> None:
+    config = tmp_path / "data" / "config"
+    config.mkdir(parents=True)
+    (config / "config.yaml").write_text(
+        f"logging:\n  level: {base_level}\n  gateway:\n    dir: gateway-custom\n    max_bytes: 4096\n"
+        f"    backup_count: 3\n{gateway_levels}"
+        "  runtime:\n    dir: old-runtime\n    level: ERROR\n    max_bytes: 150\n    backup_count: 7\n"
+        "    files:\n      openjiuwen_runtime.log: CRITICAL\n",
+        encoding="utf-8",
+    )
     result = subprocess.run(
         [sys.executable, "-c", "\n".join([
             "from pathlib import Path",
-            "from agent_gateway.startup.bootstrap import configure_process_logging",
+            "from agent_gateway.startup.bootstrap import configure_process_file_logging, configure_process_logging",
             "import logging",
             "stages = []",
             "configure_process_logging(stages.append)",
-            "logging.getLogger('gateway').warning('startup-log-contract')",
+            "gateway = logging.getLogger('gateway')",
+            "assert not any(isinstance(h, logging.FileHandler) for h in gateway.handlers)",
+            "gateway.error('console-only-startup')",
+            "configure_process_file_logging()",
+            "logging.getLogger('gateway').error('startup-log-contract')",
+            "from openjiuwen_runtime.foundation.log import get_logger",
+            "get_logger('openjiuwen_runtime.test').info('runtime-filtered')",
+            "get_logger('openjiuwen_runtime.test').warning('runtime-log-contract')",
+            "from e2a import AgentResponse, encode_agent_response_for_wire",
+            "response = AgentResponse(request_id='e2a-probe', channel_id='web', ok=True, payload={'content': 'probe'})",
+            "encode_agent_response_for_wire(response, response_id='reply')",
+            "e2a = logging.getLogger('e2a.wire_codec')",
+            "e2a.warning('e2a-file-warning')",
+            "logging.getLogger('other_library').warning('unrelated warning')",
+            "from openjiuwen.core.common.logging.default.default_impl import SafeRotatingFileHandler",
+            "(handler,) = logging.getLogger('openjiuwen_runtime').handlers",
+            "assert logging.getLogger('e2a').handlers == [handler]",
+            "assert isinstance(handler, SafeRotatingFileHandler)",
+            "assert (handler.maxBytes, handler.backupCount) == (4096, 3)",
+            "assert any(isinstance(h, SafeRotatingFileHandler) for h in gateway.handlers)",
             "assert stages == ['third_party_logging_pinned', 'logging_ready']",
-            "from agent_gateway.common.paths import get_agent_gateway_logs_dir",
+            "from agent_gateway.common.paths import get_agent_gateway_logs_dir, get_runtime_log_file",
+            "from agent_gateway.common.paths import get_user_workspace_dir",
             "assert 'startup-log-contract' in (get_agent_gateway_logs_dir() / 'gateway.log').read_text()",
+            "runtime_file = get_runtime_log_file()",
+            "assert runtime_file.parent.name == 'gateway' and runtime_file.parent.parent.name == 'gateway-custom'",
+            "text = runtime_file.read_text(encoding='utf-8')",
+            "assert 'runtime-log-contract' in text and 'unrelated warning' not in text",
+            "assert text.count('e2a-file-warning') == 1",
+            f"assert ('runtime-filtered' in text) == {file_level == 'INFO'}",
+            f"assert ('[E2A][wire][out] unary request_id=e2a-probe' in text) == {file_level == 'INFO'}",
+            "assert not (get_user_workspace_dir() / 'old-runtime').exists()",
+            "from agent_gateway.common.paths import get_run_dir",
+            "assert not list(runtime_file.parent.glob('*.lock'))",
+            "assert not list((get_run_dir().parent / 'log-locks').glob('*.lock'))",
+            "assert not list(get_run_dir().rglob('*.log*.lock'))",
         ])],
         env=dict(os.environ, JIUWENSWARM_HOME=str(tmp_path),
                  JIUWENSWARM_DATA_DIR=str(tmp_path / "data"), AGENTOS_GATEWAY_LOG_DIR=""),
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=90,
     )
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "console-only-startup" in result.stderr
+    assert "[E2A][wire][out] unary request_id=e2a-probe" in result.stdout
+
+
+def test_runtime_logging_falls_back_to_the_sdk_file_when_core_attach_fails(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    config = data / "config"
+    config.mkdir(parents=True)
+    (config / "config.yaml").write_text(
+        "logging:\n  gateway:\n    files:\n      runtime.log: WARNING\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", "\n".join([
+            "import logging",
+            "from unittest.mock import patch",
+            "from agent_gateway.startup.bootstrap import configure_process_file_logging, configure_process_logging",
+            "from openjiuwen.core.common.logging import LogManager",
+            "configure_process_logging(lambda stage: None)",
+            "with patch.object(LogManager, 'attach_file_handler', side_effect=PermissionError('blocked')):",
+            "    configure_process_file_logging()",
+            "from openjiuwen_runtime.foundation.log import get_logger",
+            "runtime = get_logger('openjiuwen_runtime.test')",
+            "runtime.info('runtime below threshold')",
+            "runtime.warning('runtime fallback marker')",
+            "logging.getLogger('e2a.wire_codec').warning('e2a fallback marker')",
+            "logging.getLogger('unrelated').warning('unrelated warning')",
+        ])],
+        env=dict(os.environ, JIUWENSWARM_HOME=str(tmp_path), JIUWENSWARM_DATA_DIR=str(data)),
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    fallback = data / "logs" / "runtime" / "openjiuwen_runtime.log"
+    text = fallback.read_text(encoding="utf-8")
+    assert "runtime fallback marker" in text
+    assert "e2a fallback marker" in text
+    assert "runtime below threshold" not in text
+    assert "unrelated warning" not in text
 
 
 def test_entrypoint_preserves_startup_phase_order(tmp_path: Path) -> None:
