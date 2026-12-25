@@ -66,6 +66,65 @@ async def test_lifecycle_watchers_stop_cancels_and_drains_tasks(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_lifecycle_watchers_stop_gives_up_on_watcher_that_ignores_cancellation(
+    monkeypatch, caplog,
+):
+    channel = _FakeChannel()
+    ws = object()
+    channel.clients = [ws]
+    started = asyncio.Event()
+    release = asyncio.Event()
+    state = {"ignore": True, "cancellations": 0}
+
+    async def stubborn_call(*args, **kwargs):
+        started.set()
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                state["cancellations"] += 1
+                if not state["ignore"]:
+                    raise
+
+    monkeypatch.setattr(lifecycle_handlers, "fetch_agent_unary", stubborn_call)
+    monkeypatch.setattr(
+        lifecycle_handlers, "_LIFECYCLE_WATCH_STOP_TIMEOUT_SECONDS", 0.05, raising=False,
+    )
+    lifecycle_handlers.register_lifecycle_handlers(channel, lambda: None, lambda: None)
+    stop_watches = getattr(channel, "stop_lifecycle_watches", None)
+    assert callable(stop_watches)
+
+    channel.ensure_lifecycle_watch("u1", ws)
+    await started.wait()
+    watcher = next(
+        (task for task in asyncio.all_tasks() if task.get_name() == "web-lifecycle-events"),
+        None,
+    )
+    assert watcher is not None
+
+    stop_task = asyncio.create_task(stop_watches())
+    try:
+        stopped, _ = await asyncio.wait({stop_task}, timeout=5)
+        returned_in_time = stop_task in stopped
+        still_running = not watcher.done()
+    finally:
+        # 放行并恢复取消语义，失败路径也能干净收束，不会挂住 teardown。
+        state["ignore"] = False
+        release.set()
+        for pending in (stop_task, watcher):
+            if not pending.done():
+                pending.cancel()
+        await asyncio.wait({stop_task, watcher}, timeout=5)
+        await asyncio.sleep(0)
+
+    assert returned_in_time
+    assert state["cancellations"] >= 1
+    assert still_running
+    assert "did not stop within" in caplog.text
+    await stop_watches()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("method", [
     "session.archive", "session.delete", "project.sessions.archive", "project.sessions.delete_archived",
 ])

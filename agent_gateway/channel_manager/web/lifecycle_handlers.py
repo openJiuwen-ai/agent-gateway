@@ -21,6 +21,10 @@ _SESSION_TARGET_METHODS = frozenset({"session.archive", "session.unarchive", "se
 # this deadline so a lost event cannot pin the watcher forever.
 _PENDING_DELETE_TIMEOUT_SECONDS = 300.0
 
+# 停机等待生命周期轮询任务退出的上限（秒）。超时后记录未结束任务并继续停机，
+# 避免不响应取消的轮询把 channel/server 的 stop() 永久挂起。
+_LIFECYCLE_WATCH_STOP_TIMEOUT_SECONDS = 5.0
+
 
 def release_session_context_hook(resolve_message_handler):
     """Build the ``on_session_deleted`` hook that frees per-session context.
@@ -526,7 +530,18 @@ def register_lifecycle_handlers(
         for task in tasks:
             task.cancel()
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            done, still_pending = await asyncio.wait(
+                tasks, timeout=_LIFECYCLE_WATCH_STOP_TIMEOUT_SECONDS,
+            )
+            if done:
+                # 取走已结束任务的异常，避免 "Task exception was never retrieved"。
+                await asyncio.gather(*done, return_exceptions=True)
+            if still_pending:
+                logging.getLogger(__name__).warning(
+                    "lifecycle watchers did not stop within %ss; continuing shutdown: %s",
+                    _LIFECYCLE_WATCH_STOP_TIMEOUT_SECONDS,
+                    sorted(task.get_name() for task in still_pending),
+                )
         watchers.clear()
         watcher_contexts.clear()
         pending_deletes.clear()
