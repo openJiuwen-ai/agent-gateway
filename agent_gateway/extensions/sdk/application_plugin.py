@@ -2,11 +2,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Mapping
 
 from agent_gateway.extensions.sdk.base import BaseExtension
 
 WebSocketEndpoint = Callable[[Any], Awaitable[None]]
+
+
+class PluginRpcError(Exception):
+    """Structured HTTP error raised by an application plugin's ``handle_http_rpc``."""
+
+    def __init__(self, status_code: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status_code = int(status_code)
+        self.code = str(code)
+        self.message = str(message)
 
 
 @dataclass(frozen=True)
@@ -107,6 +117,28 @@ class ApplicationPluginExtension(BaseExtension):
             return None
         candidate = root / "frontend" / "dist"
         return candidate if candidate.is_dir() else None
+
+    def supports_http_rpc(self) -> bool:
+        """Return whether the plugin overrides ``handle_http_rpc``."""
+
+        return type(self).handle_http_rpc is not ApplicationPluginExtension.handle_http_rpc
+
+    async def handle_http_rpc(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        identity: Mapping[str, Any] | None = None,
+    ) -> Any:
+        """Handle ``POST /api/application-plugins/{plugin_id}/rpc``.
+
+        Override to expose a plugin-scoped HTTP RPC endpoint without registering
+        plugin-specific routes in Gateway. Returning ``None`` (the default)
+        indicates that HTTP RPC is not exposed and causes Gateway to return 404.
+        """
+
+        del method, params, identity
+        return None
 
 
 class ManifestApplicationPlugin(ApplicationPluginExtension):

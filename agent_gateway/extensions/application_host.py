@@ -1,18 +1,30 @@
 from __future__ import annotations
 
+import json
+import logging
 from typing import Any, Iterable
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
 
+from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled
 from agent_gateway.extensions.registry import ExtensionRegistry
 from agent_gateway.extensions.sdk.application_plugin import (
     ApplicationPluginExtension,
+    PluginRpcError,
     WebSocketRouteContribution,
 )
 
 
+logger = logging.getLogger(__name__)
+
 APPLICATION_PLUGIN_API_PREFIX = "/api/application-plugins"
+MAX_PLUGIN_RPC_BODY_BYTES = 1_048_576
+APPLICATION_PLUGIN_ASSET_HEADERS: dict[str, str] = {
+    "Cache-Control": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "frame-ancestors 'self'",
+}
 
 
 def _plugins(registry: ExtensionRegistry | None) -> tuple[ApplicationPluginExtension, ...]:
@@ -85,6 +97,46 @@ def iter_websocket_routes(
             yield plugin.plugin_id or plugin.metadata.id, route
 
 
+async def _decide_plugin_http_identity(
+    request: Request,
+) -> tuple[JSONResponse | None, dict[str, Any] | None]:
+    """Authenticate an enterprise user-plane HTTP RPC request fail-closed."""
+    if not user_plane_enabled():
+        return None, None
+    from agent_gateway.enterprise.user_plane_auth.user_plane_gate import (
+        RequestFacts,
+        UserPlaneUnavailable,
+        UserPlaneVerdict,
+        get_user_plane_gate,
+    )
+
+    try:
+        verdict = await get_user_plane_gate().decide(
+            RequestFacts(
+                path=request.url.path,
+                headers=request.headers,
+                query=request.query_params,
+            ),
+            websocket=False,
+        )
+    except UserPlaneUnavailable as exc:
+        logger.warning(
+            "application plugin HTTP RPC denied path=%s reason=user_plane_unavailable detail=%s",
+            request.url.path,
+            exc,
+        )
+        verdict = UserPlaneVerdict.unavailable()
+    if verdict.allowed and verdict.identity is not None:
+        return None, dict(verdict.identity.scope, user_id=verdict.identity.user_id)
+    logger.warning(
+        "application plugin HTTP RPC denied path=%s status=%s code=%s",
+        request.url.path,
+        verdict.status,
+        verdict.code,
+    )
+    return JSONResponse({"detail": verdict.message}, status_code=verdict.status), None
+
+
 def mount_application_plugin_http_routes(
     app: FastAPI,
     registry: ExtensionRegistry | None,
@@ -92,6 +144,54 @@ def mount_application_plugin_http_routes(
     @app.get(APPLICATION_PLUGIN_API_PREFIX)
     async def list_application_plugins() -> dict[str, Any]:
         return application_plugin_manifest(registry)
+
+    @app.post(f"{APPLICATION_PLUGIN_API_PREFIX}/{{plugin_id}}/rpc")
+    async def application_plugin_rpc(plugin_id: str, request: Request) -> Response:
+        rejection, identity = await _decide_plugin_http_identity(request)
+        if rejection is not None:
+            return rejection
+        plugin = _plugin_or_404(registry, plugin_id)
+        if not plugin.is_enabled() or not plugin.supports_http_rpc():
+            raise HTTPException(
+                status_code=404,
+                detail="application plugin HTTP RPC is unavailable",
+            )
+        raw_body = await request.body()
+        if len(raw_body) > MAX_PLUGIN_RPC_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="request body too large")
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="invalid JSON body") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="RPC request body must be a JSON object")
+        method = payload.get("method")
+        if not isinstance(method, str) or not method.strip():
+            raise HTTPException(status_code=400, detail="RPC method must be a non-empty string")
+        params = payload.get("params")
+        if params is None:
+            params = {}
+        elif not isinstance(params, dict):
+            raise HTTPException(status_code=400, detail="RPC params must be a JSON object")
+        try:
+            result = await plugin.handle_http_rpc(
+                method.strip(),
+                params,
+                identity=identity,
+            )
+        except PluginRpcError as exc:
+            return JSONResponse(
+                {"ok": False, "code": exc.code, "error": exc.message},
+                status_code=exc.status_code,
+            )
+        if isinstance(result, Response):
+            return result
+        if result is None:
+            raise HTTPException(
+                status_code=404,
+                detail="application plugin HTTP RPC is unavailable",
+            )
+        return JSONResponse({"ok": True, "payload": result})
 
     @app.get(f"{APPLICATION_PLUGIN_API_PREFIX}/{{plugin_id}}/assets/{{asset_path:path}}")
     async def application_plugin_asset(plugin_id: str, asset_path: str) -> FileResponse:
@@ -107,4 +207,4 @@ def mount_application_plugin_http_routes(
             raise HTTPException(status_code=404, detail="asset not found") from exc
         if not target.is_file():
             raise HTTPException(status_code=404, detail="asset not found")
-        return FileResponse(target, headers={"Cache-Control": "no-cache"})
+        return FileResponse(target, headers=APPLICATION_PLUGIN_ASSET_HEADERS)
