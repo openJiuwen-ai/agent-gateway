@@ -8421,6 +8421,9 @@ class MessageHandler(ABC):
         self._pending_session_cancels.clear()
         self._pending_team_pauses.clear()
         self._session_cancel_waiters.clear()
+        # 被 drain 取消的 flush 不再排空队列；残留的延迟消息若不清，单例重启后
+        # 同会话的第一条消息会把上一轮的消息重放出去。
+        self._session_cancel_deferred.clear()
         self._evolution_approval.clear_all()
         self._session_last_user_query.clear()
         # 同族会话级缓存一并清理：MessageHandler 是进程内单例，停机后重新

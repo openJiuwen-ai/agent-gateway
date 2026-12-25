@@ -7,7 +7,8 @@
 
 设计为组合而非继承：MessageHandler 在 __init__ 中创建 JoinExitHandlers(self)，
 通过 self._h 访问宿主能力（get_session_sharing_registry / agent_client / send_channel_notice /
-publish_robot_messages / resolve_app_id / extract_*_from_ref），避免循环引用与重复代码。
+publish_robot_messages / resolve_app_id / extract_*_from_ref / spawn_background_task），
+避免循环引用与重复代码。
 """
 from __future__ import annotations
 

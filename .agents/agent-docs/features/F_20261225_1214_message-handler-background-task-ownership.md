@@ -45,6 +45,15 @@ drain，确保清理阶段新建的后台任务也被收尾，再清空会话取
 
 无。
 
+## 检视意见处理（GitCode !1314）
+
+| 意见 | 复核结论 | 处理 |
+| --- | --- | --- |
+| 团队忙态释放与群检查入口缺少 `_fire_and_forget_tasks`，测试仍引用已删除的局部任务集合 | 在候选 `6968f3a07` 复核为已修复：`_track_background_task()` 与 `_drain_background_tasks()` 均以 `getattr` 按需建集合，两处 `object.__new__` 测试替身已改用 `_fire_and_forget_tasks`，定向回归 116 passed | 无代码改动 |
+| 停机清空同族取消索引时遗漏 `_session_cancel_deferred`，重启后可能重放上一轮被延迟的消息 | 成立：drain 取消 flush 后 `_running` 守卫阻止重排，残留队列无人持有 | `stop_forwarding()` 在同族索引处补 `self._session_cancel_deferred.clear()`，新增 `test_stop_forwarding_clears_deferred_session_cancel_messages`（修复前该用例失败） |
+| “停机不重排 flush” 用例恒真 | 成立：未登记 `_session_cancel_waiters` 时 finally 分支不可达，`assert_not_awaited` 又用在同步调用上 | 登记 waiter、改用 `MagicMock` + `assert_not_called`，并加“运行中会重排”的正对照；临时去掉 `_running` 守卫后该用例失败 |
+| `JoinExitHandlers` 文档串未列出宿主依赖 `spawn_background_task` | 成立 | 文档串宿主能力清单补 `spawn_background_task` |
+
 ## 实际执行与证据
 
 | 执行日期 / 验证范围 | 实现版本与环境 | 命令 / 复现步骤 | 实际结果 | 未覆盖项 / 失败原因 |
@@ -55,17 +64,22 @@ drain，确保清理阶段新建的后台任务也被收尾，再清空会话取
 | 2026-12-25；流取消、会话输入与 IM 输入 | 工作区候选；Windows、Python 3.14 | `pytest test_message_handler_stream_cancel.py test_session_input_forwarding.py test_im_session_input.py --no-cov` | 209 passed | 无 |
 | 2026-12-25；流终态既有回归 | 工作区候选；Windows、Python 3.14 | `pytest test_issue_5448_zombie_stream_terminal_frame.py test_message_handler_evolution.py --no-cov` | 103 passed，4 failed | 4 项均在基线 Web handler 导入时缺少 `openjiuwen.core.extension.conflicts`，未进入本次差异 |
 | 2026-12-25；CI 失败用例与任务所有权回归 | 工作区候选；Windows、Python 3.14 | `pytest test_join_validation.py test_message_handler_stop_clears_session_caches.py test_message_trace_pipeline.py test_persistent_feishu_transport.py extensions/test_runtime_state_lifecycle.py --no-cov` | 116 passed | 无 |
+| 2026-12-25；检视意见处理后的定向回归（停机、会话取消、追踪、飞书推送、运行态） | 工作区候选；Windows、Python 3.14 | `pytest test_join_validation.py test_message_handler_stop_clears_session_caches.py test_session_cancel_forward_loop.py test_message_trace_pipeline.py test_persistent_feishu_transport.py extensions/test_runtime_state_lifecycle.py --no-cov` | 122 passed | 无 |
+| 2026-12-25；检视意见处理后的命令、模式、审查指令、流取消与输入回归 | 工作区候选；Windows、Python 3.14 | `pytest test_message_handler_evolution.py test_message_handler_mode.py test_message_handler_review_prompt.py test_message_handler_security_review_language.py test_message_handler_security_review_prompt.py test_web_mode_forwarding.py test_message_handler_stream_cancel.py test_session_input_forwarding.py test_im_session_input.py --no-cov` | 363 passed | 无 |
+| 2026-12-25；两条新增/修正用例的反向验证 | 工作区候选；Windows、Python 3.14 | 修复前运行新增的停机清空用例；临时移除 `_flush_session_cancel_deferred` 的 `_running` 守卫后运行不重排用例 | 1 failed、1 failed（均为预期失败，验证后已恢复） | 无 |
 
 ### 可见行为、副作用与证据有效范围
 
 正常请求和命令的返回时机不变。唯一新增的可见副作用在停机：原先脱离所有者的任务会被取消，停机返回前等待其退出，
 避免清理后继续发送消息或访问 AgentServer。测试使用真实 `MessageHandler.stop_forwarding()`、真实会话取消与任务集合，
 AgentServer、通知渠道和远程依赖按既有测试替身隔离。候选任务集合或停机顺序变化后需要重验。
+停机新增清空 `_session_cancel_deferred`：被 drain 取消的 flush 不再排空队列，残留的延迟消息若保留，
+单例重启后同一会话的第一条消息会把上一轮消息重放出去，与停机清空其他会话级缓存的约束一致。
 
 ## 验证结论
 
 - 已证明范围：后台任务纳入统一持有；停机取消并等待，且清理阶段新建的任务也会收尾；`/join` 历史推送经过宿主入口；
-  相关命令、取消、追踪和流终态未回归。
+  停机清空被延迟的同会话消息，重启后不再重放；被取消的 flush 停机后不重排；相关命令、取消、追踪和流终态未回归。
 - 未覆盖或未通过的承诺：4 个既有流终态用例受上游模块缺失阻断，未验证它们的完整 Web 注册路径。
 - 可支持的交付判断：本次任务所有权与停机收尾调整满足验收；上述 4 项属于基线环境缺口。
 
