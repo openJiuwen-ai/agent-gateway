@@ -12,6 +12,7 @@ from e2a.cron_models import (
     CronTargetChannel,
 )
 from agent_gateway.common.mode_matrix import (
+    PTC_CANONICAL_MODES,
     TEAM_PLAN_CODE_MODE,
     TEAM_PLAN_NORMAL_MODE,
     deprecate_mode,
@@ -103,6 +104,10 @@ CRON_JOB_MODES: frozenset[str] = frozenset(
         "team.work.plan",
         "team.code.normal",
         "team.code.plan",
+        *PTC_CANONICAL_MODES,
+        "ptc",
+        "ptc.work",
+        "ptc.code",
     }
 )
 
@@ -123,6 +128,14 @@ _CRON_JOB_MODE_ALIASES: dict[str, str] = {
     # agent.plan 是真实 plan 模式，交由 deprecate_mode 映射。
     "agent.fast": "agent",
     "team.plan": TEAM_PLAN_NORMAL_MODE,
+    # Scheduled tasks created from PTC sessions run in the corresponding Agent mode.
+    "ptc": "agent.work.normal",
+    "ptc.work": "agent.work.normal",
+    "ptc.work.normal": "agent.work.normal",
+    "ptc.work.plan": "agent.work.plan",
+    "ptc.code": "agent.code.normal",
+    "ptc.code.normal": "agent.code.normal",
+    "ptc.code.plan": "agent.code.plan",
 }
 
 
@@ -130,7 +143,7 @@ def normalize_cron_job_mode(raw: Any, *, default: str = CRON_JOB_DEFAULT_MODE) -
     """Normalize and validate a cron job execution mode (strict, for create/update APIs).
 
     先处理 legacy 别名，再经 ``deprecate_mode`` 映射到当前 canonical
-    三段模式；新 canonical 原样通过。
+    三段模式；PTC 模式归一为对应的单 Agent 模式。
     """
     if raw is None:
         return default
