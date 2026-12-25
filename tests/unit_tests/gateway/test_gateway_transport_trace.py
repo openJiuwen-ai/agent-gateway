@@ -73,6 +73,7 @@ async def test_stream_ends_before_yielding_complete_and_ignores_tail(monkeypatch
         assert call.name == 'gw.e2a.request'
         assert call.attributes['session_id'] == 's'
         assert call.attributes['gateway.outcome'] == parent.outcome == ('failed' if error else 'success')
+        assert call.attributes.get('error.type') == ('agent_response' if error == 'legacy' else error)
         assert (call.status.status_code == trace.StatusCode.ERROR) == bool(error)
         assert 'private' not in call.to_json()
         assert [e.name for e in call.events].count('response.first') == 1
@@ -238,6 +239,8 @@ async def test_wire_context_and_scope_cleanup(monkeypatch, stream, derived):
     assert call.attributes['rpc.system'] == 'e2a'
     assert call.attributes['is_stream'] is stream
     assert call.attributes['gateway.outcome'] == ('cancelled' if stream else 'success')
+    assert 'error.type' not in call.attributes
+    assert ('response_wait_timeout_ms' in call.attributes) == (not stream)
     assert call.parent.span_id == parent.span.get_span_context().span_id
     assert remote.span_id == call.context.span_id
     assert not parent.finished
@@ -277,6 +280,7 @@ async def test_send_failure_is_not_a_successful_send(monkeypatch):
     call, = exporter.get_finished_spans()
     assert call.status.status_code == trace.StatusCode.ERROR
     assert call.attributes['gateway.reason'] == 'ValueError'
+    assert call.attributes['error.type'] == 'ValueError'
     assert [event.name for event in call.events] == ['send.failed', 'response.failed']
     assert 'broken' not in call.to_json()
     assert not client._message_queues
@@ -345,6 +349,8 @@ async def test_unary_timeout_cleans_queue_and_reports_timeout(monkeypatch):
     assert operation.outcome == 'timeout'
     call, = exporter.get_finished_spans()
     assert call.attributes['gateway.outcome'] == 'timeout'
+    assert call.attributes['response_wait_timeout_ms'] == 10
+    assert call.attributes['error.type'] == 'AgentServerUnaryTimeout'
     assert call.status.status_code == trace.StatusCode.ERROR
     assert not client._message_queues
     operation.finish('timeout')

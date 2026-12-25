@@ -287,6 +287,9 @@ class AgentRuntime:
         )
 
     def attach_to_envelope(self, envelope: E2AEnvelope) -> None:
+        # Only the resolved runtime is trusted. Incoming channel_context can be client-supplied.
+        if current_request_trace() is not None:
+            envelope._gateway_trace_target = (self.info.sandbox_id, self.info.agent_type)
         envelope.channel_context["agent_id"] = self.info.agent_id
         envelope.channel_context["agent_type"] = self.info.agent_type
         if self.info.sandbox_id:
@@ -691,7 +694,7 @@ class AgentManager:
                                      links=[owner_trace] if owner_trace is not None else None) as operation:
                     await runtime.wait_until_settled(wait_timeout)
                     if operation is not None and runtime.info.sandbox_id:
-                        operation.span.set_attribute("instance_id", runtime.info.sandbox_id)
+                        operation.set_attribute("instance_id", runtime.info.sandbox_id)
                     if operation is not None and runtime.is_failed():
                         operation.record_outcome("failed", reason="creator_failed")
                     elif operation is not None and runtime.is_deleted():

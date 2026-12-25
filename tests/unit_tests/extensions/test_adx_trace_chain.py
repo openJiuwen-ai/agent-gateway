@@ -11,6 +11,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from agent_gateway import telemetry
+from agent_gateway.common.log_masking.infra_utils import masked_with_fp
 from agent_gateway.extensions.adx.control_client import AdxControlClient, AdxControlError, AdxCreateTimeout
 from agent_gateway.extensions.agentos.agentos_router.backend import AgentNotVisibleError
 from tests.unit_tests.extensions.test_adx_router import _config, _router
@@ -21,7 +22,7 @@ TRACEPARENT = f"00-{TRACE_HEX}-{'b' * 16}-01"
 
 
 @pytest.mark.asyncio
-async def test_create_and_delete_forward_trace(monkeypatch, tmp_path, exporter):
+async def test_detached_create_invoke_and_delete_forward_trace(monkeypatch, tmp_path, exporter):
     config = _config(monkeypatch)
     created = False
     requests = []
@@ -32,7 +33,7 @@ async def test_create_and_delete_forward_trace(monkeypatch, tmp_path, exporter):
         if request.method == "GET":
             rows = [{"id": "test-alice", "tenant_id": "appliance", "status": "running"}]
             return httpx.Response(200, json=rows if created else [])
-        if request.method == "POST":
+        if request.method == "POST" and request.url.path.endswith("/environments"):
             created = True
             return httpx.Response(200, json={"environmentId": "test-alice"})
         return httpx.Response(200, json={"success": True})
@@ -46,22 +47,22 @@ async def test_create_and_delete_forward_trace(monkeypatch, tmp_path, exporter):
         )
         assert info.metadata["trace_id"] == TRACE_HEX
 
+        await client.invoke("test-alice", "cmd.run", {}, trace_id=TRACE_HEX)
         await client.delete_sandbox("test-alice", trace_id=TRACE_HEX)
     finally:
         await client.close()
 
-    creates = [request for request in requests if request.method == "POST"]
-    assert creates and all(part[1] == TRACE_HEX for part in (
-        request.headers["traceparent"].split("-") for request in requests
-    ))
+    assert all(request.headers["traceparent"].split("-")[1] == TRACE_HEX for request in requests)
     assert all(request.headers["x-trace-id"] == TRACE_HEX for request in requests)
     parents = {(f"{s.context.trace_id:032x}", f"{s.context.span_id:016x}"): s.name
                for s in exporter.get_finished_spans()}
     assert [parents[tuple(r.headers["traceparent"].split("-")[1:3])] for r in requests] == [
-        "adx.control.request", "adx.control.request", "adx.environment.wait", "adx.control.request",
+        "adx.control.request", "adx.control.request", "adx.environment.wait",
+        "adx.control.invoke", "adx.control.request",
     ]
     # ADX replay identity stays independent of the business trace.
-    assert creates[0].headers["x-request-id"].startswith("create-")
+    create, = (r for r in requests if r.url.path.endswith("/environments"))
+    assert create.headers["x-request-id"].startswith("create-")
 
 
 @pytest.fixture
@@ -134,7 +135,42 @@ async def test_retirement_wait_aggregates_queries_but_traces_delete(monkeypatch,
     assert wait.attributes["poll.count"] == 3 and wait.attributes["gateway.outcome"] == "success"
     assert wait.attributes["poll.last_error"] == "HTTP 503"
     assert request.name == "adx.control.request" and request.parent.span_id == wait.context.span_id
+    assert delete.url.path == "/api/environment/v1/environments/old"
+    assert request.attributes["adx.path"] == "/api/environment/v1/environments/{environment}"
     assert delete.headers["traceparent"] == f"00-{create.trace_id}-{request.context.span_id:016x}-01"
+
+
+@pytest.mark.asyncio
+async def test_delivery_wait_and_web_proxy_share_masked_environment(tmp_path, monkeypatch, exporter):
+    async with _network(tmp_path, monkeypatch) as (router, messages, _, _):
+        owner = telemetry.start_request_trace("request", "chat.send", channel="web", connection_id="c")
+        with telemetry.bind_request_trace(owner):
+            assert (await router.send_request(_request())).ok
+            runtime = await router._resolve_agent(_request())
+        owner.finish("success")
+        target = messages[-1]["channel_context"]["sandbox_id"]
+        assert "alice" in target and "_gateway_trace_target" not in messages[-1]
+        reused = next(event for event in owner.span.events if event.name == "agent.reused")
+        expected = masked_with_fp(target)
+        assert "alice" not in expected and reused.attributes["instance_id"] == expected
+        spans = exporter.get_finished_spans()
+        entry, = (s for s in spans if s.name == "gw.session.message")
+        delivery, = (s for s in spans if s.name == "gw.e2a.request")
+        waits = [s for s in spans if s.name == "adx.environment.wait"]
+        assert waits
+        for span in (entry, delivery, *waits):
+            assert span.attributes["environment.id"] == expected
+        assert delivery.attributes["agent_type"] == "jiuwenswarm"
+
+        # Expose a test Web endpoint on the same running sandbox.
+        router._agent_manager._runtimes[runtime.key].info.metadata["web_port"] = 18789
+        for protocol in ("http", "ws"):
+            with telemetry.trace_operation("gw.web_proxy.request", root=True) as proxy:
+                assert await router.resolve_web_endpoint("alice", "jiuwenswarm", protocol)
+            assert proxy.span.attributes["environment.id"] == expected
+        with telemetry.trace_operation("gw.session.message", root=True) as unrelated:
+            assert await router.resolve_web_endpoint("alice", "jiuwenswarm", "http")
+        assert "environment.id" not in unrelated.span.attributes
 
 
 @pytest.mark.asyncio
@@ -298,7 +334,8 @@ async def test_user_waiting_for_background_reconnect_keeps_own_trace(tmp_path, m
         wait, = (s for s in exporter.get_finished_spans() if s.name == "gw.agent.ws.wait")
         assert wait.parent.span_id == owner.span.get_span_context().span_id
         assert f"{wait.context.trace_id:032x}" == owner.trace_id
-        assert f"{wait.links[0].context.trace_id:032x}" == headers["traceparent"].split("-")[1]
+        assert owner.trace_id != headers["traceparent"].split("-")[1]
+        assert not wait.links  # The unsampled reconnect has no exported target.
 
 
 @pytest.mark.asyncio
@@ -737,6 +774,7 @@ async def test_file_request_span_covers_connect_and_not_transfer(exporter):
 
     spans = {span.name: span for span in exporter.get_finished_spans()}
     file_span = spans["adx.file.request"]
+    assert file_span.attributes["adx.environment"] == masked_with_fp("env1")
     caller_span = spans["caller.work"]
     root = request.span.get_span_context()
 

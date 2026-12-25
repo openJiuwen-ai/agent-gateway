@@ -33,6 +33,7 @@ from agent_gateway.common.ws_diagnostics import (
     format_ws_diagnostics,
 )
 from agent_gateway.common.ws_limits import AGENT_WS_MAX_MESSAGE_BYTES
+from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES
 from agent_gateway.southbound.data.constants import AGENT_REQUEST_TIMEOUT_SECONDS
 from agent_gateway.telemetry import (
     AgentDeliveryTrace,
@@ -786,6 +787,8 @@ class WebSocketConnection:
         # 非流式 API 必须与 AgentServer 的 unary 路径一致；忽略信封上误带的 is_stream=True。
         async with self._request_exchange(envelope, is_stream=False, timeout=timeout) as transport:
             delivery = transport.delivery
+            if delivery.client is not None:
+                delivery.client.set_attribute("response_wait_timeout_ms", round(transport.timeout * 1000, 3))
             response_started = monotonic()
             try:
                 data = await asyncio.wait_for(transport.queue.get(), timeout=transport.timeout)
@@ -931,7 +934,10 @@ class WebSocketConnection:
                 chunk_count += 1
                 failed = delivery.owner is not None and not saw_complete and is_failed_agent_chunk(chunk)
                 if failed:
-                    delivery.record_failure("failed", "agent_response")
+                    payload = getattr(chunk, "payload", None)
+                    event = payload.get("event_type") if isinstance(payload, dict) else None
+                    error_type = event if isinstance(event, str) and event in TERMINAL_ERROR_EVENT_TYPES else ""
+                    delivery.record_failure("failed", "agent_response", error_type=error_type)
                 if chunk_count == 1:
                     delivery.event("response.received", {
                         "outcome": "failed" if failed else "success",
