@@ -22,6 +22,7 @@ from agent_gateway.extensions.application_host import (
     iter_websocket_routes,
     mount_application_plugin_http_routes,
 )
+from agent_gateway.extensions.auth.identity import AuthMethod, IdentitySource
 
 if TYPE_CHECKING:
     from agent_gateway.channel_manager.web.web_connect import WebChannel
@@ -90,7 +91,13 @@ def build_web_channel_app(channel: WebChannel) -> FastAPI:
                     if rejection is not None:
                         await websocket.send_denial_response(rejection)
                         return
-                    websocket.enterprise_plugin_scope = dict(identity.scope, user_id=identity.user_id)
+                    if (
+                        identity.auth_method == AuthMethod.PLATFORM_SESSION
+                        and identity.identity_source == IdentitySource.VERIFIED
+                    ):
+                        websocket.enterprise_plugin_scope = dict(
+                            identity.scope, user_id=identity.user_id,
+                        )
                     original_receive = websocket.receive
 
                     async def receive_checked():

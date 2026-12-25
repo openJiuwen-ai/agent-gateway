@@ -162,6 +162,34 @@ def test_enterprise_plugin_ws_attaches_verified_scope_and_rechecks_frames(
     channel._recheck_user_plane.assert_awaited_once()
 
 
+def test_enterprise_plugin_ws_omits_scope_for_unverified_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = _CapturedConnection()
+    channel = _fake_channel(_DemoWsPlugin(captured), recheck_return=True)
+    app = _mount_plugin_ws_app(monkeypatch, channel)
+
+    unverified = IdentityContract(
+        user_id="alice",
+        scope={"group_id": "grp-1"},
+        auth_method=AuthMethod.DECLARED,
+        identity_source=IdentitySource.FALLBACK_DECLARED,
+    )
+    monkeypatch.setattr(web_channel_app, "user_plane_enabled", lambda: True)
+    monkeypatch.setattr(
+        web_channel_app,
+        "_decide_user_plane_handshake",
+        AsyncMock(return_value=(None, unverified)),
+    )
+
+    client = TestClient(app)
+    with client.websocket_connect("/ws/plugins/demo") as ws:
+        ws.send_text("ping")
+        assert ws.receive_text() == "ok"
+
+    assert captured.scope is None
+
+
 def test_personal_plugin_ws_skips_user_plane_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
