@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Shared Agent Runtime event constants used by Gateway consumers."""
+"""Shared event types and stream failure detection for Gateway consumers."""
 
 from __future__ import annotations
 
@@ -24,4 +24,17 @@ TERMINAL_ERROR_EVENT_TYPES: frozenset[str] = frozenset(
 )
 
 
-__all__ = ["TERMINAL_ERROR_EVENT_TYPES"]
+def is_failed_agent_chunk(chunk: object) -> bool:
+    """Recognize terminal error events and legacy error frames without mutating the payload."""
+    if getattr(chunk, "ok", True) is False:
+        return True
+    payload = getattr(chunk, "payload", None)
+    if not isinstance(payload, dict):
+        return False
+    event = payload.get("event_type")
+    return (isinstance(event, str) and event in TERMINAL_ERROR_EVENT_TYPES) or (
+        event in (None, "") and bool(getattr(chunk, "is_complete", False)) and "error" in payload
+    )
+
+
+__all__ = ["TERMINAL_ERROR_EVENT_TYPES", "is_failed_agent_chunk"]

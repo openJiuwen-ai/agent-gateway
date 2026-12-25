@@ -388,6 +388,7 @@ generated: true
 | [F_20261222_2138_message-handler-team-ptc-guards](F_20261222_2138_message-handler-team-ptc-guards.md) | F | message_handler 的 team 与 PTC 守卫共用实现 | mingo007 | 无独立 D：两族守卫的同构实现去重，保留同名方法与签名，判定、应答、trace 与日志不变。 |
 | [F_20261223_1402_message-mode-rejection-events](F_20261223_1402_message-mode-rejection-events.md) | F | Team 与 PTC 模式拒绝回包共用事件发布逻辑 | mingo007 | 无独立 D：MessageHandler 内部复用四条模式拒绝路径的回包逻辑，判断顺序和事件契约不变，无需独立设计。 |
 | [F_20261225_1214_message-handler-background-task-ownership](F_20261225_1214_message-handler-background-task-ownership.md) | F | MessageHandler 统一持有并收尾后台任务 | mingo007 | 无独立 D：仅统一既有 MessageHandler 内部后台任务的所有权，不改变外部接口、任务语义或数据形态，无需独立设计。 |
+| [F_20261225_1631_southbound-readability](F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 
 <a id="module-routing"></a>
 
@@ -414,6 +415,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261223_0216_runtime-event-dataclass](F_20261223_0216_runtime-event-dataclass.md) | F | 删除 runtime/events 中零消费方的 RuntimeEvent 数据类 | mingo007 | 无独立 D：纯删除零消费方的数据类与其工厂方法，保留在用常量，不改在用路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
+| [F_20261225_1631_southbound-readability](F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 
 <a id="module-runtime-cron"></a>
 
@@ -440,6 +442,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261224_1535_retire-websocket-client](F_20261224_1535_retire-websocket-client.md) | F | 退役 WebSocket 兼容客户端并明确南向发送契约 | zhuyutong | 无独立 D：沿用 GitCode 议题 477 已确认的第三阶段，未另建独立设计。 |
+| [F_20261225_1631_southbound-readability](F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 
 <a id="module-southbound-control"></a>
 
@@ -458,6 +461,7 @@ generated: true
 | [F_20261223_1552_adx-websocket-connection](F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 | [F_20261224_2005_managed-ws-attempt](F_20261224_2005_managed-ws-attempt.md) | F | 托管 WebSocket 建连结果与追踪归属一同登记和清理 | mingo007 | 无独立 D：只合并连接池内部同一次建连的两份登记，不改变南向接口、重试、复用或关闭规则。 |
 | [F_20261225_1252_websocket-disconnect-callback-ownership](F_20261225_1252_websocket-disconnect-callback-ownership.md) | F | 南向 WebSocket 断连回调任务所有权 | mingo007 | 无独立 D：单组件内的生命周期归属修复，沿用现有断连通知契约，不涉及独立方案选择或跨模块装配，因此无需独立设计。 |
+| [F_20261225_1631_southbound-readability](F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 
 <a id="module-southbound-orchestration"></a>
 

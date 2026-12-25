@@ -25,7 +25,6 @@ from e2a.wire_codec import (
 )
 from websockets.exceptions import ConnectionClosed, PayloadTooBig
 
-from agent_gateway.southbound.client import is_failed_agent_chunk
 from agent_gateway.common.moa_config import redact_moa_credentials
 from agent_gateway.common.ws_diagnostics import (
     describe_ws_exception,
@@ -33,7 +32,7 @@ from agent_gateway.common.ws_diagnostics import (
     format_ws_diagnostics,
 )
 from agent_gateway.common.ws_limits import AGENT_WS_MAX_MESSAGE_BYTES
-from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES
+from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES, is_failed_agent_chunk
 from agent_gateway.southbound.data.constants import AGENT_REQUEST_TIMEOUT_SECONDS
 from agent_gateway.telemetry import (
     AgentDeliveryTrace,
