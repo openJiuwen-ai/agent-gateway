@@ -114,6 +114,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261222_1635_wecom-media-download](F_20261222_1635_wecom-media-download.md) | F | 企业微信按媒体类型处理附件下载 | mingo007 | 无独立 D：仅调整企微内部的媒体下载流程，按文件服务约定传递媒体类型，保留现有落盘目录。 |
+| [F_20261225_1306_wecom-ack-task-ownership](F_20261225_1306_wecom-ack-task-ownership.md) | F | WeCom 数字分身回执任务所有权 | mingo007 | 无独立 D：单渠道内的生命周期归属修复，沿用既有回执语义，不涉及跨模块契约或方案选择，因此无需独立设计。 |
 
 <a id="module-channel_manager-im_platforms-welink"></a>
 
