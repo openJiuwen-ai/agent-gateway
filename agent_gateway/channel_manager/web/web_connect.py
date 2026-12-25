@@ -3191,6 +3191,12 @@ class WebChannel(BaseWsChannel):
             ).identity
         setattr(ws, "connection_identity", identity)
         _routing = dict(identity.scope)
+        if (
+            _user_plane is not None
+            and _user_plane.auth_method == "platform-session"
+            and _user_plane.identity_source == "verified"
+        ):
+            setattr(ws, "enterprise_plugin_scope", dict(_user_plane.scope, user_id=_user_plane.user_id))
         setattr(ws, "_web_routing", _routing)
         # 展示身份（Manager 计算的 agent_name/agent_id/模板 id）随连接保存，
         # 每条消息再写入 metadata.agent_identity 供 AgentServer 落盘。

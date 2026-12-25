@@ -85,6 +85,24 @@ def build_web_channel_app(channel: WebChannel) -> FastAPI:
             async def _plugin_endpoint(websocket: WebSocket) -> None:
                 if route_contribution.check_origin and await _reject_disallowed_origin(websocket):
                     return
+                if user_plane_enabled():
+                    rejection, identity = await _decide_user_plane_handshake(websocket)
+                    if rejection is not None:
+                        await websocket.send_denial_response(rejection)
+                        return
+                    websocket.enterprise_plugin_scope = dict(identity.scope, user_id=identity.user_id)
+                    original_receive = websocket.receive
+
+                    async def receive_checked():
+                        frame = await original_receive()
+                        if (
+                            frame["type"] == "websocket.receive"
+                            and not await channel._recheck_user_plane(websocket, identity)
+                        ):
+                            return {"type": "websocket.disconnect", "code": 1008}
+                        return frame
+
+                    websocket.receive = receive_checked
                 plugin = (
                     plugin_registry.get_application_plugin(plugin_identifier)
                     if plugin_registry is not None
