@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import inspect
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import replace
@@ -16,10 +16,16 @@ from agent_gateway.extensions_v2._business_invocation import Invocation, current
 from agent_gateway.extensions_v2.business_models import (
     EVENT_CONTRACTS,
     EVENT_MESSAGE_NORMALIZE,
+    AdmissionInput,
+    Admitted,
+    AnonymousPrincipal,
     BusinessContext,
     DirectResponse,
+    IdentityVerifyInput,
     NormalizedMessages,
     Rejected,
+    ResolvedPrincipal,
+    VerifiedEvidence,
 )
 from agent_gateway.extensions_v2.business_streams import release_invocation_streams
 
@@ -91,6 +97,45 @@ def register_business_events(bus: Any) -> None:
 
     for event_type in EVENT_CONTRACTS:
         bus.register_event_type(event_type, match_pattern_subset, core)
+
+
+def make_identity_verify(
+    *,
+    provider: str,
+    resolve: Callable[[], Awaitable[ResolvedPrincipal | AnonymousPrincipal | Rejected]],
+) -> Callable[[IdentityVerifyInput], Awaitable[VerifiedEvidence | Rejected]]:
+    """Bind verification to this invocation, leaving principal caching to the caller."""
+    async def identity_verify(value: IdentityVerifyInput) -> VerifiedEvidence | Rejected:
+        if value.provider != provider:
+            return Rejected("NOT_SUPPORTED", "identity provider is not configured for this request")
+        if value.credential_ref is not None:
+            return Rejected("FORBIDDEN", "credential reference does not belong to this invocation")
+        principal = await resolve()
+        if isinstance(principal, Rejected):
+            return principal
+        if not isinstance(principal, ResolvedPrincipal):
+            return Rejected("UNAUTHENTICATED", "current request has no verified identity")
+        return VerifiedEvidence(
+            provider=value.provider, subject=principal.principal_id,
+            claims=principal.attributes, provenance=principal.provenance,
+        )
+
+    return identity_verify
+
+
+def make_native_admission(
+    *,
+    intent: str,
+    attributes: Mapping[str, Any],
+    label: str,
+) -> Callable[[AdmissionInput], Awaitable[Admitted | Rejected]]:
+    """Compare against the entry point's original mapping or its explicit snapshot."""
+    async def native_admission(value: AdmissionInput) -> Admitted | Rejected:
+        if value.intent != intent or value.attributes != attributes:
+            return Rejected("NOT_SUPPORTED", f"native {label} admission does not support input changes")
+        return Admitted()
+
+    return native_admission
 
 
 async def invoke_business(
@@ -189,9 +234,7 @@ async def execute_operation(ops: Any, event_type: str, changes: dict[str, Any]) 
 
 async def execute_service(ops: Any, service: str, changes: dict[str, Any]) -> Any:
     """Execute a host-bound output action without registering another event."""
-    from agent_gateway.extensions_v2.business_models import (
-        DeliveryInput, DeliveryReceipt, IdentityVerifyInput, VerifiedEvidence,
-    )
+    from agent_gateway.extensions_v2.business_models import DeliveryInput, DeliveryReceipt
 
     invocation = current_invocation()
     if invocation is None or not invocation.active:

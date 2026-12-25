@@ -14,12 +14,14 @@ from agent_gateway.extensions_v2.business_models import (
     AnonymousPrincipal,
     BusinessContext,
     IdentityInput,
-    IdentityVerifyInput,
-    VerifiedEvidence,
     Rejected,
     ResolvedPrincipal,
 )
-from agent_gateway.extensions_v2.business_runtime import invoke_business
+from agent_gateway.extensions_v2.business_runtime import (
+    invoke_business,
+    make_identity_verify,
+    make_native_admission,
+)
 
 
 def hash_credential(value: str) -> str:
@@ -143,22 +145,15 @@ class A2AAuthenticationMiddleware:
         )
         verified = None
 
-        async def identity_verify(value: IdentityVerifyInput):
-            if value.provider != config.auth_type:
-                return Rejected("NOT_SUPPORTED", "identity provider is not configured for this request")
-            if value.credential_ref is not None:
-                return Rejected("FORBIDDEN", "credential reference does not belong to this invocation")
+        async def _verified_principal():
             nonlocal verified
             if verified is None:
                 verified = await resolve_identity(identity_input)
-            if isinstance(verified, Rejected):
-                return verified
-            if not isinstance(verified, ResolvedPrincipal):
-                return Rejected("UNAUTHENTICATED", "current request has no verified identity")
-            return VerifiedEvidence(
-                provider=value.provider, subject=verified.principal_id,
-                claims=verified.attributes, provenance=verified.provenance,
-            )
+            return verified
+
+        identity_verify = make_identity_verify(
+            provider=config.auth_type, resolve=_verified_principal,
+        )
 
         async def native_identity(value):
             if verified is not None and value.provider == identity_input.provider and value.hint == identity_input.hint:
@@ -195,10 +190,9 @@ class A2AAuthenticationMiddleware:
         admission_input = AdmissionInput(context=context, intent="a2a.ingress")
         admission_attributes = dict(admission_input.attributes)
 
-        async def admit(value: AdmissionInput):
-            if value.intent != admission_input.intent or value.attributes != admission_attributes:
-                return Rejected("NOT_SUPPORTED", "native A2A admission does not support input changes")
-            return Admitted()
+        admit = make_native_admission(
+            intent=admission_input.intent, attributes=admission_attributes, label="A2A",
+        )
 
         admission = await invoke_business(
             "gateway.admission_decide",
