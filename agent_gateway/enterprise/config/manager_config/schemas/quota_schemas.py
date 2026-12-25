@@ -8,12 +8,15 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from agent_gateway.enterprise.team_quota_selection import INT32_MAX
+
 # 与 Manager 侧 INT32 边界对齐：priority 列为 MySQL INT（4 字节，[-2147483648, 2147483647]）。
 # 负数域保留给审批策略（Manager 审批通过下发 priority=-1，可多条并存，不参与 priority 唯一约束），
 # 故下界取 INT32_MIN 而非 0；超大值落库会触发 MySQL 1264 Out of range，
 # 需在 Schema 层提前拦截（issue #200）。
+# INT32_MAX 以 enterprise.team_quota_selection 为权威定义（团队配额三参数与 priority
+# 共用同一 INT 上界），本模块直接复用，不再各自维护一份常量。
 INT32_MIN = -2_147_483_648
-INT32_MAX = 2_147_483_647
 
 
 class PolicyUpsertRequest(BaseModel):
@@ -67,7 +70,13 @@ class PolicyUpsertRequest(BaseModel):
 
 
 class TeamQuotaPolicyUpsertRequest(BaseModel):
-    """团队配额策略投影。``max_teams_per_org`` 为 0 表示不限制组织团队总数。"""
+    """团队配额策略投影。
+
+    ``max_teams_per_user`` / ``max_teammates_per_team`` 取值
+    [1, INT32_MAX]（0 不再是「不限制」别名，直接校验拒绝）；
+    ``max_teams_per_org`` 取值 [0, INT32_MAX]，0 是旧版「不限制」写法，
+    经 ``_normalize_limits`` 归一为 INT32_MAX，落库值域恒为 [1, INT32_MAX]。
+    """
 
     model_config = ConfigDict(extra="ignore")
 
@@ -76,11 +85,21 @@ class TeamQuotaPolicyUpsertRequest(BaseModel):
     policy_desc: str | None = Field(default=None, max_length=512)
     match_expr: Any = None
     priority: int = Field(default=0, ge=INT32_MIN, le=INT32_MAX)
-    max_teams_per_user: int = Field(default=5, ge=1, le=1000)
-    max_teammates_per_team: int = Field(default=5, ge=1, le=1000)
-    max_teams_per_org: int = Field(default=0, ge=0, le=1000)
+    max_teams_per_user: int = Field(default=INT32_MAX, ge=1, le=INT32_MAX)
+    max_teammates_per_team: int = Field(default=INT32_MAX, ge=1, le=INT32_MAX)
+    max_teams_per_org: int = Field(default=INT32_MAX, ge=0, le=INT32_MAX)
     source: str = Field(default="manual", max_length=32)
     enabled: bool = True
+
+    @model_validator(mode="after")
+    def _normalize_limits(self) -> "TeamQuotaPolicyUpsertRequest":
+        # Write-time normalization (INV-2, D-20261225-1743-team-quota-int32max):
+        # X/Y accept [1, INT32_MAX] only (0 is rejected by field validation);
+        # legacy Z=0 ("unlimited") is stored as INT32_MAX so every stored row
+        # is in [1, INT32_MAX] and readers never see a 0 limit.
+        if self.max_teams_per_org == 0:
+            self.max_teams_per_org = INT32_MAX
+        return self
 
 
 class TeamSwarmflowConfigPayload(BaseModel):
