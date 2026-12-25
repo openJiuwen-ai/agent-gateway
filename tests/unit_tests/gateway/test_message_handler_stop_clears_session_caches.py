@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -100,3 +101,71 @@ async def test_stop_forwarding_clears_awaiting_host_completion() -> None:
     await handler.stop_forwarding()
 
     assert handler._awaiting_host_completion == {}
+
+
+@pytest.mark.asyncio
+async def test_stop_forwarding_cancels_and_waits_for_background_tasks() -> None:
+    handler = _handler()
+    started = asyncio.Event()
+
+    async def background() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    task = asyncio.create_task(background())
+    handler._fire_and_forget_tasks.add(task)
+    try:
+        await started.wait()
+        await handler.stop_forwarding()
+
+        assert task.cancelled()
+        assert handler._fire_and_forget_tasks == set()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_stop_forwarding_drains_background_task_spawned_during_cleanup() -> None:
+    handler = _handler()
+    spawned: list[asyncio.Task] = []
+
+    async def child() -> None:
+        await asyncio.Event().wait()
+
+    async def producer() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            spawned.append(handler.spawn_background_task(child(), name="cleanup-child"))
+
+    producer_task = asyncio.create_task(producer())
+    handler._non_stream_chat_tasks["req-1"] = producer_task
+    await asyncio.sleep(0)
+
+    await handler.stop_forwarding()
+
+    assert len(spawned) == 1
+    assert spawned[0].cancelled()
+    assert handler._fire_and_forget_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_stopped_handler_does_not_reschedule_cancelled_session_flush() -> None:
+    handler = _handler()
+    pending = asyncio.create_task(asyncio.Event().wait())
+    handler._session_cancel_deferred["sess-1"] = [object()]
+    handler._ensure_session_cancel_flush = AsyncMock()
+    flush = asyncio.create_task(handler._flush_session_cancel_deferred("sess-1", pending))
+    await asyncio.sleep(0)
+    flush.cancel()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await flush
+    finally:
+        if not pending.done():
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+
+    handler._ensure_session_cancel_flush.assert_not_awaited()

@@ -1900,9 +1900,15 @@ class MessageHandler(ABC):
         if operation is not None:
             operation.retain_delivery()
         try:
-            task = asyncio.create_task(self.send_channel_notice(
-                {"id": msg.id, "meta_data": msg.metadata}, msg.channel_id, msg.session_id, text,
-            ))
+            task = self.spawn_background_task(
+                self.send_channel_notice(
+                    {"id": msg.id, "meta_data": msg.metadata},
+                    msg.channel_id,
+                    msg.session_id,
+                    text,
+                ),
+                name="traced-channel-notice",
+            )
         except BaseException:
             if operation is not None:
                 operation.release_delivery(reason="task_start_failed")
@@ -2858,7 +2864,7 @@ class MessageHandler(ABC):
                 mode_str, channel_id, reply_session_id,
             )
             if user_infos is not None:
-                asyncio.create_task(
+                self.spawn_background_task(
                     self.send_channel_notice(
                         user_infos,
                         channel_id,
@@ -2878,7 +2884,7 @@ class MessageHandler(ABC):
         if user_infos is None:
             return True
         if old_mode != state.mode:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self._mode_change_cancel_and_notice(
                     ModeChangeCancelParams(
                         user_infos=user_infos,
@@ -2891,7 +2897,7 @@ class MessageHandler(ABC):
                 )
             )
         else:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos,
                     channel_id,
@@ -2918,10 +2924,10 @@ class MessageHandler(ABC):
         各自时机取值（/persist 在改写消息之后取新 session_id）。
         """
         if self._gateway_hook_handler:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self._gateway_hook_handler.on_session_start(new_sid, source=channel_type)
             )
-        asyncio.create_task(
+        self.spawn_background_task(
             self._new_session_cancel_and_notice(
                 NewSessionCancelParams(
                     user_infos=user_infos,
@@ -2970,7 +2976,7 @@ class MessageHandler(ABC):
         )
 
         if parsed.action is ParsedControlAction.SKILLS_OK:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self._skills_slash_notice(user_infos, ch, msg.session_id, msg)
             )
             return True
@@ -2985,7 +2991,7 @@ class MessageHandler(ABC):
             not self._join_exit.is_allowed_when_joined(parsed.action)
             and self._join_exit.sender_has_joined(msg)
         ):
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos,
                     ch,
@@ -3007,7 +3013,7 @@ class MessageHandler(ABC):
                     channel_type,
                     msg.id,
                 )
-                asyncio.create_task(
+                self.spawn_background_task(
                     self.send_channel_notice(
                         user_infos,
                         ch,
@@ -3043,7 +3049,7 @@ class MessageHandler(ABC):
                     channel_type,
                     msg.id,
                 )
-                asyncio.create_task(
+                self.spawn_background_task(
                     self.send_channel_notice(
                         user_infos,
                         ch,
@@ -3077,7 +3083,7 @@ class MessageHandler(ABC):
             # 与 /review 相同：控制动作已经完成，改写后的正文继续作为首条任务。
             return False
         if parsed.action is ParsedControlAction.PERSIST_BAD:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos,
                     ch,
@@ -3087,7 +3093,7 @@ class MessageHandler(ABC):
             )
             return True
         if parsed.action is ParsedControlAction.NEW_SESSION_BAD:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos,
                     ch,
@@ -3130,7 +3136,7 @@ class MessageHandler(ABC):
                 if state.mode.value in _SWITCH_CODE_MODES:
                     target_mode = ChannelMode.TEAM_CODE_NORMAL
             if target_mode is None:
-                asyncio.create_task(
+                self.spawn_background_task(
                     self.send_channel_notice(
                         user_infos,
                         ch,
@@ -3144,7 +3150,7 @@ class MessageHandler(ABC):
             state.mode = target_mode
             new_label = state.mode.value
             if old_mode != state.mode:
-                asyncio.create_task(
+                self.spawn_background_task(
                     self._mode_change_cancel_and_notice(
                         ModeChangeCancelParams(
                             user_infos=user_infos,
@@ -3157,7 +3163,7 @@ class MessageHandler(ABC):
                     )
                 )
             else:
-                asyncio.create_task(
+                self.spawn_background_task(
                     self.send_channel_notice(
                         user_infos,
                         ch,
@@ -3167,7 +3173,7 @@ class MessageHandler(ABC):
                 )
             return True
         if parsed.action in (ParsedControlAction.MODE_BAD, ParsedControlAction.SWITCH_BAD):
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos,
                     ch,
@@ -3178,7 +3184,7 @@ class MessageHandler(ABC):
             return True
 
         if parsed.action is ParsedControlAction.BRANCH_OK:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self._branch_slash_notice(
                     user_infos, ch, msg.session_id, msg,
                     branch_name=parsed.branch_name or "",
@@ -3189,7 +3195,7 @@ class MessageHandler(ABC):
         if parsed.action is ParsedControlAction.REWIND_OK:
             # 两步确认：先发送确认提示，不立即执行
             turn_index = parsed.rewind_turn or 1
-            asyncio.create_task(
+            self.spawn_background_task(
                 self._rewind_slash_confirm_prompt(
                     user_infos, ch, msg.session_id, msg,
                     turn_index=turn_index,
@@ -3199,7 +3205,7 @@ class MessageHandler(ABC):
 
         if parsed.action is ParsedControlAction.REWIND_CONFIRM:
             # 用户确认执行 rewind
-            asyncio.create_task(
+            self.spawn_background_task(
                 self._rewind_slash_notice(
                     user_infos, ch, msg.session_id, msg,
                     turn_index=parsed.rewind_turn or 1,
@@ -3209,7 +3215,7 @@ class MessageHandler(ABC):
 
         if parsed.action is ParsedControlAction.REWIND_CANCEL:
             # 用户取消 rewind
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos, ch, msg.session_id,
                     "[收到 /rewind cancel] 已取消回退操作。",
@@ -3218,7 +3224,7 @@ class MessageHandler(ABC):
             return True
 
         if parsed.action is ParsedControlAction.REWIND_BAD:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos,
                     ch,
@@ -3230,7 +3236,7 @@ class MessageHandler(ABC):
 
         # ── origin/develop: /review / /security-review 指令 ──
         if parsed.action is ParsedControlAction.REVIEW_BAD:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos,
                     ch,
@@ -3242,12 +3248,12 @@ class MessageHandler(ABC):
 
         # ── V2: /join / /exit 共享会话指令 ──
         if parsed.action is ParsedControlAction.JOIN_OK:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self._join_exit.join_slash_handler(user_infos, ch, msg, parsed)
             )
             return True
         if parsed.action is ParsedControlAction.JOIN_BAD:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos, ch, msg.session_id,
                     "⚠️ join 指令格式错误",
@@ -3255,12 +3261,12 @@ class MessageHandler(ABC):
             )
             return True
         if parsed.action is ParsedControlAction.EXIT_OK:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self._join_exit.exit_slash_handler(user_infos, ch, msg, parsed)
             )
             return True
         if parsed.action is ParsedControlAction.EXIT_BAD:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos, ch, msg.session_id,
                     "exit 指令格式错误。正确格式：/exit <session_id>",
@@ -3285,7 +3291,7 @@ class MessageHandler(ABC):
             return False  # 继续转发给 AgentServer，让 Agent 执行审查
 
         if parsed.action is ParsedControlAction.SECURITY_REVIEW_BAD:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos,
                     ch,
@@ -4569,12 +4575,10 @@ class MessageHandler(ABC):
         ):
             # Feishu membership and message reads can take seconds. They must not
             # hold the ordered push lock, or the next colleague's check times out.
-            tasks = getattr(self, "_feishu_group_inspect_tasks", None)
-            if tasks is None:
-                tasks = self._feishu_group_inspect_tasks = set()
-            task = asyncio.create_task(self._handle_feishu_group_push(chunk.payload))
-            tasks.add(task)
-            task.add_done_callback(tasks.discard)
+            self.spawn_background_task(
+                self._handle_feishu_group_push(chunk.payload),
+                name="feishu-group-inspect",
+            )
             return
         if (
             isinstance(chunk.payload, dict)
@@ -4588,12 +4592,10 @@ class MessageHandler(ABC):
         ):
             if isinstance(chunk.payload.get("file"), dict):
                 # An upload may take minutes; it must not hold the ordered push lock.
-                tasks = getattr(self, "_result_delivery_tasks", None)
-                if tasks is None:
-                    tasks = self._result_delivery_tasks = set()
-                task = asyncio.create_task(self._handle_result_delivery_push(chunk.payload))
-                tasks.add(task)
-                task.add_done_callback(tasks.discard)
+                self.spawn_background_task(
+                    self._handle_result_delivery_push(chunk.payload),
+                    name="result-delivery",
+                )
             else:
                 await self._handle_result_delivery_push(chunk.payload)
             return
@@ -5627,15 +5629,10 @@ class MessageHandler(ABC):
         release = getattr(self.agent_client, "release_busy_session_affinity", None)
         if not callable(release):
             return
-        tasks = getattr(self, "_team_busy_affinity_tasks", None)
-        if tasks is None:
-            tasks = self._team_busy_affinity_tasks = set()
-        task = asyncio.create_task(
+        self.spawn_background_task(
             release(str(session_id)),
             name="team-busy-affinity-release",
         )
-        tasks.add(task)
-        task.add_done_callback(tasks.discard)
 
     async def _publish_stream_error(
         self,
@@ -6398,9 +6395,10 @@ class MessageHandler(ABC):
                        for item in self._non_stream_chat_messages.values()):
                 self._non_stream_chat_locks.pop(key, None)
             if self._running:
-                notification = asyncio.create_task(self._broadcast_task_global_running())
-                self._fire_and_forget_tasks.add(notification)
-                notification.add_done_callback(self._fire_and_forget_tasks.discard)
+                self.spawn_background_task(
+                    self._broadcast_task_global_running(),
+                    name="task-global-running-status",
+                )
 
         async def run() -> None:
             if bypass:
@@ -6782,7 +6780,7 @@ class MessageHandler(ABC):
                 operation = get_message_trace(msg)
                 if operation is not None:
                     operation.accepted = True
-                task = asyncio.create_task(
+                task = self.spawn_background_task(
                     self._process_non_stream_request(msg, env, complete_trace=True),
                     name=f"gw-nonstr-{env.method or 'none'}-{stream_rid[:24]}",
                 )
@@ -7774,9 +7772,33 @@ class MessageHandler(ABC):
             task.add_done_callback(lambda done: operation.release_delivery(
                 reason="task_cancelled" if done.cancelled() else "",
             ))
-        self._fire_and_forget_tasks.add(task)
-        task.add_done_callback(self._fire_and_forget_tasks.discard)
+        return self._track_background_task(task)
+
+    def _track_background_task(self, task: asyncio.Task) -> asyncio.Task:
+        """Keep a message-handler background task owned until shutdown drains it."""
+        tasks = getattr(self, "_fire_and_forget_tasks", None)
+        if tasks is None:
+            tasks = self._fire_and_forget_tasks = set()
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
         return task
+
+    def spawn_background_task(
+        self, coro: Any, *, name: str | None = None,
+    ) -> asyncio.Task:
+        """Create a background task retained by this handler until it exits."""
+        return self._track_background_task(asyncio.create_task(coro, name=name))
+
+    async def _drain_background_tasks(self) -> None:
+        """Cancel owned background work, including children spawned by cleanup."""
+        owned = getattr(self, "_fire_and_forget_tasks", None)
+        while owned:
+            tasks = tuple(owned)
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            owned.difference_update(tasks)
 
     def _defer_until_pending_session_cancel(
         self,
@@ -7814,8 +7836,7 @@ class MessageHandler(ABC):
             name=f"gw-cancel-defer-{session_id[:24]}",
         )
         self._session_cancel_waiters[session_id] = task
-        self._fire_and_forget_tasks.add(task)
-        task.add_done_callback(self._fire_and_forget_tasks.discard)
+        self._track_background_task(task)
 
     async def _flush_session_cancel_deferred(
         self,
@@ -7839,7 +7860,7 @@ class MessageHandler(ABC):
             current = self._session_cancel_waiters.get(session_id)
             if current is asyncio.current_task():
                 self._session_cancel_waiters.pop(session_id, None)
-                if self._session_cancel_deferred.get(session_id):
+                if self._running and self._session_cancel_deferred.get(session_id):
                     self._ensure_session_cancel_flush(session_id, None)
 
     def _start_session_cancel_task(self, msg: "Message") -> asyncio.Task:
@@ -7871,9 +7892,7 @@ class MessageHandler(ABC):
             task.add_done_callback(lambda done: operation.release_delivery(
                 reason="task_cancelled" if done.cancelled() else "",
             ))
-        self._fire_and_forget_tasks.add(task)
-        task.add_done_callback(self._fire_and_forget_tasks.discard)
-        return task
+        return self._track_background_task(task)
 
     async def _run_session_cancel(self, msg: "Message") -> None:
         """Wait for the real cancel result and publish it to the requester."""
@@ -7944,9 +7963,7 @@ class MessageHandler(ABC):
             task.add_done_callback(lambda done: operation.release_delivery(
                 reason="task_cancelled" if done.cancelled() else "",
             ))
-        self._fire_and_forget_tasks.add(task)
-        task.add_done_callback(self._fire_and_forget_tasks.discard)
-        return task
+        return self._track_background_task(task)
 
     async def _finish_cancelled_cron_session_runs(
         self, env: "E2AEnvelope", response: "AgentResponse",
@@ -8338,6 +8355,8 @@ class MessageHandler(ABC):
         if is_enterprise():
             await self._interrupt_in_flight_sessions_on_shutdown()
 
+        await self._drain_background_tasks()
+
         unary_tasks = list(self._non_stream_chat_tasks.values())
         for task in unary_tasks:
             task.cancel()
@@ -8398,6 +8417,10 @@ class MessageHandler(ABC):
         if pending_disconnect_cancels:
             await asyncio.gather(*pending_disconnect_cancels, return_exceptions=True)
         self._disconnect_cancel_tasks.clear()
+        await self._drain_background_tasks()
+        self._pending_session_cancels.clear()
+        self._pending_team_pauses.clear()
+        self._session_cancel_waiters.clear()
         self._evolution_approval.clear_all()
         self._session_last_user_query.clear()
         # 同族会话级缓存一并清理：MessageHandler 是进程内单例，停机后重新

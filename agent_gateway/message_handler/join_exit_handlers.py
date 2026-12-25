@@ -11,7 +11,6 @@ publish_robot_messages / resolve_app_id / extract_*_from_ref），避免循环�
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 import secrets
 import time
@@ -312,11 +311,12 @@ class JoinExitHandlers:
                 agent_ref=rk.agent_ref,
             )
             # ── V2: 推送该 member 加入前的团队历史消息 ──
-            asyncio.create_task(
+            self._h.spawn_background_task(
                 self.push_join_history(
                     notice_user_infos, msg,
                     sid, parsed.member_name, anchor_ts,
-                )
+                ),
+                name="join-history",
             )
         except Exception as exc:
             logger.exception("[MessageHandler] /join register failed: %s", exc)
