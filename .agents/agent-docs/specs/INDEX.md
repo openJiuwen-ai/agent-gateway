@@ -20,6 +20,7 @@ generated: true
 | [common](#module-common) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
+| [enterprise/config/manager_config/routers](#module-enterprise-config-manager_config-routers) |
 | [extensions/adx](#module-extensions-adx) |
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
@@ -78,6 +79,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_user_plane_auth](enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
+
+<a id="module-enterprise-config-manager_config-routers"></a>
+
+## enterprise/config/manager_config/routers
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_02_runtime-config-notify](enterprise/S_02_runtime-config-notify.md) | S | 企业运行时配置刷新通知规约 | mingo007 | — |
 
 <a id="module-extensions-adx"></a>
 
