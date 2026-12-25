@@ -34,7 +34,7 @@ MODEL_TEMPLATE_TABLE_DEF = TableDefinition(
         ColumnDefinition("parameters", "json", nullable=True),
         ColumnDefinition("timeout", "integer", nullable=False, default=60),
         ColumnDefinition("retry_count", "integer", nullable=False, default=3),
-        ColumnDefinition("verify_ssl", "boolean", nullable=False, default=False),
+        ColumnDefinition("verify_ssl", "boolean", nullable=False, default=True),
         ColumnDefinition("enabled", "boolean", nullable=False, default=True),
         ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),

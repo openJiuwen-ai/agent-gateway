@@ -86,7 +86,7 @@ def _build_row_from_template(
         "parameters": template.get("parameters"),
         "timeout": int(template.get("timeout", 60)),
         "retry_count": int(template.get("retry_count", 3)),
-        "verify_ssl": bool(template.get("verify_ssl", False)),
+        "verify_ssl": bool(template.get("verify_ssl", True)),
         "enabled": bool(template.get("enabled", True)),
         "data": template.get("data"),
         "created_at": now,
