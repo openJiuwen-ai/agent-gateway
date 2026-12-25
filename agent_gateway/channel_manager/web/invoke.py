@@ -231,6 +231,18 @@ async def dispatch_web_request(
     # 或连接没有认证身份（个人版）时不拦截。
     gate = getattr(channel, "_revocation_gate", None)
     if gate is not None:
+        # 订阅暂停过久：本进程不再处理请求，直到订阅重新就绪（WS 侧同样处理）。
+        if not gate.is_available:
+            logger.info(  # 每个请求记录一条；暂停本身只记录一次。
+                "[WebChannel] request denied while account status is unavailable method=%s request_id=%s",
+                method,
+                request_id,
+            )
+            await channel.send_response(
+                outbound, request_id, ok=False,
+                error="account status unavailable", code="SERVICE_UNAVAILABLE",
+            )
+            return
         ws_uuid = getattr(outbound, "_web_revocation_uuid", None)
         if ws_uuid and gate.is_revoked(ws_uuid):
             logger.warning(

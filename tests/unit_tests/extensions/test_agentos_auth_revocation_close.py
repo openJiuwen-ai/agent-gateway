@@ -1,6 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Closing the connections of a deleted account.
+"""Closing the connections of a deleted account, and of every account while
+the subscription has been paused for too long.
 
 The tests register stand-in connections on a real index and run the close
 action on it: what gets closed and with which code, what is passed over,
@@ -30,8 +31,11 @@ from agent_gateway.extensions.agentos.auth_revocation import close as close_modu
 from agent_gateway.extensions.agentos.auth_revocation.close import (
     REVOKED_CLOSE_CODE,
     REVOKED_CLOSE_REASON,
+    UNAVAILABLE_CLOSE_CODE,
+    UNAVAILABLE_CLOSE_REASON,
     ConnectionCloser,
     close_account_connections,
+    close_all_connections,
 )
 from agent_gateway.extensions.agentos.auth_revocation.connections import ConnectionIndex
 from agent_gateway.extensions.agentos.auth_revocation.event import user_deletion_key
@@ -369,3 +373,54 @@ async def test_a_record_behind_a_slow_account_is_applied_without_waiting_for_its
     finally:
         await subscription.stop()
         await closer.aclose()
+
+
+# ── While the subscription has been paused for too long ──────────────────────
+
+
+async def test_every_connection_of_every_account_is_closed_with_1013() -> None:
+    alice = Connection()
+    index, _ = _index(alice)
+    bob, request = Connection(), HttpRequest()
+    assert index.register(BOB, bob) and index.register(BOB, request)
+
+    closed = await close_all_connections(index)
+
+    assert closed == 2  # The proxied request has nothing to close.
+    assert UNAVAILABLE_CLOSE_CODE == 1013
+    assert alice.closes == [(UNAVAILABLE_CLOSE_CODE, UNAVAILABLE_CLOSE_REASON)]
+    assert bob.closes == alice.closes
+
+
+async def test_closing_everything_survives_a_connection_that_unregisters_itself() -> None:
+    # Closing a connection makes its entry unregister it. The action takes
+    # the whole list first, so the index changing under it loses nothing.
+    index, _ = _index()
+
+    class Leaving(Connection):
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            await super().close(code=code, reason=reason)
+            index.unregister(ALICE, self)
+
+    first, second = Leaving(), Connection()
+    assert index.register(ALICE, first) and index.register(ALICE, second)
+
+    assert await close_all_connections(index) == 2
+    assert second.closes != []
+
+
+async def test_a_failing_or_stuck_connection_does_not_stop_the_others(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(close_module, "CLOSE_TIMEOUT_SECONDS", 0.2)
+    broken, stuck, healthy = Connection(fail=True), Connection(hang=True), Connection()
+    index, _ = _index(broken)
+    assert index.register(BOB, stuck) and index.register(BOB, healthy)
+
+    with caplog.at_level(logging.WARNING, logger=close_module.logger.name):
+        closed = await asyncio.wait_for(close_all_connections(index), timeout=30)
+
+    assert closed == 1  # Only the healthy one answered.
+    assert healthy.closes != []
+    assert "revocation.unavailable_close_failed" in caplog.text
+    assert "revocation.unavailable_close_timed_out" in caplog.text

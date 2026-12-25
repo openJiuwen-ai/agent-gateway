@@ -14,6 +14,11 @@ subscription and waits for its first complete view, so that nothing is
 served before the process knows which accounts are already deleted. ``stop``
 ends the subscription first, so that no cleanup is scheduled after it, then
 waits for the cleanup in flight, for a bounded time, and releases the rest.
+
+A pause of the subscription is tolerated for :data:`PAUSE_TOLERANCE_SECONDS`.
+Past it the process no longer knows which accounts are deleted, so it stops
+serving: every connection the entries registered is closed with 1013, and
+the entries answer 503 until the subscription is ready again.
 """
 
 from __future__ import annotations
@@ -25,7 +30,10 @@ from typing import Any
 from agent_gateway.common.cron_settings import load_cron_store_settings
 from agent_gateway.enterprise import is_enterprise
 from agent_gateway.extensions.agentos.agentos_router.logutil import log_agentos
-from agent_gateway.extensions.agentos.auth_revocation.close import ConnectionCloser
+from agent_gateway.extensions.agentos.auth_revocation.close import (
+    ConnectionCloser,
+    close_all_connections,
+)
 from agent_gateway.extensions.agentos.auth_revocation.connections import ConnectionIndex
 from agent_gateway.extensions.agentos.auth_revocation.cron_cleanup import CronCleaner
 from agent_gateway.extensions.agentos.auth_revocation.event import DeletionMark
@@ -48,6 +56,11 @@ STARTUP_READY_TIMEOUT_SECONDS = 30.0
 #: How long shutdown waits for the cleanup in flight. What is still running
 #: after that is released: a delete that hangs does not keep the process up.
 SHUTDOWN_DRAIN_TIMEOUT_SECONDS = 5.0
+
+#: How long the subscription may stay paused before the process stops serving.
+#: A brief pause (a reconnect) is over long before this. Past it the process
+#: has not seen the deletions of that time, so its view is not served on.
+PAUSE_TOLERANCE_SECONDS = 30.0
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +85,10 @@ class RevocationRuntime:
         )
         self._index: ConnectionIndex[Any] = ConnectionIndex(self._subscription)
         self._connection_closer = ConnectionCloser(self._index)
+        self._pause_timer: asyncio.TimerHandle | None = None
+        self._pause_reason = ""  # Why the pause began; a retry in between must not blur it.
+        self._closing_for_pause: asyncio.Task[None] | None = None
+        self._serving = False  # Set by ``start``; the first round is not a pause.
 
     @property
     def gate(self) -> ConnectionIndex[Any]:
@@ -88,7 +105,9 @@ class RevocationRuntime:
         Raises ``RuntimeError`` when the first round has not completed within
         :data:`STARTUP_READY_TIMEOUT_SECONDS`. The process then does not
         start: it would serve requests without knowing which accounts are
-        deleted.
+        deleted. The first round is not a pause: the clock of a pause is
+        armed only once the process has served, so a startup timeout never
+        doubles as a pause that has run out.
         """
         await self._subscription.start()
         if not await self._subscription.wait_until_ready(STARTUP_READY_TIMEOUT_SECONDS):
@@ -99,20 +118,32 @@ class RevocationRuntime:
             )
             await self.stop()
             raise RuntimeError(f"revocation subscription is not ready: {reason}")
+        self._serving = True  # From here on a round that fails is a pause of a serving process.
         log_agentos(logger, logging.INFO, "revocation.ready")
 
     async def stop(self) -> None:
         """End the subscription, wait for the cleanup in flight, then release the rest.
 
         Safe to call more than once. The subscription goes first, so that it
-        schedules no cleanup after this point. The marks it holds stay in
-        effect, and the cleanup already scheduled still runs.
+        schedules no cleanup after this point, and the clock of a pause is
+        disarmed before anything is awaited: a pause that outlasts its
+        tolerance does not stop serving on the way out. The marks it holds
+        stay in effect, and the cleanup already scheduled still runs.
 
         The wait is bounded by :data:`SHUTDOWN_DRAIN_TIMEOUT_SECONDS`. What
         has not finished by then is released: the executors cancel it, and
         its record is read again the next time the process starts.
         """
+        # Ending the subscription notifies a last pause of its own; disarmed
+        # here, that notification cannot arm a new clock, and one already
+        # running cannot run out while the subscription's stop is awaited.
+        self._serving = False
+        self._cancel_pause_timer()
         await self._subscription.stop()
+        closing_for_pause, self._closing_for_pause = self._closing_for_pause, None
+        if closing_for_pause is not None:
+            # The entries close their connections themselves when the process stops.
+            closing_for_pause.cancel()
         draining = [
             asyncio.ensure_future(executor.drain())
             for executor in (self._connection_closer, self._cron_cleaner)
@@ -128,6 +159,8 @@ class RevocationRuntime:
         await self._cron_cleaner.aclose()
         # ``aclose`` ended what they were waiting for, so they return now.
         await asyncio.gather(*draining, return_exceptions=True)
+        if closing_for_pause is not None:
+            await asyncio.gather(closing_for_pause, return_exceptions=True)
 
     async def _on_revoke(self, mark: DeletionMark) -> None:
         # Each of them only schedules its work, so the record behind this one
@@ -141,10 +174,52 @@ class RevocationRuntime:
 
     def _on_state_change(self, state: SubscriptionState, epoch: int, reason: str) -> None:
         if state is SubscriptionState.READY:
-            # A round has just completed, so the view is whole again: cron
-            # jobs that could not be deleted while the subscription was
-            # paused are gone over now rather than after their next pause.
-            self._cron_cleaner.retry_now()
+            self._on_ready()
+        elif self._serving and self._index.is_available and self._pause_timer is None:
+            # The clock of a pause starts when the subscription leaves ``ready``
+            # and runs through every later round that fails, until one succeeds.
+            # Once it has run out the process is already not serving; nothing
+            # is left to arm. A round before ``start`` returns is not a pause:
+            # startup itself refuses to serve until the first round completes,
+            # so its timeout is the one that should be read (检视意见).
+            self._pause_reason = reason
+            self._pause_timer = asyncio.get_running_loop().call_later(
+                PAUSE_TOLERANCE_SECONDS, self._on_pause_too_long,
+            )
+
+    def _on_ready(self) -> None:
+        self._cancel_pause_timer()
+        if not self._index.is_available:
+            self._index.set_available(True)
+            log_agentos(logger, logging.INFO, "revocation.available")
+        # A round has just completed, so the view is whole again: cron jobs
+        # that could not be deleted while the subscription was paused are
+        # gone over now rather than after their next retry delay.
+        self._cron_cleaner.retry_now()
+
+    def _on_pause_too_long(self) -> None:
+        """Stop serving: the entries' gate is closed and every connection is closed with 1013."""
+        self._pause_timer = None
+        log_agentos(
+            logger, logging.ERROR, "revocation.paused_too_long",
+            seconds=PAUSE_TOLERANCE_SECONDS, reason=self._pause_reason,
+        )
+        self._index.set_available(False)
+        self._closing_for_pause = asyncio.create_task(
+            self._close_for_pause(), name="agentos-revocation-unavailable-close",
+        )
+
+    async def _close_for_pause(self) -> None:
+        try:
+            await close_all_connections(self._index)
+        except Exception:
+            # Nobody awaits this task for its result; say what went wrong here.
+            logger.exception("[Revocation] closing the connections of a paused process failed")
+
+    def _cancel_pause_timer(self) -> None:
+        timer, self._pause_timer = self._pause_timer, None
+        if timer is not None:
+            timer.cancel()
 
 
 def assemble_revocation(
@@ -185,6 +260,7 @@ def assemble_revocation(
 
 
 __all__ = [
+    "PAUSE_TOLERANCE_SECONDS",
     "SHUTDOWN_DRAIN_TIMEOUT_SECONDS",
     "STARTUP_READY_TIMEOUT_SECONDS",
     "RevocationRuntime",

@@ -21,7 +21,7 @@ files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gate
 | 关联 feature | [F_20261210_1341_agentos_auth_revocation_subscription](../../features/F_20261210_1341_agentos_auth_revocation_subscription.md) |
 | 设计依据 | [D-20261210-1341-agentos-auth-revocation](../../designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
 
-本规约定义删除记录的格式、Gateway 订阅记录时的行为，订阅向调用方提供的判断依据，以及订阅在 Gateway 进程里的装配。订阅、两个入口的接线、关闭连接和清理定时任务的执行器、停止实例的处理器和分发器都已在仓库中，并由装配（4.2h）接到一起：在一体机运行时下，进程读完删除记录后才开始监听，收到记录后关闭连接、清理定时任务、停止实例。还没有实现的行为在第 6 章列出。
+本规约定义删除记录的格式、Gateway 订阅记录时的行为，订阅向调用方提供的判断依据，以及订阅在 Gateway 进程里的装配。订阅、两个入口的接线、关闭连接和清理定时任务的执行器、停止实例的处理器和分发器都已在仓库中，并由装配（4.2h）接到一起：在一体机运行时下，进程读完删除记录后才开始监听，收到记录后关闭连接、清理定时任务、停止实例；订阅中断超过 30 秒时停止处理请求，直到恢复。还没有验证或仍有限制的地方在第 6 章列出。
 
 ## 1. 范围、术语与适用条件
 
@@ -131,6 +131,9 @@ files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gate
 | `connections(user_id)` | 任意 | 该账户的连接元组，按登记顺序 | 无 |
 | `is_revoked(user_id)` | 派发前复核 | 与订阅的 `is_revoked` 一致（归一后比较） | 无。入口用它复核，保证复核的闸与放行登记的闸是同一个对象 |
 | `user_ids()` | 任意 | 有连接的账户元组，排序 | 无 |
+| `all_connections()` | 任意 | 全部账户的连接元组：账户顺序同 `user_ids()`，账户内按登记顺序 | 无 |
+| `is_available` | 任意 | `True` 表示本进程对账户有效性的认识足够新，可以处理请求 | 无。装配方在订阅暂停超过 30 秒时把它改为 `False`，订阅重新就绪时改回（4.2i） |
+| `set_available(available)` | 仅装配方调用 | 无 | 设置 `is_available`。索引自身不因此关闭或拒绝任何连接 |
 
 UUID 大小写与订阅一致（归一后比较）。失效标记的删除条件（I-3）不受本组件影响：引用只是让失效标记活到引用全部释放。
 
@@ -144,6 +147,8 @@ UUID 大小写与订阅一致（归一后比较）。失效标记的删除条件
 | 握手登记 | `gateway.connect` 放行之后（被扩展拒绝的连接不登记，不留引用） | `register(uuid, ws)` 返回 `False`（账户已失效）即关闭 `1008 "account revoked"` 并结束连接 | 拒绝路径先 `unregister_ws` 摘除路由注册；登记自身的引用语义见 4.2a |
 | 派发复核 | 两处：WS 在 `_handle_request_message` 的扩展拦截之前（`gateway.request` 扩展不得先于吊销给出应答）；HTTP 在 `dispatch_web_request` 入口 | 复核失效即回 `ok=False, error="account revoked", code="FORBIDDEN"`，不执行方法 | 复核用连接属性里的 UUID，经 4.2a 的 `is_revoked`；无属性（未登记）不拦 |
 | 断开摘除 | 连接收尾 | `unregister(uuid, ws)` | 在 `unregister_ws` 之前执行；未登记的摘除不做任何事 |
+| 不可用时的握手 | gate 的 `is_available` 为 `False`（4.2i） | 经 FastAPI 入口进来的握手在被接受之前以 HTTP 503 结束；直接交给 `handle_connection` 的已接受连接以 1013 `account status unavailable` 关闭 | 不登记；关闭之前先 `unregister_ws` |
+| 不可用时的请求 | 两处同“派发复核”，先于它检查 | 回 `ok=False, error="account status unavailable", code="SERVICE_UNAVAILABLE"`，不执行方法 | 不论连接是否带有身份都拒绝：这时拒绝的原因与账户无关 |
 
 ### 4.2e web_proxy 入口接线（PR5）
 
@@ -156,10 +161,11 @@ UUID 大小写与订阅一致（归一后比较）。失效标记的删除条件
 | 检查点 | 调用条件 | 结果 | 副作用与异常 |
 | --- | --- | --- | --- |
 | 转发前登记与复核 | HTTP 在 `_prepare_http` 鉴权之后、解析沙箱之前；WebSocket 隧道在 `_proxy_ws` 鉴权之后 | `register(uuid, 请求或隧道)` 返回 `False`（账户已失效）时，HTTP 回 403 `{"error": "account revoked", "code": "FORBIDDEN"}`，隧道以 1008 `account revoked` 关闭 | 不解析沙箱，不向上游发出请求 |
-| HTTP 应答复核 | `_proxy_http` 读完上游应答、交给客户端之前 | 复核失效时不把上游内容交给客户端，改回 403 | 沙箱持有与登记照常释放 |
-| 流式应答的写出前复核 | `_proxy_http` 收到上游应答、确定是流式应答之后、交给客户端之前 | 复核失效时不开始流，改回 403，与非流式应答一致 | 关闭上游连接；沙箱持有与登记照常释放 |
-| HTTP 流式复核 | 流式应答每写出一块之前 | 复核失效后停止写出，应答结束 | 流结束时释放沙箱持有与登记 |
-| 隧道转发复核 | 上游到浏览器方向，每条消息转发之前 | 复核失效后不再转发，隧道结束 | 两个方向的转发任务随之结束 |
+| 不可用时的请求与隧道 | 与“转发前登记与复核”相同的位置，先于它检查 | gate 不可用时（4.2i），HTTP 回 503 `{"error": "account status unavailable", "code": "SERVICE_UNAVAILABLE"}`，新隧道在握手被接受之前以拒绝应答回 HTTP 503（与 Web 入口一致：被接受之前的 `websocket.close` 会被服务端当作 HTTP 403） | 不登记，不解析沙箱，不向上游发出请求 |
+| HTTP 应答复核 | `_proxy_http` 读完上游应答、交给客户端之前 | 复核失效时不把上游内容交给客户端，改回 403；gate 不可用时改回 503 | 沙箱持有与登记照常释放 |
+| 流式应答的写出前复核 | `_proxy_http` 收到上游应答、确定是流式应答之后、交给客户端之前 | 复核失效时不开始流，改回 403，与非流式应答一致；gate 不可用时改回 503 | 关闭上游连接；沙箱持有与登记照常释放 |
+| HTTP 流式复核 | 流式应答每写出一块之前 | 复核失效，或 gate 变为不可用后停止写出，应答结束 | 流结束时释放沙箱持有与登记 |
+| 隧道转发复核 | 上游到浏览器方向，每条消息转发之前 | 复核失效，或 gate 变为不可用后不再转发，隧道结束 | 两个方向的转发任务随之结束 |
 | 摘除 | HTTP 在 `_proxy_http` 收尾（流式响应在流结束时）；隧道在 `_proxy_ws` 收尾 | `unregister(uuid, 请求或隧道)` | 转发前的任何提前返回也会摘除 |
 
 登记的对象是请求或隧道本身（HTTP 为 `Request`，WebSocket 为浏览器的 `WebSocket`），保持到这次代理结束，供后续的关闭动作按账户找到它们。
@@ -189,6 +195,8 @@ UUID 大小写与订阅一致（归一后比较）。失效标记的删除条件
 | 并发上限 | 同时运行的任务不超过 4 个（`DEFAULT_CONCURRENCY`），超出的按登记顺序等待 |
 | 失败隔离 | 一个任务抛出异常只记录错误日志，不影响其他任务 |
 | 生命周期 | 由装配方持有。`drain()` 等待已登记的任务全部结束；`aclose()` 取消尚未结束的任务并等待它们退出，此后 `submit` 不再接受任务。订阅暂停或重连不取消已登记的任务 |
+
+`close_all_connections(index)` 是同一个动作的另一种用法：以指定的关闭码关闭索引里登记的全部连接，规则与本节相同，用在订阅暂停超过 30 秒的时候（4.2i）。
 
 ### 4.2g 定时任务清理（PR7）
 
@@ -244,6 +252,21 @@ UUID 大小写与订阅一致（归一后比较）。失效标记的删除条件
 | `revocation.start_timeout` | 错误 | 启动时在时限内没有得到完整的记录视图，进程不启动 |
 | `revocation.stop_timeout` | 警告 | 关停时手头的清理没有在时限内结束，已放弃等待 |
 
+### 4.2i 订阅暂停过久时的入口行为
+
+订阅暂停（第 5 章）期间，进程按暂停前的认识继续处理请求：已有的失效标记继续生效，存量连接保持，新连接照常接入。暂停持续超过 30 秒（`PAUSE_TOLERANCE_SECONDS`）时，进程已经错过了这段时间里的删除记录，不再以此处理请求。
+
+| 项 | 定义 |
+| --- | --- |
+| 计时 | 从订阅离开 `ready` 的第一次状态通知开始；之后每一轮失败都不重新计时，直到某一轮进入 `ready`。只在进程开始服务之后武装：启动阶段的第一轮不是暂停，它的超时按启动超时报告（4.2h） |
+| 超过时限 | 记录错误（`revocation.paused_too_long`，带时限和暂停开始时的原因）；把连接索引标为不可用（`set_available(False)`）；在后台任务里以 1013 `account status unavailable` 关闭索引里登记的全部连接（`close_all_connections`）。关闭的规则与 4.2f 相同：没有 `close` 的登记对象跳过，单个连接关闭失败或超过 5 秒只记录警告（`revocation.unavailable_close_failed`、`revocation.unavailable_close_timed_out`），结束时记录数量（`revocation.unavailable_closed`）。暂停继续下去时不重复执行 |
+| 不可用期间 | 入口的行为见 4.2b 和 4.2e：新握手回 HTTP 503，直接交给入口的已接受连接以 1013 关闭，WebSocket 上的请求回 `SERVICE_UNAVAILABLE`；被代理的 HTTP 请求回 503，新隧道在握手被接受之前以 HTTP 503 结束，进行中的流式应答和隧道停止交付 |
+| 关闭的范围 | 关闭的是索引里登记的连接，也就是带有账户身份的连接。没有登记身份的连接不会被关闭，它们上面的请求同样被拒绝 |
+| 恢复 | 订阅重新进入 `ready`：取消计时，把索引标回可用，记录信息（`revocation.available`）。被关闭的连接由客户端重连，进程不代为恢复 |
+| 关停 | 先解除计时（并离开服务状态），再停订阅：订阅停止时通知的最后一次暂停不武装计时，已有的计时也不会在等待订阅停止的期间到期；为暂停执行的关闭任务也被取消，连接由各入口在关停时关闭 |
+| 30 秒之内 | 暂停没有超过时限时，对客户端没有可见影响。这段时间里发生的删除要到订阅恢复之后才生效 |
+| 客户端 | 1013 和 503 表示稍后重试：客户端保留凭据，退避后重连。1008 则不同，收到它之后客户端应清除凭据 |
+
 ### 4.3 etcd 访问 `EtcdRevocationStore` 与 `EtcdWatchStream`
 
 - **`await snapshot(prefix)`**：线性一致地读取前缀下的全部键值，返回 `EtcdRangeResult`。返回值里的修订号是快照的修订号。没有配置端点或请求失败时抛出 `EtcdError`。
@@ -293,9 +316,8 @@ etcd 只在订阅已经跟上存储时才回答进度请求，否则不回答。
 
 ## 6. 适用限制与兼容性
 
-- **当前限制：订阅暂停期间，进程按暂停前的认识继续处理请求。** 订阅、两个入口的接线和三个执行器已经装配（4.2h）。订阅暂停时（etcd 不可达、Watch 断开或静默），已有的失效标记继续生效，存量连接不断开，新连接照常接入；暂停期间发生的删除，进程要到订阅恢复之后才读到。以下行为还没有实现：
-  - 暂停之后以 1013 关闭存量连接，终止相关的流，暂停超过 30 秒时新请求返回 503；
-  - 账户失效后，取消已经排队、尚未交给下游的本地请求。
+- **暂停后的 30 秒之内按暂停前的认识处理：** 订阅暂停后的 30 秒内，已有的失效标记继续生效，存量连接保持，新连接照常接入；这段时间里发生的删除要到订阅恢复之后才生效。暂停超过 30 秒时进程停止处理请求（4.2i）。
+- **已经交给下游的请求不召回：** 账户失效或进程停止处理请求之后，尚未交给下游的请求被拒绝，连接随后关闭；在此之前已经交给下游的请求照常执行完毕。设计 5.7 里的“取消尚未交给下游的请求”和“写出前检查”由关闭连接代替。
 - **还没有在真实 etcd 上运行：** 订阅的首次就绪、重连和压缩，以及 gRPC 与 JSON 网关两种传输，目前只在替身和回环服务器上验证过。
 - **不再实施：写出前检查与 TUI 接线。** 一体机不向用户提供 TUI 和 ACP 入口；WebSocket 连接在账户失效后由 4.2f 关闭，关闭之后不再有写出。
 - **进度确认的前提：** etcd 没有跟上存储时不回答进度请求，订阅会在 15 秒后暂停并重新开始一轮。
@@ -326,6 +348,9 @@ etcd 只在订阅已经跟上存储时才回答进度请求，否则不回答。
 - 4.2g 定时任务清理（按 username 与 UUID 查找并去重、系统删除在企业版也停止运行和删除会话、读取失败不当作没有任务、没有清理完时一直重试、账户查空后再确认一遍、失败隔离、回调先返回而删除在后台进行、运行期间再次到达的记录让该账户再清理一次、`jobs_of_user` 的身份过滤）：`tests/unit_tests/extensions/test_agentos_auth_revocation_cron_cleanup.py`。其中系统删除和读取方式用真实的 `CronController` 验证，存储和调度器为替身。
 - 删除会话的请求在没有就绪实例时不创建沙箱、实例就绪时照常转发、实例未就绪时直接成功（与取消对话、连接关闭通知相同的处理）；请求无法定位实例时返回路由错误（信封里没有用户、实例按会话划分而不带会话），连接关闭通知在同样情况下仍直接成功：`tests/unit_tests/extensions/test_agentos_router.py`，其中 ADX 控制面为替身。
 - 4.2h 装配的启用条件（一体机之外、没有 etcd 端点、企业版都不装配）、端点的来源、装配后的行为（删除账户后关闭连接、清理定时任务、停止实例；删除沙箱只停止那一个实例；新一轮就绪后清理器立即重试）、启动时等待第一轮完成和超时失败、关停的顺序与等待上限、关停后不再清理：`tests/unit_tests/extensions/test_agentos_auth_revocation_assembly.py`。其中订阅是真实对象，etcd、定时任务控制器和路由器是替身。
+- 4.2i 与 4.2a 的可用状态：索引默认可用、由装配方改写，`all_connections()` 的顺序；暂停在时限内结束时没有任何变化；超过时限后索引标为不可用、全部已登记连接以 1013 关闭并记录原因；订阅重新就绪后恢复可用；计时从第一次暂停开始、不因重试而重新开始；暂停持续时不重复关闭；进程停止时取消计时，订阅停止期间计时不武装也不到期，启动阶段的第一轮不算暂停：`tests/unit_tests/extensions/test_agentos_auth_revocation_connections.py`、`tests/unit_tests/extensions/test_agentos_auth_revocation_close.py`、`tests/unit_tests/extensions/test_agentos_auth_revocation_assembly.py`。
+- 4.2b 在不可用期间的行为：握手在被接受之前回 503；直接交给入口的连接以 1013 关闭且不登记；WebSocket 和 HTTP 入口的请求回 `SERVICE_UNAVAILABLE`，不论连接是否带有身份：`tests/unit_tests/channel/test_web_revocation_gate.py`。
+- 4.2e 在不可用期间的行为：HTTP 请求回 503 且不解析沙箱；等待上游应答和流式应答开始之前的复核改回 503；流式应答和隧道在不可用后停止交付；新隧道在握手被接受之前以拒绝应答回 503：`tests/unit_tests/channel/test_web_proxy_revocation_gate.py`。
 - 4.2h 的三处接线（服务装配在一体机之外得到 `None`；Web 通道拿到的是装配对象的连接索引，没有装配时为 `None`；进程读完删除记录之后才装配 Web 通道并监听，读不到时不监听、启动失败）：`tests/unit_tests/gateway/test_application_assembly_contract.py`。
 - 3 的不变量、4.2 的接口、第 5 章的状态转移，以及按 `scope` 分派、不合法记录的跳过、多条记录的快照和 `sandbox` 记录的按键去重：`tests/unit_tests/extensions/test_agentos_auth_revocation_service.py`。
 - 4.3 在真实 HTTP 栈上的行为：`tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py`。它面对的是回环服务器上的替身，不是真实的 etcd。
