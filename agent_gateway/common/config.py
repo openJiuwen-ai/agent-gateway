@@ -1114,7 +1114,7 @@ def get_default_models(config: dict[str, Any] | None = None) -> list[dict[str, A
             "endpoint_profile": os.getenv("ENDPOINT_PROFILE", "") or "",
             "custom_headers": _parse_custom_headers(os.getenv("CUSTOM_HEADERS", None)),
             "timeout": 1800,
-            "verify_ssl": False,
+            "verify_ssl": True,
         },
         "model_config_obj": {},
     }

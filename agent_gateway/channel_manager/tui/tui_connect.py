@@ -86,6 +86,22 @@ async def _send_tui_agent_request(real_client: Any, env: Any, *, label: str) -> 
     )
 
 
+def _command_model_proxy_params(params: Any) -> dict[str, Any]:
+    """Default new models to HTTPS verification without changing partial updates."""
+    if not isinstance(params, dict):
+        return {}
+    if params.get("action") != "add_model":
+        return params
+    config = params.get("config", {})
+    if not isinstance(config, dict) or any(str(key).lower() == "verify_ssl" for key in config):
+        return params
+    # /model add can also put the first key=value argument in target.
+    key, sep, _ = str(params.get("target", "")).partition("=")
+    if sep and key.strip().lower() == "verify_ssl":
+        return params
+    return {**params, "config": {**config, "verify_ssl": True}}
+
+
 async def _tui_config_send_request(client: Any, env: Any, *, label: str) -> Any:
     """config 域下沉 handler 的请求发送器。
 
@@ -1576,7 +1592,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
 
             await proxy_unary_request(
                 channel=channel, agent_client=resolved_client, ws=ws,
-                req_id=req_id, params=params if isinstance(params, dict) else {},
+                req_id=req_id, params=_command_model_proxy_params(params),
                 session_id=session_id,
                 user_id=user_id or getattr(ws, "_gateway_user_id", None),
                 req_method=ReqMethod.COMMAND_MODEL, label="command.model",
