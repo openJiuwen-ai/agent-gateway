@@ -160,6 +160,11 @@ class TestNormalizeModelEntryProviderFallback:
         assert "client_provider" not in saved
 
 
+def test_environment_model_verifies_ssl_by_default():
+    model = config.get_default_models({})[0]
+    assert model["model_client_config"]["verify_ssl"] is True
+
+
 class TestNormalizeModelEntryVerifySsl:
     @pytest.mark.parametrize(
         ("raw", "expected"),
