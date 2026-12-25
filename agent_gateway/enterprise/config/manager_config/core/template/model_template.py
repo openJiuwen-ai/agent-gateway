@@ -118,7 +118,7 @@ def _build_row_from_template(
         "retry_count": int(template.get("retry_count", 3)),
         "enable_streaming": bool(template.get("enable_streaming", True)),
         "enable_function_calling": bool(template.get("enable_function_calling", True)),
-        "verify_ssl": bool(template.get("verify_ssl", False)),
+        "verify_ssl": bool(template.get("verify_ssl", True)),
         "enabled": bool(template.get("enabled", True)),
         "data": template.get("data"),
         "created_at": now,
