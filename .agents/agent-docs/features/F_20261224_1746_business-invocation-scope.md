@@ -58,3 +58,19 @@ agent-runtime `a359e1eacacd`。以下 pytest 均用 `python -m pytest -q --no-co
 基线为 `disconnect`；单独复测时基线也出现 `reload` 失败、候选也出现 `disconnect` 失败，两版均有三种参数全通过的轮次。另有 1 项因缺少
 wave 4 Gateway Ops 跳过。未修改这些路径。未运行全仓测试、其他 Python 版本或外部 AgentServer 联调。
 调用上下文传播、扩展装配或流释放策略变化时需重验上述范围。
+
+## 2026-12-24 补充：调用内的原生身份与准入钩子（!1227）
+
+`business_runtime.py` 在 `invoke_business` 旁提供 `make_identity_verify` 和 `make_native_admission`。
+四个入口本来就从这里导入调度函数，WebSocket 仍在握手时导入。按检视意见合并原独立模块和测试，
+不把行为放进数据模型，也不把协议状态放进 `Invocation`。本节承接原候选 `F_20261223_0031_native-business-hooks`。
+
+- HTTP、WebSocket、A2A 在解析主体前先核对 provider，再拒绝外部凭据引用。工厂透传拒绝结果，
+  拒绝匿名主体，并将已解析主体转换为 `VerifiedEvidence`。缓存由各入口负责，WebSocket 握手被拒后仍可重新解析。
+- 准入回退按值比较 intent 和 attributes。HTTP 与 A2A 传入快照，WebSocket 与 IM 传入原映射，
+  保留各入口的错误文案。Web Proxy 和 SSH 的回退不检查输入，不复用该工厂。
+
+Windows / Python 3.14，基于 `95fc959d7`，`pytest -q --no-cov -o log_cli=false` 覆盖 `extensions_v2/test_business_{runtime,models,streams}.py`、
+四个入口、HTTP 会话绑定、协议业务边界、冷导入、Web Proxy 和 SSH：374 通过。3 项因缺少 wave 4 Gateway Ops 跳过，
+与迁移前一致。另在四个入口拦截 `invoke_business`，直接调用传入的 3 个身份服务和 4 个准入回退，
+核实重复验证复用主体、变更输入被拒及原地修改属性时的快照差异。未重跑全仓、集成或黑盒测试。

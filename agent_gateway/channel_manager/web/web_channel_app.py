@@ -427,10 +427,12 @@ async def _resolve_websocket_business_identity(
     v2_verified: str | None,
 ) -> tuple[bool, str | None, str | None]:
     from agent_gateway.extensions_v2.business_models import (
-        Admitted, AdmissionInput, AnonymousPrincipal, BusinessContext,
-        IdentityInput, IdentityVerifyInput, VerifiedEvidence, Rejected, ResolvedPrincipal,
+        AdmissionInput, AnonymousPrincipal, BusinessContext,
+        IdentityInput, Rejected, ResolvedPrincipal,
     )
-    from agent_gateway.extensions_v2.business_runtime import invoke_business
+    from agent_gateway.extensions_v2.business_runtime import (
+        invoke_business, make_identity_verify, make_native_admission,
+    )
 
     native_principal = None
     native_authenticated = None
@@ -465,20 +467,12 @@ async def _resolve_websocket_business_identity(
         )
         return native_principal
 
-    async def identity_verify(value: IdentityVerifyInput):
-        if value.provider != identity_input.provider:
-            return Rejected("NOT_SUPPORTED", "identity provider is not configured for this request")
-        if value.credential_ref is not None:
-            return Rejected("FORBIDDEN", "credential reference does not belong to this invocation")
-        principal = native_principal if native_principal is not None else await native_identity(identity_input)
-        if isinstance(principal, Rejected):
-            return principal
-        if not isinstance(principal, ResolvedPrincipal):
-            return Rejected("UNAUTHENTICATED", "current request has no verified identity")
-        return VerifiedEvidence(
-            provider=value.provider, subject=principal.principal_id,
-            claims=principal.attributes, provenance=principal.provenance,
-        )
+    async def _verified_principal():
+        return native_principal if native_principal is not None else await native_identity(identity_input)
+
+    identity_verify = make_identity_verify(
+        provider=identity_input.provider, resolve=_verified_principal,
+    )
 
     async def resolve_identity(value):
         if value.provider != identity_input.provider or value.hint != identity_input.hint:
@@ -512,11 +506,10 @@ async def _resolve_websocket_business_identity(
         )
         admission_input = AdmissionInput(context, intent="connection")
 
-        async def native_admission(value):
-            if value.intent != admission_input.intent or value.attributes != admission_input.attributes:
-                return Rejected("NOT_SUPPORTED", "native WS admission does not support input changes")
-            # Native user-plane authentication and admission ran together above.
-            return Admitted()
+        # Native user-plane authentication and admission ran together above.
+        native_admission = make_native_admission(
+            intent=admission_input.intent, attributes=admission_input.attributes, label="WS",
+        )
 
         admission = await invoke_business("gateway.admission_decide", admission_input, native_admission)
         if isinstance(admission, Rejected):
