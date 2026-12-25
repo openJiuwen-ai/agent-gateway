@@ -4122,6 +4122,35 @@ class MessageHandler(ABC):
             await self.push_login_credential_update(update)
         return True
 
+    async def _handle_workspace_usage_report_push(self, payload: dict[str, Any]) -> None:
+        """Agent 校准上报用量。Gateway 自己写 ``workspace_quota_usage``，不转给前端。"""
+        user_id = str(payload.get("user_id") or "").strip()
+        group_id = str(payload.get("group_id") or "").strip()
+        bot_id = str(payload.get("bot_id") or "").strip()
+        raw = payload.get("used_bytes")
+        if not user_id or not bot_id:
+            logger.warning("[workspace.usage] ignore usage report: missing user_id/bot_id")
+            return
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            logger.warning(
+                "[workspace.usage] ignore usage report: invalid used_bytes=%r",
+                raw,
+            )
+            return
+        try:
+            from agent_gateway.enterprise.capabilities.workspace.quota import (
+                upsert_usage_cache,
+            )
+
+            await upsert_usage_cache(
+                user_id=user_id,
+                group_id=group_id,
+                bot_id=bot_id,
+                used_bytes=raw,
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning("[workspace.usage] usage report upsert failed", exc_info=True)
+
     async def push_login_credential_update(self, params: dict[str, Any]) -> bool:
         """把登录凭据的新 token（或撤销）推给 AgentServer。返回是否被接受。"""
         from e2a.gateway_normalize import e2a_from_agent_fields
@@ -4192,6 +4221,12 @@ class MessageHandler(ABC):
                 task.add_done_callback(tasks.discard)
             else:
                 await self._handle_result_delivery_push(chunk.payload)
+            return
+        if (
+            isinstance(chunk.payload, dict)
+            and chunk.payload.get("event_type") == "workspace.quota.usage_report"
+        ):
+            await self._handle_workspace_usage_report_push(chunk.payload)
             return
         rid = str(chunk.request_id or "")
         if await self._handle_login_credential_refresh_push(chunk):

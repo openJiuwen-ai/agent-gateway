@@ -30,7 +30,11 @@ from agent_gateway.channel_manager.web.channel_sync import (
     merge_channel_snapshots,
     select_channel_snapshot,
 )
-from agent_gateway.southbound.client import SouthboundAgentClient
+from agent_gateway.southbound.client import (
+    AgentBroadcastResult,
+    SouthboundAgentClient,
+    clone_envelope,
+)
 from agent_gateway.southbound.orchestration.managed.agent_manager import (
     BUILTIN_AGENT_TYPE,
     AgentCreateInterrupted,
@@ -2377,6 +2381,51 @@ class ManagedRouter(SouthboundAgentClient):
         else:
             self._last_channel_snapshot = snapshot
         return failed == 0
+
+    async def broadcast_request(
+        self,
+        envelope: E2AEnvelope,
+        *,
+        timeout: float | None = None,
+    ) -> list[AgentBroadcastResult]:
+        """向所有就绪的内置 AgentServer 发送同一管理请求，不冷启动沙箱。"""
+        if self._closed:
+            return []
+        try:
+            runtimes = await self._agent_manager.list_all_agents()
+        except Exception:  # noqa: BLE001
+            logger.warning("[AgentOS] cannot enumerate agents for broadcast", exc_info=True)
+            return []
+        targets = [
+            runtime for runtime in runtimes
+            if runtime.is_ready() and runtime.info.agent_type == BUILTIN_AGENT_TYPE
+        ]
+        if not targets:
+            return []
+
+        async def _send_one(runtime: AgentRuntime) -> AgentBroadcastResult:
+            sandbox_id = str(runtime.info.sandbox_id or "").strip()
+            target = sandbox_id or str(runtime.info.user_id or "unknown")
+            cloned = clone_envelope(envelope)
+            try:
+                runtime.attach_to_envelope(cloned)
+                ws_client = await self._get_ws_client(runtime)
+                response = await ws_client.send_request(cloned, timeout=timeout)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[AgentOS] broadcast to %s failed method=%s error=%s",
+                    target,
+                    envelope.method,
+                    exc,
+                )
+                return AgentBroadcastResult(target=target, ok=False, error=str(exc))
+            return AgentBroadcastResult(
+                target=target,
+                ok=bool(getattr(response, "ok", False)),
+                response=response,
+            )
+
+        return list(await asyncio.gather(*[_send_one(runtime) for runtime in targets]))
 
     async def _send_request_stream_native(
         self, envelope: E2AEnvelope

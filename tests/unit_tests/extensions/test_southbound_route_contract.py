@@ -101,6 +101,11 @@ _GATEWAY_ONLY: dict[str, str] = {
         "删除定时任务级联清会话：AgentServer 已提供 DELETE /cron/{cron_id}/sessions；"
         "协议包 RUNTIME_HTTP_ROUTES 尚未登记，Gateway 先行对齐南向 path"
     ),
+    "workspace.quota_policy.refresh": (
+        "工作区配额策略缓存刷新：AgentServer 已提供 "
+        "POST /workspace/quota-policies/refresh，Gateway 策略投影变更后南向通知；"
+        "协议包 RUNTIME_HTTP_ROUTES 尚未登记该 REST 成员"
+    ),
 }
 
 
