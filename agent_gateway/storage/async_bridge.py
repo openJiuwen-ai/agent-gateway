@@ -7,6 +7,8 @@ import asyncio
 import threading
 from typing import Any
 
+_scheduled_tasks: set[asyncio.Task[Any]] = set()
+
 
 def run_awaitable(awaitable: Any) -> Any:
     """在无运行中事件循环时用 asyncio.run；已有 loop 时放到临时线程执行。"""
@@ -39,7 +41,9 @@ def schedule_awaitable(awaitable: Any) -> None:
     except RuntimeError:
         run_awaitable(awaitable)
         return
-    loop.create_task(awaitable)
+    task = loop.create_task(awaitable)
+    _scheduled_tasks.add(task)
+    task.add_done_callback(_scheduled_tasks.discard)
 
 
 __all__ = ["run_awaitable", "schedule_awaitable"]
