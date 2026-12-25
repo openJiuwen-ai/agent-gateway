@@ -14,6 +14,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from agent_gateway import telemetry
+from agent_gateway.common.log_masking.infra_utils import masked_with_fp
 from agent_gateway.extensions.agentos.agentos_router import agent_manager
 from agent_gateway.extensions.agentos.agentos_router.agent_manager import AgentManager
 from agent_gateway.extensions.agentos.agentos_router import router_client
@@ -77,6 +78,7 @@ async def test_delete_records_swallowed_failure_and_preserves_parent(monkeypatch
         close = next(span for span in spans if span.name == "gw.agent.ws.close")
         assert deletion.parent.span_id == parent.span.get_span_context().span_id
         assert close.parent.span_id == deletion.context.span_id
+        assert deletion.attributes["instance_id"] == close.attributes["instance_id"] == masked_with_fp("sandbox")
         assert deletion.attributes["gateway.outcome"] == "timeout"
         assert deletion.attributes["cleanup.ws.close.outcome"] == "success"
         assert deletion.attributes["cleanup.frontend.delete.outcome"] == "timeout"
@@ -140,7 +142,8 @@ async def test_not_running_fallback_unregister_has_one_delete_span(monkeypatch):
         await telemetry.shutdown_gateway_telemetry()
 
 
-async def test_delayed_cleanup_online_is_a_new_skipped_trace(monkeypatch):
+@pytest.mark.parametrize("reason", ["still_online", "held"])
+async def test_delayed_cleanup_records_one_skipped_trace(monkeypatch, reason):
     monkeypatch.setattr(telemetry, "_runtime", None)
     runtime = telemetry.configure_gateway_telemetry({"telemetry": {"enabled": True, "exporter": "none"}})
     exporter = InMemorySpanExporter()
@@ -148,14 +151,19 @@ async def test_delayed_cleanup_online_is_a_new_skipped_trace(monkeypatch):
     parent = telemetry.start_gateway_trace("request", root=True)
     client = object.__new__(router_client.AgentOSRouterClient)
     client._disconnect_cleanup_timeout_seconds = 0
-    client._agent_manager = SimpleNamespace(get_user_connection_count=lambda _: 1)
+    monkeypatch.setattr(router_client, "_DISCONNECT_CLEANUP_RETRY_INTERVAL_SECONDS", 0)
+    info = SimpleNamespace(agent_type=router_client.BUILTIN_AGENT_TYPE, metadata={}, sandbox_id="sandbox")
+    agents = AsyncMock(return_value=[SimpleNamespace(info=info, task_count=1)])
+    client._agent_manager = SimpleNamespace(get_user_connection_count=lambda _: int(reason == "still_online"),
+                                            list_user_agents=agents, key_fields=[])
     try:
         with telemetry.bind_request_trace(parent):
             await client._delayed_cleanup("user")
-        deletion = next(span for span in exporter.get_finished_spans() if span.name == "gw.agent.delete")
+        assert agents.await_count == (router_client._DISCONNECT_CLEANUP_MAX_ATTEMPTS if reason == "held" else 0)
+        deletion, = (span for span in exporter.get_finished_spans() if span.name == "gw.agent.delete")
         assert deletion.parent is None
         assert deletion.attributes["cleanup.result"] == "skipped"
-        assert deletion.attributes["cleanup.guard.reason"] == "still_online"
+        assert deletion.attributes["cleanup.guard.reason"] == reason
     finally:
         parent.finish("success")
         await telemetry.shutdown_gateway_telemetry()
@@ -257,7 +265,8 @@ async def test_sweep_each_instance_has_independent_result_and_preserves_processe
     spans = [span for span in exporter.get_finished_spans() if span.name == "gw.agent.sweep"]
     assert len(spans) == len({span.context.trace_id for span in spans}) == 4
     assert all(span.parent is None and span.attributes["source"] == "startup.sweep" for span in spans)
-    results = {span.attributes["instance_id"]: span for span in spans}
+    instances = {masked_with_fp(r.instance_id): r.instance_id for r in records}
+    results = {instances[span.attributes["instance_id"]]: span for span in spans}
     assert results["removed"].attributes["cleanup.result"] == "success"
     assert results["delete-failed"].attributes["gateway.outcome"] == "failed"
     assert results["delete-failed"].attributes["cleanup.result"] == "partial"

@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import ssl
 import uuid
 from collections import OrderedDict
@@ -45,6 +46,13 @@ def trace_headers(headers: dict[str, str], trace_id: str | None = None) -> dict[
 
 def _resolve_trace_id(trace_id: str | None = None) -> str:
     return bind_southbound_trace_id(resolve_trace_id(trace_id))
+
+
+def _detached_trace_context(trace_id: str | None) -> dict[str, str] | None:
+    # Pin a detached caller's root to its business ID so ADX receives the real span as parent.
+    if trace_id and current_request_trace() is None:
+        return {'x-trace-id': trace_id}
+    return None
 
 
 class AdxControlError(AgentApiError):
@@ -113,13 +121,12 @@ class AdxControlClient:
     async def _request(self, method: str, path: str, *, body: dict | None = None,
                        request_id: str | None = None, operation_id: str | None = None, params: dict | None = None,
                        missing_ok: bool = False, trace_id: str | None = None) -> Any:
-        # Detached callers may already have resolved a business ID before this
-        # span exists. Pin its root so the wire parent is this actual span.
-        detached = trace_id and current_request_trace() is None
+        # DELETE and network updates embed the environment name in the URL.
+        trace_path = re.sub(r'/environments/[^/]+', '/environments/{environment}', path, count=1)
         with trace_operation(
             'adx.control.request',
-            trace_context={'x-trace-id': trace_id} if detached else None,
-            attributes={'http.request.method': method, 'adx.path': path},
+            trace_context=_detached_trace_context(trace_id),
+            attributes={'http.request.method': method, 'adx.path': trace_path},
         ) as operation:
             if operation is not None:
                 if request_id:
@@ -256,6 +263,8 @@ class AdxControlClient:
             'adx.environment.wait', trace_context={'x-trace-id': trace_id},
             attributes={'adx.poll.interval_ms': self.config.router.probes.wait_running_interval_seconds * 1000},
         ) as wait_op:
+            if wait_op is not None:
+                wait_op.set_environment(instance_id)
             return await self._poll_until_running(
                 instance_id, trace_id=trace_id, expires=expires, expected_generation=expected_generation,
                 confirmed_runtime_id=confirmed_runtime_id, wait_op=wait_op,
@@ -602,6 +611,7 @@ class AdxControlClient:
         rid = 'invoke-' + uuid.uuid4().hex
         with trace_operation(
             'adx.control.invoke',
+            trace_context=_detached_trace_context(trace_id),
             attributes={'adx.action': action, 'adx.environment': environment},
         ) as operation:
             if operation is not None:

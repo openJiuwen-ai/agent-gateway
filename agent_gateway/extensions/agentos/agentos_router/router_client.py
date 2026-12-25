@@ -197,8 +197,8 @@ def _cleanup_identity(info: AgentInfo) -> None:
     operation = current_cleanup_trace()
     if operation is not None:
         try:
-            operation.span.set_attribute("instance_id", str(info.sandbox_id or ""))
-            operation.span.set_attribute("session_id", str(info.metadata.get("session_id") or ""))
+            operation.set_attribute("instance_id", str(info.sandbox_id or ""))
+            operation.set_attribute("session_id", str(info.metadata.get("session_id") or ""))
         except Exception:
             logger.debug("Unable to record cleanup identity", exc_info=True)
 
@@ -1196,7 +1196,9 @@ class AgentOSRouterClient(AgentServerClient):
                     if session_id:
                         key_values = {"session_id": session_id}
                 if runtime.task_count > 0:
-                    _trace_cleanup_skip("disconnect_cleanup", user_id, "held", sandbox_id)
+                    # Intermediate holds are retries, not separate cleanup outcomes.
+                    if attempt == _DISCONNECT_CLEANUP_MAX_ATTEMPTS:
+                        _trace_cleanup_skip("disconnect_cleanup", user_id, "held", sandbox_id)
                     # in-flight 请求持有（chat.interrupt 延迟 cancel 等）：
                     # 等它 release 后再评估，本轮先标记继续重试。
                     pending = True
@@ -1885,6 +1887,9 @@ class AgentOSRouterClient(AgentServerClient):
             await self._release_web_hold(runtime, held)
 
         protocol_name = str(protocol or "").strip().lower()
+        operation = current_request_trace()
+        if operation is not None and operation.method == "gw.web_proxy.request" and protocol_name in ("http", "ws"):
+            operation.set_environment(sandbox_id)
         if protocol_name == "http":
             endpoint = self._agent_http_url(sandbox_id, port)
             return (endpoint, release_hold) if return_hold else endpoint

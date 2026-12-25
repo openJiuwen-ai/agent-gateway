@@ -14,6 +14,7 @@ import logging
 import time
 import uuid
 from abc import abstractmethod
+from functools import partial
 from typing import Any
 
 from agent_gateway.channel_manager.base import BaseWebChannel
@@ -30,6 +31,8 @@ _BROADCAST_FALLBACK_CHANNEL_IDS: frozenset[str] = frozenset()
 # 继续排队只堆内存。丢弃并告警（停滞 transport 由写停滞看门狗回收，issue #4946）。
 _SEND_QUEUE_MAX_FRAMES = 512
 _TRACE_LIMIT = 1024
+# Bound observation after a delivered final, including the 700 ms E2A tail window.
+_FINAL_TRACE_GRACE_SECONDS = 1.0
 
 
 class _TraceFrame(dict):
@@ -349,6 +352,14 @@ class BaseWsChannel(BaseWebChannel):
 
     def _finish_ws_traces(self, ws: Any, reason: str) -> None:
         for op in list(self._request_traces.get(id(ws), ())):
+            if (reason in {"writer_stopped", "connection_closed"} and op.final_written
+                    and op.outcome == "success"):
+                # Keep tracking until producer completion or shutdown. Never wait on the socket.
+                if op.close_timer is None:
+                    op.close_timer = asyncio.get_running_loop().call_later(
+                        _FINAL_TRACE_GRACE_SECONDS, partial(op.finish, "incomplete", reason=reason),
+                    )
+                continue
             self._finish_request_trace(ws, op, "incomplete", reason)
 
     @staticmethod
@@ -364,7 +375,7 @@ class BaseWsChannel(BaseWebChannel):
         self, ws: Any, op: Any, data: Any, frame_id: Any, response_trace: Any,
     ) -> bool:
         """Whether this frame belongs to the current request operation."""
-        if op is None or op.finished:
+        if op is None or op.finished or op.close_timer is not None:
             return False
         if op not in self._request_traces.get(id(ws), ()):
             return False
@@ -391,6 +402,13 @@ class BaseWsChannel(BaseWebChannel):
             frame_id = payload.get("request_id")
         response_trace = current_response_trace()
         if self._is_traced_response_frame(ws, op, data, frame_id, response_trace):
+            if op.single_agent_chat:
+                # The stop notice can queue before the preceding final is written.
+                # Send it normally, but only the reply itself must hold delivery open.
+                if _is_chat_content_frame(data, payload):
+                    op.final_attempted = data["event"] == "chat.final"
+                elif data.get("ok") is not False and op.is_trailing_chat_stop(data.get("event"), payload):
+                    return data, None
             data = _TraceFrame(data, op)
             op.attempted_frames += 1
             if data.get("ok") is False or data.get("event") in {"chat.error", "runtime.error"}:
@@ -482,7 +500,7 @@ class BaseWsChannel(BaseWebChannel):
                         })
                         payload = frame.get("payload")
                         if _is_chat_content_frame(frame, payload):
-                            frame.operation.event("client.first_content")
+                            frame.operation.record_chat_content(frame["event"])
                         frame.operation.release_delivery(count=frame.pending_count)
                 except asyncio.TimeoutError:
                     if isinstance(frame, _TraceFrame):
