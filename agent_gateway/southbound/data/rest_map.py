@@ -224,6 +224,7 @@ _ROUTE_ROWS: tuple[tuple[str, str, str], ...] = (
     # assets.stage_local 有意不声明：桌面本机路径暂存为 WS 专用入口。
     ("assets.export", "POST", "/assets/export"),
     ("assets.import", "POST", "/assets/import"),
+    ("assets.stage_url", "POST", "/assets/actions/stage-url"),
     ("schedule.check_config", "GET", "/schedule/config"),
     ("schedule.update_config", "PATCH", "/schedule/config"),
     ("schedule.list", "GET", "/schedule/tasks"),

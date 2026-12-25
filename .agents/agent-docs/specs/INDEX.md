@@ -16,6 +16,7 @@ generated: true
 |---|
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
+| [common](#module-common) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
 | [extensions/agentos](#module-extensions-agentos) |
@@ -37,6 +38,15 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_user_plane_auth](enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
+| [S_02_user_plane_expert_http](enterprise/S_02_user_plane_expert_http.md) | S | 企业版用户面专家包 HTTP 路径规约 | whds5279 | — |
+
+<a id="module-common"></a>
+
+## common
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_02_user_plane_expert_http](enterprise/S_02_user_plane_expert_http.md) | S | 企业版用户面专家包 HTTP 路径规约 | whds5279 | — |
 
 <a id="module-cron"></a>
 
@@ -53,6 +63,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_user_plane_auth](enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
+| [S_02_user_plane_expert_http](enterprise/S_02_user_plane_expert_http.md) | S | 企业版用户面专家包 HTTP 路径规约 | whds5279 | — |
 
 <a id="module-extensions-agentos"></a>
 

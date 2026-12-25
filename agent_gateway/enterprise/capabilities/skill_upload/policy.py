@@ -55,13 +55,14 @@ def _authorization_header(authorization: str) -> str:
     return value
 
 
-async def query_allow_local_skill_upload(
+async def query_agent_context_flag(
     *,
     authorization: str,
     cluster_id: str,
     agent_template_id: str,
+    field: str,
 ) -> bool:
-    """按用户可访问的 Agent 上下文查询模板开关；匹配不到按拒绝处理。"""
+    """按用户可访问的 Agent 上下文查询指定布尔开关；匹配不到按拒绝处理。"""
     base = _manager_base()
     if not base:
         raise SkillUploadPolicyError(
@@ -137,5 +138,20 @@ async def query_allow_local_skill_upload(
             continue
         if str(item.get("agent_template_id") or "").strip() != template:
             continue
-        return item.get("allow_local_skill_upload") is True
+        return item.get(field) is True
     return False
+
+
+async def query_allow_local_skill_upload(
+    *,
+    authorization: str,
+    cluster_id: str,
+    agent_template_id: str,
+) -> bool:
+    """按用户可访问的 Agent 上下文查询模板开关；匹配不到按拒绝处理。"""
+    return await query_agent_context_flag(
+        authorization=authorization,
+        cluster_id=cluster_id,
+        agent_template_id=agent_template_id,
+        field="allow_local_skill_upload",
+    )
