@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 _DEBOUNCE_SECONDS = 2.0
 _config_update_handle: asyncio.TimerHandle | None = None
+_refresh_tasks: set[asyncio.Task[None]] = set()
 
 
 def _invalidate_gateway_enterprise_config_caches() -> None:
@@ -92,10 +93,12 @@ def _schedule_agentserver_refresh() -> None:
     _config_update_handle = None
     try:
         loop = asyncio.get_running_loop()
-        loop.create_task(
+        task = loop.create_task(
             _request_agentserver_refresh(),
             name="runtime-agentserver-refresh",
         )
+        _refresh_tasks.add(task)
+        task.add_done_callback(_refresh_tasks.discard)
     except RuntimeError:
         logger.warning(
             "[ManagerConfigReceiver] no running event loop, agentserver refresh skipped"

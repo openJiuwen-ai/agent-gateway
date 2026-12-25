@@ -39,7 +39,9 @@ generated: true
 | [enterprise](#module-enterprise) |
 | [enterprise/capabilities/experts](#module-enterprise-capabilities-experts) |
 | [enterprise/config/effective](#module-enterprise-config-effective) |
+| [enterprise/config/manager_config](#module-enterprise-config-manager_config) |
 | [enterprise/config/manager_config/core/quota](#module-enterprise-config-manager_config-core-quota) |
+| [enterprise/config/manager_config/routers](#module-enterprise-config-manager_config-routers) |
 | [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
 | [extensions](#module-extensions) |
 | [extensions/adx](#module-extensions-adx) |
@@ -359,6 +361,14 @@ generated: true
 | [F_20261218_1121_effective-config-ttl](features/F_20261218_1121_effective-config-ttl.md) | F | 企业生效配置缓存按写入时间回收过期项 | mingo007 | 无独立 D：单模块内部重构，沿用已有 TTL、并发查询与失效语义。 |
 | [B_20261219_1710_effective-config-lock-release](bugfix/enterprise/B_20261219_1710_effective-config-lock-release.md) | B | 企业生效配置缓存的按键锁随最后一个使用者释放 | mingo007 | 无独立 D：沿用 #242 已确认的按键锁引用计数方案，在最新 develop 的缓存基类上合并为单一实现。 |
 
+<a id="module-enterprise-config-manager_config"></a>
+
+## enterprise/config/manager_config
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261225_1315_runtime-config-refresh-task-ownership](features/F_20261225_1315_runtime-config-refresh-task-ownership.md) | F | 运行时配置刷新任务所有权 | mingo007 | 无独立 D：单个企业通知模块的引用生命周期修复，不改变防抖、协议或 HTTP 调用，因此无需独立设计。 |
+
 <a id="module-enterprise-config-manager_config-core-quota"></a>
 
 ## enterprise/config/manager_config/core/quota
@@ -366,6 +376,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261219_1703_workspace-quota-topk](features/F_20261219_1703_workspace-quota-topk.md) | F | 工作区用量按页保留排名后再匹配配额策略 | mingo007 | 无独立 D：仅调整查询内部计算顺序，接口与用量存储契约不变。 |
+
+<a id="module-enterprise-config-manager_config-routers"></a>
+
+## enterprise/config/manager_config/routers
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_02_runtime-config-notify](specs/enterprise/S_02_runtime-config-notify.md) | S | 企业运行时配置刷新通知规约 | mingo007 | — |
 
 <a id="module-enterprise-user_plane_auth"></a>
 
