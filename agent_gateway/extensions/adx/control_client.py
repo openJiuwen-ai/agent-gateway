@@ -129,6 +129,8 @@ class AdxControlClient:
             attributes={'http.request.method': method, 'adx.path': trace_path},
         ) as operation:
             if operation is not None:
+                if method == 'GET' and not request_id:
+                    request_id = 'query-' + uuid.uuid4().hex
                 if request_id:
                     operation.set_attribute('adx.request_id', str(request_id))
                 if operation_id:
