@@ -231,25 +231,27 @@ def test_finalize_deployment_profile_reads_extension_client_capabilities(
     assert profile.agent_client_mode == "adx_router"
 
 
-def test_finalize_deployment_profile_overrides_legacy_websocket_layout(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("edition", ["personal", "enterprise"])
+@pytest.mark.parametrize("shared_directory_layout", [False, True])
+def test_finalize_deployment_profile_preserves_static_extension_layout(
+    monkeypatch: pytest.MonkeyPatch, edition: str, shared_directory_layout: bool,
 ) -> None:
-    from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+    from agent_gateway.southbound.orchestration.static.client import build_static_client
     from agent_gateway.startup.deployment_profile import (
         finalize_deployment_profile,
         resolve_deployment_profile,
     )
 
-    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    monkeypatch.setenv("JIUWENSWARM_EDITION", edition)
     monkeypatch.setenv("GATEWAY_AGENT_CLIENT_MODE", "")
-    client = object.__new__(WebSocketAgentServerClient)
+    client = build_static_client("ws://agent:18092", shared_directory_layout=shared_directory_layout)
     extension = SimpleNamespace(
         metadata=SimpleNamespace(id="external", name="external"),
         get_client=lambda: client,
     )
     profile = finalize_deployment_profile(resolve_deployment_profile({}), extension=extension)
 
-    assert profile.shared_directory_layout is False
+    assert profile.shared_directory_layout is shared_directory_layout
     assert profile.requires_initial_connection is True
     assert profile.agent_client_mode == "websocket"
 

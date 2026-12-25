@@ -43,7 +43,7 @@ See the [E2A protocol reference](../reference/e2a-protocol.md) for field definit
 | --- | --- |
 | `app_gateway.py`, `startup/`, `application/`, `transport/` | Process entry point, composition root, staged startup/shutdown orchestration, and uvicorn listener management |
 | `channel_manager/`, `im_pipeline/`, `message_handler/` | Northbound channel registration and lazy loading (`web/`, `tui/`, `im_platforms/`, `protocol/`), IM inbound/outbound media pipeline, command and session handling |
-| `routing/`, `southbound/` | E2A forwarding, session and route bindings, southbound transport/orchestration (delegated / managed), and internal contracts |
+| `routing/`, `southbound/` | E2A forwarding, session and route bindings, southbound transport/orchestration (Static / Managed / Delegated), and internal contracts |
 | `cron/`, `heartbeat/`, `health_check/`, `config_poll/`, `hooks/`, `runtime/` | Cron job persistence and scheduling, heartbeat and health checks, config polling, lifecycle hooks, and shared runtime models |
 | `storage/`, `storage_assembly/`, `config/` | Persistent / Ephemeral storage abstraction, edition-aware storage assembly, and configuration repositories |
 | `auth/`, `enterprise/` | Unified authentication gates and session credentials, enterprise control/data plane, and the `is_enterprise()` boundary |
@@ -113,6 +113,40 @@ Before sending, the enterprise client replaces any supplied expert packages with
 bot's bindings or an empty list. Handling or rejecting a request skips the default lookup and send.
 Enterprise direct connections support reconnection without sharing local directories or restarting
 the AgentServer process.
+
+### Upgrading extensions and choosing a client
+
+`WebSocketAgentServerClient` has been removed from `agent_gateway` and `agent_gateway.routing.agent_client`.
+Check imports, constructors and subclasses in extensions, scripts and tests before upgrading.
+
+- For transport alone, use `agent_gateway.southbound.data.websocket.WebSocketConnection`. It provides no business dispatch or enterprise expert package preparation.
+- If an extension returns a fixed-target client from `get_client()`, set `shared_directory_layout=True` only when both ends share the same single-user directory. Sharing defaults to off.
+
+The example below assumes the extension knows the AgentServer URL at construction time. The `uri` string must
+match the URL Gateway uses at startup exactly. Even a trailing slash difference causes `StaticAgentClient.connect()`
+to raise `ValueError`. Gateway retries the connection and fails to start when it exhausts the retry budget.
+
+The Gateway CLI uses `--agent-server-url` first, then `AGENT_SERVER_URL`, then builds `ws://host:port`.
+The host comes from `AGENT_SERVER_HOST` and defaults to `127.0.0.1`. The port comes from `AGENT_SERVER_PORT`,
+then `AGENT_PORT`, and defaults to `18092`.
+
+```python
+from agent_gateway.southbound.orchestration.assembly import resolve_envelope_preparer
+from agent_gateway.southbound.orchestration.static.client import build_static_client
+
+client = build_static_client(uri, prepare_envelope=resolve_envelope_preparer())
+```
+
+`get_client()` receives no startup URL, so reading environment variables alone can miss a CLI override.
+If the extension cannot determine the URL in advance, implement `AgentServerClient`, declare
+`requires_initial_connection = True` and use the inherited `start()` method. Gateway then passes the final URL to `connect(uri)`.
+
+- **TLS** Ordinary `wss://` connections can use the default trust store. Gateway does not inject its built-in TLS settings into extension clients. For a private CA or mutual TLS, pass the appropriate `ssl_context` to `build_static_client`.
+- **Process recovery** The example omits `restart_agentserver`. WebSocket reconnection still works, but the client will not restart the local AgentServer process in the personal edition.
+
+Extensions implementing `AgentServerClient` directly keep their existing interface. Subclasses of
+`SouthboundAgentClient` must implement both `_send_request_native` and `_send_request_stream_native`.
+The streaming method returns an asynchronous iterator. Incomplete subclasses cannot be instantiated.
 
 ### ADX southbound client on appliances
 

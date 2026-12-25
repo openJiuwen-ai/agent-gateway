@@ -15,10 +15,11 @@ from e2a.wire_codec import (
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from agent_gateway.common.ws_limits import AGENT_WS_MAX_MESSAGE_BYTES
 from agent_gateway.routing import agent_client
-from agent_gateway.routing.agent_client import (
+from agent_gateway.southbound.data.websocket import (
     AgentServerUnaryTimeout,
     DuplicateRequestIdError,
-    WebSocketAgentServerClient,
+    RequestNotSentError,
+    WebSocketConnection,
 )
 
 # 复用 request_id 两个测试的外层安全超时。请求自身的超时（0.05s/0.2s）由
@@ -80,7 +81,7 @@ class PushFramesWebSocket:
         pass
 
 
-class AgentClientHarness(WebSocketAgentServerClient):
+class AgentClientHarness(WebSocketConnection):
     def set_ws_for_test(self, ws) -> None:
         self._ws = ws
 
@@ -541,17 +542,10 @@ async def test_disconnect_unblocks_pending_unary():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_disconnect_during_prepare_rejects_unsent_request(stream, monkeypatch):
+async def test_disconnect_before_write_rejects_unsent_request(stream):
     client = AgentClientHarness()
     ws = FakeWebSocket()
     client.set_ws_for_test(ws)
-    started, release = asyncio.Event(), asyncio.Event()
-
-    async def prepare(_):
-        started.set()
-        await release.wait()
-
-    monkeypatch.setattr(client, "_prepare_envelope", prepare)
     envelope = e2a_from_agent_fields(request_id="prepare-rid", channel_id="acp", session_id="s",
                                      params={"content": "hello"}, is_stream=stream)
 
@@ -560,11 +554,14 @@ async def test_disconnect_during_prepare_rejects_unsent_request(stream, monkeypa
             return [chunk async for chunk in client.send_request_stream(envelope)]
         return await client.send_request(envelope)
 
-    task = asyncio.create_task(send())
-    await asyncio.wait_for(started.wait(), timeout=_OUTER_WAIT_TIMEOUT)
-    await client.disconnect()
-    release.set()
-    from agent_gateway.southbound.data.websocket import RequestNotSentError
+    # Hold the writer until the request has a response queue, then retire its connection.
+    async with client._lock:
+        task = asyncio.create_task(send())
+        async with asyncio.timeout(_OUTER_WAIT_TIMEOUT):
+            while not client.has_message_queue_for_test("prepare-rid"):
+                await asyncio.sleep(0)
+            await client.disconnect()
+
     with pytest.raises(RequestNotSentError):
         await asyncio.wait_for(task, timeout=_OUTER_WAIT_TIMEOUT)
     assert not ws.sent_payloads

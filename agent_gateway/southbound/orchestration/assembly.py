@@ -35,35 +35,22 @@ def assemble_client(
     ssl_context: ssl.SSLContext | None = None,
     restart_agentserver: RestartAgentServer | None = None,
 ) -> AgentServerClient:
-    """Reuse extension-owned clients and select the profile-declared fixed deployment.
-
-    Preserve extension-declared layout capabilities, except for the legacy
-    WebSocket client whose layout is determined by the deployment profile.
-    """
-    from agent_gateway.routing.agent_client import WebSocketAgentServerClient
-    from agent_gateway.startup.deployment_profile import fixed_client_shared_directory_layout
-
-    shared_directory_layout = (
-        fixed_client_shared_directory_layout(profile)
-        if extension is None
-        else profile.shared_directory_layout
-    )
+    """Keep extension clients intact and build a fixed client only for direct connections."""
 
     def websocket_factory() -> AgentServerClient:
         from agent_gateway.southbound.orchestration.static.client import build_static_client
+        from agent_gateway.startup.deployment_profile import fixed_client_shared_directory_layout
 
         return build_static_client(
-            uri, shared_directory_layout=shared_directory_layout, ssl_context=ssl_context,
+            uri, shared_directory_layout=fixed_client_shared_directory_layout(profile),
+            ssl_context=ssl_context,
             restart_agentserver=None if profile.is_enterprise else restart_agentserver,
             prepare_envelope=resolve_envelope_preparer(enterprise=profile.is_enterprise),
         )
 
-    client = resolve_agent_server_client(
+    return resolve_agent_server_client(
         extension, mode=profile.client_mode, websocket_factory=websocket_factory,
     )
-    if extension is not None and isinstance(client, WebSocketAgentServerClient):
-        client.shared_directory_layout = shared_directory_layout
-    return client
 
 
 async def start_client(

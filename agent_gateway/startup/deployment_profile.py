@@ -108,14 +108,9 @@ def _resolve_client_capabilities(
             "requires_initial_connection": False,
             "agent_client_mode": None,
         }
-    shared_directory_layout = getattr(client, "shared_directory_layout", False) is True
-    from agent_gateway.routing.agent_client import WebSocketAgentServerClient
-
-    if isinstance(client, WebSocketAgentServerClient):
-        shared_directory_layout = False
     return {
         "managed_routing": getattr(client, "managed_routing", False) is True,
-        "shared_directory_layout": shared_directory_layout,
+        "shared_directory_layout": getattr(client, "shared_directory_layout", False) is True,
         "requires_initial_connection": getattr(
             client, "requires_initial_connection", False,
         ) is True,

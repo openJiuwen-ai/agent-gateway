@@ -13,7 +13,6 @@ from agent_gateway.channel_manager.web.app_web_handlers import WebHandlersBindPa
 from agent_gateway.channel_manager.web.invoke import dispatch_web_request
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
 from agent_gateway.channel_manager.web.web_http_dispatch import dispatch_http_request
-from agent_gateway.routing.agent_client import WebSocketAgentServerClient
 
 
 @pytest.mark.asyncio
@@ -29,10 +28,8 @@ from agent_gateway.routing.agent_client import WebSocketAgentServerClient
 ])
 async def test_multimodal_dispatch_respects_enterprise_write_policy(monkeypatch, transport, enterprise, method, write):
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise" if enterprise else "personal")
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     send = AsyncMock(return_value=SimpleNamespace(ok=True, payload={"forwarded": True}))
-    monkeypatch.setattr(client, "send_request", send)
+    client = SimpleNamespace(server_ready=True, agent_ready=True, shared_directory_layout=True, send_request=send)
     channel = WebChannel(WebChannelConfig(host="127.0.0.1", port=0), RobotMessageRouter(), client)
     _register_web_handlers(WebHandlersBindParams(channel=channel, agent_client=client))
     response = AsyncMock()
