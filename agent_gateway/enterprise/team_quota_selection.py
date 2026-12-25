@@ -26,9 +26,32 @@ from agent_gateway.enterprise.policy_selection import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MAX_TEAMS_PER_USER = 5
+#: Upper bound of every team quota limit; also the canonical "unlimited"
+#: sentinel. Legacy rows storing 0 (old "no cap" spelling for
+#: ``max_teams_per_org``) are normalized to this value at read time.
+INT32_MAX = 2_147_483_647
 
-DEFAULT_MAX_TEAMMATES_PER_TEAM = 5
+DEFAULT_MAX_TEAMS_PER_USER = INT32_MAX
+
+DEFAULT_MAX_TEAMMATES_PER_TEAM = INT32_MAX
+
+
+def normalize_team_quota_limit(value: Any, *, default: int = INT32_MAX) -> int:
+    """Normalize one team quota limit (read-time normalization).
+
+    ``None`` / 0 / negative / non-numeric values mean "no explicit limit" and
+    resolve to ``default`` (callers pass INT32_MAX for unlimited). Positive
+    integers are clamped to INT32_MAX. The result is always in
+    [1, INT32_MAX]; 0 never escapes normalization (INV-1 of
+    D-20261225-1743-team-quota-int32max).
+    """
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if parsed <= 0:
+        return default
+    return min(parsed, INT32_MAX)
 
 
 class QuotaIdentity(Protocol):
@@ -46,22 +69,26 @@ class QuotaLimits:
     default_teams: int = DEFAULT_MAX_TEAMS_PER_USER
     default_teammates: int = DEFAULT_MAX_TEAMMATES_PER_TEAM
     policy_id: str = ""
-    # 0 means the organization has no team cap.
-    max_teams_per_org: int = 0
-    default_org_teams: int = 0
+    # INT32_MAX means the organization has no team cap. Legacy rows with 0
+    # (old "no cap" spelling) are normalized at read time, so 0 never reaches
+    # this field (INV-1).
+    max_teams_per_org: int = INT32_MAX
+    default_org_teams: int = INT32_MAX
 
 
 def org_limit_value(row: dict[str, Any]) -> int:
+    """Read the org limit of a policy row, normalized (0/legacy -> unlimited)."""
     raw = row.get("max_teams_per_org")
     if raw is None or raw == "":
-        return 0
+        return INT32_MAX
     try:
         value = int(raw)
-    except (TypeError, ValueError):
-        return 0
-    if value < 0:
-        return 0
-    return min(value, 1000)
+    except (TypeError, ValueError, OverflowError):
+        return INT32_MAX
+    if value <= 0:
+        # Legacy "no cap" spelling (0) or invalid negative: unlimited.
+        return INT32_MAX
+    return min(value, INT32_MAX)
 
 
 def select_limits(policies: list[dict[str, Any]], identity: QuotaIdentity) -> QuotaLimits:
@@ -87,8 +114,8 @@ def select_limits(policies: list[dict[str, Any]], identity: QuotaIdentity) -> Qu
         if bool(row.get("enabled", True)) and is_unconditional_match(
             row.get("match_expr")
         ):
-            default_teams = max(1, int(row.get("max_teams_per_user") or default_teams))
-            default_teammates = max(1, int(row.get("max_teammates_per_team") or default_teammates))
+            default_teams = normalize_team_quota_limit(row.get("max_teams_per_user"))
+            default_teammates = normalize_team_quota_limit(row.get("max_teammates_per_team"))
             break
     if not hits:
         return QuotaLimits(
@@ -100,8 +127,8 @@ def select_limits(policies: list[dict[str, Any]], identity: QuotaIdentity) -> Qu
     hits.sort(key=policy_rank, reverse=True)
     top = hits[0]
     limits = QuotaLimits(
-        max_teams_per_user=max(1, int(top.get("max_teams_per_user") or default_teams)),
-        max_teammates_per_team=max(1, int(top.get("max_teammates_per_team") or default_teammates)),
+        max_teams_per_user=normalize_team_quota_limit(top.get("max_teams_per_user"), default=default_teams),
+        max_teammates_per_team=normalize_team_quota_limit(top.get("max_teammates_per_team"), default=default_teammates),
         default_teams=default_teams,
         default_teammates=default_teammates,
         policy_id=str(top.get("policy_id") or "").strip(),
@@ -118,18 +145,18 @@ def select_limits(policies: list[dict[str, Any]], identity: QuotaIdentity) -> Qu
 def select_org_limit(
     policies: list[dict[str, Any]], group_id: str
 ) -> tuple[int, int, bool]:
-    """Return ``(limit, default, found)``. 0 means unlimited.
+    """Return ``(limit, default, found)``. INT32_MAX means unlimited.
 
     ``found`` is False only when no enabled org-scoped policy matched this
     group; callers use it to decide whether to fall back to a user-policy Z.
-    A policy that explicitly sets Z=0 is ``found`` with ``limit == 0``, so an
-    explicit "no org cap" is honored instead of being tightened by the
-    fallback.
+    A policy that explicitly sets Z to the unlimited value (legacy 0 or
+    INT32_MAX) is ``found`` with ``limit == INT32_MAX``, so an explicit
+    "no org cap" is honored instead of being tightened by the fallback.
 
     Only unconditional policies and policies that do not mention ``user_id`` or
     ``bot_id`` participate. Highest priority among those that match this org wins.
     """
-    default_org = 0
+    default_org = INT32_MAX
     for row in policies:
         match_expr = row.get("match_expr")
         if not bool(row.get("enabled", True)):
@@ -162,8 +189,10 @@ def select_org_limit(
 __all__ = [
     "DEFAULT_MAX_TEAMMATES_PER_TEAM",
     "DEFAULT_MAX_TEAMS_PER_USER",
+    "INT32_MAX",
     "QuotaIdentity",
     "QuotaLimits",
+    "normalize_team_quota_limit",
     "org_limit_value",
     "select_limits",
     "select_org_limit",
