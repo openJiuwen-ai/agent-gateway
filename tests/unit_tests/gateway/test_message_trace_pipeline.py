@@ -249,6 +249,7 @@ async def test_stream_cleanup_failure_overrides_earlier_cancellation(monkeypatch
 async def test_background_notice_retains_parent_until_enqueued(monkeypatch):
     op = operation(monkeypatch)
     handler = object.__new__(MessageHandler)
+    handler._fire_and_forget_tasks = set()
     gate = asyncio.Event()
     queued = asyncio.Event()
     async def notice(*args):

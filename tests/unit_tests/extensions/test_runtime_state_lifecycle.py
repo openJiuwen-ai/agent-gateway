@@ -338,7 +338,7 @@ def _release_probe_handler(agent_client: object):
 
     handler = object.__new__(MessageHandler)
     handler.agent_client = agent_client
-    handler._team_busy_affinity_tasks = set()
+    handler._fire_and_forget_tasks = set()
     return handler
 
 

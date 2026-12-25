@@ -7,11 +7,11 @@
 
 设计为组合而非继承：MessageHandler 在 __init__ 中创建 JoinExitHandlers(self)，
 通过 self._h 访问宿主能力（get_session_sharing_registry / agent_client / send_channel_notice /
-publish_robot_messages / resolve_app_id / extract_*_from_ref），避免循环引用与重复代码。
+publish_robot_messages / resolve_app_id / extract_*_from_ref / spawn_background_task），
+避免循环引用与重复代码。
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 import secrets
 import time
@@ -312,11 +312,12 @@ class JoinExitHandlers:
                 agent_ref=rk.agent_ref,
             )
             # ── V2: 推送该 member 加入前的团队历史消息 ──
-            asyncio.create_task(
+            self._h.spawn_background_task(
                 self.push_join_history(
                     notice_user_infos, msg,
                     sid, parsed.member_name, anchor_ts,
-                )
+                ),
+                name="join-history",
             )
         except Exception as exc:
             logger.exception("[MessageHandler] /join register failed: %s", exc)
