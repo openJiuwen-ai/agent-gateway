@@ -73,6 +73,55 @@ async def test_drain_returns_when_a_task_ignores_cancellation(
     )
 
 
+class _LateFailureTask:
+    """吞掉取消后继续跑，直到测试放行再以异常结束：模拟停机时被留下的任务。"""
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def __call__(self) -> None:
+        self.started.set()
+        while not self.release.is_set():
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                continue
+        raise RuntimeError("late boom")
+
+
+@pytest.mark.asyncio
+async def test_leftover_task_result_is_consumed_when_it_fails_late(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """被留下的任务事后失败，异常必须被取走并记日志，不能只剩 GC 的告警。"""
+    monkeypatch.setattr(
+        message_handler_module, "_BACKGROUND_TASK_DRAIN_TIMEOUT_SECONDS", 0.05
+    )
+    warnings: list[str] = []
+
+    class _Recorder:
+        def warning(self, fmt: str, *args: object) -> None:
+            warnings.append(fmt % args)
+
+    monkeypatch.setattr(message_handler_module, "logger", _Recorder())
+
+    handler = _handler()
+    late = _LateFailureTask()
+    task = handler._track_background_task(asyncio.create_task(late(), name="late"))
+    await asyncio.wait_for(late.started.wait(), timeout=1.0)
+
+    await asyncio.wait_for(handler._drain_background_tasks(), timeout=2.0)
+    assert not task.done()
+    assert len(handler._fire_and_forget_tasks) == 1
+
+    late.release.set()
+    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 1.0)
+
+    assert any("停机时留下的后台任务以异常结束" in w for w in warnings), warnings
+    assert any("late boom" in w for w in warnings), warnings
+
+
 @pytest.mark.asyncio
 async def test_drain_cancels_cooperative_tasks_and_clears_registry() -> None:
     handler = _handler()

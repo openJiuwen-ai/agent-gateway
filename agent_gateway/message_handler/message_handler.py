@@ -7785,6 +7785,25 @@ class MessageHandler(ABC):
         task.add_done_callback(tasks.discard)
         return task
 
+    @staticmethod
+    def _consume_late_background_task_result(task: asyncio.Task) -> None:
+        """取走停机时被留下的任务的异常。
+
+        有界 drain 之后，超时遗留的任务仍登记、仍会继续跑；它们若以异常结束，
+        没有任何人 await，解释器会在 GC 时打印 "Task exception was never
+        retrieved" 并静默丢掉根因。这里把结果取走并记一条日志，保持"停机不
+        因遗留任务挂住"与"遗留任务的错误可见"两件事同时成立。
+        """
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning(
+                "[MessageHandler] 停机时留下的后台任务以异常结束: %s: %r",
+                task.get_name(),
+                exc,
+            )
+
     def spawn_background_task(
         self, coro: Any, *, name: str | None = None,
     ) -> asyncio.Task:
@@ -7820,6 +7839,10 @@ class MessageHandler(ABC):
                     _BACKGROUND_TASK_DRAIN_TIMEOUT_SECONDS,
                     sorted(task.get_name() for task in pending),
                 )
+                # 遗留任务没人 await，异常必须由我们取走，否则 GC 时只剩一行
+                # "Task exception was never retrieved"。
+                for task in pending:
+                    task.add_done_callback(self._consume_late_background_task_result)
                 return
 
     def _defer_until_pending_session_cancel(
