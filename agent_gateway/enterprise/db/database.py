@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from pathlib import Path
 from typing import Any, ClassVar
@@ -13,12 +14,11 @@ from openjiuwen_runtime.foundation.db.mysql_handler import MySQLHandler
 from openjiuwen_runtime.foundation.db.postgresql_handler import PostgreSQLHandler
 from openjiuwen_runtime.foundation.db.sqlite_handler import SQLiteHandler
 from openjiuwen_runtime.foundation.db.utils import is_mysql, is_postgresql, is_sqlite
-from openjiuwen_runtime.foundation.log import get_logger
 
 from agent_gateway.config.enterprise.tables.table_init import init_all_tables
 from agent_gateway.enterprise.db.settings import Settings, get_settings
 
-logger = get_logger(__name__)
+logger = logging.getLogger(__name__)
 
 # gateway/enterprise/db/database.py → parents[3] = 仓库根（相对 sqlite 路径兜底）
 _DEFAULT_RELATIVE_ROOT = Path(__file__).resolve().parents[3]

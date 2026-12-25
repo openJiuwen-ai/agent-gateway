@@ -20,10 +20,12 @@ def test_web_control_imports_without_sdk(tmp_path: Path) -> None:
     env = dict(os.environ, JIUWENSWARM_DATA_DIR=str(tmp_path / "data"))
     result = subprocess.run([sys.executable, "-c", """
 import importlib.abc, importlib.machinery, sys
+sdk_executions = []
 class RejectLoader(importlib.abc.Loader):
     def create_module(self, spec):
         return None
     def exec_module(self, module):
+        sdk_executions.append(module.__name__)
         raise AssertionError('Control startup executed SDK: ' + module.__name__)
 class RejectSDK(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -39,6 +41,7 @@ from agent_gateway.startup.bootstrap import configure_process_logging
 configure_process_logging(lambda stage: None)
 preload_web_modules()
 from agent_gateway import app_gateway
+assert not sdk_executions, sdk_executions
 """], env=env, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
 
