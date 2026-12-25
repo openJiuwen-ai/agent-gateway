@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -918,6 +919,32 @@ async def test_config_validate_model_handler_forwards_to_agentserver():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("params", "expected_config"),
+    [
+        ({"action": "add_model", "target": "demo"}, {"verify_ssl": True}),
+        ({"action": "add_model", "config": {"ssl_cert": "ca.pem"}}, {"ssl_cert": "ca.pem", "verify_ssl": True}),
+        ({"action": "add_model", "config": {"verify_ssl": False}}, {"verify_ssl": False}),
+        ({"action": "add_model", "config": {"VERIFY_SSL": "false"}}, {"VERIFY_SSL": "false"}),
+        ({"action": "add_model", "target": "verify_ssl=false", "config": {}}, {}),
+        ({"action": "add_model", "config": None}, None),
+        ({"action": "update_model", "index": 0, "config": {"timeout": 120}}, {"timeout": 120}),
+    ],
+)
+async def test_command_model_proxy_defaults_verify_ssl_only_on_add(params, expected_config):
+    server = FakeGatewayServer()
+    client = FakeAgentClient()
+    _register(server, agent_client=client)
+    original = deepcopy(params)
+
+    await server.local_handlers["/tui"]["command.model"](object(), "req-model", params, "sess-1")
+
+    assert params == original
+    assert client.requests[0].method == ReqMethod.COMMAND_MODEL.value
+    assert client.requests[0].params == {**original, "config": expected_config}
+
+
+@pytest.mark.asyncio
 async def test_command_model_switch_sends_scoped_agent_reload(monkeypatch):
     server = FakeGatewayServer()
     sent_envs = []
@@ -1022,6 +1049,38 @@ def _patch_local_model_config(monkeypatch, defaults):
     monkeypatch.setattr(
         tui_models_handlers, "get_config", lambda: {"models": {"defaults": defaults}}
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "existing", "changes", "expected"),
+    [
+        ("add_model", {}, {}, True),
+        ("add_model", {}, {"verify_ssl": False}, False),
+        ("update_model", {}, {}, True),
+        ("update_model", {"verify_ssl": False}, {}, False),
+        ("update_model", {"verify_ssl": True}, {"verify_ssl": False}, False),
+    ],
+)
+async def test_command_model_verify_ssl(monkeypatch, action, existing, changes, expected):
+    server = FakeGatewayServer()
+    defaults = [_model_entry("old", "old-model")]
+    defaults[0]["model_client_config"].update(existing)
+    _patch_local_model_config(monkeypatch, defaults)
+    _register(server, agent_client=_offline_local_client(), force_local_config=True)
+
+    config = {"ssl_cert": "ca.pem", **changes}
+    if action == "add_model":
+        config.update(_model_entry("", "new-model")["model_client_config"])
+        params = {"action": action, "target": "new-model", "config": config}
+    else:
+        params = {"action": action, "index": 0, "config": config}
+    await server.local_handlers["/tui"]["command.model"](object(), "req-model", params, "tui_session_1")
+
+    assert server.responses[-1]["ok"] is True, server.responses[-1]["error"]
+    client_config = defaults[-1]["model_client_config"]
+    assert client_config["verify_ssl"] is expected
+    assert client_config["ssl_cert"] == "ca.pem"
 
 
 @pytest.mark.asyncio
