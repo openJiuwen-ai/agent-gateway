@@ -35,6 +35,7 @@ from agent_gateway.cron.domain.models import (
     CRON_JOB_NAME_MAX_LENGTH,
     CRON_MODEL_SOURCE_CONFIG,
     CRON_MODEL_SOURCE_LOGIN,
+    CronJob,
     CronTargetChannel,
     cron_job_metadata,
     is_valid_target_channel_id,
@@ -731,6 +732,18 @@ class CronController:
         *,
         internal_proactive_sync: bool = False,
     ) -> dict[str, Any]:
+        values = await self._prepare_create(
+            params, internal_proactive_sync=internal_proactive_sync
+        )
+        job = await self._store.create_job(**values)
+        return await self._reload_and_export(job)
+
+    async def _prepare_create(
+        self,
+        params: dict[str, Any],
+        *,
+        internal_proactive_sync: bool = False,
+    ) -> dict[str, Any]:
         # ``internal_proactive_sync`` is a Python-level keyword set only by
         # proactive_cron_sync. It deliberately does not live in ``params``:
         # every key in ``params`` can be supplied by a web/tui client (#5853).
@@ -778,76 +791,21 @@ class CronController:
                     f"{PROACTIVE_JOB_ID} 是系统内置主动推荐任务的保留 id，不能手动创建"
                 )
         if enterprise:
-            from agent_gateway.cron.enterprise_model import (
-                resolve_enterprise_cron_model,
-            )
-
             group_id = _required_enterprise_tenant_id(params.get("group_id"))
             bot_id = _required_enterprise_tenant_id(params.get("bot_id"))
             user_id = _required_enterprise_tenant_id(params.get("user_id"))
-            # 企业版核对当前身份在企业库里的对话模型，不读本机 config 占位名。
-            model_name = await resolve_enterprise_cron_model(
-                params.get("model_name"),
-                group_id=group_id,
-                bot_id=bot_id,
-                user_id=user_id,
-            )
-            model_selection = None
-            credential_ref = ""
         else:
             group_id = normalize_tenant_id(params.get("group_id"))
             bot_id = normalize_tenant_id(params.get("bot_id"))
             user_id = normalize_tenant_id(params.get("user_id"))
-            remote_model_rows = None
-            if (
-                params.get("model_name") is not None
-                or params.get("model_selection") is not None
-            ):
-                remote_model_rows = await self._remote_model_rows(
-                    auth_session,
-                    user_id=user_id,
-                    group_id=group_id,
-                    bot_id=bot_id,
-                )
-            if remote_model_rows is not None:
-                from agent_gateway.common.remote_model_catalog import (
-                    resolve_remote_cron_model,
-                )
-
-                model_name, model_source = resolve_remote_cron_model(
-                    params.get("model_name"), remote_model_rows
-                )
-            else:
-                model_name, model_source = _resolve_cron_model(
-                    params.get("model_name"), await self._zen_entries()
-                )
-            model_selection = params.get("model_selection")
-            if model_selection is not None:
-                from agent_gateway.common.model_selection import ModelSelection
-                from agent_gateway.common.model_routing_registry import ModelSelectionResolver
-                selection = ModelSelection.model_validate(model_selection)
-                if selection.type != "model":
-                    raise ValueError("Scheduled tasks only support a single model")
-                if remote_model_rows is not None:
-                    from agent_gateway.common.remote_model_catalog import (
-                        RemoteModelCatalog,
-                    )
-
-                    catalog = RemoteModelCatalog(remote_model_rows)
-                else:
-                    catalog = None
-                ModelSelectionResolver(catalog=catalog).resolve(selection)
-                model_selection = selection.model_dump()
-            # 登录免费模型：把创建连接上的华为账号绑定到任务（凭据句柄）。路由
-            # user_id 与登录账号是两套独立体系，不能互相推导；没有可用登录会话就
-            # 明确拒绝（400），不留一个到点必失败的任务。自配模型（即使与登录模型
-            # 同名）不绑定，执行侧凭据注入只认绑定，不会误切到登录模型计费。
-            credential_ref = (
-                await self._credential_ref_for_login_model(auth_session)
-                if model_source == CRON_MODEL_SOURCE_LOGIN
-                else ""
-            )
-
+        model_name, model_selection, credential_ref = await self._prepare_create_model(
+            params,
+            enterprise=enterprise,
+            auth_session=auth_session,
+            user_id=user_id,
+            group_id=group_id,
+            bot_id=bot_id,
+        )
         # mcp：会话级 MCP 选择，随 job 落库；调度执行时注入 chat.send 的
         # ``mcp`` 字段走 AgentServer 的 reconcile_session_mcp。只做类型
         # 规范化（strip/去空/去重），不校验存在性（断连后 job 应降级运行）。
@@ -901,36 +859,131 @@ class CronController:
         stored_wake_offset = (
             int(wake_offset_seconds) if wake_offset_seconds is not None else None
         )
-        job = await self._store.create_job(
-            job_id=str(params.get("id") or "").strip() or None,
-            name=name,
-            cron_expr=cron_expr,
-            timezone=timezone,
-            enabled=enabled,
-            wake_offset_seconds=stored_wake_offset,
-            description=description,
-            targets=targets,
-            session_id=routing_sid,
-            chat_type=chat_type,
-            mode=mode,
-            delete_after_run=delete_after_run,
-            timeout_seconds=timeout_seconds,
-            project_id=resolved_project_id,
-            model_name=model_name,
-            model_selection=model_selection,
-            mcp=mcp,
-            app_id=app_id,
-            work_mode=work_mode,
-            user_id=user_id,
-            group_id=group_id,
-            bot_id=bot_id,
-            credential_ref=credential_ref,
-        )
-        await self._scheduler.reload()
-        return job.to_dict()
+        return {
+            "job_id": str(params.get("id") or "").strip() or None,
+            "name": name,
+            "cron_expr": cron_expr,
+            "timezone": timezone,
+            "enabled": enabled,
+            "wake_offset_seconds": stored_wake_offset,
+            "description": description,
+            "targets": targets,
+            "session_id": routing_sid,
+            "chat_type": chat_type,
+            "mode": mode,
+            "delete_after_run": delete_after_run,
+            "timeout_seconds": timeout_seconds,
+            "project_id": resolved_project_id,
+            "model_name": model_name,
+            "model_selection": model_selection,
+            "mcp": mcp,
+            "app_id": app_id,
+            "work_mode": work_mode,
+            "user_id": user_id,
+            "group_id": group_id,
+            "bot_id": bot_id,
+            "credential_ref": credential_ref,
+        }
+
+    async def _prepare_create_model(
+        self,
+        params: dict[str, Any],
+        *,
+        enterprise: bool,
+        auth_session: str,
+        user_id: str,
+        group_id: str,
+        bot_id: str,
+    ) -> tuple[str | None, Any, str]:
+        """解析创建时的模型与 model_selection，并返回登录模型凭据句柄。"""
+        if enterprise:
+            from agent_gateway.cron.enterprise_model import (
+                resolve_enterprise_cron_model,
+            )
+
+            # 企业版核对当前身份在企业库里的对话模型，不读本机 config 占位名。
+            model_name = await resolve_enterprise_cron_model(
+                params.get("model_name"),
+                group_id=group_id,
+                bot_id=bot_id,
+                user_id=user_id,
+            )
+            model_selection = None
+            credential_ref = ""
+        else:
+            remote_model_rows = None
+            if (
+                params.get("model_name") is not None
+                or params.get("model_selection") is not None
+            ):
+                remote_model_rows = await self._remote_model_rows(
+                    auth_session,
+                    user_id=user_id,
+                    group_id=group_id,
+                    bot_id=bot_id,
+                )
+            if remote_model_rows is not None:
+                from agent_gateway.common.remote_model_catalog import (
+                    resolve_remote_cron_model,
+                )
+
+                model_name, model_source = resolve_remote_cron_model(
+                    params.get("model_name"), remote_model_rows
+                )
+            else:
+                model_name, model_source = _resolve_cron_model(
+                    params.get("model_name"), await self._zen_entries()
+                )
+            model_selection = params.get("model_selection")
+            if model_selection is not None:
+                from agent_gateway.common.model_selection import ModelSelection
+                from agent_gateway.common.model_routing_registry import ModelSelectionResolver
+                selection = ModelSelection.model_validate(model_selection)
+                if selection.type != "model":
+                    raise ValueError("Scheduled tasks only support a single model")
+                if remote_model_rows is not None:
+                    from agent_gateway.common.remote_model_catalog import (
+                        RemoteModelCatalog,
+                    )
+
+                    catalog = RemoteModelCatalog(remote_model_rows)
+                else:
+                    catalog = None
+                ModelSelectionResolver(catalog=catalog).resolve(selection)
+                model_selection = selection.model_dump()
+            # 登录免费模型：把创建连接上的华为账号绑定到任务（凭据句柄）。路由
+            # user_id 与登录账号是两套独立体系，不能互相推导；没有可用登录会话就
+            # 明确拒绝（400），不留一个到点必失败的任务。自配模型（即使与登录模型
+            # 同名）不绑定，执行侧凭据注入只认绑定，不会误切到登录模型计费。
+            credential_ref = (
+                await self._credential_ref_for_login_model(auth_session)
+                if model_source == CRON_MODEL_SOURCE_LOGIN
+                else ""
+            )
+        return model_name, model_selection, credential_ref
 
     @_serialize_mutation
     async def update_job(
+        self,
+        job_id: str,
+        patch: dict[str, Any],
+        *,
+        user_id: str = "",
+        group_id: str = "",
+        bot_id: str = "",
+    ) -> dict[str, Any]:
+        changes = await self._prepare_update(
+            job_id, patch, user_id=user_id, group_id=group_id, bot_id=bot_id
+        )
+        job = await self._store.update_job(job_id, changes)
+        return await self._reload_and_export(job)
+
+    async def _reload_and_export(self, job: CronJob) -> dict[str, Any]:
+        """写入成功后统一重载并导出；重载异常原样上抛，store 已提交不回滚，下次 reload 自愈。"""
+        await self._scheduler.reload()
+        return job.to_dict()
+
+    async def _prepare_update(
         self,
         job_id: str,
         patch: dict[str, Any],
@@ -985,61 +1038,16 @@ class CronController:
                 raise ValueError(
                     "proactive.tick 是系统内部模式，由设置→主动推荐开关自动维护，不能手动修改"
                 )
-        if enterprise:
-            from agent_gateway.cron.enterprise_model import (
-                resolve_enterprise_cron_model,
-            )
-
-            patch.pop("credential_ref", None)
-            patch.pop("model_selection", None)
-            if "model_name" in patch:
-                patch["model_name"] = await resolve_enterprise_cron_model(
-                    patch.get("model_name"),
-                    group_id=str(group_id or existing.group_id or ""),
-                    bot_id=str(bot_id or existing.bot_id or ""),
-                    user_id=str(user_id or existing.user_id or ""),
-                )
-        elif "model_name" in patch:
-            if remote_model_rows is not None:
-                from agent_gateway.common.remote_model_catalog import (
-                    resolve_remote_cron_model,
-                )
-
-                canonical, model_source = resolve_remote_cron_model(
-                    patch.get("model_name"), remote_model_rows
-                )
-            else:
-                canonical, model_source = _resolve_cron_model(
-                    patch.get("model_name"), await self._zen_entries()
-                )
-            patch["model_name"] = canonical
-            # 模型来源变化时同步重算绑定：改选登录模型 → 绑定当前连接的华为
-            # 账号；换回自配模型/清除模型 → 解绑，否则执行侧仍会注入登录凭据，
-            # 同名自配模型会被切到登录模型计费。
-            if model_source == CRON_MODEL_SOURCE_LOGIN:
-                patch["credential_ref"] = await self._credential_ref_for_login_model(
-                    auth_session
-                )
-            else:
-                patch["credential_ref"] = ""
-        if not enterprise and "model_selection" in patch and remote_model_rows is not None:
-            raw_selection = patch.get("model_selection")
-            if raw_selection is not None:
-                from agent_gateway.common.model_routing_registry import (
-                    ModelSelectionResolver,
-                )
-                from agent_gateway.common.model_selection import ModelSelection
-                from agent_gateway.common.remote_model_catalog import (
-                    RemoteModelCatalog,
-                )
-
-                selection = ModelSelection.model_validate(raw_selection)
-                if selection.type != "model":
-                    raise ValueError("Scheduled tasks only support a single model")
-                ModelSelectionResolver(
-                    catalog=RemoteModelCatalog(remote_model_rows)
-                ).resolve(selection)
-                patch["_model_selection_remote_validated"] = True
+        await self._apply_update_model_patch(
+            patch,
+            enterprise=enterprise,
+            remote_model_rows=remote_model_rows,
+            auth_session=auth_session,
+            user_id=user_id,
+            group_id=group_id,
+            bot_id=bot_id,
+            existing=existing,
+        )
         if "mcp" in patch:
             # 显式传 null/[] 归 None（清除选择，执行时回到全局默认集）。
             # 企业版与个人版同样保留会话级 MCP 选择。
@@ -1106,9 +1114,76 @@ class CronController:
                 bot_id or getattr(existing, "bot_id", "") or "",
             ):
                 raise ValueError("OPERATION_IN_PROGRESS: project execution is blocked")
-        job = await self._store.update_job(job_id, patch)
-        await self._scheduler.reload()
-        return job.to_dict()
+        return patch
+
+    async def _apply_update_model_patch(
+        self,
+        patch: dict[str, Any],
+        *,
+        enterprise: bool,
+        remote_model_rows: Any,
+        auth_session: str,
+        user_id: str,
+        group_id: str,
+        bot_id: str,
+        existing: Any,
+    ) -> None:
+        """按原顺序就地处理更新 patch 的模型名、绑定与远端 selection 校验。"""
+        if enterprise:
+            from agent_gateway.cron.enterprise_model import (
+                resolve_enterprise_cron_model,
+            )
+
+            patch.pop("credential_ref", None)
+            patch.pop("model_selection", None)
+            if "model_name" in patch:
+                patch["model_name"] = await resolve_enterprise_cron_model(
+                    patch.get("model_name"),
+                    group_id=str(group_id or existing.group_id or ""),
+                    bot_id=str(bot_id or existing.bot_id or ""),
+                    user_id=str(user_id or existing.user_id or ""),
+                )
+        elif "model_name" in patch:
+            if remote_model_rows is not None:
+                from agent_gateway.common.remote_model_catalog import (
+                    resolve_remote_cron_model,
+                )
+
+                canonical, model_source = resolve_remote_cron_model(
+                    patch.get("model_name"), remote_model_rows
+                )
+            else:
+                canonical, model_source = _resolve_cron_model(
+                    patch.get("model_name"), await self._zen_entries()
+                )
+            patch["model_name"] = canonical
+            # 模型来源变化时同步重算绑定：改选登录模型 → 绑定当前连接的华为
+            # 账号；换回自配模型/清除模型 → 解绑，否则执行侧仍会注入登录凭据，
+            # 同名自配模型会被切到登录模型计费。
+            if model_source == CRON_MODEL_SOURCE_LOGIN:
+                patch["credential_ref"] = await self._credential_ref_for_login_model(
+                    auth_session
+                )
+            else:
+                patch["credential_ref"] = ""
+        if not enterprise and "model_selection" in patch and remote_model_rows is not None:
+            raw_selection = patch.get("model_selection")
+            if raw_selection is not None:
+                from agent_gateway.common.model_routing_registry import (
+                    ModelSelectionResolver,
+                )
+                from agent_gateway.common.model_selection import ModelSelection
+                from agent_gateway.common.remote_model_catalog import (
+                    RemoteModelCatalog,
+                )
+
+                selection = ModelSelection.model_validate(raw_selection)
+                if selection.type != "model":
+                    raise ValueError("Scheduled tasks only support a single model")
+                ModelSelectionResolver(
+                    catalog=RemoteModelCatalog(remote_model_rows)
+                ).resolve(selection)
+                patch["_model_selection_remote_validated"] = True
 
     async def delete_job(
         self,
