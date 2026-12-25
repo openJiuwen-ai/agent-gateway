@@ -3973,7 +3973,8 @@ class WebChannel(BaseWsChannel):
         output_path = get_gateway_logs_dir() / _CONTEXT_USAGE_JSONL_FILENAME
         output_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         serialized_line = f"{serialized}\n"
-        serialized_size = len(serialized_line.encode("utf-8"))
+        # The text-mode append below translates the final newline to os.linesep.
+        serialized_size = len(serialized_line.encode("utf-8")) + len(os.linesep) - 1
         with _CONTEXT_USAGE_FILE_LOCK:
             try:
                 current_size = output_path.stat().st_size
