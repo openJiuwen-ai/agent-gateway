@@ -38,6 +38,34 @@ class _FakeChannel:
 
 
 @pytest.mark.asyncio
+async def test_lifecycle_watchers_stop_cancels_and_drains_tasks(monkeypatch):
+    channel = _FakeChannel()
+    ws = object()
+    channel.clients = [ws]
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def blocked_call(*args, **kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(lifecycle_handlers, "fetch_agent_unary", blocked_call)
+    lifecycle_handlers.register_lifecycle_handlers(channel, lambda: None, lambda: None)
+    stop_watches = getattr(channel, "stop_lifecycle_watches", None)
+    assert callable(stop_watches)
+
+    channel.ensure_lifecycle_watch("u1", ws)
+    await started.wait()
+    await stop_watches()
+
+    assert cancelled.is_set()
+    await stop_watches()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("method", [
     "session.archive", "session.delete", "project.sessions.archive", "project.sessions.delete_archived",
 ])

@@ -196,6 +196,50 @@ async def test_web_channel_can_start_again_with_new_listener() -> None:
             await asyncio.gather(task, return_exceptions=True)
 
 
+def _install_blocking_lifecycle_polls(monkeypatch) -> tuple[dict[str, object], dict[str, asyncio.Event], dict[str, asyncio.Event]]:
+    """让每个 scope 的生命周期轮询阻塞在 RPC 上，直到被收尾取消。"""
+    from agent_gateway.channel_manager.web import lifecycle_handlers
+
+    watchers = {"u1": object(), "u2": object()}
+    started = {user_id: asyncio.Event() for user_id in watchers}
+    cancelled = {user_id: asyncio.Event() for user_id in watchers}
+
+    async def blocked_call(*args, **kwargs):
+        user_id = kwargs["user_id"]
+        started[user_id].set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled[user_id].set()
+
+    monkeypatch.setattr(lifecycle_handlers, "fetch_agent_unary", blocked_call)
+    return watchers, started, cancelled
+
+
+async def _wait_until_all_started(started: dict[str, asyncio.Event]) -> None:
+    await asyncio.wait_for(asyncio.gather(*(event.wait() for event in started.values())), 5)
+
+
+async def test_web_stop_waits_for_lifecycle_watchers(monkeypatch) -> None:
+    from agent_gateway.channel_manager.web import lifecycle_handlers
+
+    channel = WebChannel(WebChannelConfig(enabled=False), RobotMessageRouter())
+    watchers, started, cancelled = _install_blocking_lifecycle_polls(monkeypatch)
+    lifecycle_handlers.register_lifecycle_handlers(
+        channel,
+        lambda: None,
+        lambda: None,
+        clients_for_user=lambda user_id: [watchers[user_id]],
+    )
+    for user_id, ws in watchers.items():
+        channel.ensure_lifecycle_watch(user_id, ws)
+    await _wait_until_all_started(started)
+
+    await channel.stop()
+
+    assert all(event.is_set() for event in cancelled.values())
+
+
 async def test_cancelled_web_start_cleans_listener_and_port() -> None:
     channel = WebChannel(WebChannelConfig(enabled=True, host="127.0.0.1", port=0), RobotMessageRouter())
     task = asyncio.create_task(channel.start())
@@ -261,6 +305,30 @@ async def test_gateway_server_start_returns_and_closes_active_tui_connection() -
         assert not server._clients
     finally:
         await server.stop()
+
+
+async def test_protocol_runtime_stop_waits_for_lifecycle_watchers(monkeypatch) -> None:
+    from agent_gateway.channel_manager.web import lifecycle_handlers
+    from agent_gateway.routing.protocol_runtime import ProtocolRuntime, ProtocolRuntimeConfig
+
+    server = ProtocolRuntime(ProtocolRuntimeConfig(enabled=False), RobotMessageRouter())
+    # TUI 生产路由在注册前给宿主安装 route-local channel_id（tui_connect.register_cli_route）。
+    server.channel_id = "tui"
+    watchers, started, cancelled = _install_blocking_lifecycle_polls(monkeypatch)
+    lifecycle_handlers.register_lifecycle_handlers(
+        server,
+        lambda: None,
+        lambda: None,
+        register_method=lambda method, handler: server.register_local_handler("/tui", method, handler),
+        clients_for_user=lambda user_id: [watchers[user_id]],
+    )
+    for user_id, ws in watchers.items():
+        server.ensure_lifecycle_watch(user_id, ws)
+    await _wait_until_all_started(started)
+
+    await server.stop()
+
+    assert all(event.is_set() for event in cancelled.values())
 
 
 @pytest.mark.parametrize("mode", ["ready", "early_exit", "error", "timeout", "cancel"])

@@ -521,6 +521,18 @@ def register_lifecycle_handlers(
 
     channel.ensure_lifecycle_watch = ensure_watch
 
+    async def stop_lifecycle_watches():
+        tasks = tuple(task for task in watchers.values() if not task.done())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        watchers.clear()
+        watcher_contexts.clear()
+        pending_deletes.clear()
+
+    channel.stop_lifecycle_watches = stop_lifecycle_watches
+
     def record_session_results(payload: dict, *, scope, deleting: bool) -> list[dict]:
         """Register pending deletes before any follow-up awaits; return completed items only."""
         results = payload.get("results")
