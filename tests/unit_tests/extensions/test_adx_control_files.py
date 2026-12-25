@@ -83,10 +83,7 @@ def _file_channel(router):
     from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
 
     channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter(), agent_client=router)
-    router.set_channel_manager(SimpleNamespace(
-        get_channel=lambda kind: channel if kind.value == 'web' else None,
-        subscribe_channel_events=lambda callback: None,
-    ))
+    router.attach_web_channel(channel)
     return channel
 
 
