@@ -15,16 +15,15 @@ Gateway 对 Agent 执行是无状态的：所有涉及工作区、模型凭据�
 
 ```text
  Web UI / TUI / ACP / IM 频道
-              │  WebSocket（E2A 帧）
+              │  WebSocket 帧、IM 事件等
               ▼
      Agent Gateway
        ├─ MessageHandler + ChannelManager
        ├─ WebChannel（uvicorn）/ TUI route
        ├─ Cron scheduler · heartbeat · health check
-       └─ routing / session binding
-              │  AgentServer WebSocket（E2A）
-              ▼
-      jiuwenswarm-agentserver
+       └─ southbound
+           ├─ WebSocket → 固定地址或 ADX 沙箱中的 AgentServer
+           └─ HTTP/SSE  → Runtime 选定的 AgentServer Pod
 ```
 
 一条客户端请求的典型路径：
@@ -32,10 +31,44 @@ Gateway 对 Agent 执行是无状态的：所有涉及工作区、模型凭据�
 1. 频道接收原始消息（WebSocket 帧、IM 平台事件等）。
 2. Gateway 将消息归一化为统一的 E2A 请求字段（`user_id`、`message_id`、`params`、会话信息等）。
 3. `MessageHandler` 解析命令与路由信息，`ChannelManager` 维护频道与会话绑定。
-4. `routing` 层通过单条 AgentServer WebSocket 发送请求，并按 request id 多路复用响应与流式分片。
+4. `MessageHandler` 将请求交给启动时装配的南向客户端。客户端选择目标，调用对应的连接收发消息。
 5. Gateway 将响应投影回原频道（WebSocket 事件、IM 消息、ACP/A2A 响应等）。
 
 E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
+
+## 跟踪一条南向流式消息
+
+以 `chat.send` 为例。查**谁决定发给哪个实例**，先看 `southbound/orchestration/` 下的场景客户端。
+它按需调用 `control/` 读取地址、操作沙箱或向 Runtime 请求路由。查**报文有没有写出去**，看 `southbound/data/` 下的连接。
+
+**启动时选客户端。** [application/services.py](../../../agent_gateway/application/services.py) 调用
+[assemble_client](../../../agent_gateway/southbound/orchestration/assembly.py)，再将客户端传给 `MessageHandler`。
+[mode.py](../../../agent_gateway/southbound/orchestration/mode.py) 决定使用扩展客户端还是构建固定直连。
+显式指定 `GATEWAY_AGENT_CLIENT_MODE=runtime` 时，缺少有效的 Runtime 客户端会导致启动失败。
+
+**收到消息后分发。** 从 [MessageHandler._process_stream_impl](../../../agent_gateway/message_handler/message_handler.py)
+中的 `self.agent_client.send_request_stream(env)` 开始。如果编辑器跳到 `AgentServerClient` 的抽象方法，
+看同一文件中的 [SouthboundAgentClient.send_request_stream](../../../agent_gateway/southbound/client.py)。
+三条路径都先经过 `gateway.southbound_dispatch`。扩展直接返回结果或拒绝请求时，可以跳过默认发送。
+默认流式路径由 `_execute_dispatch_native` 调用具体客户端的 `_send_request_stream_native`。
+
+| 场景 | 从哪个文件看请求顺序 | 目标与传输 |
+| --- | --- | --- |
+| 个人版、企业版固定直连 | [static/client.py](../../../agent_gateway/southbound/orchestration/static/client.py) 中的 `StaticAgentClient` | `StaticRouter` 解析固定地址，`StaticWebSocketTransport` 复用该地址的 WebSocket |
+| 一体机 ADX | `AdxRouterClient` 继承 [managed/router.py](../../../agent_gateway/southbound/orchestration/managed/router.py) 中 `ManagedRouter` 的发送方法 | `_resolve_agent` 取得实例，`_get_ws_client` 按沙箱取连接，按需同步渠道配置后发送聊天请求 |
+| 企业版 Runtime 路由 | `RuntimeRoutedAgentClient` 继承 [delegated/router.py](../../../agent_gateway/southbound/orchestration/delegated/router.py) 中 `DelegatedRouter` 的发送方法 | `_route_with_retry` 向 Runtime 取得 Pod 地址，`_stream_with_touch` 在保活期间由 Gateway 直接向 Pod 发 HTTP 请求并读取 SSE |
+
+**确认实际发送。** 在 [websocket.py](../../../agent_gateway/southbound/data/websocket.py) 的
+`WebSocketConnection._send_wire_payload` 看 `ws.send`。一体机可能先发送渠道配置，用 `method` 和 `request_id` 区分两次写入。
+Runtime 路径看 [http_sse.py](../../../agent_gateway/southbound/data/http_sse.py) 中 `HttpSseConnection.send_request_stream` 的
+`http.stream`。命中写入位置后，还要检查异常和响应，才能判断请求是否成功。
+
+**流结束或取消时**，公共分发在 `finally` 中调用 [ManagedStream._finish()](../../../agent_gateway/extensions_v2/business_streams.py)
+关闭源流。关闭本地流和向 AgentServer 发送 `chat.interrupt` 是两个操作。
+
+- 固定直连和 ADX 的 `WebSocketConnection._request_exchange` 清理本次请求的响应队列，连接可继续复用。
+- ADX 的 `ManagedRouter` 还会在 `finally` 中按 `expected_agent_id` 释放本次活动引用，沙箱可以继续服务其他请求。
+- Runtime 的 `_stream_with_touch` 移除本次流记录并释放本次保活引用。Team 后台任务仍可继续持有会话亲和。
 
 ## 模块划分
 
@@ -55,7 +88,7 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 1. 解析 `--dotenv` 和环境变量，按需准备工作区和默认配置。
 2. 读取 `config-gateway.yaml`，解析 `channels` 与 `health_check`。
 3. 获取工作区单实例锁。鸿蒙托管模式由外壳保证单实例，Gateway 只写入进程信息。
-4. 建立到 AgentServer 的 WebSocket 连接（失败时按 `AGENT_CONNECT_RETRY` 重试）。
+4. 装配并启动南向客户端。固定直连建立 WebSocket，失败时按 `AGENT_CONNECT_RETRY` 重试。ADX 和 Runtime 客户端启动时无需预先连接某个用户的沙箱或 Pod。
 5. 启动 cron 调度器、心跳与健康检查、WebChannel 与 TUI 路由。
 6. 按 `channels` 中的条目惰性加载 IM 频道及其依赖。
 
@@ -148,7 +181,7 @@ client = build_static_client(uri, prepare_envelope=resolve_envelope_preparer())
 
 - **团队轮次与工作流分别收尾**：同一轮可并行执行多个 SwarmFlow 工作流。Gateway 和 AgentServer 按 `workflow.id` 跟踪运行状态。只要还有工作流运行、团队任务未完成、成员在忙或队长工具未返回，队长的 `chat.final` 就只是一段回复。所有工作结束后，新的队长总结才可用于推断整轮完成。显式的 `team.completed` 仍可结束轮次。
 - **定时任务的部分结果**：本轮首次收到 `team.task.started` 或 `team.task.claimed` 时，即使未收到创建事件，也会跟踪该独立任务。若事件流超时或提前结束时仍有工作未完成，调度器将本次运行标为失败。若工作已结束、只缺队长总结，则仍可使用已完成工作流的有效结果。
-- **单条下游连接 + request id 多路复用**：所有客户端共享一条到 AgentServer 的 WebSocket，避免每个客户端建立独立下游连接；响应与流式分片按 request id 解复用。
+- **按目标复用连接**。固定直连复用固定地址的 WebSocket，ADX 按沙箱复用 WebSocket。每条连接按 `request_id` 将响应分发给对应请求。Runtime 路径通过 HTTP 响应流接收对应请求的分片。
 - **频道惰性加载**：只有 `channels` 中出现的频道才会初始化，未配置的频道不引入依赖、不占用连接。
 - **会话与项目路由状态在 Gateway**：客户端重连或切换频道时，Gateway 保留会话、项目、工作模式与频道绑定。
 - **工作区单实例**。每个工作区只允许一个 Gateway，避免 cron 重复调度。默认使用随进程退出自动释放的系统文件锁。鸿蒙应用外壳注入 `JIUWEN_HARMONY_RUNTIME=1` 时，必须先等旧进程退出再启动新进程。
