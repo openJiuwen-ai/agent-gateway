@@ -513,3 +513,20 @@ async def test_wecom_stop_cancels_pending_progress_hints(monkeypatch) -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
     ws_client.send_message.assert_not_awaited()
+
+
+async def test_feishu_stop_cancels_pending_progress_hints(monkeypatch) -> None:
+    channel = _feishu_channel(monkeypatch, delay=30.0)
+    metadata = {"chat_type": "group", "feishu_chat_id": "oc_chat"}
+
+    await channel._handle_processing_status_event(
+        _status_message("r1", metadata), metadata, {"is_processing": True}
+    )
+    task = channel._group_progress._pending_tasks["r1"]
+
+    await channel.stop()
+
+    assert channel._group_progress._pending_tasks == {}
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    channel._send_feishu_message.assert_not_awaited()
