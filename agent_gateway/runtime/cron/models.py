@@ -12,7 +12,6 @@ from e2a.cron_models import (
     CronTargetChannel,
 )
 from agent_gateway.common.mode_matrix import (
-    PTC_CANONICAL_MODES,
     TEAM_PLAN_CODE_MODE,
     TEAM_PLAN_NORMAL_MODE,
     deprecate_mode,
@@ -104,10 +103,6 @@ CRON_JOB_MODES: frozenset[str] = frozenset(
         "team.work.plan",
         "team.code.normal",
         "team.code.plan",
-        *PTC_CANONICAL_MODES,
-        "ptc",
-        "ptc.work",
-        "ptc.code",
     }
 )
 
@@ -150,7 +145,8 @@ def normalize_cron_job_mode(raw: Any, *, default: str = CRON_JOB_DEFAULT_MODE) -
     value = str(raw).strip().lower()
     if not value:
         return default
-    if value not in CRON_JOB_MODES:
+    # PTC inputs are accepted only as aliases for single-Agent job modes.
+    if value not in CRON_JOB_MODES and value not in _CRON_JOB_MODE_ALIASES:
         raise ValueError(
             f"Invalid cron job mode {raw!r}. Valid: {', '.join(sorted(CRON_JOB_MODES))}"
         )

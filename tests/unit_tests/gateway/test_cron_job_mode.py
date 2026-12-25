@@ -61,13 +61,6 @@ _EXPECTED_NORMALIZE: dict[str, str] = {
     NEW_TEAM_WORK_PLAN: NEW_TEAM_WORK_PLAN,
     NEW_TEAM_CODE_NORMAL: NEW_TEAM_CODE_NORMAL,
     NEW_TEAM_CODE_PLAN: NEW_TEAM_CODE_PLAN,
-    "ptc": NEW_AGENT_WORK_NORMAL,
-    "ptc.work": NEW_AGENT_WORK_NORMAL,
-    "ptc.code": NEW_AGENT_CODE_NORMAL,
-    "ptc.work.normal": NEW_AGENT_WORK_NORMAL,
-    "ptc.work.plan": NEW_AGENT_WORK_PLAN,
-    "ptc.code.normal": NEW_AGENT_CODE_NORMAL,
-    "ptc.code.plan": NEW_AGENT_CODE_PLAN,
 }
 
 
@@ -75,6 +68,28 @@ _EXPECTED_NORMALIZE: dict[str, str] = {
 def test_normalize_cron_job_mode_accepts_supported_values(mode: str) -> None:
     """两步法后 CRON_JOB_MODES 中每个值都归一到新 canonical（或自身直通）。"""
     expected = _EXPECTED_NORMALIZE[mode]
+    assert normalize_cron_job_mode(mode) == expected
+    assert normalize_cron_job_mode(mode.upper()) == expected
+    assert coerce_cron_job_mode(mode) == expected
+
+
+@pytest.mark.parametrize(
+    "mode,expected",
+    [
+        ("ptc", NEW_AGENT_WORK_NORMAL),
+        ("ptc.work", NEW_AGENT_WORK_NORMAL),
+        ("ptc.code", NEW_AGENT_CODE_NORMAL),
+        ("ptc.work.normal", NEW_AGENT_WORK_NORMAL),
+        ("ptc.work.plan", NEW_AGENT_WORK_PLAN),
+        ("ptc.code.normal", NEW_AGENT_CODE_NORMAL),
+        ("ptc.code.plan", NEW_AGENT_CODE_PLAN),
+    ],
+)
+def test_ptc_inputs_normalize_without_exposing_ptc_as_a_cron_mode(
+    mode: str, expected: str
+) -> None:
+    assert mode not in CRON_JOB_MODES
+    assert mode not in cron_job_metadata()["modes"]
     assert normalize_cron_job_mode(mode) == expected
     assert normalize_cron_job_mode(mode.upper()) == expected
     assert coerce_cron_job_mode(mode) == expected
