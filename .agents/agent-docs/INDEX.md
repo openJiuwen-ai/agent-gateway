@@ -140,6 +140,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261223_1414_feishu-post-decode-once](features/F_20261223_1414_feishu-post-decode-once.md) | F | 飞书富文本正文和内嵌图片复用一次解码与语言选择 | mingo007 | 无独立 D：仅复用飞书单条入站消息的解码结果，不改变协议、下载或落盘策略，无需独立设计。 |
+| [F_20261225_1320_feishu-progress-stop-ownership](features/F_20261225_1320_feishu-progress-stop-ownership.md) | F | Feishu 群进度提示停机收尾 | mingo007 | 无独立 D：单个 channel 调用既有共享 tracker 收尾接口，不改变 tracker 契约或跨模块设计，因此无需独立设计。 |
 
 <a id="module-channel_manager-im_platforms-wechat"></a>
 

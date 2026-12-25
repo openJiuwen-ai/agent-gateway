@@ -898,6 +898,7 @@ class FeishuChannel(BaseChannel):
         self._websocket_connected.clear()
         self._stream_text_buffers.clear()
         self._errored_stream_keys.clear()
+        self._group_progress.cancel_all()
         for session in list(self._cardkit_sessions.values()):
             try:
                 await session.finalize()
