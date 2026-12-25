@@ -1452,7 +1452,9 @@ class WebChannel(BaseWsChannel):
                 raise
             finally:
                 if operation is not None and not operation.finished and operation.attempted_frames == before:
-                    operation.record_outcome("incomplete", reason="client_route_miss")
+                    payload = msg.payload if isinstance(msg.payload, dict) else {}
+                    if not operation.is_trailing_chat_stop(payload.get("event_type"), payload):
+                        operation.record_outcome("incomplete", reason="client_route_miss")
 
     async def _send_message(
         self,

@@ -18,6 +18,9 @@ from typing import TYPE_CHECKING, Callable
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
+from agent_gateway.common.log_masking.infra_utils import masked_with_fp
+from agent_gateway.common.mode_matrix import deprecate_mode, is_single_agent_mode
+
 if TYPE_CHECKING:
     from e2a.models import E2AEnvelope
 
@@ -289,6 +292,13 @@ def _extract_request_context(carrier: dict | None) -> tuple[object, int, str]:
     return empty, supplied_id, "trace_id" if supplied_id else "generated"
 
 
+def _trace_attribute_value(name: str, value: object) -> object:
+    """Keep legacy ADX target fields and events on the same fingerprint as environment.id."""
+    if name in {"instance_id", "adx.environment", "environment.id"} and value:
+        return masked_with_fp(value)
+    return value
+
+
 @dataclass(eq=False)
 class TraceOperation:
     """A single gateway request and its tracing context."""
@@ -318,8 +328,13 @@ class TraceOperation:
     parent_operation: TraceOperation | None = None
     log_summaries: bool = True
     is_agent_request: bool = False
+    single_agent_chat: bool = False
+    final_attempted: bool = False
+    final_written: bool = False
+    close_timer: asyncio.TimerHandle | None = None
     _events_seen: set[str] = field(default_factory=set)
     _event_count: int = 0
+    _environment_set: bool = False
 
     @property
     def trace_id(self) -> str:
@@ -351,7 +366,7 @@ class TraceOperation:
                        "response_received", "error_type", "instance_id", "attempt",
                        "from_status", "to_status", "agent_type"}
             attrs = {
-                k: v for k, v in (attributes or {}).items()
+                k: _trace_attribute_value(k, v) for k, v in (attributes or {}).items()
                 if k in allowed and isinstance(v, (str, int, float, bool))
             }
             if self.log_summaries and name in boundary_events:
@@ -384,9 +399,28 @@ class TraceOperation:
         if self.finished:
             return
         try:
-            self.span.set_attribute(name, value)
+            self.span.set_attribute(name, _trace_attribute_value(name, value))
         except Exception:
             logger.debug("Unable to record gateway span attribute", exc_info=True)
+
+    def set_environment(self, environment_id: str | None) -> None:
+        # An ADX name can contain the user ID. Keep the first target on a shared request.
+        if environment_id and not self._environment_set:
+            self.set_attribute("environment.id", environment_id)
+            self._environment_set = True
+
+    def is_trailing_chat_stop(self, event: str | None, payload: object) -> bool:
+        """A spinner update behind a final does not decide whether the reply arrived."""
+        return (self.final_attempted and event == "chat.processing_status" and isinstance(payload, dict)
+                and payload.get("is_processing") is False and not payload.get("paused"))
+
+    def record_chat_content(self, event: str) -> None:
+        """Track only content that the originating WebSocket actually wrote."""
+        self.event("client.first_content")
+        if self.single_agent_chat:
+            self.final_written = event == "chat.final"
+            if self.final_written:
+                self.event("client.final_written")
 
     def retain_delivery(self) -> None:
         """Hold a queue item or an actual writer frame until it is resolved."""
@@ -421,6 +455,9 @@ class TraceOperation:
         self.record_outcome(outcome, reason=reason)
         outcome, reason = self.outcome, self.reason
         self.finished = True
+        if self.close_timer is not None:
+            self.close_timer.cancel()
+            self.close_timer = None
         if self.log_summaries and outcome != "success":
             try:
                 logger.info("event=request.finished trace_id=%s request_id=%s user_id=%s outcome=%s reason=%s",
@@ -858,7 +895,7 @@ def start_gateway_trace(
             if owner_trace != explicit_trace:
                 owner = None
                 pinned = True
-        attrs = {key: value for key, value in (attributes or {}).items()
+        attrs = {key: _trace_attribute_value(key, value) for key, value in (attributes or {}).items()
                  if isinstance(value, (str, int, float, bool))}
         user_id = attrs.pop("user_id", "")
         safe_user_id = owner.safe_user_id if owner is not None else ""
@@ -881,8 +918,9 @@ def start_gateway_trace(
             session_id = (getattr(owner.span, "attributes", None) or {}).get("session_id")
             if session_id:
                 attrs.setdefault("session_id", session_id)
-        sdk_links = [trace.Link(operation.span.get_span_context()) for operation in (links or [])
-                     if operation is not None and operation.span.get_span_context().is_valid]
+        # Control-plane owners can have valid IDs without ever being exported.
+        targets = (op.span.get_span_context() for op in (links or ()) if op is not None)
+        sdk_links = [trace.Link(ctx) for ctx in targets if ctx.is_valid and ctx.trace_flags.sampled]
         if upstream_context is not None:
             span = _runtime.tracer.start_span(
                 name, context=upstream_context, attributes=attrs, links=sdk_links,
@@ -1376,10 +1414,22 @@ class AgentDeliveryTrace:
         client = owner if owner.is_agent_request else _start_agent_request(
             owner, owner.request_id, owner.method, derived=False,
         )
+        # Unsampled requests still report the Web writer's outcome in the request log.
+        if owner.channel == "web" and owner.method == "chat.send" and envelope.is_stream:
+            params = getattr(envelope, "params", None)
+            mode = params.get("mode", "agent") if isinstance(params, dict) else None
+            owner.single_agent_chat = isinstance(mode, str) and is_single_agent_mode(deprecate_mode(mode))
         if client is not None:
             client.set_attribute("is_stream", bool(envelope.is_stream))
             if envelope.session_id:
                 client.set_attribute("session_id", envelope.session_id)
+            target = getattr(envelope, "_gateway_trace_target", None)
+            if target:
+                environment_id, agent_type = target
+                client.set_environment(environment_id)
+                client.set_attribute("agent_type", agent_type)
+                if client is not owner:
+                    owner.set_environment(environment_id)
         return cls(owner, client)
 
     def event(self, name: str, attributes: dict) -> None:
@@ -1389,12 +1439,15 @@ class AgentDeliveryTrace:
         if self.client is not None and self.client is not self.owner:
             self.client.event(name, attributes)
 
-    def record_failure(self, outcome: str, reason: str) -> None:
+    def record_failure(self, outcome: str, reason: str, *, error_type: str = "") -> None:
         """Keep transport failures on the request even if the writer later succeeds."""
-        if self.owner is not None:
+        if self.owner is not None and self.owner is not self.client:
             self.owner.record_outcome(outcome, reason=reason)
-        if self.client is not None and self.client is not self.owner:
+        if self.client is not None:
+            previous = self.client.outcome
             self.client.record_outcome(outcome, reason=reason)
+            if self.client.outcome != previous and outcome in ("failed", "timeout"):
+                self.client.set_attribute("error.type", error_type or reason)
 
     def finish(self) -> None:
         """Stop at the terminal response, before stream draining or client writes."""
