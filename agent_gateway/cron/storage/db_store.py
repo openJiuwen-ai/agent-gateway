@@ -16,13 +16,13 @@ from datetime import datetime, timezone as dt_timezone
 from pathlib import Path
 from typing import Any
 
-from agent_gateway.runtime.cron.cron_job_mutations import (
+from agent_gateway.cron.domain.cron_job_mutations import (
     apply_cron_job_patch,
     build_cron_job,
     ensure_proactive_deletable,
     sort_cron_jobs,
 )
-from agent_gateway.runtime.cron.models import CronJob, normalize_tenant_id
+from agent_gateway.cron.domain.models import CronJob, normalize_tenant_id
 from agent_gateway.storage.protocols.persistent import PersistentStore
 
 logger = logging.getLogger(__name__)
@@ -100,7 +100,7 @@ def _dt_to_epoch(value: Any) -> float | None:
 
 
 def _compute_next_run_at(job: CronJob) -> str | None:
-    from agent_gateway.cron.db_schedule import (
+    from agent_gateway.cron.storage.db_schedule import (
         compute_next_push_dt,
         datetime_to_db_value,
     )
@@ -119,7 +119,7 @@ def _next_run_at_db_value(job: CronJob) -> str | None:
     其它修改（比如回写会话、过期、开关）不能按「现在」重算，
     否则刚抢到的下一趟会被推回去，多台机器会重复跑或跳过。
     """
-    from agent_gateway.cron.db_schedule import datetime_to_db_value
+    from agent_gateway.cron.storage.db_schedule import datetime_to_db_value
 
     raw = getattr(job, "next_run_at", None)
     if raw is not None:

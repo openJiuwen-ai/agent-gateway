@@ -11,7 +11,7 @@ import portalocker
 
 from agent_gateway.common.paths import get_cron_jobs_path
 from agent_gateway.common.work_mode import DEFAULT_WEB_WORK_MODE
-from agent_gateway.runtime.cron.cron_job_mutations import (
+from agent_gateway.cron.domain.cron_job_mutations import (
     _PROACTIVE_TICK_MODE,
     _ProactiveJobProtected,
     apply_cron_job_patch,
@@ -20,7 +20,7 @@ from agent_gateway.runtime.cron.cron_job_mutations import (
     migrate_work_mode_on_items,
     parse_cron_jobs,
 )
-from agent_gateway.runtime.cron.models import CronJob, CronTarget
+from agent_gateway.cron.domain.models import CronJob, CronTarget
 
 logger = logging.getLogger(__name__)
 

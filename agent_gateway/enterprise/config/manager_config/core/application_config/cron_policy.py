@@ -10,13 +10,30 @@ from typing import Any
 from agent_gateway.config.enterprise.tables.application_config_models import (
     CRON_POLICY_TABLE_DEF,
 )
-from agent_gateway.cron.policy import coerce_max_jobs_per_user
+from agent_gateway.cron.domain.models import DEFAULT_MAX_JOBS_PER_USER
 
 from ...infrastructure.repository_access import require_enterprise_repository
 from ...infrastructure.utils import format_ts, utc_now
 
 _TABLE = CRON_POLICY_TABLE_DEF.table_name
 logger = logging.getLogger(__name__)
+
+
+def coerce_max_jobs_per_user(
+    raw: Any,
+    *,
+    default: int = DEFAULT_MAX_JOBS_PER_USER,
+) -> int:
+    """把配置值收成非负整数。缺失或非法时用默认值；0 表示界面不能再启用新任务。"""
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if value < 0:
+        return default
+    return value
 
 
 def _require_limit(raw: Any) -> int:

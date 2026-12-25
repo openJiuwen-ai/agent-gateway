@@ -11,7 +11,7 @@ import pytest
 
 from agent_gateway.cron.controller import CronController
 from agent_gateway.cron.proactive_cron_sync import PROACTIVE_JOB_ID
-from agent_gateway.runtime.cron.store import FileCronJobStore
+from agent_gateway.cron.storage.store import FileCronJobStore
 
 
 @pytest.mark.asyncio

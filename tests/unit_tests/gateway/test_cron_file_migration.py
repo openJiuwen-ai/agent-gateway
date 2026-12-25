@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from agent_gateway.runtime.cron import file_migration
+from agent_gateway.cron.storage import file_migration
 
 
 def test_migrates_both_cron_files_once(tmp_path, monkeypatch):

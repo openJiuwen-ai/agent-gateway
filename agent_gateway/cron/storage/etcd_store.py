@@ -18,14 +18,14 @@ from agent_gateway.common.etcd.client import (
     prefix_range_end,
 )
 from agent_gateway.common.work_mode import DEFAULT_WEB_WORK_MODE
-from agent_gateway.runtime.cron.cron_job_mutations import (
+from agent_gateway.cron.domain.cron_job_mutations import (
     apply_cron_job_patch,
     build_cron_job,
     ensure_proactive_deletable,
     migrate_work_mode_on_item,
     parse_cron_jobs,
 )
-from agent_gateway.runtime.cron.models import CronJob
+from agent_gateway.cron.domain.models import CronJob
 
 logger = logging.getLogger(__name__)
 

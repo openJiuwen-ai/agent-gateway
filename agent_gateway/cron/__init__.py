@@ -5,13 +5,16 @@ This package provides:
 - An asyncio scheduler that wakes the agent before push time and pushes results to channels
 """
 
-from agent_gateway.runtime.cron.models import CronJob, CronTarget, CronTargetChannel
-from agent_gateway.runtime.cron.store import CronJobStore, FileCronJobStore
-from agent_gateway.runtime.cron.store_base import CronJobStoreBackend
+from typing import TYPE_CHECKING, Any
 
-from .controller import CronController
-from .factory import create_gateway_cron_store
-from .scheduler import CronSchedulerService
+from .domain.models import CronJob, CronTarget, CronTargetChannel
+from .storage.store import CronJobStore, FileCronJobStore
+from .storage.store_base import CronJobStoreBackend
+
+if TYPE_CHECKING:
+    from .controller import CronController
+    from .factory import create_gateway_cron_store
+    from .scheduler import CronSchedulerService
 
 __all__ = [
     "CronJob",
@@ -24,4 +27,24 @@ __all__ = [
     "CronController",
     "create_gateway_cron_store",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "CronController":
+        from .controller import CronController
+
+        return CronController
+    if name == "CronSchedulerService":
+        from .scheduler import CronSchedulerService
+
+        return CronSchedulerService
+    if name == "create_gateway_cron_store":
+        from .factory import create_gateway_cron_store
+
+        return create_gateway_cron_store
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
 

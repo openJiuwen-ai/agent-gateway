@@ -5,10 +5,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from agent_gateway.cron.policy import (
-    DEFAULT_MAX_JOBS_PER_USER,
+from agent_gateway.cron.policy import DEFAULT_MAX_JOBS_PER_USER, resolve_max_jobs_per_user
+from agent_gateway.enterprise.config.manager_config.core.application_config.cron_policy import (
     coerce_max_jobs_per_user,
-    resolve_max_jobs_per_user,
 )
 
 
