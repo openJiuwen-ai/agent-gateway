@@ -191,6 +191,8 @@ _UNKNOWN_PTC_MODE_NOTICE = (
 )
 _TUI_DISCONNECT_CANCEL_GRACE_SECONDS = 60.0
 _DEFAULT_INLINE_FILE_SIZE_LIMIT = 128 * 1024
+# 停机收尾时单个后台任务等待取消的上限，与 ChannelManager 的同类常量一致。
+_BACKGROUND_TASK_DRAIN_TIMEOUT_SECONDS = 5.0
 # 匹配消息文本中的 ``@path`` / ``@"quoted path"`` 文件引用，可带 ``#L10-20``
 # 行号后缀（当前实现忽略行号，按整文件读取）。
 _AT_FILE_REFERENCE_PATTERN = re.compile(
@@ -7790,15 +7792,35 @@ class MessageHandler(ABC):
         return self._track_background_task(asyncio.create_task(coro, name=name))
 
     async def _drain_background_tasks(self) -> None:
-        """Cancel owned background work, including children spawned by cleanup."""
+        """Cancel owned background work, including children spawned by cleanup.
+
+        Bounded per round: a callback that swallows ``CancelledError`` (or is
+        blocked in a thread that never returns) must not hang shutdown.  Round
+        up the tasks that did finish, warn about the rest, and let the caller
+        continue stopping — the leftovers stay registered and keep their strong
+        reference.  ``ChannelManager._drain_background_tasks`` uses the same
+        contract.
+        """
         owned = getattr(self, "_fire_and_forget_tasks", None)
         while owned:
             tasks = tuple(owned)
             for task in tasks:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            owned.difference_update(tasks)
+            done, pending = await asyncio.wait(
+                tasks, timeout=_BACKGROUND_TASK_DRAIN_TIMEOUT_SECONDS
+            )
+            owned.difference_update(done)
+            # 取走已结束任务的异常，避免 "Task exception was never retrieved"。
+            await asyncio.gather(*done, return_exceptions=True)
+            if pending:
+                logger.warning(
+                    "[MessageHandler] %d 个后台任务未在 %ss 内结束，保留登记并继续停机: %s",
+                    len(pending),
+                    _BACKGROUND_TASK_DRAIN_TIMEOUT_SECONDS,
+                    sorted(task.get_name() for task in pending),
+                )
+                return
 
     def _defer_until_pending_session_cancel(
         self,
