@@ -395,6 +395,35 @@ class TestAgentPrewarmSync:
             await sync.stop()
         assert not _prewarm_tasks()
 
+    async def test_stop_drains_replaced_debounce_during_cancellation(self, host):
+        sync = host.single.AgentPrewarmSync(host.services.client, host.services.channel_manager)
+        sending = asyncio.Event()
+        new_finished = asyncio.Event()
+
+        async def delayed_cancel_send(_request):
+            sending.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await new_finished.wait()
+            return SimpleNamespace(ok=True)
+
+        host.services.client.send_request.side_effect = delayed_cancel_send
+        sync.schedule("agent-prewarm-old", delay_seconds=0)
+        await asyncio.wait_for(sending.wait(), timeout=2)
+        old = _prewarm_tasks()["agent-prewarm-old"]
+
+        sync.schedule("agent-prewarm-new", delay_seconds=30)
+        new = _prewarm_tasks()["agent-prewarm-new"]
+        new.add_done_callback(lambda _task: new_finished.set())
+        try:
+            await sync.stop()
+            assert old.done()
+            assert not _prewarm_tasks()
+        finally:
+            new_finished.set()
+            await asyncio.gather(old, new, return_exceptions=True)
+
     async def test_periodic_sync_survives_failure_and_rechecks_opt_in(self, host, monkeypatch):
         sleep = asyncio.sleep
         ticks = asyncio.Queue()

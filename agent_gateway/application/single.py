@@ -127,7 +127,7 @@ class AgentPrewarmSync:
         self._client = client
         self._channel_manager = channel_manager
         self._periodic_task: asyncio.Task[None] | None = None
-        self._debounce_task: asyncio.Task[None] | None = None
+        self._debounce_tasks: set[asyncio.Task[None]] = set()
 
     async def _sync(self) -> None:
         if not _agent_prewarm_enabled():
@@ -166,9 +166,11 @@ class AgentPrewarmSync:
     def schedule(self, name: str, *, delay_seconds: float = 1.0) -> None:
         if not _agent_prewarm_enabled():
             return
-        if self._debounce_task is not None and not self._debounce_task.done():
-            self._debounce_task.cancel()
-        self._debounce_task = asyncio.create_task(self._run_delayed(delay_seconds), name=name)
+        for task in tuple(self._debounce_tasks):
+            task.cancel()
+        task = asyncio.create_task(self._run_delayed(delay_seconds), name=name)
+        self._debounce_tasks.add(task)
+        task.add_done_callback(self._debounce_tasks.discard)
 
     async def _run_delayed(self, delay_seconds: float) -> None:
         with suppress(asyncio.CancelledError):
@@ -176,12 +178,14 @@ class AgentPrewarmSync:
             await self._sync()
 
     async def stop(self) -> None:
-        for task in (self._debounce_task, self._periodic_task):
-            if task is not None:
-                task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
-        self._debounce_task = self._periodic_task = None
+        tasks = [*self._debounce_tasks]
+        if self._periodic_task is not None:
+            tasks.append(self._periodic_task)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._debounce_tasks.clear()
+        self._periodic_task = None
 
 
 def _web_tls_contexts(ctx: StartupContext) -> tuple[str, Any, Any]:
