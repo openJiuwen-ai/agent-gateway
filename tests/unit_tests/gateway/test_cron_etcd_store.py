@@ -16,7 +16,7 @@ from agent_gateway.common.etcd.client import (
     EtcdRangeResult,
     prefix_range_end,
 )
-from agent_gateway.runtime.cron.etcd_store import EtcdCronJobStore
+from agent_gateway.cron.storage.etcd_store import EtcdCronJobStore
 
 
 class FakeEtcdJsonClient:
@@ -469,7 +469,7 @@ async def test_scheduler_retries_failed_reload_without_another_etcd_change(monke
 
     monkeypatch.delenv("AGENTOS_WORKSPACE_AFFINITY", raising=False)
     monkeypatch.delenv("JIUWENSWARM_EDITION", raising=False)
-    monkeypatch.setattr("agent_gateway.runtime.cron.etcd_store._CONNECT_INITIAL_DELAY", 0)
+    monkeypatch.setattr("agent_gateway.cron.storage.etcd_store._CONNECT_INITIAL_DELAY", 0)
     store, client = _store()
     midnight = datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp()
     scheduler = CronSchedulerService(

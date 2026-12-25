@@ -489,7 +489,7 @@ async def test_web_proxy_mount_tracks_lifecycle_record_without_channel_registrat
     from agent_gateway.common import config
     from agent_gateway.extensions.agentos.registry_watcher import service
     from agent_gateway.routing.keys import ChannelKey
-    from agent_gateway.runtime.cron import factory
+    from agent_gateway.cron import factory
     from agent_gateway.startup.deployment_profile import resolve_deployment_profile
 
     monkeypatch.setattr(config, 'get_config', lambda: {})
@@ -2593,7 +2593,7 @@ async def test_web_proxy_start_failure_cleans_partial_resources_after_rollback(m
     from agent_gateway.channel_manager.protocol.web_proxy import web_proxy_listen
     from agent_gateway.common import config as config_module
     from agent_gateway.extensions.agentos.registry_watcher import service
-    from agent_gateway.runtime.cron import factory
+    from agent_gateway.cron import factory
     from agent_gateway.startup.deployment_profile import resolve_deployment_profile
 
     close_all = AsyncMock()

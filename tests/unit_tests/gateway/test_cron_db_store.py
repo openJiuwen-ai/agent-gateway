@@ -7,21 +7,21 @@ from typing import Any
 
 import pytest
 
-from agent_gateway.cron.db_schedule import (
+from agent_gateway.cron.storage.db_schedule import (
     claim_periodic_run,
     datetime_to_db_value,
     should_use_db_schedule,
 )
-from agent_gateway.cron.db_store import (
+from agent_gateway.cron.storage.db_store import (
     GatewayDbCronJobStore,
     _row_to_job,
 )
-from agent_gateway.runtime.cron.models import CronJob
+from agent_gateway.cron.domain.models import CronJob
 from agent_gateway.storage.access import (
     clear_persistent_store,
     set_persistent_store,
 )
-from agent_gateway.runtime.cron.store import FileCronJobStore
+from agent_gateway.cron.storage.store import FileCronJobStore
 
 
 class _MemoryPersistent:
@@ -284,7 +284,7 @@ async def test_claim_periodic_run_uses_one_row_update(monkeypatch):
         return 1
 
     monkeypatch.setattr(
-        "agent_gateway.cron.db_schedule._execute_claim_sql",
+        "agent_gateway.cron.storage.db_schedule._execute_claim_sql",
         _fake_execute,
     )
     job = CronJob(

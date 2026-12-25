@@ -339,7 +339,7 @@ async def assemble_services(
     revocation = assemble_revocation(
         config=get_config(), agent_client=client, cron_controller=cron_controller,
     )
-    from agent_gateway.runtime.cron.factory import load_cron_store_settings
+    from agent_gateway.cron.factory import load_cron_store_settings
 
     cron_startup = CronStartup(
         cron_store, cron_scheduler, cron_controller, client,
@@ -349,10 +349,10 @@ async def assemble_services(
     message_handler.set_cron_controller(cron_controller)
     # gateway 自有的 cron 工厂注册进注入点：common 的 model_resource 处理
     # 器经 provider("cron_store_factory") 创建 gateway 侧 cron store
-    from agent_gateway.common.external_providers import register as _register_provider
-    from agent_gateway.runtime.cron import factory as _cron_factory
+    from agent_gateway.common.external_providers import register as register_provider
+    from agent_gateway.cron import factory as cron_factory
 
-    _register_provider("cron_store_factory", _cron_factory)
+    register_provider("cron_store_factory", cron_factory)
     # session_metadata 域 WS 远端实现的客户端绑定（仅远端预演模式消费）
     from agent_gateway.routing.session_metadata_remote import (
         bind_agent_client as _bind_session_meta_client,

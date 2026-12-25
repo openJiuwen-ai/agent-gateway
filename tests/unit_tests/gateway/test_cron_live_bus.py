@@ -15,15 +15,15 @@ from unittest.mock import AsyncMock
 from fastapi import FastAPI
 from starlette.responses import JSONResponse
 
-from agent_gateway.cron.live_bus import CronLiveBus
-from agent_gateway.cron.live_bus import _redis_timeout_kind
+from agent_gateway.cron.delivery.live_bus import CronLiveBus
+from agent_gateway.cron.delivery.live_bus import _redis_timeout_kind
 from agent_gateway.extensions.redis.redis_client import _block_pubsub_until_message
 
 
 def _local_replay(monkeypatch):
     clock = SimpleNamespace(now=0)
-    monkeypatch.setattr("agent_gateway.cron.live_bus.time", SimpleNamespace(monotonic=lambda: clock.now))
-    monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: None)
+    monkeypatch.setattr("agent_gateway.cron.delivery.live_bus.time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr("agent_gateway.cron.delivery.live_bus._redis_client", lambda: None)
     return CronLiveBus(replay_ttl_seconds=10), clock
 
 
@@ -182,8 +182,8 @@ def test_http_stream_marks_replay_but_not_new_frames(monkeypatch) -> None:
 
     async def _run() -> None:
         bus = CronLiveBus()
-        monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: None)
-        monkeypatch.setattr("agent_gateway.cron.live_bus.cron_live_bus", bus)
+        monkeypatch.setattr("agent_gateway.cron.delivery.live_bus._redis_client", lambda: None)
+        monkeypatch.setattr("agent_gateway.cron.delivery.live_bus.cron_live_bus", bus)
         lookup = AsyncMock(return_value=JSONResponse({"ok": True, "data": {"cron_id": "job"}}))
         monkeypatch.setitem(register_web_http_api_routes.__globals__, "_unary", lookup)
         app = FastAPI()
@@ -229,13 +229,13 @@ def test_replay_marker_does_not_leak_into_live_fanout_or_stored_frames() -> None
 
 
 def test_redis_backlog_also_marks_replayed_frames(monkeypatch) -> None:
-    from agent_gateway.cron.live_bus import _encode_wire
+    from agent_gateway.cron.delivery.live_bus import _encode_wire
 
     async def _run() -> None:
         frame = {"event": "chat.final", "payload": {"content": "remote answer", "live_seq": 7}}
         client = AsyncMock()
         client.lrange.return_value = [_encode_wire(origin="other-pod", frame=frame)]
-        monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: client)
+        monkeypatch.setattr("agent_gateway.cron.delivery.live_bus._redis_client", lambda: client)
         bus = CronLiveBus()
         queue = asyncio.Queue()
         await bus._redis_replay_into("cron_remote_replay", queue, set())
@@ -247,12 +247,12 @@ def test_redis_backlog_also_marks_replayed_frames(monkeypatch) -> None:
 def test_redis_fallback_does_not_requeue_live_frames(monkeypatch) -> None:
     """Redis 回放失败时不能把订阅后已实时投递的帧再补一遍。"""
 
-    from agent_gateway.cron.live_bus import _frame_fingerprint
+    from agent_gateway.cron.delivery.live_bus import _frame_fingerprint
 
     async def _run() -> None:
         client = AsyncMock()
         client.lrange.side_effect = RuntimeError("redis down")
-        monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: client)
+        monkeypatch.setattr("agent_gateway.cron.delivery.live_bus._redis_client", lambda: client)
         bus = CronLiveBus()
         sid = "cron_redis_fallback"
         replayed = {"event": "chat.final", "payload": {"content": "old", "live_seq": 1}}
@@ -275,7 +275,7 @@ def test_redis_fallback_does_not_requeue_live_frames(monkeypatch) -> None:
 def test_redis_replay_skips_frames_already_live_delivered(monkeypatch) -> None:
     """订阅建立后、Redis 列表读完前实时投递的帧不能再带 replay 标记补一遍。"""
 
-    from agent_gateway.cron.live_bus import _encode_wire
+    from agent_gateway.cron.delivery.live_bus import _encode_wire
 
     async def _run() -> None:
         frame = {"event": "chat.delta", "payload": {"content": "live", "live_seq": 3}}
@@ -288,7 +288,7 @@ def test_redis_replay_skips_frames_already_live_delivered(monkeypatch) -> None:
 
         client = AsyncMock()
         client.lrange.side_effect = backlog
-        monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: client)
+        monkeypatch.setattr("agent_gateway.cron.delivery.live_bus._redis_client", lambda: client)
         bus = CronLiveBus()
         monkeypatch.setattr(bus, "_ensure_redis_bridge", AsyncMock())
         sid = "cron_replay_double_delivery"
@@ -310,13 +310,13 @@ def test_redis_replay_skips_frames_already_live_delivered(monkeypatch) -> None:
 def test_redis_replay_still_delivers_frames_seen_by_previous_queue(monkeypatch) -> None:
     """上个订阅者已收过的帧仍要回放：per-queue 去重不能退化成会话级去重。"""
 
-    from agent_gateway.cron.live_bus import _encode_wire
+    from agent_gateway.cron.delivery.live_bus import _encode_wire
 
     async def _run() -> None:
         frame = {"event": "chat.final", "payload": {"content": "done", "live_seq": 9}}
         client = AsyncMock()
         client.lrange.return_value = [_encode_wire(origin="other-pod", frame=frame)]
-        monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: client)
+        monkeypatch.setattr("agent_gateway.cron.delivery.live_bus._redis_client", lambda: client)
         bus = CronLiveBus()
         sid = "cron_replay_previous_queue"
         first: asyncio.Queue = asyncio.Queue()
@@ -344,7 +344,7 @@ async def _wait_for_publisher(bus: CronLiveBus) -> None:
 def test_redis_publisher_restarts_on_a_new_event_loop(monkeypatch) -> None:
     bus = CronLiveBus()
     client = AsyncMock()
-    monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: client)
+    monkeypatch.setattr("agent_gateway.cron.delivery.live_bus._redis_client", lambda: client)
 
     async def _run(index: int) -> None:
         bus.publish("run", {"event": "chat.delta", "payload": {"i": index}})
@@ -370,7 +370,7 @@ def test_redis_publisher_keeps_latest_pending_operations(monkeypatch) -> None:
             await release.wait()
 
         client.push_trim_expire_publish.side_effect = _push
-        monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: client)
+        monkeypatch.setattr("agent_gateway.cron.delivery.live_bus._redis_client", lambda: client)
         bus = CronLiveBus(redis_pub_queue_size=2)
         # Finish a previous batch just before the next one starts. Its delayed
         # completion callback must not release the new, still blocked worker.
@@ -398,7 +398,7 @@ def test_redis_publisher_keeps_latest_pending_operations(monkeypatch) -> None:
 def test_redis_publisher_resumes_pending_clear_after_cancellation(monkeypatch) -> None:
     bus = CronLiveBus()
     client = AsyncMock()
-    monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: client)
+    monkeypatch.setattr("agent_gateway.cron.delivery.live_bus._redis_client", lambda: client)
 
     async def _interrupt() -> None:
         started = asyncio.Event()
@@ -428,7 +428,7 @@ def test_redis_publisher_resumes_pending_clear_after_cancellation(monkeypatch) -
 def test_redis_publisher_continues_after_unencodable_frame(monkeypatch) -> None:
     async def _run() -> None:
         client = AsyncMock()
-        monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: client)
+        monkeypatch.setattr("agent_gateway.cron.delivery.live_bus._redis_client", lambda: client)
         bus = CronLiveBus()
         bus.publish("run", {"event": "invalid", "payload": {"value": object()}})
         bus.publish("run", {"event": "valid"})
@@ -458,7 +458,7 @@ def test_redis_publish_is_serialized_under_burst(monkeypatch) -> None:
                 await asyncio.sleep(0)
                 in_flight -= 1
 
-        monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: _FakeRedis())
+        monkeypatch.setattr("agent_gateway.cron.delivery.live_bus._redis_client", lambda: _FakeRedis())
         sid = "__cron___burst_serialize"
         for i in range(20):
             bus.publish(sid, {"event": "chat.delta", "payload": {"i": i, "session_id": sid}})
@@ -486,7 +486,7 @@ def test_redis_clear_waits_behind_queued_publishes(monkeypatch) -> None:
             async def delete(self, _key):
                 order.append("delete")
 
-        monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: _FakeRedis())
+        monkeypatch.setattr("agent_gateway.cron.delivery.live_bus._redis_client", lambda: _FakeRedis())
         sid = "__cron___clear_after_publish"
         for i in range(3):
             bus.publish(sid, {"event": "chat.delta", "payload": {"i": i, "session_id": sid}})
@@ -561,7 +561,7 @@ def test_redis_bridge_idle_timeout_is_not_a_failure(caplog) -> None:
 
                 return _gen()
 
-        import agent_gateway.cron.live_bus as live_bus_mod
+        import agent_gateway.cron.delivery.live_bus as live_bus_mod
 
         original = live_bus_mod._redis_client
         live_bus_mod._redis_client = lambda: _Client()
@@ -575,7 +575,7 @@ def test_redis_bridge_idle_timeout_is_not_a_failure(caplog) -> None:
             live_bus_mod._redis_client = original
             await asyncio.sleep(0)
 
-    with caplog.at_level("WARNING", logger="agent_gateway.cron.live_bus"):
+    with caplog.at_level("WARNING", logger="agent_gateway.cron.delivery.live_bus"):
         asyncio.run(_run())
     assert not any("redis bridge error" in r.message for r in caplog.records)
 
@@ -600,7 +600,7 @@ def test_redis_bridge_connect_timeout_backs_off_and_warns(caplog) -> None:
 
                 return _gen()
 
-        import agent_gateway.cron.live_bus as live_bus_mod
+        import agent_gateway.cron.delivery.live_bus as live_bus_mod
 
         original = live_bus_mod._redis_client
         original_sleep = asyncio.sleep
@@ -627,7 +627,7 @@ def test_redis_bridge_connect_timeout_backs_off_and_warns(caplog) -> None:
             asyncio.sleep = original_sleep
             await original_sleep(0)
 
-    with caplog.at_level("DEBUG", logger="agent_gateway.cron.live_bus"):
+    with caplog.at_level("DEBUG", logger="agent_gateway.cron.delivery.live_bus"):
         asyncio.run(_run())
     assert any("redis bridge error" in r.message for r in caplog.records)
 
@@ -646,7 +646,7 @@ def test_redis_bridge_error_log_carries_the_handled_exception(monkeypatch, caplo
         await CronLiveBus._handle_redis_bridge_error("sid-2", failures[1], backoff=0.5, connect_fail_streak=2)
         return failures
 
-    with caplog.at_level("WARNING", logger="agent_gateway.cron.live_bus"):
+    with caplog.at_level("WARNING", logger="agent_gateway.cron.delivery.live_bus"):
         failures = asyncio.run(_run())
     records = [r for r in caplog.records if "redis bridge error" in r.message]
     # 日志脱敏工厂会把堆栈渲染进 exc_text 并清空 exc_info，因此断言最终输出而不是 exc_info。

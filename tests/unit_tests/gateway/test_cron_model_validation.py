@@ -4,16 +4,16 @@
 
 from __future__ import annotations
 
+import builtins
+import subprocess
+import sys
+
 import pytest
 
 from agent_gateway.auth import model_catalog as _model_catalog
 from agent_gateway.auth.model_catalog import LoginModel
-from agent_gateway.runtime.cron.models import (
-    CronJob,
-    normalize_cron_job_mcp,
-    resolve_cron_model,
-    validate_cron_model,
-)
+from agent_gateway.cron.domain.models import CronJob, normalize_cron_job_mcp
+from agent_gateway.cron.model_adapter import resolve_cron_model, validate_cron_model
 
 
 @pytest.fixture(autouse=True)
@@ -327,6 +327,42 @@ def test_normalize_cron_job_mcp_variants() -> None:
     assert normalize_cron_job_mcp(None) is None
     assert normalize_cron_job_mcp("not-a-list") is None
     assert normalize_cron_job_mcp(42) is None
+
+
+def test_model_adapter_does_not_import_login_catalog_for_empty_or_zen() -> None:
+    code = """
+import sys
+from agent_gateway.cron.model_adapter import resolve_cron_model
+assert resolve_cron_model(None) == (None, '')
+assert resolve_cron_model('   ') == (None, '')
+assert 'agent_gateway.auth.model_catalog' not in sys.modules
+assert 'agent_gateway.auth.login_credentials' not in sys.modules
+assert resolve_cron_model('zen-model', [{'model_name': 'zen-model'}]) == ('zen-model', 'zen')
+assert 'agent_gateway.auth.model_catalog' not in sys.modules
+assert 'agent_gateway.auth.login_credentials' not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+@pytest.mark.parametrize(
+    "blocked_module",
+    ["agent_gateway.auth.login_credentials", "agent_gateway.auth.model_catalog"],
+)
+def test_optional_login_import_failure_does_not_break_unknown_model(
+    monkeypatch: pytest.MonkeyPatch, blocked_module: str
+) -> None:
+    real_import = builtins.__import__
+
+    def guarded_import(name, *args, **kwargs):
+        if name == blocked_module:
+            raise ImportError(f"optional dependency missing: {name}")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    monkeypatch.setattr("agent_gateway.common.config.get_model_config", lambda _name: None)
+    monkeypatch.setattr("agent_gateway.common.config.get_model_names", lambda: [])
+    with pytest.raises(ValueError, match="Unknown model"):
+        resolve_cron_model("missing-model")
     assert normalize_cron_job_mcp([]) is None
     assert normalize_cron_job_mcp([" a ", "b", "b", "", None, 123]) == ["a", "b"]
     assert normalize_cron_job_mcp(("x",)) == ["x"]

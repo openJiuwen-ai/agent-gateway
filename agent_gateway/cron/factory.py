@@ -1,17 +1,20 @@
-"""Gateway 启动时选定一次定时任务的存法。
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-企业版并且配了数据库地址：用数据库表。企业版没配地址就报错。
-个人版交给 runtime：本地文件，或配置指定的 etcd。
-"""
+"""Unified cron store selection and construction factory."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from typing import Any
 
+from agent_gateway.common.cron_settings import CronStoreSettings, load_cron_store_settings
+from agent_gateway.cron.storage.etcd_store import EtcdCronJobStore
+from agent_gateway.cron.storage.file_migration import migrate_legacy_cron_files
+from agent_gateway.cron.storage.store import FileCronJobStore
+from agent_gateway.cron.storage.store_base import CronJobStoreBackend
 from agent_gateway.enterprise import is_enterprise
-from agent_gateway.runtime.cron.store_base import CronJobStoreBackend
 
 logger = logging.getLogger(__name__)
 
@@ -24,33 +27,68 @@ def _require_enterprise_database_host() -> None:
         )
 
 
+async def create_store_from_settings(
+    settings: CronStoreSettings,
+) -> CronJobStoreBackend:
+    """Construct File or Etcd from already resolved settings without rereading config."""
+    if settings.backend != "etcd":
+        store = FileCronJobStore(path=settings.file_path)
+        await asyncio.to_thread(migrate_legacy_cron_files, store.path)
+        return store
+
+    if not settings.endpoints:
+        logger.error(
+            "[Cron] gateway.cron.store_backend=etcd requires etcd_endpoints; "
+            "not falling back to local file"
+        )
+    return EtcdCronJobStore(
+        endpoints=list(settings.endpoints),
+        prefix=settings.prefix,
+    )
+
+
 async def create_gateway_cron_store(
     config: dict[str, Any] | None = None,
 ) -> CronJobStoreBackend:
-    """进程启动时选一次，之后不再在文件和数据库之间来回换。"""
+    """Select one cron store; affinity and enterprise gates precede File/Etcd.
+
+    For non-affinity personal selection with ``config=None``, a ``get_config()``
+    failure silently falls back to ``{}``, which defaults to a local File store.
+    This preserves the historical fallback even if the deployment normally uses
+    etcd, rather than re-raising the configuration read error. Affinity
+    configuration-read failures are not swallowed by this fallback.
+    """
     from agent_gateway.extensions.agentos.workspace_affinity import workspace_affinity_enabled
 
+    settings: CronStoreSettings | None = None
     if workspace_affinity_enabled():
-        from agent_gateway.common.config import get_config
-        from agent_gateway.common.cron_settings import load_cron_store_settings
-
         if config is None:
+            from agent_gateway.common.config import get_config
+
             config = get_config()
         settings = load_cron_store_settings(config)
         if settings.backend != "etcd" or not settings.endpoints:
-            raise ValueError("AgentOS workspace affinity requires a shared etcd cron store with endpoints")
+            raise ValueError(
+                "AgentOS workspace affinity requires a shared etcd cron store with endpoints"
+            )
 
     if is_enterprise():
         _require_enterprise_database_host()
-        from agent_gateway.cron.db_store import GatewayDbCronJobStore
+        from agent_gateway.cron.storage.db_store import GatewayDbCronJobStore
 
         logger.info("[Cron] gateway cron store: enterprise database")
         return GatewayDbCronJobStore()
 
-    from agent_gateway.runtime.cron.factory import (
-        create_gateway_cron_store as create_runtime_cron_store,
-    )
+    if settings is None:
+        if config is None:
+            try:
+                from agent_gateway.common.config import get_config
 
-    store = await create_runtime_cron_store(config)
+                config = get_config()
+            except Exception:
+                config = {}
+        settings = load_cron_store_settings(config)
+
+    store = await create_store_from_settings(settings)
     logger.info("[Cron] gateway cron store: runtime file or etcd")
     return store

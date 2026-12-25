@@ -11,7 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import ANY, AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock, Mock, call
 
 import pytest
 
@@ -879,7 +879,8 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     monkeypatch.setattr(cron, 'CronSchedulerService', scheduler_factory)
     controller = SimpleNamespace(set_credential_access=Mock(), set_on_channels_changed=Mock(), bind_agent_client=Mock(), bind_startup_waiter=Mock())
     monkeypatch.setattr(cron.CronController, 'get_instance', Mock(return_value=controller))
-    monkeypatch.setattr(external_providers, 'register', Mock())
+    provider_register = Mock()
+    monkeypatch.setattr(external_providers, 'register', provider_register)
     session_bind = Mock()
     mcp_bind = Mock()
     monkeypatch.setattr(session_metadata_remote, 'bind_agent_client', session_bind)
@@ -913,6 +914,7 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
         assert value.deployment_profile is not None
         assert value.deployment_profile.edition == profile.edition
         assert value.revocation is None  # Accounts are not deleted through etcd in these deployments.
+        assert call('cron_store_factory', cron.factory) in provider_register.call_args_list
         handler_factory.assert_called_once_with(
             value.client, session_login_bindings=bindings_seen[0],
         )

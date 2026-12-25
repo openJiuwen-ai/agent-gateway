@@ -4465,7 +4465,7 @@ class ManagedRouter(SouthboundAgentClient):
             }
             import json
 
-            from agent_gateway.runtime.cron.factory import load_cron_store_settings
+            from agent_gateway.cron.factory import load_cron_store_settings
 
             endpoints = load_cron_store_settings(self._server_config).endpoints
             if endpoints:

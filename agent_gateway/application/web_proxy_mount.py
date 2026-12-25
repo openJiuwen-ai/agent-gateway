@@ -146,7 +146,7 @@ class WebProxyMount:
         try:
             manager.start()
             # 保持原有失败顺序：watcher/cron 依赖缺失时 manager 已启动，不得前移这两处导入。
-            from agent_gateway.runtime.cron.factory import (
+            from agent_gateway.cron.factory import (
                 load_cron_store_settings,
             )
             from agent_gateway.extensions.agentos.registry_watcher.service import (

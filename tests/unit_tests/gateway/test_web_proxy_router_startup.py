@@ -11,7 +11,7 @@ from agent_gateway.channel_manager.channel_manager import ChannelManager
 from agent_gateway.channel_manager.protocol.web_proxy import web_proxy_listen
 from agent_gateway.common import config
 from agent_gateway.extensions.agentos.registry_watcher import service
-from agent_gateway.runtime.cron import factory
+from agent_gateway.cron import factory
 
 
 @pytest.mark.asyncio
