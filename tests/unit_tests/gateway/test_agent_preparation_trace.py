@@ -15,6 +15,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from agent_gateway import telemetry
+from agent_gateway.common.log_masking.infra_utils import masked_with_fp
 from agent_gateway.extensions.agentos.agentos_router.agent_manager import (
     AgentManager, AgentPreCreateError, AgentRebuildPending,
 )
@@ -511,6 +512,7 @@ async def test_warmup_is_root_and_message_reuses_prepared_instance(setup_router)
     assert warmup.context.trace_id != caller.span.get_span_context().trace_id
     assert create.parent.span_id == warmup.context.span_id
     assert create.context.trace_id == warmup.context.trace_id
+    assert warmup.attributes["environment.id"] == create.attributes["environment.id"] == masked_with_fp("instance-1")
     with telemetry.bind_request_trace(caller):
         assert (await asyncio.wait_for(router.send_request(message('caller')), 5)).ok
     assert backend.creates == 1

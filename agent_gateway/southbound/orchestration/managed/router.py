@@ -1161,11 +1161,13 @@ class ManagedRouter(SouthboundAgentClient):
                 resolved_trace_id = str(UUID(hex=operation.trace_id))
             token = _ws_readiness_required.set(True)
             try:
-                await self._warmup_user_agent_impl(user_id, trace_id=resolved_trace_id)
+                await self._warmup_user_agent_impl(user_id, trace_id=resolved_trace_id, operation=operation)
             finally:
                 _ws_readiness_required.reset(token)
 
-    async def _warmup_user_agent_impl(self, user_id: str, *, trace_id: str = "") -> None:
+    async def _warmup_user_agent_impl(
+        self, user_id: str, *, trace_id: str = "", operation: TraceOperation | None = None,
+    ) -> None:
         """Create the builtin jiuwenswarm sandbox and open instance WS.
 
         Must not raise: handshake / connection.ack already succeeded. Chat
@@ -1202,19 +1204,18 @@ class ManagedRouter(SouthboundAgentClient):
                 trace_id=trace_id or None,
             )
             try:
+                if operation is not None:
+                    operation.set_environment(runtime.info.sandbox_id)
                 client = await self._get_ws_client(runtime, trace_id=trace_id or None)
-                if getattr(client, "server_ready", None) is False:
-                    operation = current_request_trace()
-                    if operation is not None and operation.method == "gw.connect.warmup":
-                        operation.record_outcome("incomplete", reason="ws_readiness_unconfirmed")
+                if operation is not None and getattr(client, "server_ready", None) is False:
+                    operation.record_outcome("incomplete", reason="ws_readiness_unconfirmed")
             finally:
                 # 预热终态（WS 就绪或失败）即释放：在途窗口 task_count>0
                 # 保护实例不被断开清理误删；释放后保护职责交还给
                 # “连接在线”语义（连接数>0 期间清理本就不触发）。
                 await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
         except Exception as exc:
-            operation = current_request_trace()
-            if operation is not None and operation.method == "gw.connect.warmup":
+            if operation is not None:
                 outcome = "timeout" if isinstance(exc, (TimeoutError, AgentTimeoutError)) else "failed"
                 operation.record_outcome(outcome, reason=type(exc).__name__)
             logger.warning(
@@ -4649,6 +4650,7 @@ class ManagedRouter(SouthboundAgentClient):
 
         preparation = None
         if operation is not None:
+            operation.set_environment(instance_id)
             owner_task = asyncio.current_task()
             preparation = _PreparationTrace(operation, _ws_readiness_required.get(), owner_task)
             self._preparation_traces[instance_id] = preparation

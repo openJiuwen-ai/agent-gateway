@@ -483,6 +483,9 @@ async def test_adx_calls_own_a_client_span(monkeypatch, tmp_path, exporter):
     assert client_span.name == "adx.control.request"
     assert client_span.parent.span_id == request.span.get_span_context().span_id
     # Creation preflight and readiness use the same GET but only the latter is aggregated.
+    query = requests[0]
+    query_span = by_span_id[query.headers["traceparent"].split("-")[2]]
+    assert query_span.attributes["adx.request_id"] == query.headers["x-request-id"]
     assert [by_span_id[r.headers["traceparent"].split("-")[2]].name for r in requests] == [
         "adx.control.request", "adx.control.request", "adx.environment.wait",
     ]
@@ -670,6 +673,7 @@ async def test_disabled_wait_preserves_get_and_opaque_business_id(monkeypatch):
     assert runtime.tracer is None and result["status"] == "running"
     request, = calls
     assert request.method == "GET" and request.headers["x-trace-id"] == "legacy-trace"
+    assert "x-request-id" not in request.headers
     assert "traceparent" not in request.headers
 
 
