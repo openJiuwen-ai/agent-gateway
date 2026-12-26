@@ -61,6 +61,15 @@ MR !1312 检视意见要求直接判断 store 类型，不新增 `migrate_legacy
 - 测试：装配用例改用真实 `FileCronJobStore` / `GatewayDbCronJobStore` 实例并保留传入值断言；
   工厂与数据库 store 用例移除能力属性断言。
 
+## 检视修订（2026-12-26）
+
+MR !1312 第二条检视意见要求"非必要不换行"。
+
+- 变更：`CronStartup.__init__` 签名与 `_run` 的 `range(...)` 恢复单行；本次改动引入的测试调用与断言去掉可合并的折行，
+  只保留单行会明显过长的调用。
+- 当前有效范围：纯格式收敛，参数、迁移判定、启动屏障与可观察行为均不变。
+- 拒绝的方案：把全部调用压成单行——个别调用单行超过 150 字符，属于必要折行，保留原有续行形态。
+
 ## 实际执行与证据
 
 | 执行日期 / 验证范围 | 实现版本与环境 | 命令 / 复现步骤 | 实际结果 | 未覆盖项 / 失败原因 |
@@ -70,6 +79,8 @@ MR !1312 检视意见要求直接判断 store 类型，不新增 `migrate_legacy
 | 2026-12-25；R-01 | 检视修订候选；Windows、Python 3.14 | 与 V-01～V-03 相同的 `-k` 定向命令 | 20 passed，44 deselected；与初始实施一致 | 未执行真实文件/etcd/数据库进程级迁移 |
 | 2026-12-25；R-02 | 检视修订候选与基线 `4de530f18`；Windows、Python 3.14 | `python -m pytest tests/unit_tests/gateway/test_cron_*.py test_startup_review_regressions.py test_control_startup_priority.py test_application_assembly_contract.py --no-cov -q` | 候选与基线同为 6 failed、693 passed，失败集合一致，无新增失败 | 6 项为基线既有失败，含装配用例的 Python 3.14 语法阻断 |
 | 2026-12-25；R-03 | 检视修订候选；Windows、Python 3.14 | 直接构造三类 store 校验 `isinstance(cron_store, FileCronJobStore)` 与属性移除 | file=True、etcd=False、db=False；三类 store 均无 `migrate_legacy_model_selection` 属性 | 装配用例端到端断言仍被基线语法问题阻断，需 CI 验证 |
+| 2026-12-26；R-04 | 换行收敛候选；Windows、Python 3.14 | 与 V-01～V-03 相同的 `-k` 定向命令 | 20 passed，44 deselected；与 R-01 一致 | 未执行真实文件/etcd/数据库进程级迁移 |
+| 2026-12-26；R-05 | 换行收敛候选与 PR head `9a4bf244a`；Windows、Python 3.14 | 同一组四个文件全量 `--no-cov -q` | 候选与 PR head 同为 29 failed、35 passed，失败集合一致，无新增失败 | 29 项为本地缺少 `openjiuwen.core.extension.conflicts` 的既有失败 |
 
 ### 可见行为、副作用与证据有效范围
 

@@ -18,15 +18,7 @@ _READY_TIMEOUT_SECONDS = 5.0
 
 
 class CronStartup:
-    def __init__(
-        self,
-        store: Any,
-        scheduler: Any,
-        controller: Any,
-        client: Any,
-        *,
-        migrate_legacy_model_selection: bool,
-    ):
+    def __init__(self, store: Any, scheduler: Any, controller: Any, client: Any, *, migrate_legacy_model_selection: bool):
         self.store = store
         self.scheduler = scheduler
         self.controller = controller
@@ -86,9 +78,7 @@ class CronStartup:
             )
 
     async def _run(self) -> None:
-        for attempt in range(
-            _MIGRATION_ATTEMPTS if self.migrate_legacy_model_selection else 0
-        ):
+        for attempt in range(_MIGRATION_ATTEMPTS if self.migrate_legacy_model_selection else 0):
             try:
                 await self._migrate()
                 break

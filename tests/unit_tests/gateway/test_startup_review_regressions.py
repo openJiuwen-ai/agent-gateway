@@ -73,8 +73,7 @@ async def test_request_timeout_does_not_cancel_shared_migration_write(monkeypatc
 
     monkeypatch.setattr(model_migration, 'migrate_legacy_cron_selections', migrate)
     startup = cron_startup.CronStartup(SimpleNamespace(list_jobs=AsyncMock(return_value=[job])),
-                                       scheduler, controller, object(),
-                                       migrate_legacy_model_selection=True)
+                                       scheduler, controller, object(), migrate_legacy_model_selection=True)
     try:
         with pytest.raises(LifecycleError, match='still initializing'):
             await asyncio.wait_for(startup.wait_ready(), .5)
@@ -97,9 +96,7 @@ async def test_cancelled_waiter_keeps_other_caller_startup_alive(monkeypatch):
         await release.wait()
 
     scheduler = SimpleNamespace(start=AsyncMock(side_effect=start))
-    startup = cron_startup.CronStartup(
-        object(), scheduler, object(), object(), migrate_legacy_model_selection=False,
-    )
+    startup = cron_startup.CronStartup(object(), scheduler, object(), object(), migrate_legacy_model_selection=False)
     first = asyncio.create_task(startup.wait_ready())
     second = asyncio.create_task(startup.wait_ready())
     try:
@@ -119,9 +116,7 @@ async def test_cancelled_waiter_keeps_other_caller_startup_alive(monkeypatch):
 async def test_disabled_legacy_migration_starts_without_reading_store():
     store = SimpleNamespace(list_jobs=AsyncMock(side_effect=AssertionError("must not read store")))
     scheduler = SimpleNamespace(start=AsyncMock())
-    startup = cron_startup.CronStartup(
-        store, scheduler, object(), object(), migrate_legacy_model_selection=False,
-    )
+    startup = cron_startup.CronStartup(store, scheduler, object(), object(), migrate_legacy_model_selection=False)
     try:
         await startup.wait_ready()
         store.list_jobs.assert_not_awaited()
@@ -133,9 +128,7 @@ async def test_disabled_legacy_migration_starts_without_reading_store():
 async def test_scheduler_failure_is_reported_without_restarting_it(monkeypatch):
     fast_startup(monkeypatch)
     scheduler = SimpleNamespace(start=AsyncMock(side_effect=OSError('partial start failed')))
-    startup = cron_startup.CronStartup(
-        object(), scheduler, object(), object(), migrate_legacy_model_selection=False,
-    )
+    startup = cron_startup.CronStartup(object(), scheduler, object(), object(), migrate_legacy_model_selection=False)
     try:
         for _ in range(2):
             with pytest.raises(LifecycleError, match='startup failed'):
@@ -150,9 +143,7 @@ async def test_closed_startup_returns_business_error_to_controller(monkeypatch):
     store = SimpleNamespace(get_job=AsyncMock())
     scheduler = SimpleNamespace(start=AsyncMock(), trigger_run_now_info=AsyncMock())
     controller = CronController(store=store, scheduler=scheduler)
-    startup = cron_startup.CronStartup(
-        store, scheduler, controller, object(), migrate_legacy_model_selection=False,
-    )
+    startup = cron_startup.CronStartup(store, scheduler, controller, object(), migrate_legacy_model_selection=False)
     controller.bind_startup_waiter(startup.wait_ready)
     await startup.stop()
     with pytest.raises(LifecycleError) as error:

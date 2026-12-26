@@ -975,9 +975,7 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
         scheduler.set_credential_access.assert_called_once_with(value.credential_access)
         controller.set_credential_access.assert_called_once_with(value.credential_access)
         handler.set_credential_access.assert_called_once_with(value.credential_access)
-        assert cron_startup_kwargs == [{
-            'migrate_legacy_model_selection': not enterprise,
-        }]
+        assert cron_startup_kwargs == [{'migrate_legacy_model_selection': not enterprise}]
         assert value.credential_update_sink._message_handler is handler
         scheduler.start.assert_not_awaited()
         cm.start_dispatch.assert_not_awaited()
