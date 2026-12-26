@@ -92,6 +92,7 @@ GATEWAY_REQ_METHODS: tuple[tuple[str, str], ...] = (
     ("WORKSPACE_USAGE", "workspace.usage"),
     ("WORKSPACE_ENTRIES_DELETE", "workspace.entries.delete"),
     ("WORKSPACE_DOWNLOAD", "workspace.download"),
+    ("WORKSPACE_QUOTA_POLICY_REFRESH", "workspace.quota_policy.refresh"),
     ("CLIENT_ATTACH", "client.attach"),
     ("CLIENT_RENEW", "client.renew"),
     ("CLIENT_LIST", "client.list"),

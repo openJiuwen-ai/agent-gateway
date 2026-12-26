@@ -8,9 +8,11 @@ SouthboundAgentClient 复用业务分发，并分别实现单次和流式发送�
 
 from __future__ import annotations
 
+import logging
+import uuid
 from abc import ABC, abstractmethod
 from copy import copy, deepcopy
-from dataclasses import fields, is_dataclass, replace
+from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any, AsyncIterator, Awaitable, Callable
 
 from e2a.agent_models import AgentResponse, AgentResponseChunk
@@ -31,6 +33,34 @@ from agent_gateway.runtime.events import (
     TERMINAL_ERROR_EVENT_TYPES as TERMINAL_ERROR_EVENT_TYPES,
     is_failed_agent_chunk as is_failed_agent_chunk,
 )
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class AgentBroadcastResult:
+    """一次面向单个 AgentServer 的广播结果。"""
+
+    target: str
+    ok: bool
+    response: AgentResponse | None = None
+    error: str | None = None
+
+
+def clone_envelope(envelope: E2AEnvelope, *, request_id: str | None = None) -> E2AEnvelope:
+    """复制信封，避免并发广播共享可变字段。
+
+    每个目标使用独立 ``request_id``，避免 AgentServer 按请求号去重时互相顶替。
+    未显式指定时保留原 ID 前缀，便于按一次广播聚合日志。
+    """
+    cloned = deepcopy(envelope)
+    if request_id:
+        cloned.request_id = request_id
+    elif envelope.request_id:
+        cloned.request_id = f"{envelope.request_id}-{uuid.uuid4().hex[:6]}"
+    else:
+        cloned.request_id = uuid.uuid4().hex
+    return cloned
 
 
 class AgentServerClient(ABC):
@@ -101,6 +131,39 @@ class AgentServerClient(ABC):
             params={"channels": channels},
         ))
         return bool(getattr(response, "ok", False))
+
+    async def broadcast_request(
+        self,
+        envelope: E2AEnvelope,
+        *,
+        timeout: float | None = None,
+    ) -> list[AgentBroadcastResult]:
+        """把管理类请求发给当前客户端能打到的全部 AgentServer。
+
+        默认实现只打 ``send_request`` 的单一目标，适用于固定 WebSocket 部署。
+        Runtime / Managed 客户端应覆盖此方法，枚举各自掌握的在线实例。
+        """
+        target = "default"
+        try:
+            response = await self.send_request(
+                clone_envelope(envelope),
+                timeout=timeout,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[southbound] broadcast to %s failed method=%s error=%s",
+                target,
+                envelope.method,
+                exc,
+            )
+            return [AgentBroadcastResult(target=target, ok=False, error=str(exc))]
+        return [
+            AgentBroadcastResult(
+                target=target,
+                ok=bool(getattr(response, "ok", False)),
+                response=response,
+            )
+        ]
 
     @abstractmethod
     async def send_request_stream(
@@ -269,6 +332,33 @@ class SouthboundAgentClient(AgentServerClient):
                 payload={"code": result.code, "error": result.message},
                 is_complete=True,
             )
+
+
+async def broadcast_agent_request(
+    client: Any,
+    envelope: E2AEnvelope,
+    *,
+    timeout: float | None = None,
+) -> list[AgentBroadcastResult]:
+    """调用客户端广播能力；旧客户端回退为单次 ``send_request``。"""
+    broadcast = getattr(client, "broadcast_request", None)
+    if callable(broadcast):
+        results = await broadcast(envelope, timeout=timeout)
+        return list(results or [])
+    send = getattr(client, "send_request", None)
+    if not callable(send):
+        return []
+    try:
+        response = await send(clone_envelope(envelope), timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        return [AgentBroadcastResult(target="default", ok=False, error=str(exc))]
+    return [
+        AgentBroadcastResult(
+            target="default",
+            ok=bool(getattr(response, "ok", False)),
+            response=response,
+        )
+    ]
 
 
 async def update_agent_channel_config(client: Any, channels: dict[str, Any]) -> bool:

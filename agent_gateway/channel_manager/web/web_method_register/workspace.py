@@ -8,21 +8,29 @@ import asyncio
 import base64
 import logging
 import os
+import time
 from dataclasses import dataclass
 from typing import Any
 
 from agent_gateway.enterprise import is_enterprise
 from agent_gateway.enterprise.capabilities.workspace.quota import (
     disabled_usage_payload,
-    get_cached_used_bytes,
+    get_cached_usage,
     resolve_quota_snapshot,
     snapshot_to_dict,
     upsert_usage_cache,
+    usage_cache_is_stale,
 )
 
 logger = logging.getLogger(__name__)
 
 _FEATURE_ENABLED_ENV = "WORKSPACE_QUOTA_ENABLED"
+_USAGE_REFRESH_INFLIGHT: set[tuple[str, str, str]] = set()
+_USAGE_REFRESH_TASKS: set[asyncio.Task[None]] = set()
+# 失败后 reported_at 不会推进；限制同一三元组的后台重试频率，避免轮询打穿「不 forward」。
+_USAGE_REFRESH_MIN_INTERVAL_SECONDS = 30.0
+_USAGE_REFRESH_LAST_ATTEMPT: dict[tuple[str, str, str], float] = {}
+_USAGE_REFRESH_ATTEMPT_TTL_SECONDS = 3600.0
 
 # preview 契约：缺省 512KiB，硬顶 1MiB（本地与转发必须一致）。
 _PREVIEW_DEFAULT_MAX_BYTES = 512 * 1024
@@ -490,6 +498,116 @@ def _parse_used_bytes(raw: Any) -> int | None:
     return raw
 
 
+def _schedule_usage_cache_refresh(
+    *,
+    ws: Any,
+    params: dict[str, Any],
+    session_id: str | None,
+    user_id: str | None,
+    agent_client: Any,
+    uid: str,
+    gid: str,
+    bid: str,
+) -> None:
+    """缓存过期后后台向 Agent 拉用量；同一三元组同时只跑一路。"""
+    key = (uid, gid, bid)
+    if key in _USAGE_REFRESH_INFLIGHT:
+        return
+    now = time.monotonic()
+    stale_before = now - _USAGE_REFRESH_ATTEMPT_TTL_SECONDS
+    for stale_key, attempted_at in list(_USAGE_REFRESH_LAST_ATTEMPT.items()):
+        if attempted_at < stale_before:
+            _USAGE_REFRESH_LAST_ATTEMPT.pop(stale_key, None)
+    last_attempt = _USAGE_REFRESH_LAST_ATTEMPT.get(key)
+    if (
+        last_attempt is not None
+        and (now - last_attempt) < _USAGE_REFRESH_MIN_INTERVAL_SECONDS
+    ):
+        return
+    _USAGE_REFRESH_INFLIGHT.add(key)
+    routing = getattr(ws, "_web_routing", None)
+    # 后台刷新不能继续握着原 WebSocket；该占位对象只承载 _web_routing 身份三元组。
+    frozen_ws = type("UsageRefreshWs", (), {})()
+    frozen_ws._web_routing = dict(routing) if isinstance(routing, dict) else {
+        "user_id": uid,
+        "group_id": gid,
+        "bot_id": bid,
+    }
+
+    async def _refresh() -> None:
+        try:
+            from agent_gateway.common.protocol_methods import ReqMethod
+
+            # 用量查询只需要会话定位；force_refresh 与其它前端字段不带到 Agent。
+            refresh_params: dict[str, Any] = {}
+            if session_id:
+                refresh_params["session_id"] = session_id
+            elif isinstance(params, dict) and params.get("session_id"):
+                refresh_params["session_id"] = params.get("session_id")
+            ok, payload, err, _code = await _forward_to_agent(
+                _AgentForwardCall(
+                    channel=None,
+                    agent_client=agent_client,
+                    ws=frozen_ws,
+                    req_id=f"usage-refresh-{uid}",
+                    params=refresh_params,
+                    session_id=session_id,
+                    req_method=ReqMethod.WORKSPACE_USAGE,
+                    user_id=user_id or uid,
+                ),
+            )
+            if not ok:
+                logger.warning(
+                    "[workspace.usage] background refresh failed user_id=%s bot_id=%s err=%s",
+                    uid,
+                    bid,
+                    err,
+                )
+                return
+            used = _parse_used_bytes(payload.get("used_bytes"))
+            if used is None:
+                logger.warning(
+                    "[workspace.usage] background refresh invalid used_bytes: %r",
+                    payload.get("used_bytes"),
+                )
+                return
+            await upsert_usage_cache(
+                user_id=uid, group_id=gid, bot_id=bid, used_bytes=used,
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "[workspace.usage] background refresh failed user_id=%s bot_id=%s",
+                uid,
+                bid,
+                exc_info=True,
+            )
+        finally:
+            _USAGE_REFRESH_INFLIGHT.discard(key)
+            _USAGE_REFRESH_LAST_ATTEMPT[key] = time.monotonic()
+
+    refresh_coro = _refresh()
+    try:
+        task = asyncio.create_task(
+            refresh_coro, name=f"workspace-usage-refresh-{uid}"
+        )
+    except Exception:  # noqa: BLE001
+        refresh_coro.close()
+        _USAGE_REFRESH_INFLIGHT.discard(key)
+        logger.warning(
+            "[workspace.usage] background refresh task not started user_id=%s bot_id=%s",
+            uid,
+            bid,
+            exc_info=True,
+        )
+        return
+    _USAGE_REFRESH_TASKS.add(task)
+    task.add_done_callback(_USAGE_REFRESH_TASKS.discard)
+    # 任务在首次调度前被取消时，协程 finally 不会执行，这里兜底清掉占位。
+    task.add_done_callback(
+        lambda _task, inflight_key=key: _USAGE_REFRESH_INFLIGHT.discard(inflight_key)
+    )
+
+
 async def _usage_payload_from_used(
     used_bytes: int,
     params: dict[str, Any] | None,
@@ -515,15 +633,6 @@ async def _usage_payload_from_used(
 def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
     """Register workspace.* WebChannel methods (HTTP mapped routes + WS)."""
     from agent_gateway.common.protocol_methods import ReqMethod
-
-    try:
-        from jiuwenswarm.enterprise.capabilities.workspace.usage_reconciler import (
-            start_usage_reconciler,
-        )
-
-        start_usage_reconciler()
-    except Exception:  # noqa: BLE001
-        logger.debug("[workspace] usage reconciler start skipped", exc_info=True)
 
     def _resolve_ac() -> Any:
         if callable(agent_client):
@@ -627,15 +736,15 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
         try:
             force_refresh = _force_refresh_requested(p)
             if not _use_local_workspace():
-                # 企业版：定时横幅轮询默认读 Gateway 缓存，避免 route/touch 干扰
-                # Pod 空闲回收；仅 force_refresh 或缓存未命中时才 forward AS。
+                # 企业版：用户面默认读 Gateway 缓存。过期则先回旧值，再后台向 Agent 刷新。
+                # 仅 force_refresh 或缓存未命中时才同步 forward。
                 if not force_refresh:
-                    cached = await get_cached_used_bytes(
+                    cached = await get_cached_usage(
                         user_id=uid, group_id=gid, bot_id=bid,
                     )
                     if cached is not None:
                         snap = await resolve_quota_snapshot(
-                            cached,
+                            cached.used_bytes,
                             user_id=uid,
                             group_id=gid,
                             bot_id=bid,
@@ -647,6 +756,17 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
                             bot_id=bid,
                         )
                         await channel.send_response(ws, req_id, ok=True, payload=out)
+                        if usage_cache_is_stale(cached.reported_at):
+                            _schedule_usage_cache_refresh(
+                                ws=ws,
+                                params=p,
+                                session_id=session_id,
+                                user_id=user_id,
+                                agent_client=_resolve_ac,
+                                uid=uid,
+                                gid=gid,
+                                bid=bid,
+                            )
                         return
                 payload = await _forward_payload(
                     ws, req_id, p, session_id, user_id, ReqMethod.WORKSPACE_USAGE
