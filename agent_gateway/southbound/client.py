@@ -25,20 +25,12 @@ from agent_gateway.extensions_v2.business_models import (
 )
 from agent_gateway.extensions_v2.business_runtime import invoke_business
 from agent_gateway.extensions_v2.business_streams import ManagedStream, wrap_stream
-from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES
 
-
-def is_failed_agent_chunk(chunk: object) -> bool:
-    """Recognize terminal error events and legacy error frames without mutating the payload."""
-    if getattr(chunk, "ok", True) is False:
-        return True
-    payload = getattr(chunk, "payload", None)
-    if not isinstance(payload, dict):
-        return False
-    event = payload.get("event_type")
-    return (isinstance(event, str) and event in TERMINAL_ERROR_EVENT_TYPES) or (
-        event in (None, "") and bool(getattr(chunk, "is_complete", False)) and "error" in payload
-    )
+# Keep existing imports through southbound.client and common.client.agent_client working.
+from agent_gateway.runtime.events import (
+    TERMINAL_ERROR_EVENT_TYPES as TERMINAL_ERROR_EVENT_TYPES,
+    is_failed_agent_chunk as is_failed_agent_chunk,
+)
 
 
 class AgentServerClient(ABC):
