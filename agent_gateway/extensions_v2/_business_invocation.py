@@ -19,6 +19,7 @@ class Invocation:
     trusted_context: Any = None
     active: bool = True
     task: asyncio.Task[Any] | None = None
+    task_value: Any = None
     bindings: dict[Any, Any] = field(default_factory=dict)
     streams: list[Any] = field(default_factory=list)
     operations: dict[str, tuple[Any, Callable[[Any], Awaitable[Any]]]] = field(default_factory=dict)
@@ -38,6 +39,7 @@ class Invocation:
             raise RuntimeError("business invocation has ended")
         if self.task is None:
             self.task = asyncio.create_task(self.native(value))
+            self.task_value = value
         return await self.task
 
     def deactivate(self) -> None:

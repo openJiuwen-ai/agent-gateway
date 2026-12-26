@@ -224,7 +224,14 @@ async def execute_operation(ops: Any, event_type: str, changes: dict[str, Any]) 
         return Rejected("INVALID_ARGUMENT", "invalid operation arguments")
     if not validate_input(event_type, value):
         return Rejected("INVALID_ARGUMENT", "invalid business input")
-    result = await executor(value)
+    if event_type == invocation.event_type == "gateway.southbound_control":
+        executed = invocation.task_value if invocation.task is not None else invocation.value
+        if value == executed:
+            result = await invocation.execute(value)
+        else:
+            result = await executor(value)
+    else:
+        result = await executor(value)
     if value.context != invocation.trusted_context:
         return Rejected("FORBIDDEN", "trusted context cannot be modified")
     if not validate_result(event_type, result):

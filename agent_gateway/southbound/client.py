@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from copy import copy, deepcopy
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any, AsyncIterator, Awaitable, Callable
@@ -20,6 +21,9 @@ from e2a.models import E2AEnvelope
 
 from agent_gateway.extensions_v2.business_models import (
     BusinessContext,
+    ControlApplied,
+    ControlInput,
+    ControlValue,
     DispatchInput,
     EventStreamResult,
     Rejected,
@@ -61,6 +65,13 @@ def clone_envelope(envelope: E2AEnvelope, *, request_id: str | None = None) -> E
     else:
         cloned.request_id = uuid.uuid4().hex
     return cloned
+
+
+class _StreamControlTarget:
+    __slots__ = ("envelope",)
+
+    def __init__(self, envelope: Any) -> None:
+        self.envelope = envelope
 
 
 class AgentServerClient(ABC):
@@ -225,10 +236,103 @@ class SouthboundAgentClient(AgentServerClient):
             timeout=timeout,
         )
 
+    @staticmethod
+    def _control_input(envelope: E2AEnvelope) -> ControlInput:
+        channel = getattr(envelope, "channel", None)
+        params = getattr(envelope, "params", None) or {}
+        return ControlInput(
+            BusinessContext(
+                protocol=str(channel or "e2a"),
+                phase="southbound_control",
+                session_id=getattr(envelope, "session_id", None) or None,
+            ),
+            envelope.method,
+            deepcopy({key: item for key, item in params.items() if key != "relay_session"}),
+        )
+
+    async def _execute_control_native(
+        self, envelope: E2AEnvelope, value: ControlInput, *, timeout: float | None,
+    ) -> ControlValue:
+        host_params = getattr(envelope, "params", None) or {}
+        args = value.args if isinstance(value.args, Mapping) else host_params
+        params = deepcopy({key: item for key, item in args.items() if key != "relay_session"})
+        relay_session = host_params.get("relay_session")
+        if relay_session is not None:
+            params["relay_session"] = relay_session
+        if is_dataclass(envelope):
+            current = replace(envelope, params=params)
+        else:
+            current = copy(envelope)
+            current.params = params
+        response = await self._send_request_native(current, timeout=timeout)
+        return ControlValue(response)
+
+    @staticmethod
+    def _control_response(envelope: E2AEnvelope, result: Any) -> AgentResponse:
+        if isinstance(result, ControlValue):
+            raw = result.value
+            if isinstance(raw, AgentResponse):
+                return raw
+            if isinstance(raw, Mapping):
+                result = ControlApplied(raw)
+            else:
+                result = Rejected("INVALID_ARGUMENT", "unsupported control result")
+        if isinstance(result, ControlApplied):
+            if not isinstance(result.state, Mapping):
+                result = Rejected("INVALID_ARGUMENT", "unsupported control result")
+            else:
+                return AgentResponse(
+                    request_id=str(getattr(envelope, "request_id", None) or ""),
+                    channel_id=str(getattr(envelope, "channel", None) or "web"),
+                    ok=result.state.get("ok") is True, payload=result.state.get("payload"),
+                    metadata=result.state.get("metadata"),
+                    agent_ref=getattr(envelope, "agent_ref", None),
+                )
+        if not isinstance(result, Rejected):
+            result = Rejected("INVALID_ARGUMENT", "unsupported control result")
+        return AgentResponse(
+            request_id=str(getattr(envelope, "request_id", None) or ""),
+            channel_id=str(getattr(envelope, "channel", None) or "web"), ok=False,
+            payload={"code": result.code, "error": result.message},
+        )
+
     async def _execute_unary_business(
         self, envelope: E2AEnvelope, *, timeout: float | None,
     ) -> AgentResponse:
-        return await self._send_request_native(envelope, timeout=timeout)
+        async def native(value: ControlInput) -> ControlValue:
+            return await self._execute_control_native(envelope, value, timeout=timeout)
+
+        result = await invoke_business(
+            "gateway.southbound_control", self._control_input(envelope), native,
+        )
+        return self._control_response(envelope, result)
+
+    async def _execute_stream_business(self, envelope: E2AEnvelope) -> EventStreamResult:
+        host_params = getattr(envelope, "params", None) or {}
+        relay_session = host_params.get("relay_session")
+
+        def current_envelope(value: ControlInput) -> E2AEnvelope:
+            args = value.args if isinstance(value.args, Mapping) else host_params
+            params = deepcopy({key: item for key, item in args.items() if key != "relay_session"})
+            if relay_session is not None:
+                params["relay_session"] = relay_session
+            if is_dataclass(envelope):
+                return replace(envelope, params=params)
+            current = copy(envelope)
+            current.params = params
+            return current
+
+        async def native(value: ControlInput) -> ControlValue:
+            return ControlValue(_StreamControlTarget(current_envelope(value)))
+
+        result = await invoke_business(
+            "gateway.southbound_control", self._control_input(envelope), native,
+        )
+        if isinstance(result, ControlValue) and isinstance(result.value, _StreamControlTarget):
+            return EventStreamResult(
+                wrap_stream(self._send_request_stream_native(result.value.envelope), sources=())
+            )
+        return UnaryResult(self._control_response(envelope, result))
 
     async def _execute_dispatch_native(
         self, envelope: E2AEnvelope, value: DispatchInput,
@@ -261,8 +365,12 @@ class SouthboundAgentClient(AgentServerClient):
             if hasattr(current, "is_stream"):
                 current.is_stream = value.mode == "stream"
         if value.mode == "stream":
+            if value.method == "browser.runtime_restart":
+                return await self._execute_stream_business(current)
             return EventStreamResult(wrap_stream(self._send_request_stream_native(current), sources=()))
-        return UnaryResult(await self._execute_unary_business(current, timeout=value.timeout))
+        if value.method == "browser.runtime_restart":
+            return UnaryResult(await self._execute_unary_business(current, timeout=value.timeout))
+        return UnaryResult(await self._send_request_native(current, timeout=value.timeout))
 
     @staticmethod
     def _unwrap_dispatch_result(

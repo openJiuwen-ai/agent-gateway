@@ -351,6 +351,63 @@ async def test_native_rejects_unapplied_dispatch_overrides(monkeypatch, client_t
     assert called == []
 
 
+@pytest.mark.parametrize("client_type", CLIENTS)
+@pytest.mark.parametrize("takeover", [False, True])
+async def test_browser_restart_control_consumes_current_params(monkeypatch, client_type, takeover):
+    from agent_gateway.extensions_v2.business_models import ControlApplied
+
+    client = object.__new__(client_type)
+    calls = []
+    boundaries = []
+
+    async def native(current, *, timeout=None):
+        calls.append(current)
+        return response()
+
+    async def invoke(name, value, callback, **kwargs):
+        boundaries.append(name)
+        if name == "gateway.southbound_control":
+            if takeover:
+                return ControlApplied({"ok": True, "payload": {"from": "plugin"}})
+            return await callback(replace(value, args={"force": True}))
+        return await callback(value)
+
+    client._send_request_native = native
+    monkeypatch.setattr(client_module, "invoke_business", invoke)
+    original = replace(envelope(), method="browser.runtime_restart")
+    result = await client.send_request(original)
+    assert result.ok
+    assert boundaries == ["gateway.southbound_dispatch", "gateway.southbound_control"]
+    if takeover:
+        assert calls == []
+        assert result.payload == {"from": "plugin"}
+    else:
+        assert len(calls) == 1
+        assert calls[0].params == {"force": True}
+
+
+@pytest.mark.parametrize("client_type", CLIENTS)
+async def test_plain_unary_request_never_enters_control_boundary(monkeypatch, client_type):
+    client = object.__new__(client_type)
+    boundaries = []
+    calls = []
+
+    async def native(current, *, timeout=None):
+        calls.append(current)
+        return response()
+
+    async def invoke(name, value, callback, **kwargs):
+        boundaries.append(name)
+        return await callback(value)
+
+    client._send_request_native = native
+    monkeypatch.setattr(client_module, "invoke_business", invoke)
+
+    assert (await client.send_request(envelope())).ok
+    assert boundaries == ["gateway.southbound_dispatch"]
+    assert len(calls) == 1
+
+
 async def test_delegated_retry_dispatches_once(monkeypatch):
     client = object.__new__(DelegatedRouter)
     client._connected = True
@@ -430,3 +487,175 @@ async def test_stream_dispatch_never_carries_live_relay(business_handler, stream
     client._send_request_stream_native.assert_not_called()
     if not inject:
         assert original.params["relay_session"] is relay
+
+
+async def real_bus(monkeypatch):
+    """Return a bus wired with the real business runtime and gateway ops."""
+    from openjiuwen.core.events import OPS_BUILD_EVENT_TYPE, Event, ExtensionEventBus
+    from agent_gateway.extensions_v2 import assembly, business_runtime
+    from agent_gateway.extensions_v2.handler_ops.gateway_ops import build_gateway_ops_build_handler
+
+    bus = ExtensionEventBus()
+    business_runtime.register_business_events(bus)
+    bus.register_event_handler(OPS_BUILD_EVENT_TYPE, build_gateway_ops_build_handler(bus), {})
+    await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    runtime = SimpleNamespace(bus=bus, config=SimpleNamespace(enabled=True), _started=True)
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+    return bus, Event
+
+
+def bind_ops(bus, event_type, handler):
+    """Register ``handler`` the way the runtime does, so ``ops`` bindings exist."""
+    from agent_gateway.extensions_v2 import business_runtime
+
+    activation = SimpleNamespace(_released=False)
+
+    async def adapter(event, ops, next_handler):
+        return await business_runtime.run_business_handler(handler, activation, event, ops, next_handler)
+
+    bus.register_event_handler(event_type, adapter, {})
+
+
+def stream_source(opened):
+    """Count every stream the native dispatch opens against AgentServer."""
+
+    def source(current):
+        opened.append(current)
+
+        async def chunks():
+            yield AgentResponseChunk(request_id="request", channel_id="web", payload=current.params)
+
+        return chunks()
+
+    return source
+
+
+@pytest.mark.parametrize("stream_entry", [False, True])
+async def test_real_bus_repeated_next_reuses_dispatch_native_result(monkeypatch, stream_entry):
+    bus, _ = await real_bus(monkeypatch)
+    client = object.__new__(StaticAgentClient)
+    client._send_request_native = AsyncMock(return_value=response())
+    opened = []
+    client._send_request_stream_native = stream_source(opened)
+    seen = []
+
+    async def handler(event, ops, next_handler):
+        first = await next_handler(event)
+        second = await next_handler(event)
+        seen.append((first, second))
+        return first
+
+    bus.register_event_handler("gateway.southbound_dispatch", handler, {})
+    if stream_entry:
+        chunks = [chunk async for chunk in client.send_request_stream(envelope())]
+        assert [chunk.payload for chunk in chunks] == [{"text": "before"}]
+        assert len(opened) == 1
+        assert opened[0].method == "chat.send"
+        assert seen[0][0] is seen[0][1]
+        assert isinstance(seen[0][0], EventStreamResult)
+    else:
+        result = await client.send_request(envelope())
+        assert result.payload == {"text": "taken"}
+        assert client._send_request_native.await_count == 1
+        assert client._send_request_native.call_args.args[0].method == "chat.send"
+        assert seen[0][0] is seen[0][1]
+        assert isinstance(seen[0][0], UnaryResult)
+
+
+@pytest.mark.parametrize("stream_entry", [False, True])
+async def test_real_bus_rewritten_dispatch_reaches_native_once(monkeypatch, stream_entry):
+    bus, event_cls = await real_bus(monkeypatch)
+    client = object.__new__(StaticAgentClient)
+    client._send_request_native = AsyncMock(return_value=response())
+    opened = []
+    client._send_request_stream_native = stream_source(opened)
+
+    async def handler(event, ops, next_handler):
+        rewritten = event_cls(event.event_type, replace(event.event_input, method="history.get",
+                                                         params={"changed": True}))
+        return await next_handler(rewritten)
+
+    bus.register_event_handler("gateway.southbound_dispatch", handler, {})
+    if stream_entry:
+        chunks = [chunk async for chunk in client.send_request_stream(envelope())]
+        assert [chunk.payload for chunk in chunks] == [{"changed": True}]
+        assert len(opened) == 1
+        assert opened[0].method == "history.get"
+    else:
+        result = await client.send_request(envelope())
+        assert result.payload == {"text": "taken"}
+        client._send_request_native.assert_awaited_once()
+        assert client._send_request_native.call_args.args[0].method == "history.get"
+        assert client._send_request_native.call_args.args[0].params == {"changed": True}
+
+
+async def test_real_bus_dispatch_reentry_reraises_same_native_error(monkeypatch):
+    bus, _ = await real_bus(monkeypatch)
+    client = object.__new__(StaticAgentClient)
+    error = RuntimeError("agent server down")
+    client._send_request_native = AsyncMock(side_effect=error)
+    seen = []
+
+    async def handler(event, ops, next_handler):
+        for _ in range(2):
+            try:
+                await next_handler(event)
+            except Exception as exc:
+                seen.append(exc)
+        return UnaryResult(response())
+
+    bus.register_event_handler("gateway.southbound_dispatch", handler, {})
+    result = await client.send_request(envelope())
+    assert len(seen) == 2
+    assert seen[0] is error
+    assert seen[1] is error
+    assert client._send_request_native.await_count == 1
+    assert result.payload == {"text": "taken"}
+
+
+async def test_no_handler_control_stream_matches_native_stream(monkeypatch):
+    bus, _ = await real_bus(monkeypatch)
+    client = object.__new__(StaticAgentClient)
+    opened = []
+    closed = []
+
+    async def source(current):
+        opened.append(current)
+        try:
+            yield AgentResponseChunk(request_id="request", channel_id="web", payload={"native": True})
+            await asyncio.Event().wait()
+        finally:
+            closed.append(True)
+
+    client._send_request_stream_native = source
+    original = replace(envelope(), method="browser.runtime_restart")
+    stream = client.send_request_stream(original)
+    chunk = await anext(stream)
+    assert chunk.payload == {"native": True}
+    assert len(opened) == 1
+    assert opened[0].method == "browser.runtime_restart"
+    assert opened[0].params == {"text": "before"}
+    assert opened[0].is_stream is True
+    assert opened[0].user_id == original.user_id
+    assert opened[0].agent_ref == original.agent_ref
+    await stream.aclose()
+    assert closed == [True]
+
+
+async def test_no_handler_control_stream_propagates_native_error(monkeypatch):
+    bus, _ = await real_bus(monkeypatch)
+    client = object.__new__(StaticAgentClient)
+    error = RuntimeError("stream unavailable")
+
+    async def source(current):
+        for _ in ():
+            yield current  # pragma: no cover
+        raise error
+
+    client._send_request_stream_native = source
+    stream = client.send_request_stream(replace(envelope(), method="browser.runtime_restart"))
+    with pytest.raises(RuntimeError) as excinfo:
+        await anext(stream)
+    assert excinfo.value is error
+
+
