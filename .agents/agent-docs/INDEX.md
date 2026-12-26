@@ -93,6 +93,7 @@ generated: true
 | [F_20261224_1721_cron-layered-store-factory](features/F_20261224_1721_cron-layered-store-factory.md) | F | Cron 目录分层与统一存储工厂实施与决策归档 | d-0771 | 无独立 D：基于已确认的目录分层、工厂收敛与接口兼容方案实施，未在仓内另建独立设计提案。 |
 | [F_20261225_1045_managed-router-channel-boundary](features/F_20261225_1045_managed-router-channel-boundary.md) | F | 应用层桥接渠道能力并解除托管路由反向依赖 | mingo007 | [D-20261225-1045-managed-router-channel-boundary](designs/active/D-20261225-1045-managed-router-channel-boundary/design.md) |
 | [F_20261225_1155_cron-store-migration-capability](features/F_20261225_1155_cron-store-migration-capability.md) | F | Cron 启动迁移改由存储能力驱动 | mingo007 | [D-20261225-1152-cron-store-migration-capability](designs/active/D-20261225-1152-cron-store-migration-capability/design.md) |
+| [F_20261225_1631_southbound-readability](features/F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 | [S_01_cron-store-capabilities](specs/runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移判定 | mingo007 | — |
 
 <a id="module-auth"></a>
@@ -607,6 +608,7 @@ generated: true
 | [D-20261210-0927-gateway-forwarding-perf](designs/active/D-20261210-0927-gateway-forwarding-perf/design.md) | D | Gateway 转发性能基线设计 | Yoggaboomin | — |
 | [F_20261224_1535_retire-websocket-client](features/F_20261224_1535_retire-websocket-client.md) | F | 退役 WebSocket 兼容客户端并明确南向发送契约 | zhuyutong | 无独立 D：沿用 GitCode 议题 477 已确认的第三阶段，未另建独立设计。 |
 | [F_20261225_1631_southbound-readability](features/F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
+| [S_03_static-client](specs/southbound/S_03_static-client.md) | S | 固定目标 WebSocket 客户端规约 | zhuyutong | — |
 
 <a id="module-southbound-control"></a>
 
@@ -645,7 +647,6 @@ generated: true
 | [B_20261218_1027_agent-image-not-found](bugfix/southbound/B_20261218_1027_agent-image-not-found.md) | B | 第三方 Agent 镜像缺失被标记为可重试 | zhuyutong | 无独立 D：修正创建前的错误分类，沿用现有运行时清理机制。 |
 | [B_20261221_1734_afs-workspace-affinity](bugfix/southbound/B_20261221_1734_afs-workspace-affinity.md) | B | AFS 工作区软链接解析后 ADX 跳过归属查询 | linkuan | 无独立 D：按 Issue 464 恢复 ADX 已有的工作区路径约定。 |
 | [S_01_agentos-instance-admission](specs/southbound/S_01_agentos-instance-admission.md) | S | AgentOS 实例创建准入规约 | ruiqiang2 | — |
-| [S_03_static-client](specs/southbound/S_03_static-client.md) | S | 固定目标 WebSocket 客户端规约 | zhuyutong | — |
 
 <a id="module-southbound-orchestration-delegated"></a>
 
@@ -683,6 +684,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261224_1535_retire-websocket-client](features/F_20261224_1535_retire-websocket-client.md) | F | 退役 WebSocket 兼容客户端并明确南向发送契约 | zhuyutong | 无独立 D：沿用 GitCode 议题 477 已确认的第三阶段，未另建独立设计。 |
+| [F_20261225_1631_southbound-readability](features/F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 | [B_20261222_1718_harmonyos-startup](bugfix/startup/B_20261222_1718_harmonyos-startup.md) | B | 鸿蒙沙箱中 Gateway 配置初始化失败和单实例锁超时 | zhuyutong | 无独立 D：修复 #471 的启动故障，沿用原有配置和锁标记格式。 |
 | [S_01_harmonyos-compatibility](specs/common/S_01_harmonyos-compatibility.md) | S | Gateway 鸿蒙沙箱启动兼容性规约 | zhuyutong | — |
 

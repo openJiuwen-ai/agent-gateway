@@ -5809,7 +5809,7 @@ class AgentOSRouterClient(ManagedRouter):
     def __init__(self, backend: AdxControlClient, registry: RegistryClient,
                  agent_manager: AgentManager, *args, **kwargs) -> None:
         from agent_gateway.extensions.adx.control_adapter import AdxControl
-        from agent_gateway.southbound.orchestration.assembly import resolve_envelope_preparer
+        from agent_gateway.southbound.assembly import resolve_envelope_preparer
 
         if "prepare_envelope" not in kwargs:
             kwargs["prepare_envelope"] = resolve_envelope_preparer()

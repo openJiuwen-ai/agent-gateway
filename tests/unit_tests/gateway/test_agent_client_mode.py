@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_gateway.agent_client_mode import (
+from agent_gateway.southbound.selection import (
     AgentClientModeError,
     read_agent_client_mode,
     resolve_agent_server_client,
@@ -34,6 +34,16 @@ class _Extension:
 
     def get_client(self):
         return self._client
+
+
+def test_legacy_startup_paths_share_the_selection_and_assembly_modules() -> None:
+    from agent_gateway import agent_client_mode
+    from agent_gateway.southbound import assembly, selection
+    from agent_gateway.southbound.orchestration import assembly as legacy_assembly
+    from agent_gateway.southbound.orchestration import client, mode
+
+    assert agent_client_mode is mode is selection
+    assert client is legacy_assembly is assembly
 
 
 def test_read_agent_client_mode_strips_and_lowers() -> None:

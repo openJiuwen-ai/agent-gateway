@@ -1,75 +1,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Common client capabilities and deployment assembly."""
+"""Compatibility alias for agent_gateway.southbound.assembly."""
 
-from __future__ import annotations
+import sys
 
-import ssl
-from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from agent_gateway.southbound import assembly
 
-from agent_gateway.southbound.orchestration.mode import resolve_agent_server_client
-from agent_gateway.southbound.client import AgentServerClient, SouthboundAgentClient as SouthboundAgentClient
-from agent_gateway.southbound.control.local import RestartAgentServer
-
-if TYPE_CHECKING:
-    from e2a.models import E2AEnvelope
-
-    from agent_gateway.startup.deployment_profile import DeploymentProfile
-
-
-def resolve_envelope_preparer(*, enterprise: bool | None = None) -> Callable[[E2AEnvelope], Awaitable[None]] | None:
-    """Prefer the finalized profile. Managed extensions can also be constructed without one."""
-    if enterprise is None:
-        from agent_gateway.enterprise.edition import is_enterprise
-
-        enterprise = is_enterprise()
-    if not enterprise:
-        return None
-    from agent_gateway.enterprise.capabilities.experts.outbound_packages import stamp_expert_packages
-
-    return stamp_expert_packages
-
-
-def assemble_client(
-    extension: Any, *, profile: DeploymentProfile, uri: str,
-    ssl_context: ssl.SSLContext | None = None,
-    restart_agentserver: RestartAgentServer | None = None,
-) -> AgentServerClient:
-    """Keep extension clients intact and build a fixed client only for direct connections."""
-
-    def websocket_factory() -> AgentServerClient:
-        from agent_gateway.southbound.orchestration.static.client import build_static_client
-        from agent_gateway.startup.deployment_profile import fixed_client_shared_directory_layout
-
-        return build_static_client(
-            uri, shared_directory_layout=fixed_client_shared_directory_layout(profile),
-            ssl_context=ssl_context,
-            restart_agentserver=None if profile.is_enterprise else restart_agentserver,
-            prepare_envelope=resolve_envelope_preparer(enterprise=profile.is_enterprise),
-        )
-
-    return resolve_agent_server_client(
-        extension, mode=profile.client_mode, websocket_factory=websocket_factory,
-    )
-
-
-async def start_client(
-    client: AgentServerClient,
-    uri: str,
-    *,
-    connect_with_retry: Callable[..., Awaitable[None]],
-    max_retries: int,
-    interval: float,
-    requires_initial_connection: bool | None = None,
-) -> None:
-    """Start the assembled client, including older duck-typed extensions."""
-    start = getattr(client, "start", None)
-    if callable(start):
-        await start(uri, connect_with_retry=connect_with_retry, max_retries=max_retries, interval=interval)
-        return
-    if requires_initial_connection is None:
-        requires_initial_connection = getattr(client, "requires_initial_connection", False) is True
-    if requires_initial_connection:
-        await connect_with_retry(client, uri, max_retries=max_retries, interval=interval)
-    else:
-        await client.connect("")
+sys.modules[__name__] = assembly

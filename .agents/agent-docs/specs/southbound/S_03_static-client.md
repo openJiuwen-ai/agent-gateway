@@ -4,8 +4,8 @@ title: 固定目标 WebSocket 客户端规约
 type: S
 author: zhuyutong
 author_email: zhuyutong8@huawei.com
-modules: [southbound/orchestration, southbound/orchestration/static]
-files: [agent_gateway/southbound/orchestration/assembly.py, agent_gateway/southbound/orchestration/static/client.py]
+modules: [southbound, southbound/orchestration/static]
+files: [agent_gateway/southbound/selection.py, agent_gateway/southbound/assembly.py, agent_gateway/southbound/orchestration/static/client.py]
 ---
 
 # 固定目标 WebSocket 客户端规约
