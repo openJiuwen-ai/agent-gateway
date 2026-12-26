@@ -749,6 +749,35 @@ def test_select_new_messages_keeps_the_reader_and_drops_the_assistant() -> None:
     assert cursor == "4"
 
 
+def test_select_new_messages_non_numeric_cursor_skips_read_history() -> None:
+    messages = parse_history_messages(
+        [
+            {"messageId": "w-1", "senderAccount": "h00557917", "text": "a"},
+            {"messageId": "w-2", "senderAccount": "h00557917", "text": "b"},
+            {"messageId": "w-3", "senderAccount": "h00557917", "text": "c"},
+            {"messageId": "w-4", "senderAccount": "dig_00557917_assistant", "text": "d"},
+        ],
+        group_id="g",
+    )
+    newer, cursor = select_new_messages(
+        messages,
+        "w-2",
+        account="h00557917",
+        ignore_senders={"dig_00557917_assistant"},
+    )
+    assert [item.message_id for item in newer] == ["w-3"]
+    assert cursor == "w-4"
+
+    repeat, cursor = select_new_messages(
+        messages,
+        "w-4",
+        account="h00557917",
+        ignore_senders={"dig_00557917_assistant"},
+    )
+    assert repeat == []
+    assert cursor == "w-4"
+
+
 def test_npm_shim_sends_multiline_text_to_the_native_executable(tmp_path: Path) -> None:
     shim = tmp_path / "welink-cli.cmd"
     shim.write_text("@echo off\n", encoding="utf-8")
