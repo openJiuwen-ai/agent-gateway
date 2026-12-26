@@ -29,6 +29,7 @@ generated: true
 | [config](#module-config) |
 | [config/channel](#module-config-channel) |
 | [config/enterprise/tables](#module-config-enterprise-tables) |
+| [config/logging](#module-config-logging) |
 | [config/permissions](#module-config-permissions) |
 | [config/user_preference](#module-config-user_preference) |
 | [config_poll](#module-config_poll) |
@@ -234,6 +235,14 @@ generated: true
 |---|---|---|---|---|
 | [F_20261218_1455_ag-ui-shared-thread-store](F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 | [F_20261222_2333_enterprise-table-id-column](F_20261222_2333_enterprise-table-id-column.md) | F | 企业版表定义共用自增整数主键列 | mingo007 | 无独立 D：声明式列定义去重，表结构逐字段不变、无公开契约与数据形态变化，按 jw-coding-flow 评估无需独立设计。 |
+
+<a id="module-config-logging"></a>
+
+## config/logging
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261218_1757_logging-config-persistence-tests](F_20261218_1757_logging-config-persistence-tests.md) | F | 补充个人版日志配置持久化与运行时通知测试 | haidiniao | 无独立 D：仅补充测试，沿用现有配置入口与存储装配，无实现改动。 |
 
 <a id="module-config-permissions"></a>
 
