@@ -30,6 +30,7 @@ class TargetRequest:
 class ResolvedTarget:
     target: ConnectionTarget
     route_request_id: str | None = None
+    allocation_token: str | None = None
 
 
 class TargetControl(Protocol):
