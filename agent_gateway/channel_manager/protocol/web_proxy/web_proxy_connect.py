@@ -58,7 +58,7 @@ _HOP_BY_HOP_HEADERS = frozenset(
         "te",
         "trailers",
         "upgrade",
-        # IAM credentials must not leak into the agent container.
+        # Strip IAM headers. Cookies follow the separate policy in _filter_iam_cookies.
         "authorization",
         "x-auth",
         "cookie",
@@ -82,10 +82,9 @@ _TOKEN_QUERY_KEYS = frozenset({"access_token", "token"})
 _WILDCARD_HOSTS = frozenset({"", "0.0.0.0", "::", "*"})
 _HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 
-# IAM cookies that must NOT reach the agent container.
-_IAM_COOKIE_NAMES = frozenset(
-    {WEB_PROXY_COOKIE_NAME, WEB_PROXY_USER_COOKIE, "refresh_token"}
-)
+# Trusted agents such as DSH need access_token to call IAM-protected services
+# as the user until expiry. Keep the refresh and user ID cookies private.
+_IAM_COOKIE_NAMES = frozenset({WEB_PROXY_USER_COOKIE, "refresh_token"})
 
 # Browser query keys never forwarded upstream: the resolver-owned route
 # selectors (``instance``/``tenant_id``/``port``) plus IAM/session params the
@@ -619,7 +618,7 @@ def _is_loopback_host(host: str) -> bool:
 
 
 def _filter_iam_cookies(cookie_header: str) -> str:
-    """Drop IAM cookies; keep the agent's own session cookies."""
+    """Keep access_token and application cookies while filtering private IAM cookies."""
     kept: list[str] = []
     for chunk in (cookie_header or "").split(";"):
         name = chunk.split("=", 1)[0].strip()
@@ -707,6 +706,7 @@ def _forward_headers(
     user_id: str = "",
 ) -> dict[str, str]:
     forwarded: dict[str, str] = {}
+    cookies: list[str] = []
     original_host = ""
     for key, value in headers.items():
         low = key.lower()
@@ -716,7 +716,7 @@ def _forward_headers(
         if low == "cookie":
             kept = _filter_iam_cookies(value)
             if kept:
-                forwarded[key] = kept
+                cookies.append(kept)
             continue
         if low in _HOP_BY_HOP_HEADERS:
             continue
@@ -724,6 +724,9 @@ def _forward_headers(
             # ADX also needs normalized flags for the transparent (tracing off) path.
             value = normalize_outbound_trace_flags(value)
         forwarded[key] = value
+    if cookies:
+        # The browser may split access_token and the agent session across Cookie fields.
+        forwarded["Cookie"] = "; ".join(cookies)
     # The upstream proxy sets X-Forwarded-Proto; OpenClaw then requires a trusted
     # proxy plus a non-loopback client address that is not the sandbox
     # host's own IP (same-host curls use GATEWAY_HOST and get 403).

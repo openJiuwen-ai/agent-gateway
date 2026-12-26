@@ -126,7 +126,7 @@ After connecting via Web / TUI, a user can switch to the SSH channel (`channel_m
 
 ### Web proxy channel
 
-The third-party Agent Web UI proxy (`channel_manager/protocol/web_proxy/`) listens on one port per agent type; the entry URL carries `?user_id=&token=`. The token is verified by IAM; a query-declared `user_id` that disagrees with the token identity gets 403. The first hop with a token is 302-redirected to the same path without it, planting an httponly cookie (idle expiry defaults to 15 minutes). IAM-related headers and cookies are stripped before anything is forwarded into the agent container.
+The third-party Agent Web UI proxy (`channel_manager/protocol/web_proxy/`) listens on one port per agent type; the entry URL carries `?user_id=&token=`. The token is verified by IAM; a query-declared `user_id` that disagrees with the token identity gets 403. The first hop with a token is 302-redirected to the same path without it, planting an httponly cookie (idle expiry defaults to 15 minutes). For both HTTP requests and WebSocket handshakes, the proxy forwards the browser’s `access_token` cookie and application cookies. It filters out the `refresh_token` and `user_id` cookies and authentication headers such as `Authorization`. Connect only trusted applications because they can use the token to call authorized services as the user until it expires.
 
 ### IM channels (app credentials and user allowlists)
 
