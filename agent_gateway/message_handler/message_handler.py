@@ -2319,6 +2319,76 @@ class MessageHandler(ABC):
                 defer_session_id, msg.id, check_busy=check_busy_on_release,
             )
 
+    async def _interrupt_and_govern(self, env, *, errors=None):
+        from agent_gateway.extensions_v2.business_runtime import _CANCEL_RECEIPT, _CancelReceipt
+
+        receipt = _CancelReceipt()
+        token = _CANCEL_RECEIPT.set(receipt)
+        try:
+            try:
+                resp = await self._send_non_stream_agent_request(env)
+            except Exception as exc:
+                logger.warning("[MessageHandler] AgentServer 中断请求失败: %s", exc)
+                if errors is not None:
+                    errors.append(exc)
+                return None
+        finally:
+            _CANCEL_RECEIPT.reset(token)
+        if receipt.owner is not None and receipt.owner.task is None:
+            return self._reconcile_cancel_response(env, resp, receipt.result)
+        return resp
+
+    @staticmethod
+    def _reconcile_cancel_response(env, response, result):
+        """Reflect the final business cancel result in the interrupt response."""
+        if result is None:
+            return response
+        from e2a.agent_models import AgentResponse
+        from agent_gateway.extensions_v2.business_models import (
+            AlreadyTerminal, Cancelled, CancelNotFound, Rejected,
+        )
+
+        request_id = str(
+            getattr(response, "request_id", None) or getattr(env, "request_id", None) or ""
+        )
+        channel_id = str(
+            getattr(response, "channel_id", None) or getattr(env, "channel", None) or ""
+        )
+        if isinstance(result, Rejected):
+            return AgentResponse(
+                request_id=request_id, channel_id=channel_id, ok=False,
+                payload={"code": result.code, "error": result.message},
+            )
+        if isinstance(result, (Cancelled, AlreadyTerminal, CancelNotFound)):
+            payload = getattr(response, "payload", None)
+            keep_response = (
+                getattr(response, "ok", False)
+                and isinstance(payload, Mapping)
+                and payload.get("success") is True
+            )
+            reply = dict(payload) if keep_response else {
+                "event_type": "chat.interrupt_result", "success": True,
+                "session_id": str(getattr(env, "session_id", None) or ""),
+            }
+            if isinstance(result, AlreadyTerminal):
+                reply["already_terminal"] = True
+            elif isinstance(result, CancelNotFound):
+                reply["not_found"] = True
+            else:
+                targets = result.targets
+                if isinstance(targets, (list, tuple)) and all(
+                    isinstance(target, Mapping) for target in targets
+                ):
+                    reply["cancelled_runs"] = [dict(target) for target in targets]
+            if keep_response:
+                from dataclasses import replace
+
+                return replace(response, payload=reply)
+            return AgentResponse(
+                request_id=request_id, channel_id=channel_id, ok=True, payload=reply,
+            )
+        return response
+
     async def _cancel_agent_work_for_session(
         self,
         msg: "Message",
@@ -2460,12 +2530,18 @@ class MessageHandler(ABC):
         if agent_notify == "fire_and_forget":
             # Still forward cancelled_tools once AgentServer responds — otherwise
             # the UI keeps spinning until refresh (history was written, live push not).
-            self._start_interrupt_task(
-                env_interrupt,
-                channel_id=msg.channel_id,
-                session_id=sid_for_agent,
-                metadata=cancel_metadata or None,
-            )
+            from agent_gateway.extensions_v2.business_runtime import _CANCEL_RECEIPT, _CancelReceipt
+
+            token = _CANCEL_RECEIPT.set(_CancelReceipt())
+            try:
+                self._start_interrupt_task(
+                    env_interrupt,
+                    channel_id=msg.channel_id,
+                    session_id=sid_for_agent,
+                    metadata=cancel_metadata or None,
+                )
+            finally:
+                _CANCEL_RECEIPT.reset(token)
             logger.info(
                 "[MessageHandler] 已 fire-and-forget 发送 AgentServer 中断: session_id=%s",
                 sid_for_agent,
@@ -2481,19 +2557,16 @@ class MessageHandler(ABC):
                 )
             return True
 
-        try:
-            resp = await self._send_non_stream_agent_request(env_interrupt)
-        except Exception as exc:
-            logger.warning("[MessageHandler] AgentServer 中断请求失败: %s", exc)
-            if cancel_gateway_tasks:
-                pass  # gateway tasks already cancelled above
-            else:
+        interrupt_errors: list[Exception] = []
+        resp = await self._interrupt_and_govern(env_interrupt, errors=interrupt_errors)
+        if resp is None:
+            if not cancel_gateway_tasks:
                 await _cancel_tasks(tasks_to_cancel)
                 await self._pop_stream_tracking_and_broadcast(rids_cancelled)
             if publish_interrupt_result:
                 await self._send_interrupt_result_notification(
                     msg.id, msg.channel_id, sid_for_agent, "cancel",
-                    message=f"任务终止失败: {exc}", success=False,
+                    message=f"任务终止失败: {interrupt_errors[-1]}", success=False,
                     metadata=cancel_metadata or None,
                 )
             return False
@@ -8111,6 +8184,10 @@ class MessageHandler(ABC):
                 "[MessageHandler] AgentServer 中断响应: request_id=%s ok=%s",
                 resp.request_id, resp.ok,
             )
+            from agent_gateway.extensions_v2.business_runtime import _CANCEL_RECEIPT
+            receipt = _CANCEL_RECEIPT.get()
+            if receipt is not None and receipt.owner is not None and receipt.owner.task is None:
+                resp = self._reconcile_cancel_response(env, resp, receipt.result)
             await self._finish_cancelled_cron_session_runs(env, resp)
             payload = getattr(resp, "payload", None)
             payload = payload if isinstance(payload, dict) else {}

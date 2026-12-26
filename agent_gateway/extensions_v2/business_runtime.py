@@ -9,7 +9,7 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 from agent_gateway.extensions_v2._business_invocation import Invocation, current_invocation
@@ -32,6 +32,18 @@ from agent_gateway.extensions_v2.business_streams import release_invocation_stre
 logger = logging.getLogger(__name__)
 
 EVENT_IDENTITY_RESOLVE = "gateway.identity_resolve"
+
+
+@dataclass
+class _CancelReceipt:
+    """Private mutable outcome shared by parent and copied task contexts."""
+
+    value: Any = None
+    result: Any = None
+    owner: "Invocation | None" = None
+
+
+_CANCEL_RECEIPT: ContextVar[_CancelReceipt | None] = ContextVar("gateway_cancel_receipt", default=None)
 
 _HANDLER_OWNER: ContextVar[tuple[Any, Any] | None] = ContextVar("gateway_business_handler_owner", default=None)
 
@@ -162,6 +174,13 @@ async def invoke_business(
             return Rejected("FORBIDDEN", "operation does not match the trusted invocation scope")
         invocation.operations[operation_type] = (deepcopy(operation_input), executor)
     invocation.services.update(services or {})
+    receipt = _CANCEL_RECEIPT.get()
+    if (
+        event_type == "gateway.southbound_cancel"
+        and receipt is not None
+        and receipt.owner is None
+    ):
+        receipt.owner = invocation
     token = invocation.bind()
     result = None
     try:
@@ -182,6 +201,17 @@ async def invoke_business(
             result = Rejected("FORBIDDEN", "authorized resource cannot be modified")
         if not validate_result(event_type, result):
             result = Rejected("INTERNAL_ERROR", "invalid business result")
+        receipt = _CANCEL_RECEIPT.get()
+        # Only the host cancel boundary that claimed this receipt may record
+        # its outcome. Nested or inherited cancels — even when another business
+        # event replaced ``_CURRENT`` — must never replace the host result.
+        if (
+            event_type == "gateway.southbound_cancel"
+            and receipt is not None
+            and receipt.owner is invocation
+        ):
+            receipt.value = value
+            receipt.result = result
         return result
     finally:
         invocation.deactivate()

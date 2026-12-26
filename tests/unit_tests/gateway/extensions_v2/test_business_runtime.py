@@ -318,6 +318,125 @@ async def test_handler_payload_mutation_is_rejected_without_changing_caller():
     assert original.attributes == {"role": "user"}
 
 
+async def test_nested_cancel_under_another_event_cannot_overwrite_host_receipt():
+    from agent_gateway.extensions_v2.business_models import Cancelled, CancelInput
+    from agent_gateway.extensions_v2.business_runtime import _CANCEL_RECEIPT, _CancelReceipt
+
+    runtime = await _runtime()
+    receipt = _CancelReceipt()
+    token = _CANCEL_RECEIPT.set(receipt)
+    host_value = CancelInput(
+        BusinessContext("e2a", "southbound_cancel", session_id="session"), source="host",
+    )
+    nested_value = CancelInput(
+        BusinessContext("e2a", "southbound_cancel", session_id="session"), source="nested",
+    )
+    host_result = Cancelled(({"session_id": "session", "run_id": "host"},))
+    nested_result = Cancelled(({"session_id": "session", "run_id": "nested"},))
+
+    async def admission_native(value):
+        return Admitted()
+
+    async def nested_native(value):
+        return nested_result
+
+    async def admission_handler(event, ops, next_handler):
+        nested = await invoke_business(
+            "gateway.southbound_cancel", nested_value, nested_native, runtime=runtime,
+        )
+        assert nested is nested_result
+        return await next_handler(event)
+
+    async def host_native(value):
+        return host_result
+
+    async def cancel_handler(event, ops, next_handler):
+        if event.event_input.source == "host":
+            other = await invoke_business(
+                "gateway.admission_decide",
+                AdmissionInput(BusinessContext("test", "request"), "trigger"),
+                admission_native, runtime=runtime,
+            )
+            assert isinstance(other, Admitted)
+        return await next_handler(event)
+
+    runtime.bus.register_event_handler("gateway.admission_decide", admission_handler, {})
+    runtime.bus.register_event_handler("gateway.southbound_cancel", cancel_handler, {})
+    try:
+        result = await invoke_business("gateway.southbound_cancel", host_value, host_native, runtime=runtime)
+        assert result is host_result
+        assert receipt.result is host_result
+        assert receipt.value == host_value
+    finally:
+        _CANCEL_RECEIPT.reset(token)
+
+
+async def test_concurrent_nested_cancels_cannot_overwrite_host_receipt():
+    import asyncio
+
+    from agent_gateway.extensions_v2.business_models import Cancelled, CancelInput
+    from agent_gateway.extensions_v2.business_runtime import _CANCEL_RECEIPT, _CancelReceipt
+
+    runtime = await _runtime()
+    receipt = _CancelReceipt()
+    token = _CANCEL_RECEIPT.set(receipt)
+    host_value = CancelInput(
+        BusinessContext("e2a", "southbound_cancel", session_id="session"), source="host",
+    )
+    host_result = Cancelled(({"session_id": "session", "run_id": "host"},))
+    nested_results = []
+
+    async def admission_native(value):
+        return Admitted()
+
+    async def nested_native(value):
+        return Cancelled(({"session_id": "session", "run_id": value.run_id},))
+
+    async def admission_handler(event, ops, next_handler):
+        run_id = event.event_input.intent
+        nested = await invoke_business(
+            "gateway.southbound_cancel",
+            CancelInput(
+                BusinessContext("e2a", "southbound_cancel", session_id="session"),
+                source="nested", run_id=run_id,
+            ),
+            nested_native, runtime=runtime,
+        )
+        nested_results.append(nested)
+        return await next_handler(event)
+
+    async def host_native(value):
+        return host_result
+
+    async def cancel_handler(event, ops, next_handler):
+        if event.event_input.source == "host":
+            others = await asyncio.gather(
+                invoke_business(
+                    "gateway.admission_decide",
+                    AdmissionInput(BusinessContext("test", "request"), "nested-a"),
+                    admission_native, runtime=runtime,
+                ),
+                invoke_business(
+                    "gateway.admission_decide",
+                    AdmissionInput(BusinessContext("test", "request"), "nested-b"),
+                    admission_native, runtime=runtime,
+                ),
+            )
+            assert all(isinstance(item, Admitted) for item in others)
+        return await next_handler(event)
+
+    runtime.bus.register_event_handler("gateway.admission_decide", admission_handler, {})
+    runtime.bus.register_event_handler("gateway.southbound_cancel", cancel_handler, {})
+    try:
+        result = await invoke_business("gateway.southbound_cancel", host_value, host_native, runtime=runtime)
+        assert result is host_result
+        assert sorted(item.targets[0]["run_id"] for item in nested_results) == ["nested-a", "nested-b"]
+        assert receipt.result is host_result
+        assert receipt.value == host_value
+    finally:
+        _CANCEL_RECEIPT.reset(token)
+
+
 async def test_nested_handler_cannot_use_another_activation_ops():
     runtime = await _runtime()
     outer_ops = object()
