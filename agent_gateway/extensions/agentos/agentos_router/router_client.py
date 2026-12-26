@@ -4380,7 +4380,7 @@ class AgentOSRouterClient(AgentServerClient):
                 lifecycle.retired_cleanup_rounds += 1
                 try:
                     async with asyncio.timeout(self._probe_settings.wait_running_timeout_seconds):
-                        if await self._observe_retired_sandbox(lifecycle):
+                        if await self._observe_retired_sandbox(lifecycle, polling=True):
                             if lifecycle.attempt is None:
                                 self._clear_retired_instance(lifecycle)
                             return

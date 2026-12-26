@@ -5773,6 +5773,7 @@ async def test_visible_old_instance_is_deleted_again_before_replacement(recovery
 async def test_background_retirement_retries_without_new_create(recovery_router):
     router, frontend, _ = recovery_router()
     visible = True
+    poll_flags = []
 
     async def delete(_):
         nonlocal visible
@@ -5781,6 +5782,8 @@ async def test_background_retirement_retries_without_new_create(recovery_router)
         visible = False
 
     async def get(_):
+        parent = telemetry.inject_request_headers({}).get("traceparent", "")
+        poll_flags.append(parent.rsplit("-", 1)[-1])
         if visible:
             return {"status": "running"}
         raise AgentNotFoundError("gone")
@@ -5794,6 +5797,7 @@ async def test_background_retirement_retries_without_new_create(recovery_router)
         task = lifecycle.retirement_task
         assert task is not None
         await asyncio.wait_for(asyncio.shield(task), 5)
+        assert poll_flags == ["00", "00"]
         assert frontend.delete_sandbox.await_count == 2
         frontend.delete_sandbox.assert_awaited_with(old.info.sandbox_id)
         assert not lifecycle.retired_instance
