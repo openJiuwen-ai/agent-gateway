@@ -238,6 +238,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261218_1725_ag-ui-claim-recovery](ag_ui/B_20261218_1725_ag-ui-claim-recovery.md) | B | AG-UI 未派发请求的占用恢复与主备选库 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+| [B_20261226_1949_delegated-stream-close](southbound/B_20261226_1949_delegated-stream-close.md) | B | Runtime 流提前关闭后 HTTP 响应与会话保活延迟释放 | mingo007 | 无独立 D：在委托路由内部落实既有流关闭职责，不改变重发条件、会话亲和或对外协议。 |
 
 <a id="module-startup"></a>
 

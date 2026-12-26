@@ -11,6 +11,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -719,6 +720,11 @@ class DelegatedRouter(SouthboundAgentClient):
                     "[RuntimeRouted] session.create rebind failed: %s", exc,
                 )
 
+    def _http_stream(self, envelope: E2AEnvelope, base_url: str):
+        stream = self._http.send_request_stream(envelope, base_url=base_url)
+        # Injected clients may return a plain AsyncIterator without aclose().
+        return aclosing(stream) if getattr(stream, "aclose", None) is not None else nullcontext(stream)
+
     async def _send_request_stream_native(
         self, envelope: E2AEnvelope
     ) -> AsyncIterator[AgentResponseChunk]:
@@ -740,10 +746,9 @@ class DelegatedRouter(SouthboundAgentClient):
         self._prepare_envelope(envelope)
         if _is_routeless_envelope(envelope):
             base_url = _routeless_base_or_raise(str(envelope.method or ""))
-            async for chunk in self._http.send_request_stream(
-                envelope, base_url=base_url
-            ):
-                yield chunk
+            async with self._http_stream(envelope, base_url) as stream:
+                async for chunk in stream:
+                    yield chunk
             return
         session_id, group_id, bot_id, request_id, user_id = identity_from_envelope(
             envelope, authorized_identity=authorized_identity,
@@ -759,19 +764,24 @@ class DelegatedRouter(SouthboundAgentClient):
         except (Exception, asyncio.CancelledError) as exc:
             _mark_undispatched(envelope, exc)
             raise
-        yielded = 0
-        try:
-            async for chunk in self._stream_with_touch(
+
+        def routed_stream(target: str, route: str):
+            return aclosing(self._stream_with_touch(
                 envelope,
-                base_url=base_url,
+                base_url=target,
                 session_id=session_id,
-                route_id=route_id,
+                route_id=route,
                 group_id=group_id,
                 bot_id=bot_id,
                 user_id=user_id,
-            ):
-                yielded += 1
-                yield chunk
+            ))
+
+        yielded = 0
+        try:
+            async with routed_stream(base_url, route_id) as stream:
+                async for chunk in stream:
+                    yielded += 1
+                    yield chunk
         except Exception as exc:
             if yielded or not _is_http_retryable(exc):
                 raise
@@ -803,16 +813,9 @@ class DelegatedRouter(SouthboundAgentClient):
                 request_id=uuid.uuid4().hex,
                 user_id=user_id,
             )
-            async for chunk in self._stream_with_touch(
-                envelope,
-                base_url=base_url,
-                session_id=session_id,
-                route_id=route_id,
-                group_id=group_id,
-                bot_id=bot_id,
-                user_id=user_id,
-            ):
-                yield chunk
+            async with routed_stream(base_url, route_id) as stream:
+                async for chunk in stream:
+                    yield chunk
         finally:
             await self._touch_quiet(session_id, route_id)
 
@@ -844,23 +847,24 @@ class DelegatedRouter(SouthboundAgentClient):
                 key, route_id=route_id, base_url=base_url, task_name="runtime-stream-keepalive",
             )
         try:
-            async for chunk in self._http.send_request_stream(envelope, base_url=base_url):
-                payload = getattr(chunk, "payload", None)
-                if (
-                    isinstance(payload, dict)
-                    and payload.get("event_type") == "chat.processing_status_deferred"
-                ):
-                    # Team short stream: keep the same session slot occupied while
-                    # the background team producer continues (leader or members).
-                    self.hold_busy_session_affinity(
-                        session_id=session_id,
-                        route_id=route_id,
-                        base_url=base_url,
-                        group_id=group_id,
-                        bot_id=bot_id,
-                        user_id=user_id,
-                    )
-                yield chunk
+            async with self._http_stream(envelope, base_url) as stream:
+                async for chunk in stream:
+                    payload = getattr(chunk, "payload", None)
+                    if (
+                        isinstance(payload, dict)
+                        and payload.get("event_type") == "chat.processing_status_deferred"
+                    ):
+                        # Team short stream: keep the same session slot occupied while
+                        # the background team producer continues (leader or members).
+                        self.hold_busy_session_affinity(
+                            session_id=session_id,
+                            route_id=route_id,
+                            base_url=base_url,
+                            group_id=group_id,
+                            bot_id=bot_id,
+                            user_id=user_id,
+                        )
+                    yield chunk
         finally:
             streams.pop(stream_token, None)
             if not streams:

@@ -13,6 +13,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from agent_gateway.extensions.runtime_management_extension import runtime_routed_client as routed
@@ -109,6 +110,70 @@ def test_stale_reply_does_not_consume_other_session_origin(client):
 # --------------------------------------------------------------------------- #
 # 15：保活单飞与退避
 # --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["routed", "retry", "routeless"])
+async def test_closing_runtime_stream_releases_http_and_route_before_return(client, monkeypatch, mode):
+    instance, http = client
+    monkeypatch.setenv("GATEWAY_RUNTIME_DEFAULT_HTTP_BASE", "http://direct")
+    route = AsyncMock(side_effect=[("http://first", "r1"), ("http://second", "r2")])
+    monkeypatch.setattr(instance, "_route_with_retry", route)
+    monkeypatch.setattr(instance, "_prepare_envelope", lambda envelope: None)
+    sent = []
+    closed = []
+
+    async def send(envelope, *, base_url):
+        sent.append(base_url)
+        if mode == "retry" and len(sent) == 1:
+            raise httpx.ConnectError("unavailable")
+        try:
+            yield routed_impl.AgentResponseChunk(
+                request_id=envelope.request_id, channel_id="web", payload={"content": "first"}, is_complete=False,
+            )
+        finally:
+            await asyncio.sleep(0)
+            closed.append(base_url)
+
+    monkeypatch.setattr(http, "send_request_stream", send)
+    envelope = routed_impl.E2AEnvelope(
+        method="initialize" if mode == "routeless" else "chat.send", request_id="req", session_id="s1",
+        channel_context={"routing": {"group_id": "g", "bot_id": "b"}},
+    )
+    stream = instance.send_request_stream(envelope)
+    try:
+        assert (await anext(stream)).payload == {"content": "first"}
+        await stream.aclose()
+        assert closed == [sent[-1]]
+        assert await instance._interrupt_target_bases("s1", "http://next") == ["http://next"]
+        assert not instance._stream_keepalives
+        if mode == "routeless":
+            assert sent == ["http://direct"]
+            route.assert_not_awaited()
+            instance._route.touch.assert_not_awaited()
+        else:
+            assert sent == (["http://first", "http://second"] if mode == "retry" else ["http://first"])
+            instance._route.touch.assert_awaited_once_with(session_id="s1", request_id=f"r{len(sent)}")
+    finally:
+        await stream.aclose()
+        await instance.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_runtime_stream_accepts_plain_async_iterator(client, monkeypatch):
+    instance, http = client
+    monkeypatch.setenv("GATEWAY_RUNTIME_DEFAULT_HTTP_BASE", "http://direct")
+
+    class EmptyStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+    monkeypatch.setattr(http, "send_request_stream", lambda envelope, *, base_url: EmptyStream())
+    envelope = routed_impl.E2AEnvelope(method="initialize", request_id="req")
+    assert [chunk async for chunk in instance.send_request_stream(envelope)] == []
 
 
 @pytest.mark.asyncio
