@@ -28,18 +28,11 @@
 
 排障需要这些明细时，把 `config.yaml` 中 `logging.gateway` 调为 `DEBUG`。注意 `LOG_LEVEL` 只影响控制台，不会打开组件日志文件的 DEBUG 记录；DEBUG 会恢复全部热路径日志，峰值流量下日志量很大，建议只在排障窗口临时开启。
 
-### 接线现状（独立部署）
+### 网关日志的来源
 
-`setup_gateway_logger` 只配置 `gateway` 这棵 logger 树。当前仅 `app_gateway` 使用
-`logging.getLogger("gateway")`；`message_handler`、`routing/agent_client`、
-`web/web_connect`、`routing/base_ws_channel` 等模块使用 `getLogger(__name__)`
-（即 `agent_gateway.*` 名），独立部署下尚未挂接到该树。因此：
-
-- 这些模块的日志不会写入 `gateway.log` / 组件控制台，`logging.gateway` 调为
-  `DEBUG` 目前只恢复 `app_gateway` 一处的热路径明细；「每条流的完成 / 取消
-  INFO」等同样暂不可见。
-- 该接线缺口为拆仓遗留问题；修复后本契约按上文完整生效。共同安装（母仓
-  `setup_logger` 已配置根 logger 树）的场景不受此影响，级别契约照常可用。
+独立启动时，入口的 `gateway` 日志与 `agent_gateway.*` 模块日志共用
+`gateway.log` 和控制台输出。两者的文件级别都由 `logging.gateway` 控制。
+如果 JiuwenSwarm 已经在同一进程中初始化了日志，Gateway 会复用它的日志配置。
 
 ## 相关
 

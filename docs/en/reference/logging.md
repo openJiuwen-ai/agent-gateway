@@ -28,22 +28,12 @@ Request dispatch and streaming fan-out in the gateway run per request and per ch
 
 When troubleshooting needs this detail, set `logging.gateway` to `DEBUG` in `config.yaml`. Note that `LOG_LEVEL` only affects the console and does not enable DEBUG records in component log files; DEBUG restores all hot-path logging, which is very voluminous under peak traffic — enable it only for a troubleshooting window.
 
-### Wiring status (standalone deployment)
+### Gateway log sources
 
-`setup_gateway_logger` configures only the `gateway` logger tree. Today only
-`app_gateway` uses `logging.getLogger("gateway")`; modules such as
-`message_handler`, `routing/agent_client`, `web/web_connect`, and
-`routing/base_ws_channel` use `getLogger(__name__)` (i.e. `agent_gateway.*`)
-and are not yet attached to that tree in a standalone deployment. Therefore:
-
-- Logs from those modules do not reach `gateway.log` or the component console;
-  setting `logging.gateway` to `DEBUG` currently restores only the `app_gateway`
-  hot-path detail, and the per-stream completion/cancellation INFO lines are
-  likewise not visible yet.
-- This wiring gap is a repository-split legacy; once it is fixed, the contract
-  above applies in full. Co-installed deployments (where the mother repo's
-  `setup_logger` already configures the root logger tree) are unaffected and
-  can use the level contract as-is.
+In standalone mode, the `gateway` entry point and `agent_gateway.*` modules
+share the same console and `gateway.log` handlers. The `logging.gateway`
+setting controls the file level for both. If JiuwenSwarm has already configured
+logging in this process, Gateway reuses that configuration.
 
 ## See also
 

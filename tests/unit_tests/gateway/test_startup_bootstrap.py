@@ -116,6 +116,52 @@ def test_process_logging_writes_in_selected_workspace(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
 
 
+def test_package_logs_use_gateway_directory_and_skip_runtime(tmp_path: Path) -> None:
+    gateway_dir = tmp_path / "gateway"
+    code = """
+import logging
+from agent_gateway.common.logging_setup import setup_gateway_logger
+from agent_gateway.startup.bootstrap import configure_process_logging
+
+agent = logging.getLogger("agent_gateway.extensions.agentos.agentos_router.router_client")
+configure_process_logging(lambda stage: None)
+setup_gateway_logger()
+logging.getLogger("gateway").info("[App] entry-probe")
+agent.info("[AgentOS] sandbox-probe")
+logging.getLogger("agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen").info(
+    "[WebProxy] HTTP proxy target_digest=123456789abc"
+)
+logging.getLogger("agent_gateway.extensions.agentos.config_updater.service").warning("[ConfigUpdater] config-probe")
+logging.getLogger("jiuwenswarm.server").warning("server-probe")
+logging.getLogger("openjiuwen_runtime.probe").warning("runtime-probe")
+"""
+    env = dict(
+        os.environ,
+        JIUWENSWARM_HOME=str(tmp_path),
+        JIUWENSWARM_DATA_DIR=str(tmp_path / "data"),
+        JIUWENSWARM_GATEWAY_CONFIG_DIR=str(tmp_path / "config"),
+        AGENTOS_GATEWAY_LOG_DIR=str(gateway_dir),
+        LOG_LEVEL="INFO",
+    )
+    env.pop("OPENJIUWEN_RUNTIME_LOG_CONFIG", None)
+    result = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    logs = tmp_path / "data" / "agent" / ".logs"
+    gateway = (gateway_dir / "gateway.log").read_text(encoding="utf-8")
+    runtime = (logs / "runtime" / "openjiuwen_runtime.log").read_text(encoding="utf-8")
+    full = (logs / "full.log").read_text(encoding="utf-8")
+    for marker in ("entry-probe", "sandbox-probe", "target_digest=123456789abc", "config-probe"):
+        assert gateway.count(marker) == 1
+        assert (result.stdout + result.stderr).count(marker) == 1
+        assert marker not in runtime
+        assert marker not in full
+    assert "runtime-probe" in runtime
+    assert "runtime-probe" not in gateway
+    assert "server-probe" not in gateway
+
+
 def test_entrypoint_preserves_startup_phase_order(tmp_path: Path) -> None:
     result = subprocess.run(
         [sys.executable, "-c", "\n".join([
