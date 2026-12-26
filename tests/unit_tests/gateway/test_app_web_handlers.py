@@ -86,7 +86,9 @@ async def test_path_select_directory_registered_control_boundary(monkeypatch, lo
         assert value.context.provenance == "host"
         assert value.context.attributes == {"routing": {"group_id": "group", "bot_id": "bot"}}
         assert value.operation == "path.select_directory"
-        assert set(value.args) == {"initial_dir"}
+        assert set(value.args) == {
+            "initial_dir", "user_id", "group_id", "bot_id", "gateway_id", "agent_id",
+        }
         assert "send_request" not in repr(value)
         assert "_web_routing" not in repr(value)
         assert channel.responses == []
@@ -125,16 +127,19 @@ async def test_path_select_directory_registered_control_boundary(monkeypatch, lo
     assert len(channel.responses) == 1
     response = channel.responses[0]
     assert len(seen) == (0 if behavior == "disabled" else 1)
-    blocked = behavior in ("takeover", "reject", "forged", "non_mapping_args") or (
+    blocked = behavior in ("takeover", "reject", "forged") or (
         behavior == "bad_args" and local
     )
     count = 0 if blocked else 1
     assert picker.call_count == (count if local else 0)
     assert send.await_count == (0 if local else count)
     if count:
-        expected_dirs = ["/original" if behavior == "disabled" else (
-            42 if behavior == "bad_args" else ("/changed" if local else " /changed ")
-        )]
+        if behavior in ("disabled", "non_mapping_args"):
+            expected_dirs = ["/original"]
+        elif behavior == "bad_args":
+            expected_dirs = [42]
+        else:
+            expected_dirs = ["/changed" if local else " /changed "]
         if local:
             assert [call.kwargs["initial_dir"] for call in picker.call_args_list] == expected_dirs
         else:
@@ -144,12 +149,17 @@ async def test_path_select_directory_registered_control_boundary(monkeypatch, lo
                 assert env.method == "path.select_directory"
                 assert env.user_id == "trusted"
                 assert env.session_id == "session"
-                assert set(env.params) == {"initial_dir"}
+                assert set(env.params) == {
+                    "initial_dir", "group_id", "bot_id", "gateway_id", "agent_id",
+                }
+                assert env.params["group_id"] == "forged-group"
+                assert env.params["bot_id"] == "forged-bot"
+                assert env.params["gateway_id"] == "forged-gateway"
+                assert env.params["agent_id"] == "forged-agent"
                 assert env.channel_context["routing"] == {"group_id": "group", "bot_id": "bot"}
     failure_code = {
         "reject": "FORBIDDEN",
         "forged": "FORBIDDEN",
-        "non_mapping_args": "BAD_REQUEST",
         "exception": "UNSUPPORTED" if local else "SERVICE_UNAVAILABLE",
     }.get(behavior)
     if behavior == "bad_args" and local:
@@ -191,7 +201,7 @@ async def test_path_select_directory_registered_control_boundary_ops(monkeypatch
     async def handler(event, ops, next_handler):
         value = event.event_input
         assert isinstance(value, ControlInput)
-        assert set(value.args) == {"initial_dir"}
+        assert set(value.args) == {"initial_dir", "user_id"}
         for path in ("/first", "/second"):
             result = await business_runtime.execute_operation(
                 ops, "gateway.southbound_control",
@@ -250,7 +260,7 @@ async def test_path_select_directory_remote_binds_request_trace(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_path_select_directory_strips_identity_when_anonymous(monkeypatch):
+async def test_path_select_directory_anonymous_forwards_params(monkeypatch):
     from agent_gateway.extensions_v2 import assembly
 
     monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: None)
@@ -266,8 +276,76 @@ async def test_path_select_directory_strips_identity_when_anonymous(monkeypatch)
     )
     envelope = send.call_args.args[0]
     assert envelope.user_id is None
-    assert set(envelope.params) == {"initial_dir"}
-    assert envelope.params["initial_dir"] == "/start"
+    assert envelope.params == {
+        "user_id": "victim", "group_id": "group", "bot_id": "bot",
+        "gateway_id": "gateway", "initial_dir": "/start",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("local", [True, False])
+async def test_path_select_directory_without_handler_matches_baseline(monkeypatch, local):
+    from unittest.mock import Mock
+
+    from agent_gateway.channel_manager.web import directory_picker
+    from agent_gateway.extensions_v2 import assembly
+
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: None)
+    _patch_web_policies(monkeypatch, native_file_picker=local, restore_local_a4p_route=False)
+    payload = {"path": "/selected", "cancelled": False}
+    picker = Mock(return_value="/selected")
+    send = AsyncMock(return_value=SimpleNamespace(ok=True, payload=payload))
+    monkeypatch.setattr(directory_picker, "select_directory_native", picker)
+    channel = _bind(agent_client=SimpleNamespace(server_ready=True, send_request=send))
+    ws = SimpleNamespace(_web_routing={"user_id": "trusted", "group_id": "group", "bot_id": "bot"})
+    await channel.methods["path.select_directory"](
+        ws, "select",
+        {"initial_dir": " /start ", "user_id": "alice", "group_id": "client-group", "bot_id": "client-bot"},
+        "session", "trusted",
+    )
+    assert channel.responses == [{
+        "id": "select", "ok": True, "payload": payload, "error": None, "code": None,
+    }]
+    if local:
+        assert picker.call_count == 1
+        assert picker.call_args.kwargs["initial_dir"] == "/start"
+        send.assert_not_awaited()
+    else:
+        picker.assert_not_called()
+        envelope = send.call_args.args[0]
+        assert envelope.method == "path.select_directory"
+        assert envelope.session_id == "session"
+        assert envelope.user_id == "trusted"
+        assert envelope.params == {
+            "initial_dir": " /start ", "group_id": "client-group", "bot_id": "client-bot",
+        }
+        assert envelope.channel_context["routing"] == {"group_id": "group", "bot_id": "bot"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("local", [True, False])
+async def test_path_select_directory_without_handler_matches_baseline_error(monkeypatch, local):
+    from unittest.mock import Mock
+
+    from agent_gateway.channel_manager.web import directory_picker
+    from agent_gateway.extensions_v2 import assembly
+
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: None)
+    _patch_web_policies(monkeypatch, native_file_picker=local, restore_local_a4p_route=False)
+    picker = Mock(side_effect=RuntimeError("picker failed"))
+    send = AsyncMock(side_effect=RuntimeError("RPC failed"))
+    monkeypatch.setattr(directory_picker, "select_directory_native", picker)
+    channel = _bind(agent_client=SimpleNamespace(server_ready=True, send_request=send))
+    await channel.methods["path.select_directory"](
+        SimpleNamespace(_web_routing={}), "select", {"initial_dir": "/start"}, "session", "trusted",
+    )
+    assert channel.responses == [{
+        "id": "select",
+        "ok": False,
+        "payload": None,
+        "error": "picker failed" if local else "RPC failed",
+        "code": "UNSUPPORTED" if local else "SERVICE_UNAVAILABLE",
+    }]
 
 
 @pytest.mark.asyncio
@@ -355,9 +433,7 @@ async def test_path_select_directory_rejects_malformed_control_applied_state(mon
 
 
 @pytest.mark.asyncio
-async def test_path_select_directory_handler_exception_is_logged_without_leaking(monkeypatch, caplog):
-    import logging
-
+async def test_path_select_directory_boundary_exception_propagates(monkeypatch):
     from agent_gateway.extensions_v2 import assembly, business_runtime
 
     monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: None)
@@ -369,26 +445,16 @@ async def test_path_select_directory_handler_exception_is_logged_without_leaking
 
     monkeypatch.setattr(business_runtime, "invoke_business", failing_invoke)
     channel = _bind(agent_client=SimpleNamespace(server_ready=True, send_request=send))
-    with caplog.at_level(logging.ERROR):
+    with pytest.raises(RuntimeError, match="secret /internal/path"):
         await channel.methods["path.select_directory"](
             SimpleNamespace(_web_routing={}), "select", {}, "session", "trusted",
         )
-    response = channel.responses[-1]
-    assert response["ok"] is False
-    assert response["code"] == "INTERNAL_ERROR"
-    assert response["error"] == "path.select_directory failed"
-    assert "secret" not in response["error"]
-    assert any(
-        "path.select_directory" in record.getMessage() and "req_id=select" in record.getMessage()
-        and (record.exc_info or record.exc_text)
-        for record in caplog.records
-    )
+    assert channel.responses == []
     send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_path_select_directory_native_picker_error_is_sanitized_and_logged(monkeypatch, caplog):
-    import logging
+async def test_path_select_directory_native_picker_error_matches_baseline(monkeypatch):
     from unittest.mock import Mock
 
     from openjiuwen.core.events import OPS_BUILD_EVENT_TYPE, Event, ExtensionEventBus
@@ -422,20 +488,14 @@ async def test_path_select_directory_native_picker_error_is_sanitized_and_logged
         return await business_runtime.run_business_handler(handler, object(), event, ops, next_handler)
 
     bus.register_event_handler("gateway.southbound_control", guarded, {})
-    with caplog.at_level(logging.ERROR):
-        await channel.methods["path.select_directory"](
-            ws, "select", {"initial_dir": "/start"}, "session", "trusted",
-        )
+    await channel.methods["path.select_directory"](
+        ws, "select", {"initial_dir": "/start"}, "session", "trusted",
+    )
     response = channel.responses[-1]
     assert response["ok"] is False
     assert response["code"] == "UNSUPPORTED"
-    assert response["error"] == "path.select_directory is unavailable"
-    assert "secret" not in repr(seen)
-    assert any(
-        "path.select_directory" in record.getMessage() and "req_id=select" in record.getMessage()
-        and (record.exc_info or record.exc_text)
-        for record in caplog.records
-    )
+    assert response["error"] == "secret /home/alice display=DISPLAY:0"
+    assert len(seen) == 2
 
 
 @pytest.mark.asyncio

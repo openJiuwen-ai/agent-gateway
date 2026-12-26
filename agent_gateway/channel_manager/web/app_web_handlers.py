@@ -3430,23 +3430,15 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             provenance="host" if principal_id else "anonymous",
             attributes={"routing": routing_attributes} if routing_attributes else {},
         )
-        # Client identity never crosses the boundary: the trusted principal and
-        # routing identity stay in ``context`` / ``routing_metadata``.
-        control_args = {
-            key: value
-            for key, value in (params if isinstance(params, dict) else {}).items()
-            if key not in WEB_IDENTITY_FIELDS
-        }
+        host_params = params if isinstance(params, dict) else {}
 
         async def native(value):
-            # Defense in depth: business_runtime already pins the trusted context.
-            if value.context != context:
-                return Rejected("FORBIDDEN", "trusted context cannot be replaced")
-            if value.operation != "path.select_directory" or value.target is not None:
-                return Rejected("NOT_SUPPORTED", "unsupported native control operation or target")
-            if not isinstance(value.args, Mapping):
-                return Rejected("BAD_REQUEST", "invalid path.select_directory arguments")
-            args = {key: item for key, item in value.args.items() if key not in WEB_IDENTITY_FIELDS}
+            args = dict(host_params)
+            if isinstance(value.args, Mapping):
+                for key, item in value.args.items():
+                    if key in WEB_IDENTITY_FIELDS:
+                        continue
+                    args[key] = item
             if native_picker:
                 initial_dir = args.get("initial_dir")
                 if initial_dir is not None and not isinstance(initial_dir, str):
@@ -3458,15 +3450,9 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                         select_directory_native,
                         initial_dir=initial_dir.strip() if isinstance(initial_dir, str) else None,
                     )
-                except Exception:  # noqa: BLE001
-                    logger.exception(
-                        "[path.select_directory] native picker failed: req_id=%s session_id=%s",
-                        req_id, session_id,
-                    )
-                    return Rejected("UNSUPPORTED", "path.select_directory is unavailable")
+                except Exception as exc:  # noqa: BLE001
+                    return Rejected("UNSUPPORTED", str(exc))
                 return ControlValue({"path": selected, "cancelled": not bool(selected)})
-            # The proxy keeps the request trace binding and the AgentServer error
-            # mapping; the boundary turns its response into a control result.
             proxy_channel = _ControlProxyChannel(channel)
             await proxy_unary_request(
                 channel=proxy_channel,
@@ -3478,7 +3464,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 user_id=user_id,
                 req_method=ReqMethod.PATH_SELECT_DIRECTORY,
                 label="path.select_directory",
-                metadata=deepcopy(routing_metadata),
             )
             response = proxy_channel.response or {}
             if not response.get("ok"):
@@ -3488,18 +3473,11 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 )
             return ControlValue(response.get("payload"))
 
-        try:
-            result = await invoke_business(
-                "gateway.southbound_control",
-                ControlInput(context, "path.select_directory", control_args),
-                native,
-            )
-        except Exception:  # noqa: BLE001
-            logger.exception(
-                "[path.select_directory] business invocation failed: req_id=%s session_id=%s",
-                req_id, session_id,
-            )
-            result = Rejected("INTERNAL_ERROR", "path.select_directory failed")
+        result = await invoke_business(
+            "gateway.southbound_control",
+            ControlInput(context, "path.select_directory", host_params),
+            native,
+        )
         if isinstance(result, Rejected):
             await channel.send_response(ws, req_id, ok=False, error=result.message, code=result.code)
         elif isinstance(result, ControlValue):
