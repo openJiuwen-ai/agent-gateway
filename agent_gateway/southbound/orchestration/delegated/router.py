@@ -6,12 +6,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from dataclasses import dataclass, fields, is_dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -21,6 +22,8 @@ from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 
 from agent_gateway.common.request_identity import web_routing_identity
+from agent_gateway.extensions_v2.business_models import AuthorizationInput, Authorized, BusinessContext, Rejected
+from agent_gateway.extensions_v2.business_runtime import invoke_business
 from agent_gateway.southbound.control.interfaces import TargetControl, TargetRequest
 from agent_gateway.southbound.control.runtime import (
     FatalRouteError,
@@ -205,41 +208,58 @@ def _origin_http_base(raw: Any) -> str | None:
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
+def _envelope_routing_identity(envelope: Any) -> tuple[str, str, str]:
+    """Derive the envelope routing identity before defaults and authorization."""
+    params = envelope.params if isinstance(envelope.params, dict) else {}
+    raw_ctx = getattr(envelope, "channel_context", None)
+    ctx = raw_ctx if isinstance(raw_ctx, dict) else {}
+    # Web 进站把 group_id/bot_id 放在 channel_context.routing，不摊到顶层。
+    # session.create 不走聊天授权，这里必须自己读 routing，否则 group 会落到
+    # default，企业版按组织准入的 scope 匹配不上，创建对话直接失败。
+    routed = web_routing_identity(ctx)
+    user_id = _first_text(
+        getattr(envelope, "user_id", None),
+        params.get("user_id"),
+        _from_maps("user_id", params, ctx),
+        routed.get("user_id"),
+    )
+    group_id = (
+        _from_maps("group_id", params, ctx)
+        or routed.get("group_id")
+        or _first_text(getattr(envelope, "chat_id", None))
+    )
+    bot_id = _from_maps("bot_id", params, ctx) or routed.get("bot_id")
+    if not bot_id:
+        bot_id = _from_maps("app_id", params, ctx)
+    agent_ref = getattr(envelope, "agent_ref", None)
+    if not bot_id and isinstance(agent_ref, dict):
+        bot_id = _first_text(
+            agent_ref.get("bot_id"),
+            agent_ref.get("agent_id"),
+            agent_ref.get("id"),
+        )
+    if not bot_id:
+        bot_id = _first_text(getattr(envelope, "agent_id", None))
+    return group_id or "", bot_id or "", user_id or ""
+
+
+def _route_session_id(envelope: Any, group_id: str, bot_id: str, user_id: str | None) -> str | None:
+    """Resolve the routing session key shared by authorization and dispatch."""
+    params = envelope.params if isinstance(envelope.params, dict) else {}
+    session_id = _first_text(getattr(envelope, "session_id", None), params.get("session_id"))
+    if not session_id and group_id and bot_id:
+        session_id = f"{group_id}:{bot_id}:{user_id or '_'}"
+    return session_id
+
+
 def identity_from_envelope(
     envelope: E2AEnvelope,
     *,
     authorized_identity: tuple[str, str, str] | None = None,
 ) -> tuple[str, str, str, str, str | None]:
     """返回 ``session_id, group_id, bot_id, request_id, user_id``。"""
-    params = envelope.params if isinstance(envelope.params, dict) else {}
-    ctx = envelope.channel_context if isinstance(envelope.channel_context, dict) else {}
-    # Web 进站把 group_id/bot_id 放在 channel_context.routing，不摊到顶层。
-    # session.create 不走聊天授权，这里必须自己读 routing，否则 group 会落到
-    # default，企业版按组织准入的 scope 匹配不上，创建对话直接失败。
-    routed = web_routing_identity(ctx)
     request_id = _first_text(envelope.request_id)
-    user_id = _first_text(
-        envelope.user_id,
-        params.get("user_id"),
-        _from_maps("user_id", params, ctx),
-        routed.get("user_id"),
-    ) or None
-    group_id = (
-        _from_maps("group_id", params, ctx)
-        or routed.get("group_id")
-        or _first_text(envelope.chat_id)
-    )
-    bot_id = _from_maps("bot_id", params, ctx) or routed.get("bot_id")
-    if not bot_id:
-        bot_id = _from_maps("app_id", params, ctx)
-    if not bot_id and isinstance(envelope.agent_ref, dict):
-        bot_id = _first_text(
-            envelope.agent_ref.get("bot_id"),
-            envelope.agent_ref.get("agent_id"),
-            envelope.agent_ref.get("id"),
-        )
-    if not bot_id:
-        bot_id = _first_text(envelope.agent_id)
+    group_id, bot_id, user_id = _envelope_routing_identity(envelope)
     # 如果 envelope 没带 group_id/bot_id/user_id，用默认值 route 到 wildcard scope
     if not user_id:
         user_id = "default"
@@ -264,9 +284,7 @@ def identity_from_envelope(
     # 授权身份必须在合成 session key 前生效，不能仅覆盖最终路由参数。
     elif authorized_identity is not None:
         group_id, bot_id, user_id = authorized_identity
-    session_id = _first_text(envelope.session_id, params.get("session_id"))
-    if not session_id and group_id and bot_id:
-        session_id = f"{group_id}:{bot_id}:{user_id or '_'}"
+    session_id = _route_session_id(envelope, group_id, bot_id, user_id)
     if not (session_id and group_id and bot_id and request_id):
         raise FatalRouteError(
             "route requires session_id/group_id/bot_id/request_id on envelope",
@@ -355,6 +373,157 @@ class _StreamKeepalive:
 class _BusyHoldState:
     key: tuple[str, str, str, str | None]
     expires_at: float  # time.monotonic() deadline
+
+
+_FINGERPRINT_DEPTH_LIMIT = 16
+# ``AuthorizationInput`` -> ``resource`` -> ``params`` already costs three levels
+# before a param value is reached, so the snapshot must stop well inside the
+# fingerprint limit: a host-built snapshot always stays comparable, while deeper
+# data supplied by an extension overflows the fingerprint and is rejected.
+_AUTHORIZATION_SNAPSHOT_DEPTH_LIMIT = _FINGERPRINT_DEPTH_LIMIT - 4
+# Transport resources never enter a business input (see ``_dispatch_input``).
+_TRANSPORT_PARAM_KEYS = frozenset({"relay_session"})
+_AUTHORIZATION_SCALARS = (bool, int, float, str, bytes, bytearray)
+_OMITTED = object()
+
+
+def _authorization_snapshot(value: Any, depth: int = 0) -> Any:
+    """Project ``value`` into plain data, or ``_OMITTED`` when unsupported.
+
+    The business runtime deep copies the whole input and compares it with the
+    original afterwards, so only values that copy and compare by value may
+    enter the boundary. Any unsupported or over-deep subtree fails the whole
+    snapshot closed: silently dropping part of the params would hand the
+    authorization extension a truncated resource while the full request still
+    executes.
+    """
+    if depth >= _AUTHORIZATION_SNAPSHOT_DEPTH_LIMIT:
+        return _OMITTED
+    if value is None or type(value) in _AUTHORIZATION_SCALARS:
+        return value
+    if type(value) is dict:
+        snapshot: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                return _OMITTED
+            projected = _authorization_snapshot(item, depth + 1)
+            if projected is _OMITTED:
+                return _OMITTED
+            snapshot[key] = projected
+        return snapshot
+    if type(value) in (list, tuple):
+        items: list[Any] = []
+        for item in value:
+            projected = _authorization_snapshot(item, depth + 1)
+            if projected is _OMITTED:
+                return _OMITTED
+            items.append(projected)
+        return items if type(value) is list else tuple(items)
+    return _OMITTED
+
+
+def _authorization_params(params: Any) -> dict[str, Any]:
+    """Build the plain params view handed to the authorization boundary.
+
+    Only explicitly listed transport resources are stripped; any other value
+    that cannot cross the boundary losslessly fails closed.
+    """
+    if params is None:
+        return {}
+    if not isinstance(params, Mapping):
+        raise FatalRouteError("authorization params must be a mapping", code="INVALID_ARGUMENT")
+    raw = {
+        key: value for key, value in params.items()
+        if key not in _TRANSPORT_PARAM_KEYS
+    }
+    snapshot = _authorization_snapshot(raw)
+    if snapshot is _OMITTED or type(snapshot) is not dict:
+        raise FatalRouteError(
+            "authorization params cannot cross the business boundary", code="INVALID_ARGUMENT",
+        )
+    return snapshot
+
+
+def _fingerprint_overflow() -> tuple[str, object]:
+    """Marker that never compares equal: an unverifiable subtree is not unchanged."""
+    return ("overflow", object())
+
+
+def _fingerprint_sort_token(value: Any) -> str:
+    """Order key for fingerprints; never raises for a hostile ``__repr__``."""
+    try:
+        return repr(value)
+    except Exception:  # noqa: BLE001 - ordering must not fail the boundary
+        return f"<unrepresentable:{type(value).__module__}.{type(value).__qualname__}>"
+
+
+def _authorization_fingerprint(value: Any, depth: int = 0) -> Any:
+    """Build an identity-safe fingerprint for authorization input comparison."""
+    if depth >= _FINGERPRINT_DEPTH_LIMIT:
+        # Fail closed: a truncated subtree cannot prove the input is unchanged.
+        return _fingerprint_overflow()
+    if value is None or isinstance(value, (str, bytes, bool, int, float)):
+        if isinstance(value, float) and math.isnan(value):
+            # NaN never equals itself; keep the comparison value-stable.
+            return ("scalar", "float", "nan")
+        return ("scalar", type(value).__name__, value)
+    if isinstance(value, (bytearray, memoryview)):
+        return ("bytes", type(value).__name__, bytes(value))
+    if isinstance(value, Mapping):
+        items = sorted(value.items(), key=lambda item: _fingerprint_sort_token(item[0]))
+        return (
+            "map",
+            tuple(
+                (_fingerprint_sort_token(key), _authorization_fingerprint(item, depth + 1))
+                for key, item in items
+            ),
+        )
+    if isinstance(value, list):
+        return ("list", tuple(_authorization_fingerprint(item, depth + 1) for item in value))
+    if isinstance(value, tuple):
+        return ("tuple", tuple(_authorization_fingerprint(item, depth + 1) for item in value))
+    if isinstance(value, (set, frozenset)):
+        return (
+            "set",
+            tuple(sorted(
+                (_authorization_fingerprint(item, depth + 1) for item in value),
+                key=_fingerprint_sort_token,
+            )),
+        )
+    if is_dataclass(value) and not isinstance(value, type):
+        return (
+            "dataclass",
+            type(value).__name__,
+            tuple(
+                (item.name, _authorization_fingerprint(getattr(value, item.name), depth + 1))
+                for item in fields(value)
+            ),
+        )
+    attributes = getattr(value, "__dict__", None)
+    if isinstance(attributes, Mapping):
+        return (
+            "object",
+            type(value).__module__,
+            type(value).__qualname__,
+            _authorization_fingerprint(attributes, depth + 1),
+        )
+    slots = getattr(type(value), "__slots__", ())
+    if isinstance(slots, str):
+        slots = (slots,)
+    if slots:
+        return (
+            "slots",
+            type(value).__module__,
+            type(value).__qualname__,
+            tuple(
+                (name, _authorization_fingerprint(getattr(value, name), depth + 1))
+                for name in slots
+                if hasattr(value, name)
+            ),
+        )
+    # Opaque objects carry no stable state: ``repr`` may embed an address or
+    # raise, so refuse instead of treating an unprovable subtree as unchanged.
+    return _fingerprint_overflow()
 
 
 class DelegatedRouter(SouthboundAgentClient):
@@ -526,11 +695,78 @@ class DelegatedRouter(SouthboundAgentClient):
             payload={},
         )
 
+    async def _authorize_business(self, envelope: E2AEnvelope) -> tuple[str, str, str] | None:
+        raw_context = getattr(envelope, "channel_context", None)
+        ctx = raw_context if isinstance(raw_context, dict) else {}
+        routing = web_routing_identity(ctx)
+        user_id = getattr(envelope, "user_id", None)
+        principal = routing.get("user_id") or user_id or None
+        method = str(getattr(envelope, "method", None) or "")
+        params = getattr(envelope, "params", {})
+        channel = getattr(envelope, "channel", None)
+        # Authorization must see the same session the request is routed to:
+        # params.session_id fallback and the identity-synthesized session key.
+        from agent_gateway.extensions.runtime_management_extension.invoke_ids import (
+            routing_triple_from_envelope,
+        )
+        route_group, route_bot, route_user = routing_triple_from_envelope(envelope)
+        if not (route_group and route_bot and route_user):
+            fallback_group, fallback_bot, fallback_user = _envelope_routing_identity(envelope)
+            route_group = route_group or fallback_group or "default"
+            route_bot = route_bot or fallback_bot or "default"
+            route_user = route_user or fallback_user or "default"
+        session_id = _route_session_id(envelope, route_group, route_bot, route_user)
+        context = BusinessContext(
+            protocol=str(channel or "web"),
+            phase="authorization",
+            principal_id=principal,
+            tenant_id=routing.get("group_id"),
+            session_id=session_id,
+            provenance="transport" if principal else "anonymous",
+            attributes={"routing": dict(routing)},
+        )
+        pending = AuthorizationInput(
+            context,
+            method,
+            {"session_id": session_id, "params": _authorization_params(params)},
+        )
+        expected_fingerprint = _authorization_fingerprint(pending)
+        authorized_identity = None
+        native_called = False
+        native_error = None
+
+        async def native(current: AuthorizationInput) -> Authorized | Rejected:
+            nonlocal authorized_identity, native_called, native_error
+            if _authorization_fingerprint(current) != expected_fingerprint:
+                return Rejected("FORBIDDEN", "authorization does not match the pending action")
+            if not native_called:
+                native_called = True
+                try:
+                    authorized_identity = await self._authorize(envelope)
+                except BaseException as exc:  # noqa: BLE001 - preserve native authorizer failure
+                    native_error = exc
+                    raise
+            if native_error is not None:
+                raise native_error
+            return Authorized()
+
+        decision = await invoke_business("gateway.authorization_decide", pending, native)
+        if native_error is not None:
+            raise native_error
+        if isinstance(decision, Rejected):
+            raise FatalRouteError(decision.message, code=decision.code)
+        if not native_called:
+            # ``Authorized`` carries no trusted identity, so an extension that
+            # answers without calling the native authorizer would skip the
+            # organization, bot and match_expr checks entirely.
+            raise FatalRouteError("authorization requires the native authorizer", code="FORBIDDEN")
+        return authorized_identity
+
     async def _send_request_native(
         self, envelope: E2AEnvelope, *, timeout: float | None = None,
     ) -> AgentResponse:
         self._ensure_connected()
-        authorized_identity = await self._authorize(envelope)
+        authorized_identity = await self._authorize_business(envelope)
         if envelope.method == "acp.tool_response":
             params = envelope.params or {}
             key = (
@@ -724,7 +960,7 @@ class DelegatedRouter(SouthboundAgentClient):
     ) -> AsyncIterator[AgentResponseChunk]:
         self._ensure_connected()
         try:
-            authorized_identity = await self._authorize(envelope)
+            authorized_identity = await self._authorize_business(envelope)
         except asyncio.CancelledError as exc:
             _mark_undispatched(envelope, exc)
             raise
