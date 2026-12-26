@@ -210,7 +210,7 @@ def test_request_target_summary_regular_path() -> None:
     assert len(digest) == 12
 
 
-def test_forward_headers_sets_non_loopback_xff_and_strips_iam(monkeypatch) -> None:
+def test_forward_headers_sets_non_loopback_xff_and_strips_private_iam(monkeypatch) -> None:
     monkeypatch.delenv("GATEWAY_HOST", raising=False)
     out = _forward_headers(
         {
@@ -234,18 +234,17 @@ def test_forward_headers_sets_non_loopback_xff_and_strips_iam(monkeypatch) -> No
     assert out["Accept"] == "text/html"
     # Host is preserved so agent Host/Origin checks (e.g. DSH) pass.
     assert out["Host"] == "1.95.65.197:19101"
-    # IAM cookie dropped, the agent's own session cookie kept.
-    assert out["Cookie"] == "dsh_session=abc"
+    assert out["Cookie"] == "access_token=x; dsh_session=abc"
 
 
-def test_forward_headers_drops_iam_only_cookie_entirely(monkeypatch) -> None:
+def test_forward_headers_keeps_access_token_and_drops_private_iam(monkeypatch) -> None:
     monkeypatch.delenv("GATEWAY_HOST", raising=False)
     out = _forward_headers(
         {"Cookie": "access_token=x; refresh_token=y; user_id=u1"},
         client_host="172.31.12.19",
         user_id="u1",
     )
-    assert "Cookie" not in out
+    assert out["Cookie"] == "access_token=x"
 
 
 def test_is_loopback_host_covers_v4_v6_and_mapped() -> None:
@@ -1152,10 +1151,10 @@ async def test_port_http_preserves_multipart_content_type_boundary() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("proxy_spans", [False, True], indirect=True, ids=["transparent", "traced"])
 @pytest.mark.parametrize("cookies", [
-    ("access_token=iam; dsh_session=abc", "user_id=u1"),
+    ("access_token=iam", "dsh_session=abc; user_id=u1; refresh_token=private"),
     ("access_token=iam; dsh_session=abc; user_id=u1",),
 ], ids=["split", "combined"])
-async def test_port_filters_iam_cookie_and_passes_upstream_set_cookie(proxy_spans, cookies) -> None:
+async def test_port_keeps_access_token_and_passes_upstream_set_cookie(proxy_spans, cookies) -> None:
     captured: dict[str, Any] = {}
 
     async def upstream_handler(request: web.Request) -> web.Response:
@@ -1179,8 +1178,7 @@ async def test_port_filters_iam_cookie_and_passes_upstream_set_cookie(proxy_span
         # Browser Host is passed through (not rewritten to the upstream addr),
         # so an agent's Host/Origin check (e.g. DSH) sees the public authority.
         assert captured["host"] == "203.0.113.9:19101"
-        # IAM cookie dropped before the sandbox; agent's own cookie kept.
-        assert captured["cookies"] == ["dsh_session=abc"]
+        assert captured["cookies"] == ["access_token=iam; dsh_session=abc"]
         # Agent's own Set-Cookie is passed through to the browser.
         set_cookies = resp.headers.get_list("set-cookie")
         assert any("dsh_session=abc" in value for value in set_cookies)
@@ -1222,7 +1220,7 @@ async def test_port_auth_query_token_redirects_and_cookie_follows() -> None:
         assert second.status_code == 200
         assert captured["user_id"] == "alice"
         assert captured["path"] == "/assets/app.js"
-        assert captured["cookie"] == ""
+        assert captured["cookie"] == "access_token=good"
         assert iam.calls[-1]["token"] == "good"
         del cookie
     finally:
@@ -1465,14 +1463,14 @@ async def test_port_ws_proxy_pumps_text(proxy_spans) -> None:
                 f"http://127.0.0.1:{port}/ws?user_id=u1",
                 headers=[
                     ("Origin", "http://127.0.0.1:19107"), ("traceparent", prefix + "03"),
-                    ("Cookie", "app=ok"), ("Cookie", "user_id=u1"),
+                    ("Cookie", "app=ok"), ("Cookie", "user_id=u1; access_token=iam; refresh_token=private"),
                 ],
             ) as ws:
                 await ws.send_str("ping")
                 msg = await ws.receive()
                 assert msg.type == aiohttp.WSMsgType.TEXT
                 assert msg.data == "echo:ping"
-                assert cookies == [["app=ok"]]
+                assert cookies == [["app=ok; access_token=iam"]]
                 if proxy_spans is None:
                     assert handshakes == [prefix + "01"]
                 else:

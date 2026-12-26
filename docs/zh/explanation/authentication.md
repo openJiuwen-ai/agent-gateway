@@ -126,7 +126,7 @@ WebChannel 的 WebSocket 升级经过两道可选闸门（`channel_manager/web/w
 
 ### Web proxy 频道
 
-三方 Agent Web UI 代理（`channel_manager/protocol/web_proxy/`）按 agent 类型独立监听端口，入口 URL 携带 `?user_id=&token=`。token 交给 IAM 校验；query 声称的 `user_id` 与 token 身份不符返回 403。首跳带 token 的请求 302 重定向到去 token 的同路径并种 httponly cookie（默认 15 分钟空闲过期）。IAM 相关头与 cookie 在转发进 agent 容器前一律剥除。
+三方 Agent Web UI 代理（`channel_manager/protocol/web_proxy/`）按 agent 类型独立监听端口，入口 URL 携带 `?user_id=&token=`。token 交给 IAM 校验；query 声称的 `user_id` 与 token 身份不符返回 403。首跳带 token 的请求 302 重定向到去 token 的同路径并种 httponly cookie（默认 15 分钟空闲过期）。HTTP 转发和 WebSocket 握手都会保留浏览器携带的 `access_token` Cookie 和应用自身的 Cookie，同时过滤 `refresh_token`、`user_id` Cookie 以及 `Authorization` 等认证头。第三方应用可在令牌有效期内以用户身份调用授权服务，请只接入受信任的应用。
 
 ### IM 渠道（应用凭据与用户白名单）
 
