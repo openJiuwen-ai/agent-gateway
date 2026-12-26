@@ -363,15 +363,10 @@ def setup_gateway_logger(
 ) -> logging.Logger:
     """配置 ``gateway`` 根日志：控制台 + 分组件文件 + 汇总 full.log。
 
-    文件、目录、级别语义与母仓 ``setup_logger`` 保持一致；区别是本函数只负责
-    ``gateway`` 这棵树，独立启动时将包内 ``agent_gateway.*`` 日志接入该树。
-
-    幂等。共同安装场景下母仓 ``setup_logger`` 已把 ``gateway`` logger 挂到
-    ``jiuwenswarm`` 根并装好 handler，此时直接复用，避免同一批日志重复落盘；
-    独立安装（无母仓 handler）时由本函数完成配置。
+    首次配置时，未指定 ``log_directory`` 且 JiuwenSwarm 已配置日志则直接复用。
+    其余情况下，``gateway`` 和 ``agent_gateway.*`` 共用本函数创建的 handler。
     """
     root = logging.getLogger("gateway")
-    host_logging_configured = bool(logging.getLogger("jiuwenswarm").handlers)
     if log_directory is not None:
         requested_directory = log_directory.resolve()
         configured_directory = getattr(root, _EXPLICIT_LOG_DIRECTORY_ATTR, None)
@@ -394,7 +389,7 @@ def setup_gateway_logger(
         if _is_gateway_logging_configured(root):
             return root
 
-        if host_logging_configured:
+        if logging.getLogger("jiuwenswarm").handlers:
             _mark_gateway_logging_configured(root)
             return root
 
@@ -406,12 +401,11 @@ def setup_gateway_logger(
     levels = _resolve_logging_levels(log_level)
     root.setLevel(levels.logger)
     root.propagate = False
-    if not host_logging_configured:
-        package_logger = logging.getLogger("agent_gateway")
-        # Package records stop at gateway before reaching Python's root handlers.
-        package_logger.parent = root
-        package_logger.setLevel(logging.NOTSET)
-        package_logger.propagate = True
+    package_logger = logging.getLogger("agent_gateway")
+    # Package records stop at gateway before reaching Python's root handlers.
+    package_logger.parent = root
+    package_logger.setLevel(logging.NOTSET)
+    package_logger.propagate = True
     for handler in root.handlers[:]:
         handler.close()
         root.removeHandler(handler)

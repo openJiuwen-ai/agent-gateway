@@ -107,6 +107,9 @@ def test_default_reuses_mother_handlers_and_remains_idempotent(tmp_path, monkeyp
     mother_root = logging.getLogger("jiuwenswarm")
     mother_handler = logging.FileHandler(mother_dir / "gateway.log")
     mother_root.addHandler(mother_handler)
+    package_logger = logging.getLogger("agent_gateway")
+    package_logger.parent = mother_root
+    package_logger.propagate = True
 
     gateway_root = logging_setup.setup_gateway_logger()
 
@@ -115,6 +118,8 @@ def test_default_reuses_mother_handlers_and_remains_idempotent(tmp_path, monkeyp
     assert not gateway_root.handlers
     assert logging_setup._is_gateway_logging_configured(gateway_root)
     assert logging_setup.setup_gateway_logger() is gateway_root
+    logging.getLogger("agent_gateway.example").warning("host package log entry")
+    assert (mother_dir / "gateway.log").read_text(encoding="utf-8").count("host package log entry") == 1
     assert not logs_root.exists()
     assert not gateway_dir.exists()
 
@@ -186,6 +191,8 @@ def test_explicit_directory_isolates_files_and_keeps_mother_handlers_untouched(t
     paths = _file_paths(root)
     token = "fake_token_p1c_not_a_real_credential"
     root.warning("explicit directory token=%s", token)
+    logging.getLogger("agent_gateway.example").warning("explicit package log entry")
+    mother_root.warning("host log entry")
     _flush(root)
 
     assert {path.name for path in paths} == _EXPECTED_LOG_FILES
@@ -193,14 +200,13 @@ def test_explicit_directory_isolates_files_and_keeps_mother_handlers_untouched(t
     assert mother_handler not in root.handlers
     assert not logs_root.exists()
     assert not gateway_dir.exists()
-    assert (mother_dir / "gateway.log").read_text(encoding="utf-8") == ""
-    assert "explicit directory token=" in (explicit_dir / "gateway.log").read_text(encoding="utf-8")
+    gateway_log = (explicit_dir / "gateway.log").read_text(encoding="utf-8")
+    assert gateway_log.count("explicit directory token=") == 1
+    assert gateway_log.count("explicit package log entry") == 1
+    assert "host log entry" not in gateway_log
+    assert (mother_dir / "gateway.log").read_text(encoding="utf-8").splitlines() == ["host log entry"]
     for path in paths:
         assert token not in path.read_text(encoding="utf-8")
-
-    package_logger.warning("host package log entry")
-    assert "host package log entry" in (mother_dir / "gateway.log").read_text(encoding="utf-8")
-    assert "host package log entry" not in (explicit_dir / "gateway.log").read_text(encoding="utf-8")
 
     gateway_handler = next(path for path in paths if path.name == "gateway.log")
     logging_setup.update_gateway_log_levels(gateway="WARNING")

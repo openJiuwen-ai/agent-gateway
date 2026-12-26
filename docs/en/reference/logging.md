@@ -33,7 +33,9 @@ When troubleshooting needs this detail, set `logging.gateway` to `DEBUG` in `con
 In standalone mode, the `gateway` entry point and `agent_gateway.*` modules
 share the same console and `gateway.log` handlers. The `logging.gateway`
 setting controls the file level for both. If JiuwenSwarm has already configured
-logging in this process, Gateway reuses that configuration.
+logging in this process, `setup_gateway_logger()` reuses that configuration by default.
+Passing `log_directory` on the first call sends both Gateway log sources to
+`gateway.log` in that directory. JiuwenSwarm's own logs keep their existing destinations.
 
 ## See also
 

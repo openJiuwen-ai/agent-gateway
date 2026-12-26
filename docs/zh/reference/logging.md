@@ -32,7 +32,9 @@
 
 独立启动时，入口的 `gateway` 日志与 `agent_gateway.*` 模块日志共用
 `gateway.log` 和控制台输出。两者的文件级别都由 `logging.gateway` 控制。
-如果 JiuwenSwarm 已经在同一进程中初始化了日志，Gateway 会复用它的日志配置。
+如果 JiuwenSwarm 已经在同一进程中初始化了日志，默认调用 `setup_gateway_logger()`
+会复用它的配置。首次调用时若显式传入 `log_directory`，两类网关日志都会写入
+指定目录下的 `gateway.log`，JiuwenSwarm 自身的日志仍按原配置输出。
 
 ## 相关
 
