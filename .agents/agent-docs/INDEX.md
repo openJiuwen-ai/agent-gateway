@@ -518,6 +518,7 @@ generated: true
 | [F_20261222_2138_message-handler-team-ptc-guards](features/F_20261222_2138_message-handler-team-ptc-guards.md) | F | message_handler 的 team 与 PTC 守卫共用实现 | mingo007 | 无独立 D：两族守卫的同构实现去重，保留同名方法与签名，判定、应答、trace 与日志不变。 |
 | [F_20261223_1402_message-mode-rejection-events](features/F_20261223_1402_message-mode-rejection-events.md) | F | Team 与 PTC 模式拒绝回包共用事件发布逻辑 | mingo007 | 无独立 D：MessageHandler 内部复用四条模式拒绝路径的回包逻辑，判断顺序和事件契约不变，无需独立设计。 |
 | [F_20261225_1214_message-handler-background-task-ownership](features/F_20261225_1214_message-handler-background-task-ownership.md) | F | MessageHandler 统一持有并收尾后台任务 | mingo007 | 无独立 D：仅统一既有 MessageHandler 内部后台任务的所有权，不改变外部接口、任务语义或数据形态，无需独立设计。 |
+| [F_20261225_1631_southbound-readability](features/F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 | [B_20261203_0953_execution-completion-marker](bugfix/message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
 | [B_20261207_1444_team-pause-stream-scope](bugfix/message_handler/B_20261207_1444_team-pause-stream-scope.md) | B | 团队暂停被拒或回包迟到时误撤接收流 | Yoggaboomin | 无独立 D：按任务中已确认的修复方案落实，沿用现有暂停事件与协议。 |
 | [B_20261217_0823_duplicate-processing-status](bugfix/message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
@@ -553,6 +554,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261223_0216_runtime-event-dataclass](features/F_20261223_0216_runtime-event-dataclass.md) | F | 删除 runtime/events 中零消费方的 RuntimeEvent 数据类 | mingo007 | 无独立 D：纯删除零消费方的数据类与其工厂方法，保留在用常量，不改在用路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
+| [F_20261225_1631_southbound-readability](features/F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 
 <a id="module-runtime-cron"></a>
 
@@ -580,6 +582,7 @@ generated: true
 |---|---|---|---|---|
 | [D-20261210-0927-gateway-forwarding-perf](designs/active/D-20261210-0927-gateway-forwarding-perf/design.md) | D | Gateway 转发性能基线设计 | Yoggaboomin | — |
 | [F_20261224_1535_retire-websocket-client](features/F_20261224_1535_retire-websocket-client.md) | F | 退役 WebSocket 兼容客户端并明确南向发送契约 | zhuyutong | 无独立 D：沿用 GitCode 议题 477 已确认的第三阶段，未另建独立设计。 |
+| [F_20261225_1631_southbound-readability](features/F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 
 <a id="module-southbound-control"></a>
 
@@ -599,6 +602,7 @@ generated: true
 | [F_20261223_1552_adx-websocket-connection](features/F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 | [F_20261224_2005_managed-ws-attempt](features/F_20261224_2005_managed-ws-attempt.md) | F | 托管 WebSocket 建连结果与追踪归属一同登记和清理 | mingo007 | 无独立 D：只合并连接池内部同一次建连的两份登记，不改变南向接口、重试、复用或关闭规则。 |
 | [F_20261225_1252_websocket-disconnect-callback-ownership](features/F_20261225_1252_websocket-disconnect-callback-ownership.md) | F | 南向 WebSocket 断连回调任务所有权 | mingo007 | 无独立 D：单组件内的生命周期归属修复，沿用现有断连通知契约，不涉及独立方案选择或跨模块装配，因此无需独立设计。 |
+| [F_20261225_1631_southbound-readability](features/F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 | [B_20261209_1436_enterprise_export_download](bugfix/channel_manager/B_20261209_1436_enterprise_export_download.md) | B | 企业版资产导出下载 400/502，且 HTTP 北向仅企业版挂载 | whds5279 | 无独立 D：企业平面 download 按 token/url 分流，缺路由三元组改为 400，资产 HTTP 北向只在企业版挂载。 |
 | [B_20261221_1122_team-catalog-quota-deleted-session](bugfix/southbound/B_20261221_1122_team-catalog-quota-deleted-session.md) | B | 企业版团队目录态 team.list 被网关亲和号带入会话分支 | zmingh | 无独立 D：无独立 D，跨两仓定点修复；Worker 侧分发与生命周期守卫见 jiuwenswarm B_20261221_1122_team-catalog-quota-deleted-session。 |
 | [S_04_websocket-connection](specs/southbound/S_04_websocket-connection.md) | S | 南向 WebSocket 连接规约 | mingo007 | — |

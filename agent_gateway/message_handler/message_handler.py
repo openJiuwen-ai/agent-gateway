@@ -43,7 +43,6 @@ from agent_gateway.telemetry import (
     release_response_trace, retain_request_continuation, trace_stage,
 )
 from agent_gateway.channel_manager.base import ChannelType
-from agent_gateway.southbound.client import is_failed_agent_chunk
 from agent_gateway.common.hooks_config import load_hooks_config
 from agent_gateway.common.host_services import (
     install_runtime_wake_handler,
@@ -100,6 +99,7 @@ from agent_gateway.routing.agent_request_timeout import (
 from agent_gateway.routing.keys import AgentRef, RoutingKey, make_delivery_target
 from agent_gateway.routing.session_map import SessionMap
 from agent_gateway.routing.session_sharing import SessionSharingRegistry, SubRole
+from agent_gateway.runtime.events import is_failed_agent_chunk
 from agent_gateway.runtime.session_input import (
     resolve_session_input_mode,
     validate_session_input,

@@ -46,6 +46,15 @@ def test_gateway_package_import_stays_lazy() -> None:
     assert _run_isolated(code) == "[]"
 
 
+def test_websocket_import_does_not_load_southbound_client() -> None:
+    code = (
+        "import sys\n"
+        "from agent_gateway.southbound.data.websocket import WebSocketConnection\n"
+        "print('agent_gateway.southbound.client' in sys.modules)\n"
+    )
+    assert _run_isolated(code) == "False"
+
+
 def test_lazy_reexports_remain_usable() -> None:
     code = (
         "from agent_gateway import (\n"
