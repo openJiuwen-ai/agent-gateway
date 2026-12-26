@@ -509,6 +509,15 @@ class FeishuChannel(BaseChannel):
         if self._file_service is not None:
             self._file_service.set_persist_hook(hook)
 
+    def _is_allowed_sender(self, sender_id: str | None) -> bool:
+        allow_from = {uid.strip() for uid in (self.config.allow_from or []) if uid.strip()}
+        if not allow_from:
+            return True
+        if (sender_id or "").strip() in allow_from:
+            return True
+        logger.warning("[%s] Ignoring message from a sender outside allow_from", self.channel_id)
+        return False
+
     async def _handle_message(
         self,
         inbound: FeishuInboundMessage,
@@ -522,6 +531,9 @@ class FeishuChannel(BaseChannel):
             inbound: Feishu 入站消息
         """
         from agent_gateway.routing.interaction_context import PendingInteraction
+
+        if not self._is_allowed_sender(inbound.user_id):
+            return
 
         msg_id = f"{self.channel_id}:{inbound.message_id}"
         params = {"content": inbound.content, "query": inbound.content} if inbound.params is None else inbound.params
@@ -3624,6 +3636,14 @@ class FeishuChannel(BaseChannel):
             if self.config.agent_id:
                 return
 
+            # 提取发送者open_id
+            open_id = (
+                getattr(getattr(sender, "sender_id", None), "open_id", None) or ""
+            )
+
+            if not self._is_allowed_sender(open_id):
+                return
+
             # 消息去重检查
             if self._inbound_admission.reject_duplicate(message.message_id):
                 return
@@ -3661,11 +3681,6 @@ class FeishuChannel(BaseChannel):
                 return
             if not content and not file_info:
                 return
-
-            # 提取发送者open_id
-            open_id = (
-                getattr(getattr(sender, "sender_id", None), "open_id", None) or ""
-            )
 
             # 将最近一次可回发的飞书身份写入 config.yaml，供 cron 推送时使用
             # V2 多应用：写入对应 app 条目，避免多 app 争抢同一个平铺字段
