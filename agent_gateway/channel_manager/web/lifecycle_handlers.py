@@ -85,12 +85,16 @@ def _session_target_error(method: str, params: dict) -> str | None:
             return "session_ids must contain 1 to 100 IDs"
         if not all(isinstance(sid, str) and sid.strip() for sid in ids):
             return "invalid resource ID"
+        if any(sid.strip().startswith("shared_user_") for sid in ids):
+            return "internal route is not a session"
         return None
     if "session_id" not in params:
         return "session_id is required" if method == "session.delete" else "session_ids is required"
     single = params["session_id"]
     if not (isinstance(single, str) and single.strip()):
         return "invalid session_id"
+    if single.strip().startswith("shared_user_"):
+        return "internal route is not a session"
     return None
 
 

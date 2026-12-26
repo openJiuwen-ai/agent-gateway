@@ -757,3 +757,23 @@ def test_lifecycle_entry_revision_normalization():
     assert lifecycle_handlers._lifecycle_entry(
         {**base, "payload": {"resource_id": "s1", "revision": True}}
     ) is None
+
+
+@pytest.mark.parametrize("method", ["session.archive", "session.unarchive", "session.delete"])
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"session_id": "shared_user_alice"},
+        {"session_id": "  shared_user_alice  "},
+        {"session_ids": ["shared_user_alice"]},
+        {"session_ids": ["sess_1", "shared_user_alice"]},
+    ],
+)
+def test_session_target_error_rejects_shared_user_internal_routes(method, params):
+    assert lifecycle_handlers._session_target_error(method, params) == "internal route is not a session"
+
+
+@pytest.mark.parametrize("method", ["session.archive", "session.unarchive", "session.delete"])
+def test_session_target_error_allows_regular_sessions(method):
+    assert lifecycle_handlers._session_target_error(method, {"session_id": "sess_1"}) is None
+    assert lifecycle_handlers._session_target_error(method, {"session_ids": ["sess_1", "sess_2"]}) is None
