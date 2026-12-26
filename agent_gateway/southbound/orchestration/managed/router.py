@@ -257,6 +257,83 @@ _WORKSPACE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 USER_DIRECTORY_ENV_KEY = "JIUWENSWARM_USER_DIRECTORY"
 
 _TEAM_MODES = frozenset({"team", "code.team", "team.plan"})
+# An instance that is not ready holds no request to send: the native cancel
+# result stays an explicit unavailable rejection instead of a terminal claim.
+_CANCEL_UNAVAILABLE_CODE = "CANCEL_UNAVAILABLE"
+# Operation params a cancel handler needs to tell requests apart and locate
+# targets; ``CancelInput`` cannot carry them, so the trusted context keeps a
+# typed read-only view of them.
+_CANCEL_OPERATION_PARAM_KEYS = (
+    "intent",
+    "mode",
+    "work_mode",
+    "target_request_id",
+    "target_team_id",
+    "wait_for_stop",
+    "expected_execution_id",
+    "project_id",
+    "project_dir",
+    "cron_job_id",
+    "cron_run_id",
+    "request_id",
+)
+
+
+def _cancel_operation_text(params: Mapping[str, Any], key: str) -> str | None:
+    value = params.get(key)
+    return value if isinstance(value, str) else None
+
+
+@dataclass(frozen=True, slots=True)
+class _CancelOperationContext:
+    """Typed read-only cancel operation params pinned by the host."""
+
+    intent: str | None = None
+    mode: str | None = None
+    work_mode: str | None = None
+    target_request_id: str | None = None
+    target_team_id: str | None = None
+    wait_for_stop: bool | None = None
+    expected_execution_id: str | None = None
+    project_id: str | None = None
+    project_dir: str | None = None
+    cron_job_id: str | None = None
+    cron_run_id: str | None = None
+    request_id: str | None = None
+
+    @classmethod
+    def from_params(cls, params: Mapping[str, Any]) -> _CancelOperationContext:
+        cron = params.get("cron")
+        cron_job_id = None
+        cron_run_id = None
+        if isinstance(cron, Mapping):
+            cron_job_id = _cancel_operation_text(cron, "job_id")
+            cron_run_id = _cancel_operation_text(cron, "run_id")
+        wait_for_stop = params.get("wait_for_stop")
+        return cls(
+            intent=_cancel_operation_text(params, "intent"),
+            mode=_cancel_operation_text(params, "mode"),
+            work_mode=_cancel_operation_text(params, "work_mode"),
+            target_request_id=_cancel_operation_text(params, "target_request_id"),
+            target_team_id=_cancel_operation_text(params, "target_team_id"),
+            wait_for_stop=wait_for_stop if isinstance(wait_for_stop, bool) else None,
+            expected_execution_id=_cancel_operation_text(params, "expected_execution_id"),
+            project_id=_cancel_operation_text(params, "project_id"),
+            project_dir=_cancel_operation_text(params, "project_dir"),
+            cron_job_id=cron_job_id,
+            cron_run_id=cron_run_id,
+            request_id=_cancel_operation_text(params, "request_id"),
+        )
+
+    def as_attributes(self) -> dict[str, Any]:
+        """Expose both the typed view and flat values for existing handlers."""
+        attributes: dict[str, Any] = {
+            key: getattr(self, key)
+            for key in _CANCEL_OPERATION_PARAM_KEYS
+            if getattr(self, key) is not None
+        }
+        attributes["cancel_operation"] = self
+        return attributes
 # Web/TUI 握手成功后预热内置沙箱；SSH/IM 等不走 agentserver WS，不预热。
 _CONNECT_WARMUP_CHANNELS = frozenset(
     {ChannelType.WEB.value, ChannelType.CLI.value}
@@ -2175,14 +2252,7 @@ class ManagedRouter(SouthboundAgentClient):
         # chat.interrupt（含断连延迟 cancel）不得冷启动沙箱：没有就绪的
         # builtin 实例时直接视为成功 no-op，避免与断连清理竞态重建出孤儿沙箱。
         if self._is_cancel_method(envelope):
-            runtime = await self._agent_manager.get_agent(
-                self._extract_user_id(envelope),
-                self._extract_agent_type(envelope),
-                key_values={"session_id": envelope.session_id},
-                acquire=True,
-            )
-            if runtime is None or not runtime.is_ready():
-                return self._cancel_noop_response(envelope)
+            return await self._send_cancel_business(envelope, timeout=timeout)
         elif self._is_cleanup_only_method(envelope):
             # webui.connection.closed 和 cron.sessions.delete 只清理已有 AgentServer
             # 进程内的东西（连接级视图、定时任务的会话）；没有 READY 实例时直接成功
@@ -5775,13 +5845,198 @@ class ManagedRouter(SouthboundAgentClient):
 
     @staticmethod
     def _extract_agent_type(envelope: E2AEnvelope) -> str:
-        raw = envelope.params.get("agent_type")
+        params = envelope.params if isinstance(envelope.params, Mapping) else {}
+        raw = params.get("agent_type")
         if raw is None:
-            raw = envelope.channel_context.get("agent_type")
+            channel_context = envelope.channel_context if isinstance(envelope.channel_context, Mapping) else {}
+            raw = channel_context.get("agent_type")
         try:
             return AgentRuntime.normalize_agent_type(raw)
         except ValueError as exc:
             raise UnsupportedAgentType(str(exc)) from exc
+
+    async def _send_cancel_native(self, value, envelope: E2AEnvelope, *, timeout: float | None = None):
+        """Run one managed cancellation against the user's ready sandbox.
+
+        ``value.source`` and ``value.request_id`` stay advisory: the wire
+        request keeps the envelope identity, so the response keeps the
+        envelope ``request_id``. The ops executor in ``_resolve_business_target``
+        calls this without a timeout, so the AgentServer default applies there.
+        """
+        from copy import deepcopy
+        from dataclasses import replace
+        from agent_gateway.extensions_v2.business_models import AlreadyTerminal, Cancelled, CancelNotFound, Rejected
+
+        source_params = dict(envelope.params) if isinstance(envelope.params, Mapping) else {}
+        initial_run_id = source_params.get("run_id")
+        initial_reason = str(source_params.get("reason") or "")
+        if value.run_id != initial_run_id or value.reason != initial_reason:
+            params = deepcopy(source_params)
+            if value.run_id != initial_run_id:
+                if value.run_id is not None:
+                    params["run_id"] = value.run_id
+                else:
+                    params.pop("run_id", None)
+            if value.reason != initial_reason:
+                params["reason"] = value.reason
+            # The pinned context cannot change the session, so the envelope
+            # session and its params are not rewritten here.
+            current = replace(envelope, method=ReqMethod.CHAT_CANCEL.value, params=params)
+        else:
+            current = replace(envelope, method=ReqMethod.CHAT_CANCEL.value)
+        runtime = await self._agent_manager.get_agent(
+            self._extract_user_id(current), self._extract_agent_type(current),
+            key_values={"session_id": current.session_id}, acquire=True,
+        )
+        if runtime is None:
+            return CancelNotFound(value.run_id), None
+        if not runtime.is_ready():
+            # get_agent only acquires a READY runtime, so an unready snapshot
+            # holds no task to release; the run is unavailable, not terminal.
+            return Rejected(_CANCEL_UNAVAILABLE_CODE, "agent instance is not ready"), None
+        try:
+            runtime.attach_to_envelope(current)
+            if not self._uses_websocket(runtime.info.agent_type):
+                return Rejected(
+                    "NOT_SUPPORTED",
+                    f"agent_type={runtime.info.agent_type} does not use websocket; "
+                    "use 3rdagent.switch / SSH",
+                ), None
+            await self._prepare_outbound_envelope(current)
+            try:
+                ws_client = await self._get_ws_client(runtime)
+            except ValueError as exc:
+                self._log_route("route.error", current, runtime, level=logging.WARNING, error=str(exc))
+                return Rejected("CANCEL_FAILED", str(exc)), None
+            except AgentDeleted as exc:
+                error = f"agent instance unavailable: {exc}"
+                self._log_route("route.error", current, runtime, level=logging.WARNING, error=error)
+                return Rejected("CANCEL_FAILED", error), None
+            except AgentApiError as exc:
+                error = f"agent instance unavailable: {exc}"
+                self._log_route("route.error", current, runtime, level=logging.WARNING, error=error)
+                await self._cleanup_agent_on_instance_unavailable(runtime, exc=exc)
+                return Rejected("CANCEL_FAILED", error), None
+            except Exception as exc:
+                if not _is_agent_network_error(exc):
+                    raise
+                error = f"agent server unreachable: {exc}"
+                self._log_route("route.error", current, runtime, level=logging.WARNING, error=error)
+                await self._cleanup_agent_on_network_failure(runtime, reason=type(exc).__name__)
+                return Rejected("CANCEL_FAILED", error), None
+            await self._sync_channel_config_for_runtime(runtime, ws_client)
+            self._log_route("route.unary", current, runtime)
+            try:
+                response = await ws_client.send_request(current, timeout=timeout)
+            except Exception as exc:
+                if not _is_agent_network_error(exc):
+                    self._log_route("route.error", current, runtime, level=logging.WARNING, error=str(exc))
+                    raise
+                error = f"agent server request failed: {exc}"
+                self._log_route("route.error", current, runtime, level=logging.WARNING, error=error)
+                await self._cleanup_agent_on_network_failure(runtime, reason=type(exc).__name__)
+                return Rejected("CANCEL_FAILED", error), None
+            payload = response.payload if isinstance(response.payload, dict) else {}
+            if not response.ok or payload.get("success") is False:
+                return Rejected(str(payload.get("code") or "CANCEL_REJECTED"),
+                                str(payload.get("error") or "cancel rejected")), response
+            if payload.get("already_terminal"):
+                return AlreadyTerminal(value.run_id), response
+            if payload.get("not_found"):
+                return CancelNotFound(value.run_id), response
+            return Cancelled(({"session_id": current.session_id, "run_id": value.run_id},)), response
+        finally:
+            await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
+
+    async def _send_cancel_business(self, envelope: E2AEnvelope, *, timeout: float | None = None) -> AgentResponse:
+        from agent_gateway.extensions_v2.business_models import (
+            AlreadyTerminal, BusinessContext, CancelInput, Cancelled, CancelNotFound, Rejected,
+        )
+        from agent_gateway.extensions_v2.business_runtime import invoke_business
+
+        response = None
+        native_result = None
+        native_task: asyncio.Task[Any] | None = None
+
+        async def native(value):
+            nonlocal native_task, native_result, response
+            if native_task is None:
+                # ``ops.gateway.cancel`` bypasses the runtime result cache, so
+                # every reentrant caller shares one task: a second native call
+                # would send a second cancel to AgentServer and release the
+                # acquired runtime twice.
+                async def run_native():
+                    nonlocal native_result, response
+                    native_result, response = await self._send_cancel_native(
+                        value, envelope, timeout=timeout,
+                    )
+                    return native_result
+
+                native_task = asyncio.ensure_future(run_native())
+                return await native_task
+            return await asyncio.shield(native_task)
+
+        source_params = dict(envelope.params) if isinstance(envelope.params, Mapping) else {}
+        operation = _CancelOperationContext.from_params(source_params)
+        value = CancelInput(
+            BusinessContext(
+                protocol="e2a", phase="southbound_cancel",
+                principal_id=str(envelope.user_id or "").strip() or None,
+                session_id=envelope.session_id,
+                attributes=operation.as_attributes(),
+            ),
+            source="managed_router", run_id=source_params.get("run_id"),
+            request_id=str(envelope.request_id or ""), reason=str(source_params.get("reason") or ""),
+        )
+        if self._is_cancel_intent(envelope):
+            result = await invoke_business("gateway.southbound_cancel", value, native)
+        else:
+            # Pause, resume, supplement and organization stop reuse
+            # chat.interrupt with their own operation params: they never
+            # become a cancel event and keep the plain native path.
+            result = await native(value)
+        if response is not None:
+            # The cancel already reached AgentServer: a handler that returns
+            # after next_handler must not turn an applied cancel into a
+            # "not cancelled" answer.
+            return response
+        reply = self._cancel_noop_response(envelope)
+        if isinstance(result, Cancelled) and result is not native_result:
+            targets = result.targets
+            if not isinstance(targets, (list, tuple)) or not all(
+                isinstance(target, Mapping) for target in targets
+            ):
+                if native_task is None:
+                    await native(value)
+                else:
+                    await asyncio.shield(native_task)
+                if response is not None:
+                    return response
+                result = native_result
+        if isinstance(result, Rejected):
+            if result is native_result:
+                if result.code == _CANCEL_UNAVAILABLE_CODE:
+                    # An unready instance holds no request to send: keep the
+                    # original no-op answer instead of claiming a terminal run.
+                    return reply
+                return self._routing_error_response(envelope, result.message)
+            return AgentResponse(request_id=str(envelope.request_id or ""), channel_id=str(envelope.channel or ""),
+                                 ok=False, payload={"code": result.code, "error": result.message})
+        if result is native_result:
+            # 没有就绪实例：原生取消没有可发出的请求，保持原有的 no-op 成功响应，
+            # 不额外通告 not_found。
+            return reply
+        if isinstance(result, AlreadyTerminal):
+            reply.payload["already_terminal"] = True
+        elif isinstance(result, CancelNotFound):
+            reply.payload["not_found"] = True
+        elif isinstance(result, Cancelled):
+            targets = result.targets
+            if isinstance(targets, (list, tuple)) and all(
+                isinstance(target, Mapping) for target in targets
+            ):
+                reply.payload["cancelled_runs"] = [dict(target) for target in targets]
+        return reply
 
     @staticmethod
     def _is_cancel_method(envelope: E2AEnvelope) -> bool:
@@ -5795,6 +6050,21 @@ class ManagedRouter(SouthboundAgentClient):
             ReqMethod.WEBUI_CONNECTION_CLOSED.value,
             ReqMethod.CRON_SESSIONS_DELETE.value,
         )
+
+    @staticmethod
+    def _is_cancel_intent(envelope: E2AEnvelope) -> bool:
+        """Only a plain cancel request may enter ``gateway.southbound_cancel``.
+
+        Pause, resume, supplement and organization stop reuse the same
+        chat.interrupt protocol and keep their own operation params.
+        """
+        params = envelope.params if isinstance(envelope.params, Mapping) else {}
+        if params.get("organization_owner_stop") is True or params.get("organization_stop") is True:
+            return False
+        intent = params.get("intent")
+        if intent is None:
+            return True
+        return isinstance(intent, str) and intent.strip().lower() == "cancel"
 
     @staticmethod
     def _is_cron_sessions_delete(envelope: E2AEnvelope) -> bool:
@@ -5830,23 +6100,33 @@ class ManagedRouter(SouthboundAgentClient):
     def _routing_error_response(
         envelope: E2AEnvelope,
         message: str,
+        *,
+        code: str | None = None,
     ) -> AgentResponse:
+        payload: dict[str, Any] = {"error": message}
+        if code:
+            payload["code"] = code
         return AgentResponse(
             request_id=str(envelope.request_id or ""),
             channel_id=str(envelope.channel or ""),
             ok=False,
-            payload={"error": message},
+            payload=payload,
         )
 
     @staticmethod
     def _routing_error_chunk(
         envelope: E2AEnvelope,
         message: str,
+        *,
+        code: str | None = None,
     ) -> AgentResponseChunk:
+        payload: dict[str, Any] = {"error": message}
+        if code:
+            payload["code"] = code
         return AgentResponseChunk(
             request_id=str(envelope.request_id or ""),
             channel_id=str(envelope.channel or ""),
-            payload={"error": message},
+            payload=payload,
             is_complete=True,
         )
 
