@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import ssl
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
@@ -48,9 +49,21 @@ def assemble_client(
             prepare_envelope=resolve_envelope_preparer(enterprise=profile.is_enterprise),
         )
 
-    return resolve_agent_server_client(
+    client = resolve_agent_server_client(
         extension, mode=profile.client_mode, websocket_factory=websocket_factory,
     )
+    raw_instances = (os.getenv("AGENT_GATEWAY_LOCAL_AGENTSERVER_INSTANCES") or "1").strip()
+    try:
+        instances = int(raw_instances)
+    except ValueError as exc:
+        raise ValueError("AGENT_GATEWAY_LOCAL_AGENTSERVER_INSTANCES must be an integer") from exc
+    if profile.is_enterprise and instances > 1:
+        if extension is not None or profile.client_mode not in {"", "websocket"}:
+            raise ValueError("A local AgentServer pair requires direct WebSocket mode")
+        from agent_gateway.southbound.orchestration.local_pair import LocalAgentPair
+
+        return LocalAgentPair(client, *(websocket_factory() for _ in range(instances - 1)))
+    return client
 
 
 async def start_client(
