@@ -21,8 +21,11 @@ generated: true
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
+| [config/enterprise/tables](#module-config-enterprise-tables) |
 | [cron](#module-cron) |
+| [enterprise](#module-enterprise) |
 | [enterprise/config/effective](#module-enterprise-config-effective) |
+| [enterprise/config/manager_config](#module-enterprise-config-manager_config) |
 | [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions_v2](#module-extensions_v2) |
@@ -104,6 +107,14 @@ generated: true
 | [B_20261217_0823_duplicate-processing-status](message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [B_20261222_1718_harmonyos-startup](startup/B_20261222_1718_harmonyos-startup.md) | B | 鸿蒙沙箱中 Gateway 配置初始化失败和单实例锁超时 | zhuyutong | 无独立 D：修复 #471 的启动故障，沿用原有配置和锁标记格式。 |
 
+<a id="module-config-enterprise-tables"></a>
+
+## config/enterprise/tables
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261225_1743_team-quota-int32max](enterprise/B_20261225_1743_team-quota-int32max.md) | B | 团队配额三参数上限 1000 且 X/Y 无不限制表达 | zmingh | 无独立 D：范围/归一/兼容方案与用户逐项确认后直接实施；manager 侧与用户面配套改动分别在 agent-runtime、jiuwenswarm 仓，见各仓 INDEX 备注。 |
+
 <a id="module-cron"></a>
 
 ## cron
@@ -116,6 +127,14 @@ generated: true
 | [B_20261219_1749_cron-redis-publisher](cron/B_20261219_1749_cron-redis-publisher.md) | B | 定时任务直播的 Redis 发布任务在排空后退出 | mingo007 | 无独立 D：仅调整进程内串行发布任务的生命周期，不改变订阅接口和 Redis 协议。 |
 | [B_20261221_2130_cron-default-project-update](cron/B_20261221_2130_cron-default-project-update.md) | B | 默认项目下的定时任务编辑后无法保存 | zhuyutong | 无独立 D：修复默认项目回传时的校验错误，沿用既有接口和存储格式。 |
 
+<a id="module-enterprise"></a>
+
+## enterprise
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261225_1743_team-quota-int32max](enterprise/B_20261225_1743_team-quota-int32max.md) | B | 团队配额三参数上限 1000 且 X/Y 无不限制表达 | zmingh | 无独立 D：范围/归一/兼容方案与用户逐项确认后直接实施；manager 侧与用户面配套改动分别在 agent-runtime、jiuwenswarm 仓，见各仓 INDEX 备注。 |
+
 <a id="module-enterprise-config-effective"></a>
 
 ## enterprise/config/effective
@@ -123,6 +142,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261219_1710_effective-config-lock-release](enterprise/B_20261219_1710_effective-config-lock-release.md) | B | 企业生效配置缓存的按键锁随最后一个使用者释放 | mingo007 | 无独立 D：沿用 #242 已确认的按键锁引用计数方案，在最新 develop 的缓存基类上合并为单一实现。 |
+
+<a id="module-enterprise-config-manager_config"></a>
+
+## enterprise/config/manager_config
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261225_1743_team-quota-int32max](enterprise/B_20261225_1743_team-quota-int32max.md) | B | 团队配额三参数上限 1000 且 X/Y 无不限制表达 | zmingh | 无独立 D：范围/归一/兼容方案与用户逐项确认后直接实施；manager 侧与用户面配套改动分别在 agent-runtime、jiuwenswarm 仓，见各仓 INDEX 备注。 |
 
 <a id="module-enterprise-user_plane_auth"></a>
 

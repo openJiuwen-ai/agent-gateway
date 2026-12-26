@@ -42,6 +42,7 @@ from agent_gateway.cron.domain.models import (
 )
 from agent_gateway.cron.storage.store_base import CronJobStoreBackend
 from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES
+from agent_gateway.telemetry import bind_request_trace, current_request_trace, trace_operation
 from agent_gateway.common.request_identity import apply_routing_metadata, web_routing_identity
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,10 @@ logger = logging.getLogger(__name__)
 # is voided by the next fence bump, so the worst case is one extra poll, not a
 # stale verdict.
 _PROJECT_ADMISSION_TOMBSTONE_TTL_SECONDS = 125.0
+
+# 停机时等待辅助后台任务退出的上限。超时只告警并继续关闭存储与外部连接，
+# 避免一个不响应取消的副作用把整个停机流程挂住。
+_BACKGROUND_DRAIN_TIMEOUT_SECONDS = 5.0
 
 
 def _cron_routing_metadata(
@@ -449,6 +454,8 @@ class CronSchedulerService:
         self._store_poll_interval: float = 5.0  # seconds
         self._boot_time: float = now_fn()
         self._watch_task: asyncio.Task | None = None
+        self._background_tasks: set[asyncio.Task] = set()
+        self._stopping = False
         # 任务编号 -> (到期时间, 还在等的会话)。人还没点完时，到点不再开一轮。
         # 三份网关同时在跑，本机这份记不住别的机器上停住的题，所以再抄一份到 Redis。
         self._permission_hold: dict[str, tuple[float, str]] = {}
@@ -724,10 +731,13 @@ class CronSchedulerService:
 
     def _schedule_hold_redis_write(self, job_id: str, session_id: str, ttl: int) -> None:
         try:
-            loop = asyncio.get_running_loop()
+            asyncio.get_running_loop()
         except RuntimeError:
             return
-        loop.create_task(self._redis_write_permission_hold(job_id, session_id, ttl))
+        self._spawn_background_task(
+            self._redis_write_permission_hold(job_id, session_id, ttl),
+            name="cron-permission-hold-write",
+        )
 
     async def _redis_write_permission_hold(
         self, job_id: str, session_id: str, ttl: int,
@@ -772,11 +782,12 @@ class CronSchedulerService:
         self, job_id: str, *, session_id: str = "",
     ) -> None:
         try:
-            loop = asyncio.get_running_loop()
+            asyncio.get_running_loop()
         except RuntimeError:
             return
-        loop.create_task(
-            self._redis_clear_permission_hold(job_id, session_id=session_id)
+        self._spawn_background_task(
+            self._redis_clear_permission_hold(job_id, session_id=session_id),
+            name="cron-permission-hold-clear",
         )
 
     async def _redis_clear_permission_hold(
@@ -813,10 +824,47 @@ class CronSchedulerService:
 
     def _schedule_hold_redis_clear_by_session(self, session_id: str) -> None:
         try:
-            loop = asyncio.get_running_loop()
+            asyncio.get_running_loop()
         except RuntimeError:
             return
-        loop.create_task(self._redis_clear_permission_hold_by_session(session_id))
+        self._spawn_background_task(
+            self._redis_clear_permission_hold_by_session(session_id),
+            name="cron-permission-hold-clear-session",
+        )
+
+    def _spawn_background_task(
+        self, coro: Any, *, name: str | None = None,
+    ) -> asyncio.Task | None:
+        """Retain auxiliary scheduler work until shutdown rejects or drains it."""
+        if getattr(self, "_stopping", False):
+            coro.close()
+            return None
+        task = asyncio.create_task(coro, name=name)
+        tasks = getattr(self, "_background_tasks", None)
+        if tasks is None:
+            tasks = self._background_tasks = set()
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        return task
+
+    async def _drain_background_tasks(self) -> None:
+        owned = getattr(self, "_background_tasks", None)
+        if not owned:
+            return
+        pending_tasks = tuple(owned)
+        for task in pending_tasks:
+            if not task.done():
+                task.cancel()
+        _, still_pending = await asyncio.wait(
+            pending_tasks, timeout=_BACKGROUND_DRAIN_TIMEOUT_SECONDS,
+        )
+        if still_pending:
+            logger.warning(
+                "[Cron] %d auxiliary task(s) still running after %.1fs; continuing shutdown",
+                len(still_pending),
+                _BACKGROUND_DRAIN_TIMEOUT_SECONDS,
+            )
+        owned.clear()
 
     async def _redis_clear_permission_hold_by_session(self, session_id: str) -> None:
         if not self._redis_hold_required():
@@ -903,10 +951,16 @@ class CronSchedulerService:
                     finished_job_ids.add(job_id)
                 job = self._jobs.get(state.job_id)
                 if job is not None and _is_web_cron_job(job):
-                    asyncio.create_task(self._notify_web_run(job, state, phase="finished"))
+                    self._spawn_background_task(
+                        self._notify_web_run(job, state, phase="finished"),
+                        name="cron-permission-resume-notify",
+                    )
         # 审批续跑收尾：擦掉 active_session，避免多副本 list 一直当「进行中」
         for job_id in finished_job_ids:
-            asyncio.create_task(self.clear_active_exec_session(job_id))
+            self._spawn_background_task(
+                self.clear_active_exec_session(job_id),
+                name="cron-permission-resume-clear-session",
+            )
         self.release_permission_hold_for_session(sid)
 
     def _active_session_tasks(self, session_id: str, user_id: str | None) -> Iterator[asyncio.Task]:
@@ -1132,6 +1186,7 @@ class CronSchedulerService:
     async def start(self) -> None:
         if self._running:
             return
+        self._stopping = False
         self._running = True
         # 以真正进入启动流程的时刻重置 boot_time：__init__ 到 start() 之间
         # 可能超过 grace 窗口（初始化耗时长），此时崩溃重启后的首次 reload
@@ -1175,6 +1230,7 @@ class CronSchedulerService:
             logger.warning("[Cron] store watch exited: %s", exc)
 
     async def stop(self) -> None:
+        self._stopping = True
         self._running = False
         if self._watch_task is not None:
             self._watch_task.cancel()
@@ -1190,6 +1246,7 @@ class CronSchedulerService:
             except asyncio.CancelledError:
                 pass
             self._task = None
+        await self._drain_background_tasks()
         closer = getattr(self._store, "aclose", None)
         if closer is not None:
             try:
@@ -1304,7 +1361,7 @@ class CronSchedulerService:
                 )
                 task.cancel()
                 # 向 AgentServer 发送 fire-and-forget 中断请求，让后端真正停止 LLM 处理
-                asyncio.create_task(
+                self._spawn_background_task(
                     self._cancel_agent_session(state),
                     name=f"cron-ghost-cancel-{state.job_id}",
                 )
@@ -1907,14 +1964,16 @@ class CronSchedulerService:
                 state.exec_request_id or chunk.request_id, state.exec_session_id,
             ):
                 chunk.payload = {**payload, "output_suppressed": True}
-        published = await self._message_handler.publish_stream_chunk(
-            chunk, session_id=state.exec_session_id,
-            request_metadata=apply_routing_metadata(
-                {CRON_SESSION_STREAM_KEY: True, "app_id": state.exec_app_id or ""},
-                {"user_id": state.exec_user_id or "", "group_id": state.exec_group_id or "",
-                 "bot_id": state.exec_bot_id or ""},
-            ),
-        )
+        # Web broadcasts have no originating socket and must not set the Cron run's outcome.
+        with bind_request_trace(None):
+            published = await self._message_handler.publish_stream_chunk(
+                chunk, session_id=state.exec_session_id,
+                request_metadata=apply_routing_metadata(
+                    {CRON_SESSION_STREAM_KEY: True, "app_id": state.exec_app_id or ""},
+                    {"user_id": state.exec_user_id or "", "group_id": state.exec_group_id or "",
+                     "bot_id": state.exec_bot_id or ""},
+                ),
+            )
         if published and str(payload.get("event_type") or "") in {"chat.error", "runtime.error"}:
             state.stream_error_seen = True
         return published
@@ -2701,32 +2760,39 @@ class CronSchedulerService:
                         "job_id=%s",
                         job.id,
                     )
-                if is_team_cron_mode(mode):
-                    timeout_seconds = resolve_cron_job_timeout_seconds(job)
-                    text, ok = await self._run_team_stream_job(
-                        envelope=envelope,
-                        exec_session_id=exec_session_id,
-                        cron_meta=cron_meta,
-                        mode=mode,
-                        timeout_seconds=timeout_seconds,
-                        state=state,
-                    )
-                    # Keep team writeback tied to a successful team result.
-                    record_session = ok
-                else:
-                    timeout_seconds = resolve_cron_job_timeout_seconds(job)
-                    # Some model adapters acknowledge a unary request with an
-                    # empty content envelope before their final answer is
-                    # available.  Cron must wait for chat.final, otherwise a
-                    # completed reminder is incorrectly reported as having no
-                    # result.  Keep normal user chats unchanged; only cron
-                    # execution uses the stream completion signal.
-                    envelope.is_stream = True
-                    text, ok, record_session = await self._run_stream_cron_job(
-                        envelope=envelope,
-                        timeout_seconds=timeout_seconds,
-                        state=state,
-                    )
+                timeout_seconds = resolve_cron_job_timeout_seconds(job)
+                # A run owns its chat, independently of the scheduler or a manual trigger.
+                with trace_operation("gw.cron.run", root=True, attributes={
+                    "request_id": envelope.request_id, "session_id": envelope.session_id,
+                    "channel_id": envelope.channel, "method": envelope.method,
+                }) as run:
+                    if run is not None:
+                        run.method = envelope.method  # Match the direct E2A delivery, not a derived RPC.
+                    if is_team_cron_mode(mode):
+                        text, ok = await self._run_team_stream_job(
+                            envelope=envelope,
+                            exec_session_id=exec_session_id,
+                            cron_meta=cron_meta,
+                            mode=mode,
+                            timeout_seconds=timeout_seconds,
+                            state=state,
+                        )
+                        # Keep team writeback tied to a successful team result.
+                        record_session = ok
+                    else:
+                        # A unary acknowledgement can be empty. Cron needs the final stream result.
+                        envelope.is_stream = True
+                        text, ok, record_session = await self._run_stream_cron_job(
+                            envelope=envelope,
+                            timeout_seconds=timeout_seconds,
+                            state=state,
+                        )
+                    if run is not None:
+                        if not ok:
+                            run.record_outcome("failed", reason="cron_result")
+                        elif run.outcome == "cancelled":
+                            # A complete team report or approval pause can close the reader early.
+                            run.outcome, run.reason = "success", ""
                 # 停在提问上时不把这一轮记成失败，也不取消智能体。
                 # 人点允许走这次点击自己的请求；写完后由消息处理擦掉纸条。
                 if state.status == "awaiting_approval":
@@ -3299,6 +3365,8 @@ class CronSchedulerService:
                 await self._cancel_agent_session(state, reason="interrupt")
             return result
         except asyncio.TimeoutError:
+            if run := current_request_trace():
+                run.record_outcome("timeout", reason="cron_timeout")
             timeout_min = max(1, int(timeout_seconds // 60))
             logger.warning(
                 "[Cron] stream request timed out after %ss request_id=%s",
@@ -3569,10 +3637,13 @@ class CronSchedulerService:
                 expected_execution_id=state.exec_execution_id if state is not None else None,
             )
             timeout_min = max(1, int(timeout_seconds // 60))
-            return _resolve_cron_team_timeout_result(
+            text, ok = _resolve_cron_team_timeout_result(
                 round_state=round_state,
                 timeout_min=timeout_min,
             )
+            if not ok and (run := current_request_trace()):
+                run.record_outcome("timeout", reason="cron_timeout")
+            return text, ok
         except Exception:
             logger.warning(
                 "[Cron] team stream failed request_id=%s",

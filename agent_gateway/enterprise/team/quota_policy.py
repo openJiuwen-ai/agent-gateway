@@ -15,7 +15,9 @@ from agent_gateway.enterprise.team import TeamPolicyStoreBase
 from agent_gateway.enterprise.team_quota_selection import (
     DEFAULT_MAX_TEAMMATES_PER_TEAM,
     DEFAULT_MAX_TEAMS_PER_USER,
+    INT32_MAX,
     QuotaLimits,
+    normalize_team_quota_limit,
     select_limits as _select_limits,
     select_org_limit as _select_org_limit,
 )
@@ -44,7 +46,7 @@ class OwnerIdentity:
         """Phase-1 "same tenant" check: same routing scope (group + bot)."""
         return self.group_id == other.group_id and self.bot_id == other.bot_id
 
-DEFAULT_MAX_TEAMMATES = 5
+DEFAULT_MAX_TEAMMATES = INT32_MAX
 
 def resolve_max_teammates(config_base: dict[str, Any] | None, template_id: str | None = None) -> int:
     """Read ``modes.team.<template>.max_teammates`` (fallback: any team / default)."""
@@ -62,12 +64,7 @@ def resolve_max_teammates(config_base: dict[str, Any] | None, template_id: str |
         raw = item.get("max_teammates")
         if raw is None:
             continue
-        try:
-            value = int(raw)
-        except (TypeError, ValueError):
-            continue
-        if value > 0:
-            return value
+        return normalize_team_quota_limit(raw, default=DEFAULT_MAX_TEAMMATES)
     return DEFAULT_MAX_TEAMMATES
 
 KIND_TEAM_CREATE = "team_create"
@@ -105,12 +102,32 @@ def leader_spawn_names(leader_member_name: str = "") -> tuple[str, ...]:
     return tuple(n for n in names if n)
 
 def _coerce_org_limit(body: dict[str, Any]) -> int:
+    """Validate and write-normalize Z: legacy 0 (no cap) becomes INT32_MAX."""
     if "max_teams_per_org" not in body or body.get("max_teams_per_org") is None:
-        return 0
-    value = int(body.get("max_teams_per_org"))
-    if value < 0 or value > 1000:
-        raise ValueError("max_teams_per_org must be between 0 and 1000")
+        return INT32_MAX
+    try:
+        value = int(body.get("max_teams_per_org"))
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("max_teams_per_org must be an integer between 0 and INT32_MAX") from None
+    if value < 0 or value > INT32_MAX:
+        raise ValueError("max_teams_per_org must be between 0 and INT32_MAX")
+    if value == 0:
+        return INT32_MAX
     return value
+
+
+def _validate_team_limit(body: dict[str, Any], key: str) -> int:
+    """Validate X/Y write input: [1, INT32_MAX] only (0 is not an alias)."""
+    value = body.get(key)
+    if value is None:
+        return INT32_MAX
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{key} must be an integer between 1 and INT32_MAX") from None
+    if parsed < 1 or parsed > INT32_MAX:
+        raise ValueError(f"{key} must be an integer between 1 and INT32_MAX")
+    return parsed
 
 _SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS team_quota_policy (
@@ -119,9 +136,9 @@ CREATE TABLE IF NOT EXISTS team_quota_policy (
     policy_desc TEXT,
     match_expr TEXT,
     priority INTEGER NOT NULL DEFAULT 0,
-    max_teams_per_user INTEGER NOT NULL,
-    max_teammates_per_team INTEGER NOT NULL,
-    max_teams_per_org INTEGER NOT NULL DEFAULT 0,
+    max_teams_per_user INTEGER NOT NULL DEFAULT 2147483647,
+    max_teammates_per_team INTEGER NOT NULL DEFAULT 2147483647,
+    max_teams_per_org INTEGER NOT NULL DEFAULT 2147483647,
     enabled INTEGER NOT NULL DEFAULT 1,
     source TEXT NOT NULL DEFAULT 'manual',
     created_at TEXT NOT NULL,
@@ -197,7 +214,7 @@ class TeamQuotaPolicyStore(TeamPolicyStoreBase):
         if not rows:
             y = DEFAULT_MAX_TEAMMATES_PER_TEAM
             try:
-                y = max(1, int(resolve_max_teammates(cls._quota_config(), None)))
+                y = normalize_team_quota_limit(resolve_max_teammates(cls._quota_config(), None))
             except Exception:  # noqa: BLE001
                 pass
             limits = QuotaLimits(
@@ -228,8 +245,12 @@ class TeamQuotaPolicyStore(TeamPolicyStoreBase):
         if expr is None:
             expr = []
         validate_match_expr(expr)
-        x = max(1, min(1000, int(body.get("max_teams_per_user") or DEFAULT_MAX_TEAMS_PER_USER)))
-        y = max(1, min(1000, int(body.get("max_teammates_per_team") or DEFAULT_MAX_TEAMMATES_PER_TEAM)))
+        # Write-time validation (INV-2, D-20261225-1743-team-quota-int32max):
+        # X/Y accept [1, INT32_MAX] only — 0 is rejected (no "unlimited"
+        # alias). Z keeps the legacy 0 alias via _coerce_org_limit. The
+        # stored domain is always [1, INT32_MAX].
+        x = _validate_team_limit(body, "max_teams_per_user")
+        y = _validate_team_limit(body, "max_teammates_per_team")
         z = _coerce_org_limit(body)
         enabled = bool(body.get("enabled", True))
         priority = int(body.get("priority") or 0)
