@@ -7,6 +7,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
+from urllib.parse import quote
 
 from agent_gateway.common.etcd.client import (
     EtcdCasError,
@@ -25,7 +26,7 @@ from agent_gateway.cron.domain.cron_job_mutations import (
     migrate_work_mode_on_item,
     parse_cron_jobs,
 )
-from agent_gateway.cron.domain.models import CronJob
+from agent_gateway.cron.domain.models import CronJob, normalize_tenant_id
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +81,86 @@ class EtcdCronJobStore:
 
     async def get_revision(self) -> int:
         return int(self._revision or 0)
+
+    async def _read_owner(self, key: bytes) -> tuple[str, list[str], int]:
+        result = await self._client.range(key, strict=True)
+        if not result.kvs:
+            return "", [], 0
+        kv = result.kvs[0]
+        record = json.loads(kv.value)
+        if not isinstance(record, dict) or kv.mod_revision <= 0:
+            raise ValueError("invalid cron owner record")
+        current = record.get("iam_id")
+        retired = record.get("retired")
+        if (
+            not isinstance(retired, list)
+            or any(not value or normalize_tenant_id(value) != value for value in [current, *retired])
+            or current in retired
+        ):
+            raise ValueError("invalid cron owner history")
+        return current, retired, kv.mod_revision
+
+    async def owner_matches(self, username: str, iam_id: str) -> bool:
+        """A delayed deletion record must not purge a replacement account's jobs."""
+        current, _, _ = await self._read_owner(self._owner_key(username))
+        return not current or current == iam_id
+
+    def _owner_key(self, username: str) -> bytes:
+        return f"{self._prefix[:-1]}-owners/{quote(username, safe='')}".encode()
+
+    async def reconcile_owner(self, username: str, iam_id: str) -> bool:
+        """Preserve legacy jobs on first login; retire jobs only on a known owner change."""
+        username = normalize_tenant_id(username)
+        iam_id = normalize_tenant_id(iam_id)
+        if not username or not iam_id:
+            raise ValueError("username and iam_id are required")
+        key = self._owner_key(username)
+        prefix = self._prefix_bytes()
+        async with self._lock:
+            current, retired, mod_rev = await self._read_owner(key)
+            if current == iam_id:
+                return False
+            if iam_id in retired:
+                raise PermissionError("retired cron owner cannot be restored")
+            if not current:
+                # Establish the baseline without scanning or changing existing jobs.
+                value = json.dumps({"iam_id": iam_id, "retired": []}).encode()
+                try:
+                    await self._client.put_if_mod_revision(key, value, mod_revision=0)
+                except EtcdCasError:
+                    winner, _, _ = await self._read_owner(key)
+                    if winner != iam_id:
+                        raise
+                return False
+            retired.append(current)
+            value = json.dumps({"iam_id": iam_id, "retired": retired}).encode()
+            retries = 3
+            while True:
+                # Scan raw values without migration writes. Delete by actual key,
+                # never by the possibly stale or mismatched id inside a value.
+                snapshot = await self._client.range(prefix, range_end=prefix_range_end(prefix), strict=True)
+                keys = []
+                for kv in snapshot.kvs:
+                    item = json.loads(kv.value)
+                    if not isinstance(item, dict):
+                        raise ValueError("cron job must be an object")
+                    if normalize_tenant_id(item.get("user_id")) == username:
+                        keys.append(kv.key)
+                try:
+                    self._revision = await self._client.put_and_delete_if_unchanged(
+                        key, value, mod_revision=mod_rev, snapshot_prefix=prefix,
+                        snapshot_revision=snapshot.revision, delete_keys=keys,
+                    )
+                    return True
+                except EtcdCasError:
+                    # Retry a changed job snapshot, not a competing identity:
+                    # the loser must not retire the winner on a fresh read.
+                    winner, _, revision = await self._read_owner(key)
+                    if winner == iam_id:
+                        return False
+                    if revision != mod_rev or not retries:
+                        raise
+                    retries -= 1
 
     async def _read_jobs_raw(self, *, strict: bool) -> list[Any]:
         """Range the prefix and return the raw job dicts.

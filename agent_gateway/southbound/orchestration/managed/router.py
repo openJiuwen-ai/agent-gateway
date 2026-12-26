@@ -800,7 +800,8 @@ class ManagedRouter(SouthboundAgentClient):
         self._current_agent_types: dict[str, str] = {}
         self._inflight_switches: set[asyncio.Task[Any]] = set()
         self._auth_client = auth_client
-        self._gate = UnifiedGate(IamTokenAuthenticator(auth_client, logger=logger))
+        self._iam_authenticator = IamTokenAuthenticator(auth_client, logger=logger)
+        self._gate = UnifiedGate(self._iam_authenticator)
         # 延迟清理任务：user_id → pending cleanup task
         self._pending_cleanups: dict[str, asyncio.Task[None]] = {}
         # Web/TUI 连接预热：user_id → in-flight warmup task（同用户合并）
@@ -900,6 +901,9 @@ class ManagedRouter(SouthboundAgentClient):
         if not callable(refresh):
             return None
         return await refresh(refresh_token)
+
+    def set_cron_owner_reconciler(self, reconcile: Callable[[str, str], Awaitable[None]]) -> None:
+        self._iam_authenticator.reconcile_cron_owner = reconcile
 
     async def authenticate_http(
         self,
