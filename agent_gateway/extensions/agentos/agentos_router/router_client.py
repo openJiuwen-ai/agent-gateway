@@ -822,6 +822,7 @@ class AgentOSRouterClient(AgentServerClient):
         # 用户当前 agent_type（3rdagent.switch 成功后更新）；SSH 接入跟随此值。
         self._current_agent_types: dict[str, str] = {}
         self._auth_client = auth_client
+        self._cron_owner_reconciler: Callable[[str, str], Awaitable[None]] | None = None
         # 延迟清理任务：user_id → pending cleanup task
         self._pending_cleanups: dict[str, asyncio.Task[None]] = {}
         # Web/TUI 连接预热：user_id → in-flight warmup task（同用户合并）
@@ -1067,6 +1068,10 @@ class AgentOSRouterClient(AgentServerClient):
             )
         return result
 
+    def set_cron_owner_reconciler(self, reconcile: Callable[[str, str], Awaitable[None]]) -> None:
+        """Gate IAM Web/TUI handshakes on shared Cron ownership reconciliation."""
+        self._cron_owner_reconciler = reconcile
+
     async def authenticate_http(
         self,
         *,
@@ -1095,6 +1100,21 @@ class AgentOSRouterClient(AgentServerClient):
             refused = self._bind_declared_user(path, headers, result, channel=channel, remote=remote)
             if refused is not None:
                 return refused
+            # Complete reconciliation before the connection can dispatch Cron requests.
+            reconcile = self._cron_owner_reconciler
+            if reconcile is not None:
+                username = str((result.extensions or {}).get("username") or "").strip()
+                iam_id = str(result.user_id or "").strip()
+                if not username or not iam_id:
+                    return AuthResult(success=False, error="authenticated user identity is missing")
+                try:
+                    await reconcile(username, iam_id)
+                except Exception:
+                    logger.exception("Cron owner reconciliation failed during %s handshake", channel)
+                    return AuthResult(
+                        success=False, error="Cron owner reconciliation failed",
+                        extensions={"error_code": "CRON_OWNER_RECONCILIATION_FAILED"},
+                    )
         if channel == "web" and result.success:
             if self.auth_enabled:
                 if not str(result.user_id or "").strip():

@@ -7,6 +7,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
+from urllib.parse import quote
 
 from agent_gateway.common.etcd.client import (
     EtcdCasError,
@@ -24,7 +25,7 @@ from agent_gateway.runtime.cron.cron_job_mutations import (
     migrate_work_mode_on_items,
     parse_cron_jobs,
 )
-from agent_gateway.runtime.cron.models import CronJob
+from agent_gateway.runtime.cron.models import CronJob, normalize_tenant_id
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +81,76 @@ class EtcdCronJobStore:
     async def get_revision(self) -> int:
         return int(self._revision or 0)
 
+    async def _read_owner(self, key: bytes) -> tuple[str, list[str], int]:
+        result = await self._client.range(key, strict=True)
+        if not result.kvs:
+            return "", [], 0
+        kv = result.kvs[0]
+        record = json.loads(kv.value)
+        if not isinstance(record, dict) or kv.mod_revision <= 0:
+            raise ValueError("invalid cron owner record")
+        current = record.get("iam_id")
+        retired = record.get("retired")
+        if (
+            not isinstance(retired, list)
+            or any(not value or normalize_tenant_id(value) != value for value in [current, *retired])
+            or current in retired
+        ):
+            raise ValueError("invalid cron owner history")
+        return current, retired, kv.mod_revision
+
+    async def reconcile_owner(self, username: str, iam_id: str) -> bool:
+        """Bind an empty account or atomically retire its previous identity and jobs.
+
+        Owner records live outside the watched job prefix. For legacy accounts,
+        provision the verified original owner before enabling reconciliation;
+        never infer ownership from a login with the same username.
+        """
+        username = normalize_tenant_id(username)
+        iam_id = normalize_tenant_id(iam_id)
+        if not username or not iam_id:
+            raise ValueError("username and iam_id are required")
+        key = f"{self._prefix[:-1]}-owners/{quote(username, safe='')}".encode()
+        prefix = self._prefix_bytes()
+        async with self._lock:
+            current, retired, mod_rev = await self._read_owner(key)
+            if current == iam_id:
+                return False
+            if iam_id in retired:
+                raise PermissionError("retired cron owner cannot be restored")
+            if current:
+                retired.append(current)
+            value = json.dumps({"iam_id": iam_id, "retired": retired}).encode()
+            retries = 3
+            while True:
+                # Scan raw values without migration writes. Delete by actual key,
+                # never by the possibly stale or mismatched id inside a value.
+                snapshot = await self._client.range(prefix, range_end=prefix_range_end(prefix), strict=True)
+                keys = []
+                for kv in snapshot.kvs:
+                    item = json.loads(kv.value)
+                    if not isinstance(item, dict):
+                        raise ValueError("cron job must be an object")
+                    if normalize_tenant_id(item.get("user_id")) == username:
+                        keys.append(kv.key)
+                if not current and keys:
+                    raise PermissionError("unbound cron jobs require verified owner migration")
+                try:
+                    self._revision = await self._client.put_and_delete_if_unchanged(
+                        key, value, mod_revision=mod_rev, snapshot_prefix=prefix,
+                        snapshot_revision=snapshot.revision, delete_keys=keys,
+                    )
+                    return bool(current)
+                except EtcdCasError:
+                    # Retry a changed job snapshot, not a competing identity:
+                    # the loser must not retire the winner on a fresh read.
+                    winner, _, revision = await self._read_owner(key)
+                    if winner == iam_id:
+                        return False
+                    if revision != mod_rev or not retries:
+                        raise
+                    retries -= 1
+
     async def _read_jobs_raw(self, *, strict: bool) -> list[Any]:
         """Range the prefix and return the raw job dicts.
 
@@ -105,22 +176,20 @@ class EtcdCronJobStore:
                 if strict:
                     raise
                 continue
-            if isinstance(item, dict):
-                jobs_raw.append(item)
-            elif strict:
-                raise ValueError("cron job must be an object")
-        jobs_raw, changed = migrate_work_mode_on_items(jobs_raw)
-        if changed:
-            for item in jobs_raw:
-                if not isinstance(item, dict):
-                    continue
-                job_id = str(item.get("id") or "").strip()
-                if not job_id:
-                    continue
+            if not isinstance(item, dict):
+                if strict:
+                    raise ValueError("cron job must be an object")
+                continue
+            jobs_raw.append(item)
+            _, changed = migrate_work_mode_on_items([item])
+            job_id = str(item.get("id") or "").strip()
+            if changed and job_id:
                 try:
-                    await self._client.put(
-                        self._job_key(job_id),
+                    # A concurrent owner switch may already have deleted this job.
+                    await self._client.put_if_mod_revision(
+                        kv.key,
                         json.dumps(item, ensure_ascii=False).encode("utf-8"),
+                        mod_revision=kv.mod_revision,
                     )
                 except EtcdError as exc:
                     logger.warning("[Cron] etcd work_mode migrate put failed job=%s: %s", job_id, exc)
