@@ -245,6 +245,7 @@ generated: true
 | [F_20261223_1752_web-session-clients](features/F_20261223_1752_web-session-clients.md) | F | Web 会话投递共用活跃连接遍历 | mingo007 | 无独立 D：仅复用 Web 内部会话连接的遍历，不改变投递策略、协议或注册表结构。 |
 | [F_20261224_1213_web-orphan-delivery-policy](features/F_20261224_1213_web-orphan-delivery-policy.md) | F | Web 响应与事件共用请求断连续投规则 | mingo007 | 无独立 D：Web 模块内部收拢既有投递规则，不改变公开接口、协议或状态结构。 |
 | [F_20261224_2158_user-plane-expert-http](features/F_20261224_2158_user-plane-expert-http.md) | F | 企业版用户面专家包路由与上传门禁 | whds5279 | 无独立 D：无独立 D：在既有统一 HTTP 面与专家包白名单契约上新增企业版用户面专家包写接口和上传门禁，不改管理面同步契约；当前契约见 S_02_user_plane_expert_http。 |
+| [F_20261225_1334_web-lifecycle-watch-stop-ownership](features/F_20261225_1334_web-lifecycle-watch-stop-ownership.md) | F | Web 与 TUI 生命周期轮询停机归属 | mingo007 | 无独立 D：在现有共享生命周期注册器上补齐任务收尾，并由仅有的两个宿主调用；不新增公共协议、持久化形态或方案取舍，因此无需独立设计。 |
 | [B_20261202_1401_standalone-enable-result](bugfix/extensions_v2/B_20261202_1401_standalone-enable-result.md) | B | 独立 Gateway 扩展重新启用的加载回执 | Song Haoran | 无独立 D：修复既有启用操作的回执与实际激活语义。 |
 | [B_20261203_0953_execution-completion-marker](bugfix/message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
 | [B_20261207_1444_team-pause-stream-scope](bugfix/message_handler/B_20261207_1444_team-pause-stream-scope.md) | B | 团队暂停被拒或回包迟到时误撤接收流 | Yoggaboomin | 无独立 D：按任务中已确认的修复方案落实，沿用现有暂停事件与协议。 |
@@ -554,6 +555,7 @@ generated: true
 | [F_20261223_1316_tui-disconnect-holder-checks](features/F_20261223_1316_tui-disconnect-holder-checks.md) | F | TUI 断连取消检查按会话复用持有状态 | mingo007 | 无独立 D：仅在一次同步过滤中复用查询结果，不改变协议、会话归属或延迟取消策略。 |
 | [F_20261223_1552_adx-websocket-connection](features/F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 | [F_20261224_1535_retire-websocket-client](features/F_20261224_1535_retire-websocket-client.md) | F | 退役 WebSocket 兼容客户端并明确南向发送契约 | zhuyutong | 无独立 D：沿用 GitCode 议题 477 已确认的第三阶段，未另建独立设计。 |
+| [F_20261225_1334_web-lifecycle-watch-stop-ownership](features/F_20261225_1334_web-lifecycle-watch-stop-ownership.md) | F | Web 与 TUI 生命周期轮询停机归属 | mingo007 | 无独立 D：在现有共享生命周期注册器上补齐任务收尾，并由仅有的两个宿主调用；不新增公共协议、持久化形态或方案取舍，因此无需独立设计。 |
 | [B_20261218_1725_ag-ui-claim-recovery](bugfix/ag_ui/B_20261218_1725_ag-ui-claim-recovery.md) | B | AG-UI 未派发请求的占用恢复与主备选库 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 
 <a id="module-runtime"></a>
