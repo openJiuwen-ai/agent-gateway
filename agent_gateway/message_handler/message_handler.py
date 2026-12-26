@@ -216,12 +216,6 @@ _BEFORE_CHAT_HOOK_WATCH_PARAM_KEYS = ("query", "model_name")
 # runtime streams member events as they happen and has no non-streaming entry
 # point, so the request is refused rather than silently downgraded.
 _SESSION_OWNER_AUTH_WAIT_S = 20.0
-# A cancelled ACP prompt receipt is best effort: never let a full outbound
-# queue or a stalled channel delay local cancellation and cleanup.
-_ACP_CANCEL_RECEIPT_TIMEOUT_S = 1.0
-# Local consumer governance must not wait for the full AgentServer RPC timeout
-# when an interrupt response or an extension handler stalls.
-_CANCEL_GOVERNANCE_TIMEOUT_S = 2.0
 # The "session owner not logged in or login expired" hint fires on every
 # chat.send for a free-model session without a login, so it is logged at most
 # once per session per window. Module-level state on purpose: MessageHandler is
@@ -550,7 +544,6 @@ class MessageHandler(ABC):
         self._stream_channels: dict[str, str] = {}  # request_id -> channel_id
         self._stream_sessions: dict[str, str | None] = {}  # request_id -> session_id
         self._stream_team_ids: dict[str, str] = {}  # request_id -> targeted expert
-        self._stream_run_ids: dict[str, str | None] = {}  # request_id -> run_id
         self._stream_metadata: dict[str, dict[str, Any] | None] = {}  # request_id -> request metadata
         self._stream_processing_finished: set[str] = set()
         self._pending_team_pauses: dict[str, asyncio.Task] = {}
@@ -1939,7 +1932,6 @@ class MessageHandler(ABC):
         self._stream_channels.pop(rid, None)
         self._stream_sessions.pop(rid, None)
         self._stream_team_ids.pop(rid, None)
-        self._stream_run_ids.pop(rid, None)
         self._stream_metadata.pop(rid, None)
         self._stream_processing_finished.discard(rid)
         self._push_terminal_streams.discard(rid)
@@ -2049,24 +2041,11 @@ class MessageHandler(ABC):
         This acknowledges local prompt cancellation, not AgentServer termination.
         The subsequent AgentServer interrupt is best-effort: a failed interrupt
         cannot revise a prompt that has already received its cancelled result.
-        Publishing the receipt is bounded: a full outbound queue or a stalled
-        channel must not block the local cancellation that follows.
         """
         for rid in request_ids:
-            if self._stream_channels.get(rid) != _ACP_CHANNEL_ID:
-                continue
-            try:
-                await asyncio.wait_for(
-                    self._send_interrupt_result_notification(
-                        rid, _ACP_CHANNEL_ID, session_id, "cancel",
-                        metadata=self._stream_metadata.get(rid),
-                    ),
-                    timeout=_ACP_CANCEL_RECEIPT_TIMEOUT_S,
-                )
-            except Exception:
-                logger.warning(
-                    "[MessageHandler] cancelled ACP prompt receipt failed: session_id=%s request_id=%s",
-                    session_id, rid, exc_info=True,
+            if self._stream_channels.get(rid) == _ACP_CHANNEL_ID:
+                await self._send_interrupt_result_notification(
+                    rid, _ACP_CHANNEL_ID, session_id, "cancel", metadata=self._stream_metadata.get(rid),
                 )
 
     async def _cancel_streams_for_paused_session(
@@ -2340,76 +2319,23 @@ class MessageHandler(ABC):
                 defer_session_id, msg.id, check_busy=check_busy_on_release,
             )
 
-    def _snapshot_interrupt_work(self, session_id, channel_id=None):
-        """Capture identities before dispatch; never rediscover victims after an ACK."""
-        streams = {}
-        for rid, task in list(self._stream_tasks.items()):
-            if self._stream_sessions.get(rid) != session_id or task.done():
-                continue
-            if channel_id is not None and self._stream_channels.get(rid) != channel_id:
-                continue
-            if rid in self._scheduler_stream_ids:
-                continue
-            streams[rid] = (task, self._stream_run_ids.get(rid))
-        unary = {}
-        for rid, task in list(self._non_stream_chat_tasks.items()):
-            message = self._non_stream_chat_messages.get(rid)
-            if message is None or message.session_id != session_id or task.done():
-                continue
-            if channel_id is not None and message.channel_id != channel_id:
-                continue
-            params = message.params if isinstance(message.params, dict) else {}
-            unary[rid] = (task, params.get("run_id"))
-        return streams, unary
-
-    async def _interrupt_and_govern(
-        self, env, *, snapshot, channel_id=None, session_id=None, metadata=None,
-        publish_tools=True, notify_acp=False, cancel_gateway_tasks=True, errors=None,
-    ):
-        """Govern gateway consumers whatever AgentServer answered for the cancel.
-
-        The final business result may only narrow the snapshot; no outcome —
-        rejection, not-found, already-terminal, transport failure, timeout or
-        outer cancellation — may leave a gateway consumer running.
-        """
+    async def _interrupt_and_govern(self, env, *, errors=None):
         from agent_gateway.extensions_v2.business_runtime import _CANCEL_RECEIPT, _CancelReceipt
 
         receipt = _CancelReceipt()
         token = _CANCEL_RECEIPT.set(receipt)
-        resp = None
-        final_result = None
         try:
             try:
-                async with asyncio.timeout(_CANCEL_GOVERNANCE_TIMEOUT_S):
-                    resp = await self._send_interrupt_to_agent(
-                        env, channel_id=channel_id, session_id=session_id, metadata=metadata,
-                        publish_tools=publish_tools, errors=errors,
-                    )
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "[MessageHandler] cancel governance timed out: session_id=%s timeout=%ss",
-                    session_id or getattr(env, "session_id", None),
-                    _CANCEL_GOVERNANCE_TIMEOUT_S,
-                )
+                resp = await self._send_non_stream_agent_request(env)
+            except Exception as exc:
+                logger.warning("[MessageHandler] AgentServer 中断请求失败: %s", exc)
                 if errors is not None:
-                    errors.append(TimeoutError("cancel response timed out"))
-                resp = None
-            if resp is not None:
-                sid = session_id or getattr(env, "session_id", None)
-                context = getattr(receipt.value, "context", None)
-                final_result = receipt.result if context is not None and context.session_id == sid else None
-                resp = self._reconcile_cancel_response(env, resp, final_result)
+                    errors.append(exc)
+                return None
         finally:
             _CANCEL_RECEIPT.reset(token)
-            # Timeout, missing response and outer cancellation all govern the
-            # snapshot conservatively rather than depending on the RPC timing.
-            await self._govern_interrupt_consumers(
-                env, snapshot=snapshot, session_id=session_id,
-                result=final_result,
-                notify_acp=notify_acp, cancel_gateway_tasks=cancel_gateway_tasks,
-            )
-        if resp is not None:
-            await self._finish_cancelled_cron_session_runs(env, resp, result=final_result)
+        if receipt.owner is not None and receipt.owner.task is None:
+            return self._reconcile_cancel_response(env, resp, receipt.result)
         return resp
 
     @staticmethod
@@ -2435,9 +2361,12 @@ class MessageHandler(ABC):
             )
         if isinstance(result, (Cancelled, AlreadyTerminal, CancelNotFound)):
             payload = getattr(response, "payload", None)
-            if getattr(response, "ok", False) and isinstance(payload, Mapping) and payload.get("success") is True:
-                return response
-            reply = {
+            keep_response = (
+                getattr(response, "ok", False)
+                and isinstance(payload, Mapping)
+                and payload.get("success") is True
+            )
+            reply = dict(payload) if keep_response else {
                 "event_type": "chat.interrupt_result", "success": True,
                 "session_id": str(getattr(env, "session_id", None) or ""),
             }
@@ -2451,146 +2380,14 @@ class MessageHandler(ABC):
                     isinstance(target, Mapping) for target in targets
                 ):
                     reply["cancelled_runs"] = [dict(target) for target in targets]
+            if keep_response:
+                from dataclasses import replace
+
+                return replace(response, payload=reply)
             return AgentResponse(
                 request_id=request_id, channel_id=channel_id, ok=True, payload=reply,
             )
         return response
-
-    async def _govern_interrupt_consumers(
-        self, env, *, snapshot, session_id=None, result=None,
-        notify_acp=False, cancel_gateway_tasks=True,
-    ):
-        """Stop the snapshot's gateway consumers for one cancel.
-
-        Local consumers always stop: scope keys from the client or from the
-        extension result only narrow consumers the gateway can attribute, and an
-        empty, unscoped or malformed scope keeps the session scope.
-        """
-        from collections.abc import Mapping
-        from agent_gateway.extensions_v2.business_models import AlreadyTerminal, Cancelled
-
-        params = env.params if isinstance(env.params, dict) else {}
-        sid = session_id or getattr(env, "session_id", None)
-
-        def scoped(value):
-            return value.strip() if isinstance(value, str) else ""
-
-        requested_run = scoped(params.get("run_id"))
-        requested_rid = scoped(params.get("target_request_id"))
-        requested_team = scoped(params.get("target_team_id"))
-
-        def normalize(target):
-            """Return validated scope keys; ``None`` marks an unusable target."""
-            if not isinstance(target, Mapping):
-                return None
-            target_session = target.get("session_id")
-            if target_session is not None and target_session != sid:
-                return None
-            scope = {}
-            for key in ("run_id", "request_id", "target_request_id", "team_id"):
-                value = target.get(key)
-                if value is None:
-                    continue
-                if not isinstance(value, str):
-                    return None
-                if value.strip():
-                    scope[key] = value.strip()
-            return scope
-
-        scopes = None
-        if isinstance(result, Cancelled):
-            targets = result.targets
-            if isinstance(targets, (tuple, list)):
-                normalized = [normalize(target) for target in targets]
-                if normalized and all(normalized):
-                    scopes = normalized
-        elif isinstance(result, AlreadyTerminal):
-            run_id = scoped(result.run_id)
-            if run_id:
-                scopes = [{"run_id": run_id}]
-        # Rejected, CancelNotFound and unknown results keep the session scope.
-
-        def team_id_for(rid, tracked):
-            if tracked is self._stream_tasks:
-                return scoped(self._stream_team_ids.get(rid))
-            message = self._non_stream_chat_messages.get(rid)
-            message_params = message.params if isinstance(getattr(message, "params", None), dict) else {}
-            return scoped(self._expert_stream_route(message_params).get("team_id"))
-
-        def matches(rid, run_id, team_id):
-            tracked_run = scoped(run_id)
-            if requested_rid and rid != requested_rid:
-                return False
-            # An untracked scope cannot be attributed locally: keep it in scope.
-            if requested_run and tracked_run and tracked_run != requested_run:
-                return False
-            if requested_team and team_id and team_id != requested_team:
-                return False
-            if scopes is None:
-                return True
-            for scope in scopes:
-                if scope.get("run_id") and tracked_run and scope["run_id"] != tracked_run:
-                    continue
-                scope_rid = scope.get("request_id") or scope.get("target_request_id")
-                if scope_rid and scope_rid != rid:
-                    continue
-                if scope.get("team_id") and team_id and scope["team_id"] != team_id:
-                    continue
-                return True
-            return False
-
-        streams, unary = snapshot
-        if cancel_gateway_tasks:
-            selected = []
-            for tracked, candidates in ((self._stream_tasks, streams), (self._non_stream_chat_tasks, unary)):
-                for rid, (task, run_id) in candidates.items():
-                    if tracked.get(rid) is task and matches(rid, run_id, team_id_for(rid, tracked)):
-                        selected.append((tracked, rid, task))
-            cancel_rids = [rid for tracked, rid, task in selected
-                           if tracked is self._stream_tasks and tracked.get(rid) is task]
-            try:
-                if notify_acp and cancel_rids:
-                    await self._notify_cancelled_acp_prompts(sid, cancel_rids)
-            finally:
-                try:
-                    for _, _, task in selected:
-                        task.cancel()
-                finally:
-                    try:
-                        if selected:
-                            await asyncio.gather(
-                                *(task for _, _, task in selected), return_exceptions=True,
-                            )
-                    finally:
-                        # A consumer may already have finalized; do not pop a replacement task.
-                        await self._pop_stream_tracking_and_broadcast([
-                            rid for tracked, rid, task in selected
-                            if tracked is self._stream_tasks and tracked.get(rid) is task
-                        ])
-
-        def has_active_session_work():
-            for rid, task in self._stream_tasks.items():
-                if rid in self._scheduler_stream_ids:
-                    continue
-                if self._stream_sessions.get(rid) == sid and not task.done():
-                    return True
-            for rid, message in self._non_stream_chat_messages.items():
-                task = self._non_stream_chat_tasks.get(rid)
-                if task is not None and message.session_id == sid and not task.done():
-                    return True
-            # Snapshot tasks that were not selected by a narrowed result may
-            # still be running even if their tracking entry was already dropped.
-            for task, _ in (*streams.values(), *unary.values()):
-                if not task.done():
-                    return True
-            return False
-
-        # Session-level cleanup is only safe for a session-wide cancel request
-        # whose final result did not narrow the scope, and only when no active
-        # work for the session remains (including unselected snapshot tasks).
-        session_level = scopes is None and not (requested_run or requested_rid or requested_team)
-        if session_level and not has_active_session_work():
-            self._clear_session_evolution_states(sid)
 
     async def _cancel_agent_work_for_session(
         self,
@@ -2612,8 +2409,7 @@ class MessageHandler(ABC):
                 results returned by AgentServer. Control commands use this as an
                 internal cleanup step, so they suppress the intermediate result
                 and only publish their own command notice.
-            cancel_gateway_tasks: Whether to cancel in-flight gateway tasks for the
-                session. ``False`` means the caller already owns that cleanup.
+            cancel_gateway_tasks: Whether to cancel in-flight gateway stream tasks.
             agent_notify: ``await`` blocks on AgentServer; ``fire_and_forget`` does not.
 
         Returns:
@@ -2624,44 +2420,44 @@ class MessageHandler(ABC):
         """
         from e2a.message import Message, ReqMethod
 
-        snapshot = self._snapshot_interrupt_work(old_sid, channel_id)
-        if not (old_sid or "").strip():
-            streams, unary = snapshot
-            local_streams = [
-                (rid, task) for rid, (task, _) in streams.items()
-                if self._stream_tasks.get(rid) is task and not task.done()
-            ]
-            # Unary targets stay the ones captured before cancelling or awaiting:
-            # work started while the governance is in flight is not part of it.
-            local_unary = [
-                (rid, task) for rid, (task, _) in unary.items()
-                if self._non_stream_chat_tasks.get(rid) is task and not task.done()
-            ]
-            local_rids = [
-                rid for rid, task in local_streams if self._stream_tasks.get(rid) is task
-            ]
-            try:
-                # Cancel every snapshot target before awaiting any of them so a
-                # cancelled governance can never leave part of the snapshot alive.
-                for _, task in local_streams:
-                    task.cancel()
-                for _, task in local_unary:
-                    task.cancel()
-            finally:
-                try:
-                    if local_streams or local_unary:
-                        await asyncio.gather(
-                            *(task for _, task in local_streams),
-                            *(task for _, task in local_unary),
-                            return_exceptions=True,
-                        )
-                finally:
-                    try:
-                        await self._pop_stream_tracking_and_broadcast(local_rids)
-                    finally:
-                        self._clear_session_evolution_states(old_sid)
+        async def _cancel_tasks(tasks: list[asyncio.Task]) -> None:
+            if not tasks:
+                return
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        self._clear_session_evolution_states(old_sid)
+
+        # 收集需要取消的流式任务（先不取消）
+        tasks_to_cancel: list[asyncio.Task] = []
+        rids_cancelled: list[str] = []
+
+        for rid, task in list(self._stream_tasks.items()):
+            if self._stream_sessions.get(rid) != old_sid:
+                continue
+            if channel_id is not None and self._stream_channels.get(rid) != channel_id:
+                continue
+            # The scheduler settles its own consumer after the matching backend ACK.
+            if rid in self._scheduler_stream_ids:
+                continue
+            if not task.done():
+                rids_cancelled.append(rid)
+                tasks_to_cancel.append(task)
+
+        has_unary = any(
+            item.session_id == old_sid and (channel_id is None or item.channel_id == channel_id)
+            for item in self._non_stream_chat_messages.values()
+        )
+        if old_sid is None and not rids_cancelled and not has_unary:
             return True
-        sid_for_agent = old_sid.strip()
+
+        sid_for_agent = (old_sid or "").strip()
+        if not sid_for_agent:
+            await self._cancel_non_stream_chat_tasks(old_sid, channel_id=channel_id)
+            await _cancel_tasks(tasks_to_cancel)
+            await self._pop_stream_tracking_and_broadcast(rids_cancelled)
+            return True
 
         # 即使网关侧已无活跃流式拉取任务（例如 Agent 正在执行 shell/工具），也必须通知 AgentServer，
         # 否则仅断开 CLI WebSocket 无法停止已派发的工作。
@@ -2698,11 +2494,6 @@ class MessageHandler(ABC):
                 value = msg.params.get(key)
                 if value is not None and str(value).strip():
                     cancel_params[key] = value
-            # Client scope keys drive local selection: only text is forwarded.
-            for key in ("run_id", "target_request_id", "target_team_id"):
-                value = msg.params.get(key)
-                if isinstance(value, str) and value.strip():
-                    cancel_params[key] = value
         cancel_metadata = dict(msg.metadata or {})
         cancel_metadata.pop(E2A_INTERNAL_CANCEL_SOURCE_KEY, None)
         cancel_source_value = (
@@ -2728,24 +2519,29 @@ class MessageHandler(ABC):
         env_interrupt = self.message_to_e2a(agent_msg)
         if cancel_source_value:
             env_interrupt.channel_context[E2A_INTERNAL_CANCEL_SOURCE_KEY] = cancel_source_value
-        notify_acp = (
-            cancel_gateway_tasks and publish_interrupt_result and msg.channel_id == _ACP_CHANNEL_ID
-        )
+
+        if cancel_gateway_tasks:
+            if msg.channel_id == _ACP_CHANNEL_ID and publish_interrupt_result:
+                await self._notify_cancelled_acp_prompts(sid_for_agent, rids_cancelled)
+            await self._cancel_non_stream_chat_tasks(old_sid, channel_id=channel_id)
+            await _cancel_tasks(tasks_to_cancel)
+            await self._pop_stream_tracking_and_broadcast(rids_cancelled)
 
         if agent_notify == "fire_and_forget":
             # Still forward cancelled_tools once AgentServer responds — otherwise
             # the UI keeps spinning until refresh (history was written, live push not).
-            self._start_interrupt_task(
-                env_interrupt,
-                channel_id=msg.channel_id,
-                session_id=sid_for_agent,
-                metadata=cancel_metadata or None,
-                governance={
-                    "snapshot": snapshot,
-                    "notify_acp": notify_acp,
-                    "cancel_gateway_tasks": cancel_gateway_tasks,
-                },
-            )
+            from agent_gateway.extensions_v2.business_runtime import _CANCEL_RECEIPT, _CancelReceipt
+
+            token = _CANCEL_RECEIPT.set(_CancelReceipt())
+            try:
+                self._start_interrupt_task(
+                    env_interrupt,
+                    channel_id=msg.channel_id,
+                    session_id=sid_for_agent,
+                    metadata=cancel_metadata or None,
+                )
+            finally:
+                _CANCEL_RECEIPT.reset(token)
             logger.info(
                 "[MessageHandler] 已 fire-and-forget 发送 AgentServer 中断: session_id=%s",
                 sid_for_agent,
@@ -2762,21 +2558,24 @@ class MessageHandler(ABC):
             return True
 
         interrupt_errors: list[Exception] = []
-        resp = await self._interrupt_and_govern(
-            env_interrupt, snapshot=snapshot, channel_id=msg.channel_id,
-            session_id=sid_for_agent, metadata=cancel_metadata or None, publish_tools=False,
-            notify_acp=notify_acp, cancel_gateway_tasks=cancel_gateway_tasks,
-            errors=interrupt_errors,
-        )
+        resp = await self._interrupt_and_govern(env_interrupt, errors=interrupt_errors)
         if resp is None:
+            if not cancel_gateway_tasks:
+                await _cancel_tasks(tasks_to_cancel)
+                await self._pop_stream_tracking_and_broadcast(rids_cancelled)
             if publish_interrupt_result:
                 await self._send_interrupt_result_notification(
                     msg.id, msg.channel_id, sid_for_agent, "cancel",
-                    message=f"任务终止失败: {interrupt_errors[-1]}" if interrupt_errors else None,
-                    success=False, metadata=cancel_metadata or None,
+                    message=f"任务终止失败: {interrupt_errors[-1]}", success=False,
+                    metadata=cancel_metadata or None,
                 )
             return False
 
+        if not cancel_gateway_tasks:
+            await _cancel_tasks(tasks_to_cancel)
+            await self._pop_stream_tracking_and_broadcast(rids_cancelled)
+
+        await self._finish_cancelled_cron_session_runs(env_interrupt, resp)
         payload = resp.payload if isinstance(resp.payload, dict) else {}
         if payload.get("event_type") == "chat.interrupt_result":
             if not publish_interrupt_result:
@@ -7940,7 +7739,6 @@ class MessageHandler(ABC):
         rid = env.request_id
         route = self._expert_stream_route(env.params)
         self._stream_team_ids[rid] = route.get("team_id", "")
-        self._stream_run_ids[rid] = (env.params or {}).get("run_id")
         self._stream_emits_processing_status[rid] = emit_processing_status
         self._stream_methods[rid] = str(getattr(env.method, "value", env.method))
         if session_id and self._stream_owns_session_work(rid):
@@ -8064,7 +7862,6 @@ class MessageHandler(ABC):
     def _start_interrupt_task(
         self, env: "E2AEnvelope", *, channel_id: str | None = None,
         session_id: str | None = None, metadata: dict | None = None,
-        governance: dict | None = None,
     ) -> asyncio.Task:
         """Keep a derived request tracked until its background task exits."""
         operation = current_request_trace()
@@ -8074,18 +7871,9 @@ class MessageHandler(ABC):
         else:
             operation = None
         try:
-            if governance is None:
-                work = self._send_interrupt_to_agent(
-                    env, channel_id=channel_id, session_id=session_id, metadata=metadata,
-                )
-            else:
-                work = self._interrupt_and_govern(
-                    env, snapshot=governance["snapshot"], channel_id=channel_id,
-                    session_id=session_id, metadata=metadata,
-                    notify_acp=governance.get("notify_acp", False),
-                    cancel_gateway_tasks=governance.get("cancel_gateway_tasks", True),
-                )
-            task = asyncio.create_task(work)
+            task = asyncio.create_task(self._send_interrupt_to_agent(
+                env, channel_id=channel_id, session_id=session_id, metadata=metadata,
+            ))
         except BaseException:
             if operation is not None:
                 operation.release_delivery(reason="task_start_failed")
@@ -8350,23 +8138,14 @@ class MessageHandler(ABC):
         return self._track_background_task(task)
 
     async def _finish_cancelled_cron_session_runs(
-        self, env: "E2AEnvelope", response: "AgentResponse", *, result: Any = None,
+        self, env: "E2AEnvelope", response: "AgentResponse",
     ) -> None:
         """Settle cron waiters only after a successful, session-wide cancel ACK."""
         params = env.params if isinstance(env.params, dict) else {}
         if str(params.get("intent", "cancel")).strip().lower() != "cancel":
             return
-        if any(params.get(key) for key in (
-            "run_id", "target_request_id", "target_team_id",
-            "organization_owner_stop", "organization_stop",
-        )):
+        if any(params.get(key) for key in ("target_request_id", "target_team_id", "organization_owner_stop", "organization_stop")):
             return
-        if result is not None:
-            from agent_gateway.extensions_v2.business_models import (
-                AlreadyTerminal, Cancelled, CancelNotFound,
-            )
-            if not isinstance(result, (Cancelled, AlreadyTerminal, CancelNotFound)):
-                return
         payload = response.payload if isinstance(response.payload, dict) else {}
         if not response.ok or payload.get("success") is not True:
             return
@@ -8390,15 +8169,12 @@ class MessageHandler(ABC):
         channel_id: str | None = None,
         session_id: str | None = None,
         metadata: dict | None = None,
-        publish_tools: bool = True,
-        errors: list[Exception] | None = None,
     ) -> "AgentResponse | None":
         """Fire-and-forget: 发送中断到 AgentServer，不阻塞转发循环.
 
         返回 AgentServer 的响应，调用方（如 pause 治理）可据此发布权威
         ``interrupt_result`` 并确认中断是否被接受；请求失败时返回 ``None``。
-        其余既有调用方忽略返回值，行为不变。传入 ``errors`` 时把失败原因
-        回传给调用方。
+        其余既有调用方忽略返回值，行为不变。
         同时把响应里的 ``cancelled_tools`` 转成 ``chat.tool_result``，否则前端
         tool 卡片会一直转圈，直到刷新历史才看到 ``[Interrupted]``.
         """
@@ -8408,17 +8184,20 @@ class MessageHandler(ABC):
                 "[MessageHandler] AgentServer 中断响应: request_id=%s ok=%s",
                 resp.request_id, resp.ok,
             )
+            from agent_gateway.extensions_v2.business_runtime import _CANCEL_RECEIPT
+            receipt = _CANCEL_RECEIPT.get()
+            if receipt is not None and receipt.owner is not None and receipt.owner.task is None:
+                resp = self._reconcile_cancel_response(env, resp, receipt.result)
+            await self._finish_cancelled_cron_session_runs(env, resp)
             payload = getattr(resp, "payload", None)
             payload = payload if isinstance(payload, dict) else {}
             ch = (channel_id or getattr(env, "channel", None) or "").strip()
             sid = (session_id or getattr(env, "session_id", None) or "").strip()
-            if publish_tools and ch and sid and payload.get("cancelled_tools"):
+            if ch and sid and payload.get("cancelled_tools"):
                 await self._send_cancelled_tool_results(ch, sid, payload, metadata)
             return resp
         except Exception as e:
-            if errors is not None:
-                errors.append(e)
-            logger.warning("[MessageHandler] AgentServer 中断请求失败: %s", e)
+            logger.warning("[MessageHandler] AgentServer 中断请求失败(忽略): %s", e)
             return None
 
     async def _send_interrupt_result_notification(
@@ -8704,13 +8483,13 @@ class MessageHandler(ABC):
             )
             try:
                 # 不传 CLIENT_DISCONNECT：pod 退出后无法重连续跑，走硬取消而非 pause。
-                # 网关侧消费者必须治理：超时或异常时也要停，不能留孤儿拉流。
                 await asyncio.wait_for(
                     self._cancel_agent_work_for_session(
                         stub,
                         session_id,
                         publish_interrupt_result=False,
                         channel_id=channel_id,
+                        cancel_gateway_tasks=False,
                         agent_notify="await",
                     ),
                     timeout=5.0,
@@ -8790,7 +8569,6 @@ class MessageHandler(ABC):
         self._stream_channels.clear()
         self._stream_sessions.clear()
         self._stream_team_ids.clear()
-        self._stream_run_ids.clear()
         self._stream_metadata.clear()
         self._stream_processing_finished.clear()
         self._push_terminal_streams.clear()
