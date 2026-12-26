@@ -55,6 +55,20 @@ def test_websocket_import_does_not_load_southbound_client() -> None:
     assert _run_isolated(code) == "False"
 
 
+def test_client_mode_loads_assembly_only_for_legacy_resolver_import() -> None:
+    code = (
+        "import sys\n"
+        "from agent_gateway import agent_client_mode\n"
+        "from agent_gateway.southbound.orchestration import mode\n"
+        "assert agent_client_mode is mode\n"
+        "assert 'agent_gateway.southbound.orchestration.assembly' not in sys.modules\n"
+        "from agent_gateway.agent_client_mode import resolve_agent_server_client\n"
+        "from agent_gateway.southbound.orchestration import assembly\n"
+        "assert resolve_agent_server_client is assembly.resolve_agent_server_client\n"
+    )
+    _run_isolated(code)
+
+
 def test_lazy_reexports_remain_usable() -> None:
     code = (
         "from agent_gateway import (\n"

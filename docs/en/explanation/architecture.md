@@ -116,6 +116,11 @@ the AgentServer process.
 
 ### Upgrading extensions and choosing a client
 
+[mode.py](../../../agent_gateway/southbound/orchestration/mode.py) reads the client mode and validates configuration and extension registration.
+To trace client selection, start at `assemble_client` in [assembly.py](../../../agent_gateway/southbound/orchestration/assembly.py).
+It calls `resolve_agent_server_client` in the same module to prefer the registered extension's client and invoke `websocket_factory` only for built-in direct connections.
+Explicit `runtime` mode fails startup if no valid Runtime client is available.
+
 `WebSocketAgentServerClient` has been removed from `agent_gateway` and `agent_gateway.routing.agent_client`.
 Check imports, constructors and subclasses in extensions, scripts and tests before upgrading.
 

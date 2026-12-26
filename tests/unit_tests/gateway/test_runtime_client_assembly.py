@@ -7,11 +7,11 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from agent_gateway.agent_client_mode import (
+from agent_gateway.southbound.orchestration.assembly import resolve_agent_server_client
+from agent_gateway.southbound.orchestration.mode import (
     ROUTER_CLIENT_TYPES,
     AgentClientModeError,
     is_runtime_agent_client,
-    resolve_agent_server_client,
     validate_agent_client_configuration,
 )
 from agent_gateway.extensions.manager import ExtensionManager
