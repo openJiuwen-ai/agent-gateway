@@ -2314,23 +2314,71 @@ class WebChannel(BaseWsChannel):
                     if not operation.is_trailing_chat_stop(payload.get("event_type"), payload):
                         operation.record_outcome("incomplete", reason="client_route_miss")
 
+    def _web_recipient_groups(
+        self, recipients: set[Any] | tuple[Any, ...],
+    ) -> dict[str | None, tuple[Any, ...]]:
+        """Group resolved connections by their verified connection identity."""
+        groups: dict[str | None, list[Any]] = {}
+        for peer in recipients:
+            groups.setdefault(self.connection_user_id(peer), []).append(peer)
+        return {principal: tuple(peers) for principal, peers in groups.items()}
+
     async def _project_web_frames(
-        self, msg: Message, frames: tuple[dict[str, Any], ...],
+        self, msg: Message, frames: tuple[dict[str, Any], ...], *,
+        recipients: tuple[Any, ...] | None = None,
     ) -> list[dict[str, Any]]:
-        """Project Web output frames through the event_project boundary."""
+        """Project Web output frames through the delivery and event_project boundaries."""
+        projected, _ = await self._resolve_web_frames(msg, frames, recipients=recipients)
+        return projected
+
+    async def _resolve_web_frames(
+        self, msg: Message, frames: tuple[dict[str, Any], ...], *,
+        recipients: tuple[Any, ...] | None = None,
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Return the projected frames plus why an empty result is empty.
+
+        The reason is ``""`` when frames are returned, ``"delivery-dropped"``
+        when the delivery boundary suppressed them and ``"projection-empty"``
+        when projection produced nothing.
+
+        Contract of the ``gateway.delivery_decide`` boundary:
+        - It only decides whether the frames are sent. State written before the
+          decision is never rolled back: ``_apply_gateway_stream``,
+          ``_remember_a4p_route``, ``schedule_pending_install_result`` and
+          ``_track_session_busy`` (the server-side truth behind the /ws/git write
+          guards) already happened, and ``context.usage`` is persisted before the
+          decision runs, so a dropped frame is still written to the usage log.
+        - ``chat.interrupt_result``, ``chat.processing_status`` and
+          ``health_check.relay`` skip ``gateway.event_project``; the delivery
+          decision still observes them and may drop or reject them.
+          ``broadcast_event``, ``send_response`` and ``send_event`` never reach
+          this method.
+        - ``targets`` holds one synthesized recipient for the message, so the
+          boundary is an allow/deny gate and cannot select single connections.
+          Callers that fan out to resolved recipients pass them in ``recipients``:
+          all of them must share one verified connection identity, otherwise the
+          delivery is refused rather than decided under another principal.
+        - ``Rejected`` means "drop the frame": the Web channel never reports a
+          delivery rejection to the client.
+        - The Web channel cannot deduplicate, so a plan carrying
+          ``DeliveryPlan.deduplication_key`` is rejected instead of being
+          silently ignored.
+        """
         from copy import deepcopy
 
         from agent_gateway.extensions_v2.business_models import (
-            BusinessContext, Dropped, ProjectInput, ProjectedFrames, ProtocolFrame, RecipientSpec, Rejected,
+            BusinessContext, DeliveryInput, DeliveryPlan, Dropped, ProjectInput, ProjectedFrames,
+            ProtocolFrame, RecipientSpec, Rejected,
         )
         from agent_gateway.extensions_v2.business_runtime import invoke_business
 
         if not frames:
-            return []
+            return [], "projection-empty"
         raw_event = self._resolve_event_name(msg) or str(msg.type)
         control_events = {"chat.interrupt_result", "chat.processing_status", "health_check.relay"}
-        if raw_event in control_events or any(frame.get("event") in control_events for frame in frames):
-            return list(frames)
+        control_frames = raw_event in control_events or any(
+            frame.get("event") in control_events for frame in frames
+        )
         for frame in frames:
             if frame.get("event") == "context.usage":
                 await self._persist_frontend_context_usage(frame)
@@ -2338,18 +2386,111 @@ class WebChannel(BaseWsChannel):
         context = BusinessContext(
             protocol="web", phase="event_project", session_id=msg.session_id, provenance="host",
         )
+        metadata = msg.metadata if isinstance(msg.metadata, dict) else {}
+        claimed_principal = (
+            str(getattr(msg, "user_id", None) or metadata.get("user_id") or "").strip() or None
+        )
+        source_ws = self._ws_by_id.get(metadata.get("ws_id"))
+        if source_ws is not None:
+            source_principal = self.connection_user_id(source_ws)
+            if claimed_principal is not None and claimed_principal != source_principal:
+                logger.warning(
+                    "[WebChannel] delivery identity mismatch: event=%s claimed=%s connection=%s",
+                    raw_event, claimed_principal, source_principal,
+                )
+                return [], "delivery-dropped"
+            principal_id = source_principal
+            provenance = "host"
+        else:
+            # Server-generated messages may not carry a connection; keep the
+            # metadata principal but mark it as untrusted for policy decisions.
+            principal_id = claimed_principal
+            provenance = "untrusted" if principal_id is not None else "anonymous"
+        if recipients is not None:
+            if not recipients:
+                return [], "delivery-dropped"
+            principals = {self.connection_user_id(peer) for peer in recipients}
+            if len(principals) > 1:
+                logger.warning(
+                    "[WebChannel] delivery refuses multi-principal fanout: event=%s principals=%s",
+                    raw_event, sorted({str(principal) for principal in principals}),
+                )
+                return [], "delivery-dropped"
+            verified_principal = next(iter(principals))
+            if verified_principal is not None:
+                principal_id = verified_principal
+                provenance = "host"
+            elif source_ws is None:
+                principal_id = claimed_principal
+                provenance = "untrusted" if principal_id is not None else "anonymous"
+        delivery_context = BusinessContext(
+            protocol="web", phase="delivery_decide", session_id=msg.session_id,
+            principal_id=principal_id, provenance=provenance,
+        )
+
+        async def decide(current):
+            return DeliveryPlan(current.targets)
+
+        frame_events = [str(frame.get("event", "")) for frame in frames]
+        if raw_event in control_events or any(event in control_events for event in frame_events):
+            decision_event = frame_events[0] or raw_event
+            frame_payload = frames[0].get("payload")
+            decision_payload = deepcopy(frame_payload) if isinstance(frame_payload, dict) else {}
+        else:
+            decision_event = raw_event
+            decision_payload = deepcopy(msg.payload) if isinstance(msg.payload, dict) else {}
         source_payload: dict[str, Any] = {
             "id": msg.id,
             "type": msg.type,
             "channel_id": msg.channel_id,
             "session_id": msg.session_id,
-            "event_type": raw_event,
-            "payload": deepcopy(msg.payload) if isinstance(msg.payload, dict) else {},
+            "event_type": decision_event,
+            "payload": decision_payload,
         }
-        source = ProjectInput(context, raw_event, source_payload, recipient)
+        try:
+            decision = await invoke_business(
+                "gateway.delivery_decide",
+                DeliveryInput(delivery_context, decision_event, source_payload, (recipient,)), decide,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "[WebChannel] delivery decision failed, dropping frame: event=%s", raw_event,
+            )
+            return [], "delivery-dropped"
+        if isinstance(decision, Rejected):
+            logger.warning(
+                "[WebChannel] delivery decision rejected: event=%s code=%s message=%s",
+                raw_event, decision.code, decision.message,
+            )
+            return [], "delivery-dropped"
+        if isinstance(decision, Dropped):
+            logger.warning("[WebChannel] delivery decision dropped: event=%s", raw_event)
+            return [], "delivery-dropped"
+        # invoke_business converges every result onto DeliveryPlan, Dropped or
+        # Rejected, so a foreign result never reaches this point.
+        if not decision.targets:
+            logger.warning("[WebChannel] delivery decision returned no target: event=%s", raw_event)
+            return [], "delivery-dropped"
+        if decision.targets != (recipient,):
+            logger.warning("[WebChannel] delivery decision target mismatch: event=%s", raw_event)
+            return [], "delivery-dropped"
+        if decision.deduplication_key is not None:
+            logger.warning(
+                "[WebChannel] delivery decision asks for unsupported deduplication: event=%s",
+                raw_event,
+            )
+            return [], "delivery-dropped"
+        if control_frames:
+            # Control frames stay out of event_project; the delivery decision
+            # above already observed, dropped or rejected them.
+            return list(frames), ""
+        # Defensive: invoke_business deep-copies its input again, this copy keeps
+        # the projection source independent of the payload extensions just saw.
+        source = ProjectInput(context, raw_event, deepcopy(source_payload), recipient)
 
         async def project(current):
-            if current.context != context or current.recipient != recipient:
+            # The runtime pins the context; only the recipient stays checkable.
+            if current.recipient != recipient:
                 return Rejected("FORBIDDEN", "trusted projection scope cannot be replaced")
             return ProjectedFrames(tuple(
                 ProtocolFrame(str(frame.get("event", "response")), deepcopy(frame)) for frame in frames
@@ -2361,31 +2502,33 @@ class WebChannel(BaseWsChannel):
             logger.exception(
                 "[WebChannel] event projection failed, dropping frame: event=%s", source.event,
             )
-            return []
+            return [], "projection-empty"
         if isinstance(result, Rejected):
             logger.warning(
                 "[WebChannel] event projection rejected: event=%s code=%s message=%s",
                 source.event, result.code, result.message,
             )
-            return []
+            return [], "projection-empty"
         if isinstance(result, Dropped):
             logger.warning("[WebChannel] event projection dropped: event=%s", source.event)
-            return []
+            return [], "projection-empty"
         if not isinstance(result, ProjectedFrames):
             logger.warning(
                 "[WebChannel] event projection returned invalid result: event=%s result=%s",
                 source.event, type(result).__name__,
             )
-            return []
+            return [], "projection-empty"
         projected = []
         for frame in result.frames:
-            if not isinstance(frame, ProtocolFrame) or not isinstance(frame.payload, dict):
+            if (not isinstance(frame, ProtocolFrame) or not isinstance(frame.payload, dict)
+                    or frame.event != str(frame.payload.get("event", "response"))
+                    or not {"type", "payload"} <= frame.payload.keys()):
                 logger.warning(
                     "[WebChannel] event projection produced invalid frame: event=%s", source.event,
                 )
-                return []
+                return [], "projection-empty"
             projected.append(frame.payload)
-        return projected
+        return projected, ""
 
     async def _send_message(
         self,
@@ -2612,10 +2755,12 @@ class WebChannel(BaseWsChannel):
                     OutboundOutcome.NO_TARGET, TargetLevel.REQUEST, "web", "no-request-target",
                 ))
                 return
-            projected_frames = await self._project_web_frames(msg, (frame,))
+            projected_frames, empty_reason = await self._resolve_web_frames(
+                msg, (frame,), recipients=tuple(ws_set),
+            )
             if not projected_frames:
                 self._log_outbound_resolution(msg, OutboundResolution(
-                    OutboundOutcome.NO_TARGET, level, "web", "projection-empty",
+                    OutboundOutcome.NO_TARGET, level, "web", empty_reason,
                 ))
                 return
             for projected in projected_frames:
@@ -2631,15 +2776,23 @@ class WebChannel(BaseWsChannel):
             ws_set = self._peers_for_routing_target(routing_target)
             if ws_set:
                 frame_data = self._serialize_frame(msg, routing_target, member_names=member_names)
-                projected_frames = await self._project_web_frames(msg, (frame_data,))
-                if not projected_frames:
+                delivered = False
+                empty_reason = "delivery-dropped"
+                for recipients in self._web_recipient_groups(ws_set).values():
+                    projected_frames, empty_reason = await self._resolve_web_frames(
+                        msg, (frame_data,), recipients=recipients,
+                    )
+                    if not projected_frames:
+                        continue
+                    delivered = True
+                    for frame in projected_frames:
+                        for w in recipients:
+                            self._enqueue_send(w, frame)
+                if not delivered:
                     self._log_outbound_resolution(msg, OutboundResolution(
-                        OutboundOutcome.NO_TARGET, TargetLevel.CONNECTION, "web", "projection-empty",
+                        OutboundOutcome.NO_TARGET, TargetLevel.CONNECTION, "web", empty_reason,
                     ))
                     return
-                for frame in projected_frames:
-                    for w in ws_set:
-                        self._enqueue_send(w, frame)
                 self._log_outbound_resolution(msg, OutboundResolution(
                     OutboundOutcome.DELIVERED, TargetLevel.CONNECTION, "web", "routing-target",
                 ))
@@ -2735,16 +2888,25 @@ class WebChannel(BaseWsChannel):
             "event": event_name,
             "payload": payload,
         }
-        projected_frames = await self._project_web_frames(msg, (frame_data,))
-        if projected_frames:
+        recipient_groups = self._web_recipient_groups(all_clients)
+        delivered = False
+        empty_reason = "delivery-dropped"
+        for recipients in recipient_groups.values():
+            projected_frames, empty_reason = await self._resolve_web_frames(
+                msg, (frame_data,), recipients=recipients,
+            )
+            if not projected_frames:
+                continue
+            delivered = True
             for projected in projected_frames:
-                await self._broadcast_to(projected, all_clients)
+                await self._broadcast_to(projected, set(recipients))
+        if delivered:
             self._log_outbound_resolution(msg, OutboundResolution(
                 OutboundOutcome.DELIVERED, level, "web", "resolved",
             ))
         else:
             self._log_outbound_resolution(msg, OutboundResolution(
-                OutboundOutcome.NO_TARGET, level, "web", "projection-empty",
+                OutboundOutcome.NO_TARGET, level, "web", empty_reason,
             ))
 
         # interrupt_result 根据 intent 决定 is_processing 状态
@@ -2763,12 +2925,16 @@ class WebChannel(BaseWsChannel):
             if intent in ("pause", "resume"):
                 return
             is_processing = intent == "supplement"
-            for projected in await self._project_web_frames(msg, ({
+            status_frame = {
                 "type": "event",
                 "event": "chat.processing_status",
                 "payload": {"session_id": msg.session_id, "is_processing": is_processing},
-            },)):
-                await self._broadcast_to(projected, all_clients)
+            }
+            for recipients in recipient_groups.values():
+                for projected in await self._project_web_frames(
+                    msg, (status_frame,), recipients=recipients,
+                ):
+                    await self._broadcast_to(projected, set(recipients))
 
     def _session_message_target_clients(
         self,
