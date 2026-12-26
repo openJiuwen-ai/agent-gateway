@@ -1251,16 +1251,15 @@ async def test_final_frame_reducer_accepts_matching_pending_ids():
     assert [call["id"] for call in mapper.calls] == ["call1", "call2"]
 
 
-@pytest.mark.parametrize("mode", ["drop", "empty"])
-async def test_business_delivery_has_real_consumer(tmp_path, business_bus, mode):
-    from agent_gateway.extensions_v2.business_models import DeliveryPlan, Dropped
+async def test_business_delivery_has_real_consumer(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import Dropped
 
     app, _, _ = make_app(tmp_path)
     projected = []
 
     async def delivery(event, ops, next_handler):
         if event.event_input.event == "chat.delta":
-            return Dropped() if mode == "drop" else DeliveryPlan(())
+            return Dropped()
         return await next_handler(event)
 
     async def projection(event, ops, next_handler):
@@ -1276,15 +1275,14 @@ async def test_business_delivery_has_real_consumer(tmp_path, business_bus, mode)
     assert events[-1]["type"] == "RUN_FINISHED"
 
 
-@pytest.mark.parametrize("mode", ["drop", "empty"])
-async def test_business_delivery_cannot_drop_terminal_payload(tmp_path, business_bus, mode):
-    from agent_gateway.extensions_v2.business_models import DeliveryPlan, Dropped
+async def test_business_delivery_cannot_drop_terminal_payload(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import Dropped
 
     app, _, _ = make_app(tmp_path)
 
     async def delivery(event, ops, next_handler):
         if event.event_input.event == "execution.status":
-            return Dropped() if mode == "drop" else DeliveryPlan(())
+            return Dropped()
         return await next_handler(event)
 
     business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
@@ -1467,13 +1465,15 @@ async def test_business_delivery_dropped_conflicting_final_fails_closed(tmp_path
     assert events[-1]["code"] == "HOST_PROTOCOL_ERROR"
 
 
-@pytest.mark.parametrize("plan", ["other", "list"])
-async def test_business_delivery_cannot_deliver_to_another_recipient(tmp_path, business_bus, plan):
+@pytest.mark.parametrize("plan", ["other", "list", "empty"])
+async def test_business_delivery_ignores_rewritten_targets(tmp_path, business_bus, plan):
     from agent_gateway.extensions_v2.business_models import DeliveryPlan, RecipientSpec
 
     app, _, _ = make_app(tmp_path)
 
     async def delivery(event, ops, next_handler):
+        if plan == "empty":
+            return DeliveryPlan(())
         if plan == "list":
             return DeliveryPlan(list(event.event_input.targets))
         return DeliveryPlan((RecipientSpec("ag-ui", "other-run", "thread"),))
@@ -1481,8 +1481,10 @@ async def test_business_delivery_cannot_deliver_to_another_recipient(tmp_path, b
     business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
     async with client(app) as http:
         events = decode(await http.post(RUN_PATH, json=body()))
-    assert events[-1]["type"] == "RUN_ERROR"
-    assert events[-1]["code"] == "NOT_SUPPORTED"
+    assert events[-1]["type"] == "RUN_FINISHED"
+    assert "".join(
+        event["delta"] for event in events if event["type"] == "TEXT_MESSAGE_CONTENT"
+    ) == "hello world"
 
 
 async def test_business_delivery_rejection_fails_the_run(tmp_path, business_bus):
@@ -1501,7 +1503,7 @@ async def test_business_delivery_rejection_fails_the_run(tmp_path, business_bus)
     assert events[-1]["message"] == "delivery rejected"
 
 
-async def test_business_delivery_rejects_rewritten_input(tmp_path, business_bus):
+async def test_business_delivery_ignores_rewritten_input(tmp_path, business_bus):
     from openjiuwen.core.events import Event
 
     app, _, _ = make_app(tmp_path)
@@ -1513,10 +1515,12 @@ async def test_business_delivery_rejects_rewritten_input(tmp_path, business_bus)
     business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
     async with client(app) as http:
         events = decode(await http.post(RUN_PATH, json=body()))
-    # Rewriting the payload cannot take effect, so the native rejects it instead
-    # of letting an extension believe it masked the output.
-    assert events[-1]["type"] == "RUN_ERROR"
-    assert events[-1]["code"] == "NOT_SUPPORTED"
+    # A rewritten event or payload cannot take effect: the original input is used.
+    assert events[-1]["type"] == "RUN_FINISHED"
+    assert "".join(
+        event["delta"] for event in events if event["type"] == "TEXT_MESSAGE_CONTENT"
+    ) == "hello world"
+    assert "masked" not in str(events)
 
 
 async def test_business_delivery_ignores_lifecycle_frames(tmp_path, business_bus):
@@ -1551,9 +1555,8 @@ async def test_business_delivery_invalid_result_rejected(tmp_path, business_bus)
     assert events[-1]["message"] == "invalid business result"
 
 
-@pytest.mark.parametrize("mode", ["drop", "empty"])
-async def test_direct_response_delivery_drop_does_not_record_assistant_message(tmp_path, business_bus, mode):
-    from agent_gateway.extensions_v2.business_models import DeliveryPlan, DirectResponse, Dropped
+async def test_direct_response_delivery_drop_does_not_record_assistant_message(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import DirectResponse, Dropped
 
     app, _, store = make_app(tmp_path)
     seen = []
@@ -1563,7 +1566,7 @@ async def test_direct_response_delivery_drop_does_not_record_assistant_message(t
 
     async def delivery(event, ops, next_handler):
         seen.append((event.event_input.event, event.event_input.options))
-        return Dropped() if mode == "drop" else DeliveryPlan(())
+        return Dropped()
 
     business_bus.register_event_handler("gateway.message_normalize", normalize, {})
     business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
@@ -1574,6 +1577,30 @@ async def test_direct_response_delivery_drop_does_not_record_assistant_message(t
     thread, active = store.load("alice", "thread")
     assert active is None
     assert [message["role"] for message in thread["messages"]] == ["user"]
+
+
+async def test_direct_response_empty_targets_are_ignored(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import DeliveryPlan, DirectResponse
+
+    app, _, store = make_app(tmp_path)
+
+    async def normalize(event, ops, next_handler):
+        return DirectResponse("direct reply")
+
+    async def delivery(event, ops, next_handler):
+        return DeliveryPlan(())
+
+    business_bus.register_event_handler("gateway.message_normalize", normalize, {})
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert [event["type"] for event in events] == [
+        "RUN_STARTED", "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT",
+        "TEXT_MESSAGE_END", "RUN_FINISHED",
+    ]
+    thread, active = store.load("alice", "thread")
+    assert active is None
+    assert [message["role"] for message in thread["messages"]] == ["user", "assistant"]
 
 
 @pytest.mark.parametrize("decision", ["drop", "allow"])
@@ -1665,4 +1692,35 @@ async def test_direct_response_frame_rejection_sends_no_frame(tmp_path, business
     thread, active = store.load("alice", "thread")
     assert active is None
     assert [message["role"] for message in thread["messages"]] == []
+
+
+async def test_no_handler_delivery_matches_baseline_stream(tmp_path, business_bus):
+    app, host, store = make_app(tmp_path)
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert events[0]["type"] == "RUN_STARTED"
+    assert events[-1]["type"] == "RUN_FINISHED"
+    assert events[-1]["outcome"]["type"] == "success"
+    assert "".join(
+        event["delta"] for event in events if event["type"] == "TEXT_MESSAGE_CONTENT"
+    ) == "hello world"
+    thread, active = store.load("alice", "thread")
+    assert active is None
+    assert [message["role"] for message in thread["messages"]] == ["user", "assistant"]
+
+
+async def test_no_handler_execution_error_matches_baseline(tmp_path, business_bus):
+    app, host, _ = make_app(tmp_path)
+
+    async def stream(principal, sid, request_id, params):
+        raise RuntimeError("host failed")
+        yield {}
+
+    host.stream = stream
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert [event["type"] for event in events] == ["RUN_STARTED", "RUN_ERROR"]
+    assert events[-1]["code"] == "INTERNAL_ERROR"
+    assert events[-1]["message"] == "Gateway execution failed"
+    assert host.cancelled
 

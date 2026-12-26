@@ -489,9 +489,9 @@ def attach_ag_ui_routes(
             the gateway synthesizes itself (a DirectResponse text message) are
             reported as ``chat.final`` and name the single AG-UI frame the decision
             covers in ``options["frame_types"]``, so extensions never see AG-UI
-            event names or AG-UI payload shapes here. Only ``targets`` may be
-            changed: an extension that rewrites ``event`` or ``payload`` is
-            rejected instead of being silently ignored.
+            event names or AG-UI payload shapes here. Rewrites of ``event``,
+            ``payload`` or ``targets`` are ignored in favour of the original
+            values; only a rejection or ``Dropped`` changes delivery.
 
             ``DeliveryPlan.deduplication_key`` is not consumed: the gateway does
             not deduplicate deliveries.
@@ -510,12 +510,7 @@ def attach_ag_ui_routes(
             """
 
             async def native(value):
-                if value.event != event or value.payload != payload:
-                    return Rejected(
-                        "NOT_SUPPORTED",
-                        "native AG-UI delivery does not support event or payload changes",
-                    )
-                return DeliveryPlan(value.targets)
+                return DeliveryPlan((recipient,))
 
             decision = await invoke_business(
                 "gateway.delivery_decide",
@@ -525,16 +520,6 @@ def attach_ag_ui_routes(
                 raise AGUIError(decision.message or decision.code, decision.code)
             if isinstance(decision, Dropped):
                 return False
-            # invoke_business converges every result onto DeliveryPlan, Dropped or
-            # Rejected; validate_result only checks the type, never the targets.
-            targets = decision.targets
-            if not isinstance(targets, tuple) or any(
-                    not isinstance(target, RecipientSpec) for target in targets):
-                raise AGUIError("invalid AG-UI delivery targets", "NOT_SUPPORTED", 502)
-            if not targets:
-                return False
-            if targets != (recipient,):
-                raise AGUIError("AG-UI response cannot deliver to another recipient", "NOT_SUPPORTED", 502)
             return True
 
         def is_terminal_payload(payload: dict[str, Any]) -> bool:
