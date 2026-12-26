@@ -2993,8 +2993,8 @@ async def test_registered_tui_thirdagent_control_boundary(monkeypatch, method, b
         assert value.context.session_id == "sess-1"
         assert value.context.protocol == "tui"
         assert value.context.attributes == {}
-        assert set(value.args) == {"agent_type", "session_id"}
-        assert "user_id" not in value.args
+        assert set(value.args) == {"agent_type", "session_id", "user_id"}
+        assert value.args["user_id"] == "untrusted"
         if behavior == "reject":
             return Rejected("FORBIDDEN", "control denied")
         if behavior == "takeover":
@@ -3043,13 +3043,13 @@ async def test_registered_tui_thirdagent_control_boundary(monkeypatch, method, b
     assert len(observed) == 1
     assert len(ws.sent_frames) == 1
     frame = ws.sent_frames[0]
-    rejected_args = behavior == "bad_agent" or (
-        behavior in ("bad_session", "missing_session") and method.endswith("switch")
-    )
-    not_supported = behavior in ("operation", "target")
-    if behavior in ("reject", "takeover", "handler_exception") or rejected_args or not_supported:
+    rejected_args = behavior in ("bad_session", "missing_session") and method.endswith("switch")
+    if behavior in ("reject", "takeover", "handler_exception") or rejected_args:
         assert calls == []
-        assert ws._gateway_agent_type == "jiuwenswarm"
+        if behavior == "takeover" and method.endswith("switch"):
+            assert ws._gateway_agent_type == "extension"
+        else:
+            assert ws._gateway_agent_type == "jiuwenswarm"
     else:
         assert len(calls) == 1
         assert all(call["user_id"] == "alice" for call in calls)
@@ -3063,10 +3063,6 @@ async def test_registered_tui_thirdagent_control_boundary(monkeypatch, method, b
     elif rejected_args:
         assert frame["ok"] is False
         assert frame["code"] == "BAD_REQUEST"
-    elif not_supported:
-        assert frame["ok"] is False
-        assert frame["code"] == "NOT_SUPPORTED"
-        assert isinstance(outcomes[-1], Rejected)
     elif behavior in ("exception", "handler_exception", "failure"):
         assert frame["ok"] is False
         expected_code = "LIST_DENIED" if method.endswith("list") else "SWITCH_DENIED"
@@ -3074,7 +3070,9 @@ async def test_registered_tui_thirdagent_control_boundary(monkeypatch, method, b
         assert ws._gateway_agent_type == "jiuwenswarm"
     else:
         expected = "opencode" if behavior == "next" else (
-            "jiuwenswarm" if method.endswith("list") else "claude"
+            "123" if behavior == "bad_agent" else (
+                "jiuwenswarm" if method.endswith("list") else "claude"
+            )
         )
         assert frame["ok"] is True
         if method.endswith("list"):
@@ -3087,7 +3085,7 @@ async def test_registered_tui_thirdagent_control_boundary(monkeypatch, method, b
             expected_session = "changed-session" if behavior == "next" else "sess-1"
             assert frame["payload"] == {"agent_type": expected, "session_id": expected_session}
             assert ws._gateway_agent_type == expected
-            assert calls[-1]["params"]["agent_type"] == expected
+            assert calls[-1]["params"]["agent_type"] == (123 if behavior == "bad_agent" else expected)
             assert calls[-1]["session_id"] == expected_session
             assert isinstance(outcomes[-1], ControlApplied)
             assert outcomes[-1].state["payload"] == frame["payload"]
@@ -3173,19 +3171,22 @@ async def test_registered_tui_thirdagent_control_boundary_ops(monkeypatch, metho
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["reject", "raise"])
-async def test_registered_tui_switch_commits_connection_state_after_native_success(monkeypatch, failure):
+@pytest.mark.parametrize("method", ["3rdagent.list", "3rdagent.switch"])
+async def test_registered_tui_thirdagent_without_handler_matches_baseline(monkeypatch, method):
     from openjiuwen.core.events import OPS_BUILD_EVENT_TYPE, Event, ExtensionEventBus
 
     from agent_gateway.channel_manager.tui.tui_connect import CliHandlersBindParams, register_cli_handlers
     from agent_gateway.extensions_v2 import assembly
-    from agent_gateway.extensions_v2.business_models import ControlApplied, Rejected
-    from agent_gateway.extensions_v2.business_runtime import register_business_events, run_business_handler
+    from agent_gateway.extensions_v2.business_runtime import register_business_events
     from agent_gateway.extensions_v2.handler_ops.gateway_ops import build_gateway_ops_build_handler
 
     calls = []
 
     class ThirdAgent:
+        async def thirdagent_list(self, **kwargs):
+            calls.append(kwargs)
+            return {"ok": True, "payload": {"current": kwargs["current_agent_type"], "agents": []}}
+
         async def thirdagent_switch(self, **kwargs):
             calls.append(kwargs)
             return {"ok": True, "payload": {"agent_type": kwargs["agent_type"], "session_id": kwargs["session_id"]}}
@@ -3197,17 +3198,64 @@ async def test_registered_tui_switch_commits_connection_state_after_native_succe
     runtime = SimpleNamespace(bus=bus, config=SimpleNamespace(enabled=True), _started=True)
     monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
 
-    async def handler(event, ops, next_handler):
-        result = await next_handler(event)
-        assert isinstance(result, ControlApplied)
-        if failure == "reject":
-            return Rejected("FORBIDDEN", "post-switch denial")
-        raise RuntimeError("post-switch failure")
+    server = _build_tui_server_with_agent_switch()
+    register_cli_handlers(CliHandlersBindParams(channel=server, third_agent=ThirdAgent()))
+    ws = FakeWebSocket(user_id="alice")
+    ws._gateway_agent_type = None
+    params = (
+        {"session_id": "sess-1", "agent_type": 456, "user_id": "untrusted"}
+        if method == "3rdagent.list"
+        else {"session_id": 123, "agent_type": 456, "user_id": "untrusted"}
+    )
+    await server.handle_raw_message_public(
+        ws,
+        json.dumps({"type": "req", "id": "req-control", "method": method, "params": params}),
+        path="/tui",
+    )
+    assert len(calls) == 1
+    assert calls[0]["user_id"] == "alice"
+    frame = ws.sent_frames[0]
+    assert frame["ok"] is True
+    if method == "3rdagent.list":
+        assert frame["payload"] == {"current": "456", "agents": []}
+        assert calls[0]["current_agent_type"] == "456"
+        assert calls[0]["access_mode"] == "tui"
+        assert ws._gateway_agent_type is None
+    else:
+        assert frame["payload"] == {"agent_type": "456", "session_id": "123"}
+        assert calls[0]["agent_type"] == "456"
+        assert calls[0]["session_id"] == "123"
+        assert ws._gateway_agent_type == "456"
 
-    async def wrapped(event, ops, next_handler):
-        return await run_business_handler(handler, object(), event, ops, next_handler)
 
-    bus.register_event_handler("gateway.southbound_control", wrapped, {})
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["3rdagent.list", "3rdagent.switch"])
+async def test_registered_tui_thirdagent_without_handler_matches_baseline_error(monkeypatch, method):
+    from openjiuwen.core.events import OPS_BUILD_EVENT_TYPE, Event, ExtensionEventBus
+
+    from agent_gateway.channel_manager.tui.tui_connect import CliHandlersBindParams, register_cli_handlers
+    from agent_gateway.extensions_v2 import assembly
+    from agent_gateway.extensions_v2.business_runtime import register_business_events
+    from agent_gateway.extensions_v2.handler_ops.gateway_ops import build_gateway_ops_build_handler
+
+    calls = []
+
+    class ThirdAgent:
+        async def thirdagent_list(self, **kwargs):
+            calls.append(kwargs)
+            raise RuntimeError("thirdagent unavailable")
+
+        async def thirdagent_switch(self, **kwargs):
+            calls.append(kwargs)
+            raise RuntimeError("thirdagent unavailable")
+
+    bus = ExtensionEventBus()
+    register_business_events(bus)
+    bus.register_event_handler(OPS_BUILD_EVENT_TYPE, build_gateway_ops_build_handler(bus), {})
+    await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    runtime = SimpleNamespace(bus=bus, config=SimpleNamespace(enabled=True), _started=True)
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+
     server = _build_tui_server_with_agent_switch()
     register_cli_handlers(CliHandlersBindParams(channel=server, third_agent=ThirdAgent()))
     ws = FakeWebSocket(user_id="alice")
@@ -3215,14 +3263,14 @@ async def test_registered_tui_switch_commits_connection_state_after_native_succe
     await server.handle_raw_message_public(
         ws,
         json.dumps({
-            "type": "req", "id": "req-control", "method": "3rdagent.switch",
+            "type": "req", "id": "req-control", "method": method,
             "params": {"session_id": "sess-1", "agent_type": "claude"},
         }),
         path="/tui",
     )
     assert len(calls) == 1
-    assert calls[0]["agent_type"] == "claude"
-    assert ws._gateway_agent_type == "claude"
+    assert ws._gateway_agent_type == "jiuwenswarm"
     frame = ws.sent_frames[0]
     assert frame["ok"] is False
-    assert frame["code"] == ("FORBIDDEN" if failure == "reject" else "INTERNAL_ERROR")
+    assert frame["code"] == "INTERNAL_ERROR"
+    assert frame["error"] == "thirdagent unavailable"
