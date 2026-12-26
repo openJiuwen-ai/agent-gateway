@@ -18,6 +18,7 @@ from sqlalchemy import text
 
 from agent_gateway.common.match_expr import coerce_match_expr
 from agent_gateway.config.enterprise.expressions import matches, validate_match_expr
+from agent_gateway.enterprise.team.quota_policy import INT32_MAX, _normalize_team_quota_limit
 from agent_gateway.enterprise.db.team_store_actor import (
     get_team_store_actor,
     list_record_dicts,
@@ -34,8 +35,8 @@ KIND_TEAM_CREATE = "team_create"
 KIND_TEAMMATE_SPAWN = "teammate_spawn"
 STATUS_COMMITTED = "committed"
 STATUS_RESERVED = "reserved"
-DEFAULT_MAX_TEAMS_PER_USER = 5
-DEFAULT_MAX_TEAMMATES_PER_TEAM = 5
+DEFAULT_MAX_TEAMS_PER_USER = INT32_MAX
+DEFAULT_MAX_TEAMMATES_PER_TEAM = INT32_MAX
 DEFAULT_LEADER_MEMBER_NAME = "team-leader"
 
 _POLICY_TABLE = "team_quota_policy"
@@ -58,9 +59,9 @@ class QuotaLimits:
     default_teams: int = DEFAULT_MAX_TEAMS_PER_USER
     default_teammates: int = DEFAULT_MAX_TEAMMATES_PER_TEAM
     policy_id: str = ""
-    # 0 表示组织团队总数不设限。
-    max_teams_per_org: int = 0
-    default_org_teams: int = 0
+    # 旧组织配额 0 在读取时转为 INT32_MAX（不限制）。
+    max_teams_per_org: int = INT32_MAX
+    default_org_teams: int = INT32_MAX
 
 
 def _clean(value: Any) -> str:
@@ -106,12 +107,12 @@ def _is_org_policy(expr: Any) -> bool:
 def _org_limit_value(row: dict[str, Any]) -> int:
     raw = row.get("max_teams_per_org")
     if raw is None or raw == "":
-        return 0
+        return INT32_MAX
     try:
         value = int(raw)
-    except (TypeError, ValueError):
-        return 0
-    return 0 if value < 0 else min(value, 1000)
+    except (TypeError, ValueError, OverflowError):
+        return INT32_MAX
+    return INT32_MAX if value <= 0 else min(value, INT32_MAX)
 
 
 def _select_limits(policies: list[dict[str, Any]], identity: OwnerIdentity) -> QuotaLimits:
@@ -124,9 +125,9 @@ def _select_limits(policies: list[dict[str, Any]], identity: OwnerIdentity) -> Q
     default_teammates = DEFAULT_MAX_TEAMMATES_PER_TEAM
     for row in policies:
         if bool(row.get("enabled", True)) and _is_unconditional(row.get("match_expr")):
-            default_teams = max(1, int(row.get("max_teams_per_user") or default_teams))
-            default_teammates = max(
-                1, int(row.get("max_teammates_per_team") or default_teammates)
+            default_teams = _normalize_team_quota_limit(row.get("max_teams_per_user"), default=default_teams)
+            default_teammates = _normalize_team_quota_limit(
+                row.get("max_teammates_per_team"), default=default_teammates
             )
             break
     hits: list[dict[str, Any]] = []
@@ -148,9 +149,9 @@ def _select_limits(policies: list[dict[str, Any]], identity: OwnerIdentity) -> Q
     hits.sort(key=_policy_rank, reverse=True)
     top = hits[0]
     return QuotaLimits(
-        max_teams_per_user=max(1, int(top.get("max_teams_per_user") or default_teams)),
-        max_teammates_per_team=max(
-            1, int(top.get("max_teammates_per_team") or default_teammates)
+        max_teams_per_user=_normalize_team_quota_limit(top.get("max_teams_per_user"), default=default_teams),
+        max_teammates_per_team=_normalize_team_quota_limit(
+            top.get("max_teammates_per_team"), default=default_teammates
         ),
         default_teams=default_teams,
         default_teammates=default_teammates,
@@ -159,8 +160,8 @@ def _select_limits(policies: list[dict[str, Any]], identity: OwnerIdentity) -> Q
 
 
 def _select_org_limit(policies: list[dict[str, Any]], group_id: str) -> tuple[int, int]:
-    """返回 ``(limit, default)``；0 表示不限制。"""
-    default_org = 0
+    """返回 ``(limit, default)``；INT32_MAX 表示不限制。"""
+    default_org = INT32_MAX
     for row in policies:
         if not bool(row.get("enabled", True)):
             continue

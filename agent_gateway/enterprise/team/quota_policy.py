@@ -41,7 +41,8 @@ class OwnerIdentity:
         """Phase-1 "same tenant" check: same routing scope (group + bot)."""
         return self.group_id == other.group_id and self.bot_id == other.bot_id
 
-DEFAULT_MAX_TEAMMATES = 5
+INT32_MAX = 2_147_483_647
+DEFAULT_MAX_TEAMMATES = INT32_MAX
 
 def resolve_max_teammates(config_base: dict[str, Any] | None, template_id: str | None = None) -> int:
     """Read ``modes.team.<template>.max_teammates`` (fallback: any team / default)."""
@@ -59,12 +60,7 @@ def resolve_max_teammates(config_base: dict[str, Any] | None, template_id: str |
         raw = item.get("max_teammates")
         if raw is None:
             continue
-        try:
-            value = int(raw)
-        except (TypeError, ValueError):
-            continue
-        if value > 0:
-            return value
+        return _normalize_team_quota_limit(raw, default=DEFAULT_MAX_TEAMMATES)
     return DEFAULT_MAX_TEAMMATES
 
 KIND_TEAM_CREATE = "team_create"
@@ -75,9 +71,9 @@ STATUS_RESERVED = "reserved"
 
 STATUS_COMMITTED = "committed"
 
-DEFAULT_MAX_TEAMS_PER_USER = 5
+DEFAULT_MAX_TEAMS_PER_USER = INT32_MAX
 
-DEFAULT_MAX_TEAMMATES_PER_TEAM = 5
+DEFAULT_MAX_TEAMMATES_PER_TEAM = INT32_MAX
 
 @dataclass
 class QuotaLimits:
@@ -86,9 +82,9 @@ class QuotaLimits:
     default_teams: int = DEFAULT_MAX_TEAMS_PER_USER
     default_teammates: int = DEFAULT_MAX_TEAMMATES_PER_TEAM
     policy_id: str = ""
-    # 0 means the organization has no team cap.
-    max_teams_per_org: int = 0
-    default_org_teams: int = 0
+    # Legacy organization limit 0 is normalized to INT32_MAX when read.
+    max_teams_per_org: int = INT32_MAX
+    default_org_teams: int = INT32_MAX
 
 def _now() -> float:
     return time.time()
@@ -136,6 +132,23 @@ def _is_unconditional(expr: Any) -> bool:
         return not any(marker in canon for marker in ("==", "!=", " in "))
     return False
 
+def _normalize_team_quota_limit(value: Any, *, default: int = INT32_MAX) -> int:
+    """Preserve missing/legacy zero defaults; corrupt X/Y fail closed to 1."""
+    if value is None or value == "":
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("[TeamQuota] invalid X/Y limit %r; using 1", value)
+        return 1
+    if parsed == 0:
+        return default
+    if parsed < 0:
+        logger.warning("[TeamQuota] negative X/Y limit %r; using 1", value)
+        return 1
+    return min(parsed, INT32_MAX)
+
+
 def _select_limits(policies: list[dict[str, Any]], identity: OwnerIdentity) -> QuotaLimits:
     ident = {
         "user_id": identity.user_id,
@@ -156,8 +169,8 @@ def _select_limits(policies: list[dict[str, Any]], identity: OwnerIdentity) -> Q
     default_teammates = DEFAULT_MAX_TEAMMATES_PER_TEAM
     for row in policies:
         if bool(row.get("enabled", True)) and _is_unconditional(row.get("match_expr")):
-            default_teams = max(1, int(row.get("max_teams_per_user") or default_teams))
-            default_teammates = max(1, int(row.get("max_teammates_per_team") or default_teammates))
+            default_teams = _normalize_team_quota_limit(row.get("max_teams_per_user"), default=default_teams)
+            default_teammates = _normalize_team_quota_limit(row.get("max_teammates_per_team"), default=default_teammates)
             break
     if not hits:
         return QuotaLimits(
@@ -169,8 +182,8 @@ def _select_limits(policies: list[dict[str, Any]], identity: OwnerIdentity) -> Q
     hits.sort(key=_policy_rank, reverse=True)
     top = hits[0]
     return QuotaLimits(
-        max_teams_per_user=max(1, int(top.get("max_teams_per_user") or default_teams)),
-        max_teammates_per_team=max(1, int(top.get("max_teammates_per_team") or default_teammates)),
+        max_teams_per_user=_normalize_team_quota_limit(top.get("max_teams_per_user"), default=default_teams),
+        max_teammates_per_team=_normalize_team_quota_limit(top.get("max_teammates_per_team"), default=default_teammates),
         default_teams=default_teams,
         default_teammates=default_teammates,
         policy_id=_clean(top.get("policy_id")),
@@ -192,22 +205,22 @@ def _is_org_policy(expr: Any) -> bool:
 def _org_limit_value(row: dict[str, Any]) -> int:
     raw = row.get("max_teams_per_org")
     if raw is None or raw == "":
-        return 0
+        return INT32_MAX
     try:
         value = int(raw)
-    except (TypeError, ValueError):
-        return 0
-    if value < 0:
-        return 0
-    return min(value, 1000)
+    except (TypeError, ValueError, OverflowError):
+        return INT32_MAX
+    if value <= 0:
+        return INT32_MAX
+    return min(value, INT32_MAX)
 
 def _select_org_limit(policies: list[dict[str, Any]], group_id: str) -> tuple[int, int]:
-    """Return ``(limit, default)``. 0 means unlimited.
+    """Return ``(limit, default)`` with INT32_MAX meaning unlimited.
 
     Only unconditional policies and policies that do not mention ``user_id`` or
     ``bot_id`` participate. Highest priority among those that match this org wins.
     """
-    default_org = 0
+    default_org = INT32_MAX
     for row in policies:
         match_expr = row.get("match_expr")
         if not bool(row.get("enabled", True)):
@@ -236,10 +249,26 @@ def _select_org_limit(policies: list[dict[str, Any]], group_id: str) -> tuple[in
 
 def _coerce_org_limit(body: dict[str, Any]) -> int:
     if "max_teams_per_org" not in body or body.get("max_teams_per_org") is None:
-        return 0
-    value = int(body.get("max_teams_per_org"))
-    if value < 0 or value > 1000:
-        raise ValueError("max_teams_per_org must be between 0 and 1000")
+        return INT32_MAX
+    try:
+        value = int(body.get("max_teams_per_org"))
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("max_teams_per_org must be an integer between 0 and INT32_MAX") from None
+    if value < 0 or value > INT32_MAX:
+        raise ValueError("max_teams_per_org must be between 0 and INT32_MAX")
+    return value or INT32_MAX
+
+
+def _validate_team_limit(body: dict[str, Any], key: str) -> int:
+    value = body.get(key)
+    if value is None:
+        return INT32_MAX
+    try:
+        value = int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{key} must be an integer between 1 and INT32_MAX") from None
+    if not 1 <= value <= INT32_MAX:
+        raise ValueError(f"{key} must be between 1 and INT32_MAX")
     return value
 
 _SQLITE_SCHEMA = """
@@ -249,9 +278,9 @@ CREATE TABLE IF NOT EXISTS team_quota_policy (
     policy_desc TEXT,
     match_expr TEXT,
     priority INTEGER NOT NULL DEFAULT 0,
-    max_teams_per_user INTEGER NOT NULL,
-    max_teammates_per_team INTEGER NOT NULL,
-    max_teams_per_org INTEGER NOT NULL DEFAULT 0,
+    max_teams_per_user INTEGER NOT NULL DEFAULT 2147483647,
+    max_teammates_per_team INTEGER NOT NULL DEFAULT 2147483647,
+    max_teams_per_org INTEGER NOT NULL DEFAULT 2147483647,
     enabled INTEGER NOT NULL DEFAULT 1,
     source TEXT NOT NULL DEFAULT 'manual',
     data TEXT,
@@ -373,7 +402,7 @@ class TeamQuotaPolicyStore:
         if not rows:
             y = DEFAULT_MAX_TEAMMATES_PER_TEAM
             try:
-                y = max(1, int(resolve_max_teammates(cls._quota_config(), None)))
+                y = _normalize_team_quota_limit(resolve_max_teammates(cls._quota_config(), None))
             except Exception:  # noqa: BLE001
                 pass
             limits = QuotaLimits(
@@ -406,8 +435,8 @@ class TeamQuotaPolicyStore:
         if expr is None:
             expr = []
         validate_match_expr(expr)
-        x = max(1, min(1000, int(body.get("max_teams_per_user") or DEFAULT_MAX_TEAMS_PER_USER)))
-        y = max(1, min(1000, int(body.get("max_teammates_per_team") or DEFAULT_MAX_TEAMMATES_PER_TEAM)))
+        x = _validate_team_limit(body, "max_teams_per_user")
+        y = _validate_team_limit(body, "max_teammates_per_team")
         z = _coerce_org_limit(body)
         enabled = bool(body.get("enabled", True))
         priority = int(body.get("priority") or 0)
