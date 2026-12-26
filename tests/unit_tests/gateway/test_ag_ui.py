@@ -865,6 +865,11 @@ async def test_execution_facts_do_not_infer_or_prematurely_commit_success(tmp_pa
         events = decode(await http.post(RUN_PATH, json=body()))
     assert events[-1]["type"] == "RUN_ERROR"
     assert not any(event["type"] == "RUN_FINISHED" for event in events)
+    # A repeated chat.final that projects to zero frames is legal: the stream
+    # keeps running and only fails at its end, never as an invalid projection.
+    assert events[-1]["code"] == (
+        "INCOMPLETE_EXECUTION" if behavior == "legacy-final" else "HOST_PROTOCOL_ERROR"
+    )
     assert host.cancelled[0][2] == host.inputs[0][2]
 
 
@@ -1244,3 +1249,420 @@ async def test_final_frame_reducer_accepts_matching_pending_ids():
         ),
     ], tool_request("call2", "interrupt2"))
     assert [call["id"] for call in mapper.calls] == ["call1", "call2"]
+
+
+@pytest.mark.parametrize("mode", ["drop", "empty"])
+async def test_business_delivery_has_real_consumer(tmp_path, business_bus, mode):
+    from agent_gateway.extensions_v2.business_models import DeliveryPlan, Dropped
+
+    app, _, _ = make_app(tmp_path)
+    projected = []
+
+    async def delivery(event, ops, next_handler):
+        if event.event_input.event == "chat.delta":
+            return Dropped() if mode == "drop" else DeliveryPlan(())
+        return await next_handler(event)
+
+    async def projection(event, ops, next_handler):
+        projected.append(event.event_input.event)
+        return await next_handler(event)
+
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    business_bus.register_event_handler("gateway.event_project", projection, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert "chat.delta" not in projected
+    assert [event["delta"] for event in events if event["type"] == "TEXT_MESSAGE_CONTENT"] == ["hello world"]
+    assert events[-1]["type"] == "RUN_FINISHED"
+
+
+@pytest.mark.parametrize("mode", ["drop", "empty"])
+async def test_business_delivery_cannot_drop_terminal_payload(tmp_path, business_bus, mode):
+    from agent_gateway.extensions_v2.business_models import DeliveryPlan, Dropped
+
+    app, _, _ = make_app(tmp_path)
+
+    async def delivery(event, ops, next_handler):
+        if event.event_input.event == "execution.status":
+            return Dropped() if mode == "drop" else DeliveryPlan(())
+        return await next_handler(event)
+
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert events[-1]["type"] == "RUN_ERROR"
+    assert events[-1]["code"] == "INVALID_PROJECTION"
+
+
+async def test_business_delivery_may_drop_final_text(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import Dropped
+
+    app, _, _ = make_app(tmp_path)
+
+    async def delivery(event, ops, next_handler):
+        if event.event_input.event == "chat.final":
+            return Dropped()
+        return await next_handler(event)
+
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    # chat.final is not the execution outcome: dropping it only loses the suffix
+    # the host repeats, and the execution outcome still ends the stream.
+    assert events[-1]["type"] == "RUN_FINISHED"
+    assert [event["delta"] for event in events if event["type"] == "TEXT_MESSAGE_CONTENT"] == ["hello"]
+
+
+async def test_business_delivery_cannot_drop_client_tool_request(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import Dropped
+
+    app, host, _ = make_app(tmp_path)
+    host.behavior = "tools"
+
+    async def delivery(event, ops, next_handler):
+        if event.event_input.event == "chat.client_tool_request":
+            return Dropped()
+        return await next_handler(event)
+
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    tools = [{"name": "set_value", "description": "Set form value", "parameters": {"type": "object"}}]
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body(tools=tools)))
+    assert events[-1]["type"] == "RUN_ERROR"
+    assert events[-1]["code"] == "INVALID_PROJECTION"
+    assert host.cancelled
+
+
+@pytest.mark.parametrize("payload", [
+    {"event_type": "chat.error", "error": "late execution failure"},
+    {"event_type": "runtime.error", "error": "runtime failed"},
+    {"error": "failure without event type"},
+    {"event_type": "chat.ask_user_question"},
+    {"event_type": "execution.status", "state": "failed"},
+])
+async def test_business_delivery_cannot_hide_host_failure(tmp_path, business_bus, payload):
+    from agent_gateway.extensions_v2.business_models import Dropped
+
+    app, host, _ = make_app(tmp_path)
+
+    async def stream(principal, sid, request_id, params):
+        host.inputs.append((principal, sid, request_id, params))
+        yield {"event_type": "execution.status", "request_id": request_id, "state": "accepted"}
+        yield {"request_id": request_id, **payload}
+
+    host.stream = stream
+
+    async def delivery(event, ops, next_handler):
+        return Dropped()
+
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert events[-1]["type"] == "RUN_ERROR"
+    assert events[-1]["code"] == "INVALID_PROJECTION"
+    assert not any(event["type"] == "RUN_FINISHED" for event in events)
+
+
+async def test_business_delivery_dropping_intermediate_delta_fails_closed(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import Dropped
+
+    app, host, _ = make_app(tmp_path)
+
+    async def stream(principal, sid, request_id, params):
+        host.inputs.append((principal, sid, request_id, params))
+        yield {"event_type": "execution.status", "request_id": request_id, "state": "accepted"}
+        yield {"event_type": "chat.delta", "content": "he"}
+        yield {"event_type": "chat.delta", "content": "llo"}
+        yield {"event_type": "chat.final", "content": "hello world"}
+        yield {"event_type": "execution.status", "request_id": request_id,
+               "state": "completed", "pending_client_tools": []}
+
+    host.stream = stream
+
+    async def delivery(event, ops, next_handler):
+        if event.event_input.event == "chat.delta" and event.event_input.payload.get("content") == "he":
+            return Dropped()
+        return await next_handler(event)
+
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    # The mapper only advances through projection, so a dropped delta leaves the
+    # streamed text out of sync with the host final and the run fails closed.
+    assert events[-1]["type"] == "RUN_ERROR"
+    assert events[-1]["code"] == "HOST_PROTOCOL_ERROR"
+    assert host.cancelled
+
+
+async def test_business_delivery_dropped_late_delta_after_terminal_fails_closed(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import Dropped
+
+    app, host, _ = make_app(tmp_path)
+
+    async def stream(principal, sid, request_id, params):
+        yield {"event_type": "execution.status", "request_id": request_id, "state": "accepted"}
+        yield {"event_type": "execution.status", "request_id": request_id,
+               "state": "completed", "pending_client_tools": []}
+        yield {"event_type": "chat.delta", "content": "late"}
+
+    host.stream = stream
+
+    async def delivery(event, ops, next_handler):
+        if event.event_input.event == "chat.delta":
+            return Dropped()
+        return await next_handler(event)
+
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert events[-1]["type"] == "RUN_ERROR"
+    assert events[-1]["code"] == "HOST_PROTOCOL_ERROR"
+
+
+async def test_business_delivery_dropped_delta_after_final_fails_closed(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import Dropped
+
+    app, host, _ = make_app(tmp_path)
+
+    async def stream(principal, sid, request_id, params):
+        yield {"event_type": "execution.status", "request_id": request_id, "state": "accepted"}
+        yield {"event_type": "chat.final", "content": "done"}
+        yield {"event_type": "chat.delta", "content": "late"}
+
+    host.stream = stream
+
+    async def delivery(event, ops, next_handler):
+        if event.event_input.event == "chat.delta":
+            return Dropped()
+        return await next_handler(event)
+
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert events[-1]["type"] == "RUN_ERROR"
+    assert events[-1]["code"] == "HOST_PROTOCOL_ERROR"
+
+
+async def test_business_delivery_dropped_conflicting_final_fails_closed(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import Dropped
+
+    app, host, _ = make_app(tmp_path)
+
+    async def stream(principal, sid, request_id, params):
+        yield {"event_type": "execution.status", "request_id": request_id, "state": "accepted"}
+        yield {"event_type": "chat.delta", "content": "hello"}
+        yield {"event_type": "chat.final", "content": "different"}
+
+    host.stream = stream
+
+    async def delivery(event, ops, next_handler):
+        if event.event_input.event == "chat.final":
+            return Dropped()
+        return await next_handler(event)
+
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert events[-1]["type"] == "RUN_ERROR"
+    assert events[-1]["code"] == "HOST_PROTOCOL_ERROR"
+
+
+@pytest.mark.parametrize("plan", ["other", "list"])
+async def test_business_delivery_cannot_deliver_to_another_recipient(tmp_path, business_bus, plan):
+    from agent_gateway.extensions_v2.business_models import DeliveryPlan, RecipientSpec
+
+    app, _, _ = make_app(tmp_path)
+
+    async def delivery(event, ops, next_handler):
+        if plan == "list":
+            return DeliveryPlan(list(event.event_input.targets))
+        return DeliveryPlan((RecipientSpec("ag-ui", "other-run", "thread"),))
+
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert events[-1]["type"] == "RUN_ERROR"
+    assert events[-1]["code"] == "NOT_SUPPORTED"
+
+
+async def test_business_delivery_rejection_fails_the_run(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import Rejected
+
+    app, _, _ = make_app(tmp_path)
+
+    async def delivery(event, ops, next_handler):
+        return Rejected("FORBIDDEN", "delivery rejected")
+
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert events[-1]["type"] == "RUN_ERROR"
+    assert events[-1]["code"] == "FORBIDDEN"
+    assert events[-1]["message"] == "delivery rejected"
+
+
+async def test_business_delivery_rejects_rewritten_input(tmp_path, business_bus):
+    from openjiuwen.core.events import Event
+
+    app, _, _ = make_app(tmp_path)
+
+    async def delivery(event, ops, next_handler):
+        value = replace(event.event_input, payload={"event_type": "chat.delta", "content": "masked"})
+        return await next_handler(Event(event.event_type, value))
+
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    # Rewriting the payload cannot take effect, so the native rejects it instead
+    # of letting an extension believe it masked the output.
+    assert events[-1]["type"] == "RUN_ERROR"
+    assert events[-1]["code"] == "NOT_SUPPORTED"
+
+
+async def test_business_delivery_ignores_lifecycle_frames(tmp_path, business_bus):
+    app, _, _ = make_app(tmp_path)
+    seen = []
+
+    async def delivery(event, ops, next_handler):
+        seen.append(event.event_input.event)
+        return await next_handler(event)
+
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert events[0]["type"] == "RUN_STARTED"
+    assert events[-1]["type"] == "RUN_FINISHED"
+    # Lifecycle frames never enter the boundary: only host events are decided.
+    assert seen == ["chat.delta", "chat.final", "execution.status"]
+
+
+async def test_business_delivery_invalid_result_rejected(tmp_path, business_bus):
+    app, _, _ = make_app(tmp_path)
+
+    async def delivery(event, ops, next_handler):
+        return object()
+
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    # The runtime owns the rejection: no local fallback branch remains here.
+    assert events[-1]["type"] == "RUN_ERROR"
+    assert events[-1]["code"] == "INTERNAL_ERROR"
+    assert events[-1]["message"] == "invalid business result"
+
+
+@pytest.mark.parametrize("mode", ["drop", "empty"])
+async def test_direct_response_delivery_drop_does_not_record_assistant_message(tmp_path, business_bus, mode):
+    from agent_gateway.extensions_v2.business_models import DeliveryPlan, DirectResponse, Dropped
+
+    app, _, store = make_app(tmp_path)
+    seen = []
+
+    async def normalize(event, ops, next_handler):
+        return DirectResponse("direct reply")
+
+    async def delivery(event, ops, next_handler):
+        seen.append((event.event_input.event, event.event_input.options))
+        return Dropped() if mode == "drop" else DeliveryPlan(())
+
+    business_bus.register_event_handler("gateway.message_normalize", normalize, {})
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert [event["type"] for event in events] == ["RUN_STARTED", "RUN_FINISHED"]
+    assert [event for event, _ in seen] == ["chat.final"] * 3
+    thread, active = store.load("alice", "thread")
+    assert active is None
+    assert [message["role"] for message in thread["messages"]] == ["user"]
+
+
+@pytest.mark.parametrize("decision", ["drop", "allow"])
+async def test_direct_response_text_frames_are_decided_per_frame(tmp_path, business_bus, decision):
+    from agent_gateway.extensions_v2.business_models import DirectResponse, Dropped
+
+    app, _, _ = make_app(tmp_path)
+    seen = []
+
+    async def normalize(event, ops, next_handler):
+        return DirectResponse("direct reply")
+
+    async def delivery(event, ops, next_handler):
+        seen.append(event.event_input.options.get("frame_types"))
+        return Dropped() if decision == "drop" else await next_handler(event)
+
+    business_bus.register_event_handler("gateway.message_normalize", normalize, {})
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert seen == [
+        ("TEXT_MESSAGE_START",), ("TEXT_MESSAGE_CONTENT",), ("TEXT_MESSAGE_END",),
+    ]
+    types = [event["type"] for event in events]
+    if decision == "drop":
+        assert types == ["RUN_STARTED", "RUN_FINISHED"]
+    else:
+        assert types == ["RUN_STARTED", "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT",
+                         "TEXT_MESSAGE_END", "RUN_FINISHED"]
+
+
+@pytest.mark.parametrize(
+    "dropped_frame", ["TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END"],
+)
+async def test_direct_response_partial_frame_drop_suppresses_whole_message(
+    tmp_path, business_bus, dropped_frame,
+):
+    from agent_gateway.extensions_v2.business_models import DirectResponse, Dropped
+
+    app, _, store = make_app(tmp_path)
+    seen = []
+
+    async def normalize(event, ops, next_handler):
+        return DirectResponse("direct reply")
+
+    async def delivery(event, ops, next_handler):
+        frame_types = event.event_input.options.get("frame_types")
+        seen.append(frame_types)
+        if frame_types == (dropped_frame,):
+            return Dropped()
+        return await next_handler(event)
+
+    business_bus.register_event_handler("gateway.message_normalize", normalize, {})
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    # All three decisions are collected before anything is sent, so dropping a
+    # single frame suppresses the whole message instead of orphaning the others.
+    assert seen == [
+        ("TEXT_MESSAGE_START",), ("TEXT_MESSAGE_CONTENT",), ("TEXT_MESSAGE_END",),
+    ]
+    assert [event["type"] for event in events] == ["RUN_STARTED", "RUN_FINISHED"]
+    thread, active = store.load("alice", "thread")
+    assert active is None
+    assert [message["role"] for message in thread["messages"]] == ["user"]
+
+
+async def test_direct_response_frame_rejection_sends_no_frame(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import DirectResponse, Rejected
+
+    app, _, store = make_app(tmp_path)
+
+    async def normalize(event, ops, next_handler):
+        return DirectResponse("direct reply")
+
+    async def delivery(event, ops, next_handler):
+        if event.event_input.options.get("frame_types") == ("TEXT_MESSAGE_END",):
+            return Rejected("FORBIDDEN", "delivery rejected")
+        return await next_handler(event)
+
+    business_bus.register_event_handler("gateway.message_normalize", normalize, {})
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    # The rejected plan ends the run with a protocol error before any frame is
+    # sent, so no orphaned frame reaches the client.
+    assert [event["type"] for event in events] == ["RUN_STARTED", "RUN_ERROR"]
+    assert events[-1]["code"] == "FORBIDDEN"
+    thread, active = store.load("alice", "thread")
+    assert active is None
+    assert [message["role"] for message in thread["messages"]] == []
+

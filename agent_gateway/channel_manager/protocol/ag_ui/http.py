@@ -29,8 +29,8 @@ from agent_gateway.common.security.ws_origin import (
 from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled
 from agent_gateway.extensions_v2.business_models import (
     AdmissionInput, Admitted, AnonymousPrincipal, BoundSession, BusinessContext,
-    DirectResponse, Dropped, IdentityInput, NormalizeInput, NormalizeResult, ProjectInput,
-    ProjectedFrames, ProtocolFrame, RecipientSpec, Rejected, ResolvedPrincipal,
+    DeliveryInput, DeliveryPlan, DirectResponse, Dropped, IdentityInput, NormalizeInput, NormalizeResult,
+    ProjectInput, ProjectedFrames, ProtocolFrame, RecipientSpec, Rejected, ResolvedPrincipal,
     SessionBindInput,
 )
 from agent_gateway.extensions_v2.business_runtime import invoke_business
@@ -45,6 +45,14 @@ RUN_PATH = "/api/ag-ui/run"
 MAX_BODY_BYTES = 2 * 1024 * 1024
 ANONYMOUS_PRINCIPAL = "anonymous"
 _T = TypeVar("_T")
+# Host interactions EventMapper.consume() rejects. A delivery decision must never
+# suppress them, so this mirror of events.py keeps those host facts reachable.
+# A tuple keeps membership hashable-free: a malformed host event_type stays safe.
+UNSUPPORTED_HOST_INTERACTIONS = (
+    "chat.ask_user", "chat.ask_user_question", "chat.confirm", "chat.permission",
+    "chat.interrupt", "plan.approval_required", "ask_user", "confirm", "permission",
+    "interrupt",
+)
 
 
 @dataclass(frozen=True)
@@ -470,8 +478,103 @@ def attach_ag_ui_routes(
         entered = False
         recipient = RecipientSpec("ag-ui", run.run_id, run.thread_id)
         projection_context = replace(context, phase="event_project")
+        delivery_context = replace(context, phase="delivery_decide")
+
+        async def delivery(event: str, payload: dict[str, Any],
+                           options: dict[str, Any] | None = None) -> bool:
+            """Decide whether one outbound unit may be delivered to the client.
+
+            The boundary speaks a single vocabulary: ``event`` is always a host
+            event name and ``payload`` always keeps the host payload shape. Frames
+            the gateway synthesizes itself (a DirectResponse text message) are
+            reported as ``chat.final`` and name the single AG-UI frame the decision
+            covers in ``options["frame_types"]``, so extensions never see AG-UI
+            event names or AG-UI payload shapes here. Only ``targets`` may be
+            changed: an extension that rewrites ``event`` or ``payload`` is
+            rejected instead of being silently ignored.
+
+            ``DeliveryPlan.deduplication_key`` is not consumed: the gateway does
+            not deduplicate deliveries.
+
+            Args:
+                event: Host event name of the payload.
+                payload: Host payload of that event.
+                options: Boundary options; only ``frame_types`` is set today.
+
+            Returns:
+                True when the payload may be delivered.
+
+            Raises:
+                AGUIError: The decision rejects the run, or asks for a plan this
+                    boundary cannot honour.
+            """
+
+            async def native(value):
+                if value.event != event or value.payload != payload:
+                    return Rejected(
+                        "NOT_SUPPORTED",
+                        "native AG-UI delivery does not support event or payload changes",
+                    )
+                return DeliveryPlan(value.targets)
+
+            decision = await invoke_business(
+                "gateway.delivery_decide",
+                DeliveryInput(delivery_context, event, payload, (recipient,), options or {}), native,
+            )
+            if isinstance(decision, Rejected):
+                raise AGUIError(decision.message or decision.code, decision.code)
+            if isinstance(decision, Dropped):
+                return False
+            # invoke_business converges every result onto DeliveryPlan, Dropped or
+            # Rejected; validate_result only checks the type, never the targets.
+            targets = decision.targets
+            if not isinstance(targets, tuple) or any(
+                    not isinstance(target, RecipientSpec) for target in targets):
+                raise AGUIError("invalid AG-UI delivery targets", "NOT_SUPPORTED", 502)
+            if not targets:
+                return False
+            if targets != (recipient,):
+                raise AGUIError("AG-UI response cannot deliver to another recipient", "NOT_SUPPORTED", 502)
+            return True
+
+        def is_terminal_payload(payload: dict[str, Any]) -> bool:
+            """Report whether the payload carries the execution outcome.
+
+            Only the execution outcome ends the stream. A ``chat.final`` that
+            projects to zero frames is a legal host repetition, not a failure.
+            """
+            return (
+                payload.get("event_type") == EXECUTION_STATUS
+                and payload.get("state") in {"completed", "waiting_client_tools"}
+            )
+
+        def is_undroppable_payload(payload: dict[str, Any]) -> bool:
+            """Report whether a delivery decision must never suppress this payload.
+
+            Mirrors ``EventMapper.consume``: payloads that record mapper state or
+            whose projection reports a host failure are host facts, so dropping
+            them would fork the thread from the host or hide the failure.
+            """
+            event_type = payload.get("event_type")
+            if event_type == EXECUTION_STATUS or event_type in (
+                    "chat.client_tool_request", "chat.error", "runtime.error"):
+                return True
+            if not event_type and payload.get("error"):
+                return True
+            return event_type in UNSUPPORTED_HOST_INTERACTIONS or bool(payload.get("interrupts"))
 
         async def project(mapper: EventMapper, payload: dict[str, Any]) -> list[BaseEvent]:
+            event_name = str(payload.get("event_type", ""))
+            if not await delivery(event_name, payload):
+                if is_terminal_payload(payload):
+                    raise AGUIError("terminal execution frame cannot be dropped", "INVALID_PROJECTION", 502)
+                if is_undroppable_payload(payload):
+                    raise AGUIError("host fact cannot be dropped", "INVALID_PROJECTION", 502)
+                # A delivery drop must not hide a native projection protocol
+                # error: preview the payload against the mapper and only keep
+                # the original mapper when native would accept it.
+                mapper.preview(deepcopy(payload))
+                return []
             async def native(value):
                 return ProjectedFrames(tuple(
                     ProtocolFrame(event.type, event) for event in mapper.preview(deepcopy(value.payload))
@@ -485,8 +588,7 @@ def attach_ag_ui_routes(
             if isinstance(result, Rejected):
                 raise AGUIError(result.message or result.code, result.code)
             if isinstance(result, Dropped):
-                if (payload.get("event_type") == EXECUTION_STATUS
-                        and payload.get("state") in {"completed", "waiting_client_tools"}):
+                if is_terminal_payload(payload):
                     raise AGUIError("terminal execution frame cannot be dropped", "INVALID_PROJECTION", 502)
                 return []
             if not isinstance(result, ProjectedFrames):
@@ -499,8 +601,7 @@ def attach_ag_ui_routes(
                 encoder.encode(event)
                 frames.append(event)
             if not frames:
-                if (payload.get("event_type") == EXECUTION_STATUS
-                        and payload.get("state") in {"completed", "waiting_client_tools"}):
+                if is_terminal_payload(payload):
                     raise AGUIError(
                         "terminal execution projection produced no frames", "INVALID_PROJECTION", 502,
                     )
@@ -520,22 +621,39 @@ def attach_ag_ui_routes(
             dispatched = False
             rejected = False
             try:
-                yield encoder.encode(RunStartedEvent(thread_id=run.thread_id, run_id=run.run_id, protocol_version="1.0"))
+                # Lifecycle frames are protocol-mandatory: no delivery decision runs for them.
+                yield encoder.encode(RunStartedEvent(
+                    thread_id=run.thread_id, run_id=run.run_id, protocol_version="1.0",
+                ))
                 if terminal_input:
                     if isinstance(normalized, Rejected):
                         raise AGUIError(normalized.message or normalized.code, normalized.code)
                     direct_value = ""
+                    direct_delivered = False
                     if isinstance(normalized, DirectResponse):
                         direct_value = normalized.value
                         if not isinstance(direct_value, str):
                             raise AGUIError("direct response must be text", "NOT_SUPPORTED")
                         if direct_value:
-                            for event in (
+                            frames = (
                                 TextMessageStartEvent(message_id=claim.request_id, role="assistant"),
                                 TextMessageContentEvent(message_id=claim.request_id, delta=direct_value),
                                 TextMessageEndEvent(message_id=claim.request_id),
-                            ):
-                                yield encoder.encode(event)
+                            )
+                            # AG-UI pairs these three frames into one assistant message:
+                            # collect a decision per frame before sending anything and
+                            # deliver the message only when every frame is allowed, so a
+                            # client never receives an orphaned frame.
+                            direct_payload = {"event_type": "chat.final", "content": direct_value}
+                            decisions = []
+                            for frame in frames:
+                                decisions.append(await delivery("chat.final", direct_payload, {
+                                    "frame_types": (str(getattr(frame.type, "value", frame.type)),),
+                                }))
+                            direct_delivered = all(decisions)
+                            if direct_delivered:
+                                for event in frames:
+                                    yield encoder.encode(event)
                     # DirectResponse 和 Dropped 都已消费本次输入：登记客户端已发送的
                     # 消息、清空待提交的工具批，避免下一次 run 因历史不同步或
                     # pending 残留而永久失败。
@@ -547,9 +665,9 @@ def attach_ag_ui_routes(
                         if message.role == "tool":
                             ref["tool_call_id"] = message.tool_call_id
                         thread["messages"].append(ref)
-                    # 空文本不会下发 TextMessage 事件，客户端历史里没有这条 assistant
+                    # 空文本或全部被 delivery 丢弃时客户端历史里没有这条 assistant
                     # 消息；登记它会让下一次 run 触发 HISTORY_MISMATCH。
-                    if direct_value:
+                    if direct_delivered:
                         thread["messages"].append({
                             "id": claim.request_id, "role": "assistant",
                             "request_id": claim.request_id, "local": True,
@@ -617,10 +735,17 @@ def attach_ag_ui_routes(
                 if isinstance(exc, TimeoutError):
                     exc = AGUIError("execution timed out", "EXECUTION_TIMEOUT", 504)
                 logger.warning("AG-UI execution failed request_id=%s code=%s", claim.request_id, getattr(exc, "code", "INTERNAL_ERROR"))
-                yield encoder.encode(RunErrorEvent(
-                    message=str(exc) if isinstance(exc, AGUIError) else "Gateway execution failed",
-                    code=exc.code if isinstance(exc, AGUIError) else "INTERNAL_ERROR",
-                ))
+                try:
+                    error_frame = encoder.encode(RunErrorEvent(
+                        message=str(exc) if isinstance(exc, AGUIError) else "Gateway execution failed",
+                        code=exc.code if isinstance(exc, AGUIError) else "INTERNAL_ERROR",
+                    ))
+                except Exception:
+                    # Abort the response instead of ending the stream silently:
+                    # a client waiting for a terminal frame must not hang.
+                    logger.warning("AG-UI error frame encoding failed request_id=%s", claim.request_id)
+                    raise
+                yield error_frame
             finally:
                 # A lost final COMMIT acknowledgement is ambiguous. Never cancel a
                 # completed host or attempt a second write over its successor.
