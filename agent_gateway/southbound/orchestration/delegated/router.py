@@ -1171,10 +1171,6 @@ class DelegatedRouter(SouthboundAgentClient):
         user_id: str | None,
         timeout: float | None = None,
     ) -> AgentResponse:
-        response: AgentResponse | None = None
-        native_result: Cancelled | AlreadyTerminal | CancelNotFound | Rejected | None = None
-        native_exception: Exception | None = None
-        native_task: asyncio.Task[Cancelled | AlreadyTerminal | CancelNotFound | Rejected] | None = None
         source_params = dict(envelope.params) if isinstance(envelope.params, Mapping) else {}
         initial_run_id = source_params.get("run_id")
         if not _is_cancel_intent(envelope):
@@ -1184,33 +1180,14 @@ class DelegatedRouter(SouthboundAgentClient):
                 envelope, session_id=session_id, group_id=group_id, bot_id=bot_id,
                 request_id=request_id, user_id=user_id, timeout=timeout,
             )
-        if initial_run_id is not None and not isinstance(initial_run_id, str):
-            return AgentResponse(
-                request_id=str(envelope.request_id or request_id),
-                channel_id=str(envelope.channel or "web"), ok=False,
-                payload={"code": "INVALID_ARGUMENT", "error": "cancel run_id must be text"},
-            )
-        initial_reason_raw = source_params.get("reason")
-        if initial_reason_raw is not None and not isinstance(initial_reason_raw, str):
-            return AgentResponse(
-                request_id=str(envelope.request_id or request_id),
-                channel_id=str(envelope.channel or "web"), ok=False,
-                payload={"code": "INVALID_ARGUMENT", "error": "cancel reason must be text"},
-            )
-        initial_reason = initial_reason_raw or ""
+        initial_reason = source_params.get("reason") or ""
+        native_records: list[tuple[Any, AgentResponse | None, Exception | None]] = []
 
         async def execute_native(
             value: CancelInput,
-        ) -> Cancelled | AlreadyTerminal | CancelNotFound | Rejected:
-            nonlocal response, native_exception
+        ) -> tuple[Cancelled | AlreadyTerminal | CancelNotFound | Rejected, AgentResponse | None, Exception | None]:
             run_id = value.run_id
             reason = value.reason
-            if run_id is not None and not isinstance(run_id, str):
-                return Rejected("INVALID_ARGUMENT", "cancel run_id must be text")
-            if not isinstance(reason, str):
-                return Rejected("INVALID_ARGUMENT", "cancel reason must be text")
-            if initial_run_id is not None and run_id is None:
-                return Rejected("FORBIDDEN", "a targeted cancel cannot widen to the whole session")
             current = envelope
             try:
                 if run_id != initial_run_id or reason != initial_reason:
@@ -1228,36 +1205,55 @@ class DelegatedRouter(SouthboundAgentClient):
                     group_id=group_id, bot_id=bot_id, request_id=request_id,
                     user_id=user_id, timeout=timeout,
                 )
-                native_exception = None
             except Exception as exc:
-                native_exception = exc
                 logger.warning(
                     "[RuntimeRouted] interrupt failed: session=%s err=%s",
                     current.session_id or session_id,
                     exc,
                 )
                 code = str(getattr(exc, "code", None) or "CANCEL_FAILED")
-                return Rejected(code, str(exc))
+                return Rejected(code, str(exc)), None, exc
             payload = response.payload if isinstance(response.payload, dict) else {}
             if not response.ok or payload.get("success") is False:
-                return Rejected(str(payload.get("code") or "CANCEL_REJECTED"), str(payload.get("error") or "cancel rejected"))
+                return Rejected(
+                    str(payload.get("code") or "CANCEL_REJECTED"),
+                    str(payload.get("error") or "cancel rejected"),
+                ), response, None
             if payload.get("already_terminal"):
-                return AlreadyTerminal(run_id)
+                return AlreadyTerminal(run_id), response, None
             if payload.get("not_found"):
-                return CancelNotFound(run_id)
-            return Cancelled(({"session_id": session_id, "run_id": run_id},))
+                return CancelNotFound(run_id), response, None
+            return Cancelled(({"session_id": session_id, "run_id": run_id},)), response, None
+
+        native_tasks: list[tuple[Any, Any, asyncio.Task[Any]]] = []
 
         async def native(
             value: CancelInput,
         ) -> Cancelled | AlreadyTerminal | CancelNotFound | Rejected:
-            nonlocal native_result, native_task
-            if native_task is None:
+            task = None
+            for known_run, known_reason, known_task in native_tasks:
+                if known_run == value.run_id and known_reason == value.reason:
+                    task = known_task
+                    break
+            if task is None:
                 # ``ops.gateway.cancel`` bypasses the runtime result cache, so
-                # every re-entrant caller shares the first cancel fan-out.
-                native_task = asyncio.ensure_future(execute_native(value))
-                native_task.add_done_callback(_consume_task_exception)
-            native_result = await asyncio.shield(native_task)
-            return native_result
+                # re-entrant callers for the same cancel share one fan-out;
+                # changing the cancel target remains an independent action.
+                async def run() -> Any:
+                    result, response, error = await execute_native(value)
+                    native_records.append((result, response, error))
+                    return result
+
+                task = asyncio.ensure_future(run())
+                task.add_done_callback(_consume_task_exception)
+                native_tasks.append((value.run_id, value.reason, task))
+            return await asyncio.shield(task)
+
+        def native_record(result: Any) -> tuple[AgentResponse | None, Exception | None]:
+            for known, known_response, known_error in native_records:
+                if known is result:
+                    return known_response, known_error
+            return None, None
 
         principal = str(user_id or "").strip() or None
         operation_context = _CancelOperationContext.from_params(source_params)
@@ -1267,42 +1263,47 @@ class DelegatedRouter(SouthboundAgentClient):
             provenance="transport" if principal else "anonymous",
             attributes=operation_context.as_attributes(),
         )
-        result = await invoke_business(
-            "gateway.southbound_cancel",
-            CancelInput(context, source="delegated_router", run_id=initial_run_id,
-                        request_id=str(envelope.request_id or request_id), reason=initial_reason),
-            native,
-        )
-        if response is not None and result is native_result:
+        value = CancelInput(context, source="delegated_router", run_id=initial_run_id,
+                            request_id=str(envelope.request_id or request_id), reason=initial_reason)
+        result = await invoke_business("gateway.southbound_cancel", value, native)
+        response, native_exception = native_record(result)
+        if native_exception is not None:
+            raise native_exception
+        if response is not None:
             return response
         if not isinstance(result, (Cancelled, AlreadyTerminal, CancelNotFound, Rejected)):
             result = Rejected("INVALID_ARGUMENT", "unsupported cancel result")
-        if isinstance(result, Rejected):
-            if native_exception is not None and result is native_result:
-                raise native_exception
-            return AgentResponse(request_id=str(envelope.request_id or request_id), channel_id=str(envelope.channel or "web"),
-                                 ok=False, payload={"code": result.code, "error": result.message})
-        payload = {"event_type": "chat.interrupt_result", "success": True, "session_id": session_id}
-        if isinstance(result, AlreadyTerminal):
-            payload["already_terminal"] = True
-        elif isinstance(result, CancelNotFound):
-            payload["not_found"] = True
-        else:
+        if isinstance(result, Cancelled):
             targets = result.targets
             if not isinstance(targets, (list, tuple)) or not all(
                 isinstance(target, Mapping) for target in targets
             ):
-                return AgentResponse(
-                    request_id=str(envelope.request_id or request_id),
-                    channel_id=str(envelope.channel or "web"), ok=False,
-                    payload={"code": "INVALID_ARGUMENT", "error": "invalid cancel targets"},
-                )
-            payload["cancelled_runs"] = [dict(target) for target in targets]
-        verdict = response.payload if response is not None and isinstance(response.payload, Mapping) else {}
-        for key in ("intent", "target_request_id", "stop_confirmed", "work_stopped", "outcome",
-                    "message", "has_active_task", "resumable", "cancelled_tools"):
-            if key in verdict:
-                payload[key] = verdict[key]
+                if native_records:
+                    result, response, native_exception = native_records[-1]
+                else:
+                    result = await native(value)
+                    response, native_exception = native_record(result)
+                if native_exception is not None:
+                    raise native_exception
+                if response is not None:
+                    return response
+        if response is None and native_records:
+            response = native_records[-1][1]
+        if isinstance(result, Rejected):
+            payload = dict(response.payload) if response is not None and isinstance(response.payload, Mapping) else {}
+            payload["code"] = result.code
+            payload["error"] = result.message
+            payload["success"] = False
+            return AgentResponse(request_id=str(envelope.request_id or request_id), channel_id=str(envelope.channel or "web"),
+                                 ok=False, payload=payload)
+        payload = dict(response.payload) if response is not None and isinstance(response.payload, Mapping) else {}
+        payload.update({"event_type": "chat.interrupt_result", "success": True, "session_id": session_id})
+        if isinstance(result, AlreadyTerminal):
+            payload["already_terminal"] = True
+        elif isinstance(result, CancelNotFound):
+            payload["not_found"] = True
+        elif isinstance(result, Cancelled):
+            payload["cancelled_runs"] = [dict(target) for target in result.targets]
         return AgentResponse(request_id=str(envelope.request_id or request_id), channel_id=str(envelope.channel or "web"),
                              ok=True, payload=payload)
 

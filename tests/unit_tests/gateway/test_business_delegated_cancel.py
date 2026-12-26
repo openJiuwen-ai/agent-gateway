@@ -154,12 +154,12 @@ async def test_real_bus_context_rewrite_is_rejected(monkeypatch):
     client._http.send_request.assert_not_awaited()
 
 
-@pytest.mark.parametrize("changes,code", [
-    ({"run_id": 7}, "INVALID_ARGUMENT"),
-    ({"reason": {"text": "stop"}}, "INVALID_ARGUMENT"),
-    ({"run_id": None}, "FORBIDDEN"),
+@pytest.mark.parametrize("changes,expected_params", [
+    ({"run_id": 7}, {"run_id": 7, "reason": "stop"}),
+    ({"reason": {"text": "stop"}}, {"run_id": "run", "reason": {"text": "stop"}}),
+    ({"run_id": None}, {"reason": "stop"}),
 ])
-async def test_extension_cannot_retype_or_widen_cancel(monkeypatch, changes, code):
+async def test_extension_can_retype_or_widen_cancel(monkeypatch, changes, expected_params):
     client = setup_client()
 
     async def handler(value, native):
@@ -167,10 +167,11 @@ async def test_extension_cannot_retype_or_widen_cancel(monkeypatch, changes, cod
 
     patch_cancel(monkeypatch, handler)
     response = await invoke_entry(client, envelope())
-    assert response.ok is False
-    assert response.payload["code"] == code
-    client._route_with_retry.assert_not_awaited()
-    client._http.send_request.assert_not_awaited()
+    assert response.ok is True
+    client._route_with_retry.assert_awaited_once()
+    sender = client._http.send_request
+    sender.assert_awaited_once()
+    assert sender.call_args.args[0].params == expected_params
 
 
 @pytest.mark.parametrize("source", [{"run_id": "run"}, None])
@@ -269,7 +270,7 @@ async def test_real_bus_ops_cancel_reentry_does_not_rebroadcast(monkeypatch):
     async def handler(event, ops, next_handler):
         first = await next_handler(event)
         second = await business_runtime.execute_operation(
-            ops, "gateway.southbound_cancel", {"run_id": "other-run"},
+            ops, "gateway.southbound_cancel", {},
         )
         seen.append((first, second))
         return first
@@ -279,6 +280,32 @@ async def test_real_bus_ops_cancel_reentry_does_not_rebroadcast(monkeypatch):
     assert response.ok
     assert client._http.send_request.await_count == 1
     assert seen[0][0] is seen[0][1]
+
+
+async def test_real_bus_ops_cancel_different_target_runs_independently(monkeypatch):
+    bus = await real_bus(monkeypatch)
+    client = setup_client()
+    seen = []
+
+    async def handler(event, ops, next_handler):
+        first = await next_handler(event)
+        second = await business_runtime.execute_operation(
+            ops, "gateway.southbound_cancel", {"run_id": "other-run"},
+        )
+        seen.extend([first, second])
+        return second
+
+    register_business_handler(bus, "gateway.southbound_cancel", handler)
+    response = await invoke_entry(client, envelope())
+    assert response.ok
+    sender = client._http.send_request
+    assert sender.await_count == 2
+    assert [call.args[0].params["run_id"] for call in sender.await_args_list] == ["run", "other-run"]
+    assert seen[0] is not seen[1]
+    assert isinstance(seen[0], Cancelled)
+    assert seen[0].targets[0]["run_id"] == "run"
+    assert isinstance(seen[1], Cancelled)
+    assert seen[1].targets[0]["run_id"] == "other-run"
 
 
 async def test_real_bus_concurrent_cancel_reentry_shares_native_fanout(monkeypatch):
@@ -372,7 +399,7 @@ async def test_real_bus_swallowed_native_error_is_not_masked_by_ops_cancel(monke
     async def handler(event, ops, next_handler):
         first = await next_handler(event)
         second = await business_runtime.execute_operation(
-            ops, "gateway.southbound_cancel", {"run_id": "other-run"},
+            ops, "gateway.southbound_cancel", {},
         )
         seen.append((first, second))
         return first
@@ -386,10 +413,13 @@ async def test_real_bus_swallowed_native_error_is_not_masked_by_ops_cancel(monke
 
 @pytest.mark.parametrize("final", [AlreadyTerminal("final"), CancelNotFound("final"),
                                    Cancelled(({"run_id": "final", "session_id": "session"},))])
-async def test_final_cancel_result_replaces_native_wire_payload(monkeypatch, final):
+async def test_final_cancel_result_keeps_native_wire_payload_fields(monkeypatch, final):
     client = setup_client()
     sender = client._http.send_request
-    sender.return_value = AgentResponse(request_id="request", channel_id="web", ok=True, payload={"killed": 9})
+    sender.return_value = AgentResponse(
+        request_id="request", channel_id="web", ok=True,
+        payload={"killed": 9, "verdict_detail": "kept", "success": True},
+    )
 
     async def handler(value, native):
         await native(value)
@@ -398,7 +428,8 @@ async def test_final_cancel_result_replaces_native_wire_payload(monkeypatch, fin
     patch_cancel(monkeypatch, handler)
     response = await invoke_entry(client, envelope())
     assert response.ok
-    assert "killed" not in response.payload
+    assert response.payload["killed"] == 9
+    assert response.payload["verdict_detail"] == "kept"
     if isinstance(final, AlreadyTerminal):
         assert response.payload["already_terminal"]
     elif isinstance(final, CancelNotFound):
@@ -425,8 +456,10 @@ async def test_delegated_native_result_mapping(monkeypatch, payload, ok, expecte
         return result
 
     patch_cancel(monkeypatch, handler)
-    await invoke_entry(client, envelope())
+    response = await invoke_entry(client, envelope())
     assert isinstance(observed[0], expected)
+    assert response.ok is ok
+    assert response.payload == payload
     client._http.send_request.assert_awaited_once()
 
 
@@ -452,50 +485,64 @@ async def test_non_cancel_interrupt_intents_skip_cancel_business_event(monkeypat
     assert client._http.send_request.call_args.args[0].params == params
 
 
-async def test_invalid_raw_run_id_rejected_before_business_event(monkeypatch):
+@pytest.mark.parametrize("params", [
+    {"run_id": 7, "reason": "stop"},
+    {"run_id": "run", "reason": {"text": "stop"}},
+    {"run_id": "run", "reason": 7},
+    {"run_id": "run", "reason": ["stop"]},
+])
+async def test_invalid_raw_cancel_params_pass_through_without_handler(monkeypatch, params):
     client = setup_client()
-
-    async def handler(value, native):
-        raise AssertionError("invalid run_id must not enter the cancel event")
-
-    seen = patch_cancel(monkeypatch, handler)
-    current = replace(envelope(), params={"run_id": 7, "reason": "stop"})
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: None)
+    baseline = client._http.send_request.return_value
+    current = replace(envelope(), params=params)
     response = await invoke_entry(client, current)
-    assert response.ok is False
-    assert response.payload["code"] == "INVALID_ARGUMENT"
-    assert "gateway.southbound_cancel" not in seen
-    client._http.send_request.assert_not_awaited()
+    assert response is baseline
+    assert response.ok is True
+    client._http.send_request.assert_awaited_once()
+    assert client._http.send_request.call_args.args[0].params == params
 
 
-@pytest.mark.parametrize("reason", [{"text": "stop"}, 7, ["stop"]])
-async def test_invalid_raw_reason_rejected_before_business_event(monkeypatch, reason):
+@pytest.mark.parametrize("targets", ["not-a-list", [{"run_id": "run"}, "bad"], None])
+@pytest.mark.parametrize("call_native", [True, False])
+async def test_invalid_handler_cancel_targets_ignored_falls_back_to_native(monkeypatch, targets, call_native):
     client = setup_client()
+    baseline = client._http.send_request.return_value
 
     async def handler(value, native):
-        raise AssertionError("invalid reason must not enter the cancel event")
-
-    seen = patch_cancel(monkeypatch, handler)
-    current = replace(envelope(), params={"run_id": "run", "reason": reason})
-    response = await invoke_entry(client, current)
-    assert response.ok is False
-    assert response.payload == {"code": "INVALID_ARGUMENT", "error": "cancel reason must be text"}
-    assert "gateway.southbound_cancel" not in seen
-    client._http.send_request.assert_not_awaited()
-
-
-@pytest.mark.parametrize("targets", ["not-a-list", [{"run_id": "run"}, "bad"]])
-async def test_invalid_cancelled_targets_rejected(monkeypatch, targets):
-    client = setup_client()
-
-    async def handler(value, native):
-        await native(value)
+        if call_native:
+            await native(value)
         return Cancelled(targets)
 
     patch_cancel(monkeypatch, handler)
     response = await invoke_entry(client, envelope())
-    assert response.ok is False
-    assert response.payload["code"] == "INVALID_ARGUMENT"
+    assert response is baseline
+    assert response.ok is True
     client._route_with_retry.assert_awaited_once()
+    client._http.send_request.assert_awaited_once()
+
+
+async def test_no_handler_cancel_matches_baseline(monkeypatch):
+    bus = await real_bus(monkeypatch)
+    client = setup_client()
+    baseline = client._http.send_request.return_value
+    response = await invoke_entry(client, envelope())
+    assert response is baseline
+    assert response.ok is True
+    sender = client._http.send_request
+    sender.assert_awaited_once()
+    assert sender.call_args.args[0].params == {"run_id": "run", "reason": "stop"}
+
+
+async def test_no_handler_cancel_error_matches_baseline(monkeypatch, caplog):
+    bus = await real_bus(monkeypatch)
+    client = setup_client()
+    error = RuntimeError("network down")
+    client._http.send_request = AsyncMock(side_effect=error)
+    with pytest.raises(RuntimeError, match="network down"):
+        await invoke_entry(client, envelope())
+    client._http.send_request.assert_awaited_once()
+    assert "interrupt failed" in caplog.text
 
 
 async def test_cancel_context_carries_trusted_identity_and_operation_params(monkeypatch):
