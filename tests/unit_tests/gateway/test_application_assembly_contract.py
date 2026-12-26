@@ -786,8 +786,11 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     enterprise: bool, extension_client: bool,
 ) -> None:
     from agent_gateway.application import services
+    from agent_gateway.application import cron_startup
     from agent_gateway.common import config, external_providers
     from agent_gateway import cron, enterprise as enterprise_module, health_check, heartbeat, cleanup
+    from agent_gateway.cron import FileCronJobStore
+    from agent_gateway.cron.storage.db_store import GatewayDbCronJobStore
     from agent_gateway.extensions import registry, manager
     from agent_gateway.extensions import redis
     from agent_gateway.storage_assembly import setup
@@ -888,7 +891,16 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     inbound, outbound = object(), object()
     monkeypatch.setattr(im_inbound, 'IMInboundPipeline', Mock(return_value=inbound))
     monkeypatch.setattr(im_outbound, 'IMOutboundPipeline', Mock(return_value=outbound))
-    store = object()
+    cron_startup_kwargs = []
+
+    class CapturedCronStartup:
+        def __init__(self, *args, **kwargs):
+            cron_startup_kwargs.append(kwargs)
+            self.wait_ready = AsyncMock()
+            self.stop = AsyncMock()
+
+    monkeypatch.setattr(cron_startup, 'CronStartup', CapturedCronStartup)
+    store = GatewayDbCronJobStore() if enterprise else FileCronJobStore(path=Path("cron_jobs.json"))
     monkeypatch.setattr(cron, 'create_gateway_cron_store', AsyncMock(return_value=store))
     monkeypatch.setattr(model_migration, 'migrate_legacy_cron_selections', AsyncMock())
     scheduler = SimpleNamespace(
@@ -963,6 +975,7 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
         scheduler.set_credential_access.assert_called_once_with(value.credential_access)
         controller.set_credential_access.assert_called_once_with(value.credential_access)
         handler.set_credential_access.assert_called_once_with(value.credential_access)
+        assert cron_startup_kwargs == [{}]
         assert value.credential_update_sink._message_handler is handler
         scheduler.start.assert_not_awaited()
         cm.start_dispatch.assert_not_awaited()
