@@ -194,6 +194,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261211_1715_gateway_message_normalize_event](features/F_20261211_1715_gateway_message_normalize_event.md) | F | Gateway 消息规范化事件边界纵切 | GuoRen868 | 无独立 D：从既有 13 事件边界候选中抽取单个事件纵切，未单独建立设计文档；事件契约与运行时约束以 business_models.py / business_runtime.py 为准。 |
+| [F_20261222_2157_acp-prompt-copies](features/F_20261222_2157_acp-prompt-copies.md) | F | ACP 派发 prompt 时复用已隔离的参数和内容块 | mingo007 | 无独立 D：仅优化 ACP 桥接器内部的请求组装，不改变协议、身份、会话绑定或消息字段。 |
 
 <a id="module-channel_manager-protocol-ag_ui"></a>
 
