@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import shlex
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,6 +30,82 @@ from agent_gateway.routing.session_sharing import RoutingTarget
 logger = logging.getLogger(__name__)
 
 
+def _split_windows_command_line(command: str) -> list[str]:
+    """Parse a Windows command line following Microsoft CommandLineToArgvW rules.
+
+    Supports embedded quotes (e.g. ``--flag="a b"``), escaped quotes (``\\"``),
+    doubled quotes inside quoted segments, Windows backslash paths, and empty
+    quoted arguments (``""``). Raises ``ValueError`` on unterminated quotes.
+    """
+    args: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    has_token = False
+    i = 0
+    n = len(command)
+
+    while i < n:
+        ch = command[i]
+        if not in_quotes and ch in (" ", "\t"):
+            if has_token:
+                args.append("".join(buf))
+                buf.clear()
+                has_token = False
+            i += 1
+            continue
+
+        has_token = True
+        if ch == "\\":
+            bs_count = 0
+            while i < n and command[i] == "\\":
+                bs_count += 1
+                i += 1
+            if i < n and command[i] == '"':
+                buf.append("\\" * (bs_count // 2))
+                if bs_count % 2 == 1:
+                    buf.append('"')
+                else:
+                    if in_quotes and i + 1 < n and command[i + 1] == '"':
+                        buf.append('"')
+                        i += 1
+                    else:
+                        in_quotes = not in_quotes
+                i += 1
+            else:
+                buf.append("\\" * bs_count)
+            continue
+
+        if ch == '"':
+            if in_quotes and i + 1 < n and command[i + 1] == '"':
+                buf.append('"')
+                i += 2
+            else:
+                in_quotes = not in_quotes
+                i += 1
+            continue
+
+        buf.append(ch)
+        i += 1
+
+    if in_quotes:
+        raise ValueError("No closing quotation")
+    if has_token:
+        args.append("".join(buf))
+    return args
+
+
+def parse_bridge_command(command: str | list[str] | tuple[str, ...]) -> list[str]:
+    """Parse ``bridge_command`` into an argv list without invoking a shell."""
+    if isinstance(command, (list, tuple)):
+        return [str(part) for part in command]
+    text = (command or "").strip()
+    if not text:
+        return []
+    if os.name == "nt":
+        return _split_windows_command_line(text)
+    return shlex.split(text, posix=True)
+
+
 @dataclass
 class WhatsAppChannelConfig:
     enabled: bool = False
@@ -37,7 +114,7 @@ class WhatsAppChannelConfig:
     allow_from: list[str] = field(default_factory=list)
     default_jid: str = ""
     auto_start_bridge: bool = False
-    bridge_command: str = "node scripts/whatsapp-bridge.js"
+    bridge_command: str | list[str] = "node scripts/whatsapp-bridge.js"
     bridge_workdir: str = ""
     bridge_env: dict[str, str] = field(default_factory=dict)
 
@@ -87,7 +164,17 @@ class WhatsAppChannel(BaseChannel):
 
         self._running = True
         if self.config.auto_start_bridge:
-            await self._start_bridge_process()
+            bridge_started = await self._start_bridge_process()
+            if not bridge_started:
+                self._running = False
+                self._set_connection_state(
+                    "bridge_start_failed",
+                    bridge_ws_connected=False,
+                    whatsapp_connected=False,
+                    qr_pending=False,
+                )
+                logger.error("WhatsAppChannel start aborted: failed to start bridge process")
+                return
 
         self._connect_task = asyncio.create_task(self._reconnect_loop(), name="whatsapp-channel-connect")
         logger.info("WhatsAppChannel started")
@@ -164,14 +251,17 @@ class WhatsAppChannel(BaseChannel):
             },
         )
 
-    async def _start_bridge_process(self) -> None:
+    async def _start_bridge_process(self) -> bool:
         if self._bridge_process is not None and self._bridge_process.returncode is None:
-            return
+            return True
 
-        command = (self.config.bridge_command or "").strip()
-        if not command:
-            logger.warning("WhatsAppChannel auto_start_bridge enabled but bridge_command is empty")
-            return
+        raw_command = self.config.bridge_command
+        if isinstance(raw_command, str):
+            raw_command = raw_command.strip()
+        if not raw_command:
+            logger.error("WhatsAppChannel auto_start_bridge enabled but bridge_command is empty")
+            self._bridge_process = None
+            return False
 
         workdir = (self.config.bridge_workdir or "").strip()
         if not workdir:
@@ -182,15 +272,28 @@ class WhatsAppChannel(BaseChannel):
             env[str(key)] = str(value)
 
         try:
-            self._bridge_process = await asyncio.create_subprocess_shell(
-                command,
+            argv = parse_bridge_command(raw_command)
+        except ValueError as exc:
+            logger.error("WhatsApp bridge_command failed command-line parsing: %s", exc)
+            self._bridge_process = None
+            return False
+        if not argv or not argv[0]:
+            logger.error("WhatsApp bridge_command parsed to empty argument list")
+            self._bridge_process = None
+            return False
+
+        try:
+            self._bridge_process = await asyncio.create_subprocess_exec(
+                *argv,
                 cwd=workdir,
                 env=env,
             )
             logger.info("WhatsApp bridge process started: pid=%s", self._bridge_process.pid)
+            return True
         except Exception as exc:  # noqa: BLE001
-            logger.warning("WhatsApp bridge process start failed: %s", exc)
+            logger.error("WhatsApp bridge process start failed: %s", exc)
             self._bridge_process = None
+            return False
 
     async def _stop_bridge_process(self) -> None:
         process = self._bridge_process
