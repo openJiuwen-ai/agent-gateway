@@ -1949,6 +1949,34 @@ async def _pre_persist_large_media(
     )
 
 
+class _ControlProxyChannel:
+    """Channel stand-in that keeps one proxy response for a control boundary.
+
+    ``proxy_unary_request`` owns the request trace and the AgentServer error
+    mapping; a replaceable business boundary only needs its response as a
+    control result instead of an already delivered client frame.
+    """
+
+    def __init__(self, channel: Any) -> None:
+        self._channel = channel
+        self.response: dict[str, Any] | None = None
+
+    async def send_response(
+        self,
+        ws: Any,
+        req_id: Any,
+        *,
+        ok: bool,
+        payload: dict[str, Any] | None = None,
+        error: str | None = None,
+        code: str | None = None,
+    ) -> None:
+        self.response = {"ok": ok, "payload": payload, "error": error, "code": code}
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._channel, name)
+
+
 def _bind_session_close_release(channel: Any, message_handler: Any) -> None:
     """Route Session close cleanup to the owner of completion waits."""
     release = getattr(message_handler, "release_session_completion_waits", None)
@@ -3371,57 +3399,123 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         )
 
     async def _path_select_directory(ws, req_id, params, session_id, user_id=None):
-        """在 AgentServer 注入目录内选择项目目录（决策 D3：返回 AgentServer 侧绝对路径）。
+        """Select a directory through the replaceable southbound control boundary."""
+        from collections.abc import Mapping
+        from copy import deepcopy
 
-        经统一薄代理 E2A 转发目标 AgentServer（WorkspaceFileAdapter
-        PATH_SELECT_DIRECTORY，注入 workspace 内解析/校验，越界返回 BAD_REQUEST）。
-        """
         from e2a.message import ReqMethod
 
+        from agent_gateway.common.request_identity import (
+            WEB_IDENTITY_FIELDS, WEB_ROUTING_ID_FIELDS, apply_routing_metadata, web_routing_identity,
+        )
+        from agent_gateway.extensions_v2.business_models import (
+            BusinessContext, ControlApplied, ControlInput, ControlValue, Rejected,
+        )
+        from agent_gateway.extensions_v2.business_runtime import invoke_business
         from agent_gateway.routing.e2a_proxy import proxy_unary_request
 
-        # A local single-user deployment historically opened a native picker in
-        # the Gateway process.  Keep that UI contract there; AgentOS cannot use
-        # a deployment-side picker because it would expose the wrong machine and
-        # user directory.
         resolved_client = _resolve(agent_client)
-        if policies(resolved_client).native_file_picker:
-            if not isinstance(params, dict):
-                params = {}
-            initial_dir = params.get("initial_dir")
-            if initial_dir is not None and not isinstance(initial_dir, str):
-                await channel.send_response(
-                    ws, req_id, ok=False, error="initial_dir must be string", code="BAD_REQUEST",
-                )
-                return
-            from agent_gateway.channel_manager.web.directory_picker import (
-                select_directory_native,
-            )
-            try:
-                selected = await asyncio.to_thread(
-                    select_directory_native,
-                    initial_dir=initial_dir.strip() if isinstance(initial_dir, str) else None,
-                )
-            except Exception as exc:  # noqa: BLE001
-                await channel.send_response(ws, req_id, ok=False, error=str(exc), code="UNSUPPORTED")
-                return
-            await channel.send_response(
-                ws, req_id, ok=True,
-                payload={"path": selected, "cancelled": not bool(selected)},
-            )
-            return
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=resolved_client,
-            ws=ws,
-            req_id=req_id,
-            params=params,
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.PATH_SELECT_DIRECTORY,
-            label="path.select_directory",
+        native_picker = policies(resolved_client).native_file_picker
+        routing_metadata = deepcopy(apply_routing_metadata(None, getattr(ws, "_web_routing", None)))
+        routing_identity = web_routing_identity(routing_metadata)
+        routing_attributes = {
+            field: routing_identity[field]
+            for field in WEB_ROUTING_ID_FIELDS
+            if field in routing_identity
+        }
+        principal_id = user_id or routing_identity.get("user_id") or None
+        context = BusinessContext(
+            protocol="web", phase="southbound_control", principal_id=principal_id,
+            tenant_id=routing_identity.get("group_id"), session_id=session_id or None,
+            provenance="host" if principal_id else "anonymous",
+            attributes={"routing": routing_attributes} if routing_attributes else {},
         )
+        # Client identity never crosses the boundary: the trusted principal and
+        # routing identity stay in ``context`` / ``routing_metadata``.
+        control_args = {
+            key: value
+            for key, value in (params if isinstance(params, dict) else {}).items()
+            if key not in WEB_IDENTITY_FIELDS
+        }
+
+        async def native(value):
+            # Defense in depth: business_runtime already pins the trusted context.
+            if value.context != context:
+                return Rejected("FORBIDDEN", "trusted context cannot be replaced")
+            if value.operation != "path.select_directory" or value.target is not None:
+                return Rejected("NOT_SUPPORTED", "unsupported native control operation or target")
+            if not isinstance(value.args, Mapping):
+                return Rejected("BAD_REQUEST", "invalid path.select_directory arguments")
+            args = {key: item for key, item in value.args.items() if key not in WEB_IDENTITY_FIELDS}
+            if native_picker:
+                initial_dir = args.get("initial_dir")
+                if initial_dir is not None and not isinstance(initial_dir, str):
+                    return Rejected("BAD_REQUEST", "initial_dir must be string")
+                from agent_gateway.channel_manager.web.directory_picker import select_directory_native
+
+                try:
+                    selected = await asyncio.to_thread(
+                        select_directory_native,
+                        initial_dir=initial_dir.strip() if isinstance(initial_dir, str) else None,
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.exception(
+                        "[path.select_directory] native picker failed: req_id=%s session_id=%s",
+                        req_id, session_id,
+                    )
+                    return Rejected("UNSUPPORTED", "path.select_directory is unavailable")
+                return ControlValue({"path": selected, "cancelled": not bool(selected)})
+            # The proxy keeps the request trace binding and the AgentServer error
+            # mapping; the boundary turns its response into a control result.
+            proxy_channel = _ControlProxyChannel(channel)
+            await proxy_unary_request(
+                channel=proxy_channel,
+                agent_client=resolved_client,
+                ws=ws,
+                req_id=req_id,
+                params=args,
+                session_id=session_id,
+                user_id=user_id,
+                req_method=ReqMethod.PATH_SELECT_DIRECTORY,
+                label="path.select_directory",
+                metadata=deepcopy(routing_metadata),
+            )
+            response = proxy_channel.response or {}
+            if not response.get("ok"):
+                return Rejected(
+                    str(response.get("code") or "BAD_REQUEST"),
+                    str(response.get("error") or "path.select_directory failed"),
+                )
+            return ControlValue(response.get("payload"))
+
+        try:
+            result = await invoke_business(
+                "gateway.southbound_control",
+                ControlInput(context, "path.select_directory", control_args),
+                native,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "[path.select_directory] business invocation failed: req_id=%s session_id=%s",
+                req_id, session_id,
+            )
+            result = Rejected("INTERNAL_ERROR", "path.select_directory failed")
+        if isinstance(result, Rejected):
+            await channel.send_response(ws, req_id, ok=False, error=result.message, code=result.code)
+        elif isinstance(result, ControlValue):
+            await channel.send_response(ws, req_id, ok=True, payload=result.value)
+        elif isinstance(result, ControlApplied):
+            state = result.state
+            if not isinstance(state, Mapping):
+                await channel.send_response(
+                    ws, req_id, ok=False, error="invalid path.select_directory result", code="INTERNAL_ERROR",
+                )
+            else:
+                await channel.send_response(ws, req_id, ok=True, payload=dict(state))
+        else:
+            await channel.send_response(
+                ws, req_id, ok=False, error="invalid path.select_directory result", code="INTERNAL_ERROR",
+            )
 
     async def _path_select_files(ws, req_id, params, session_id, user_id=None):
         """枚举 AgentServer 注入目录下的可上传文件（决策 D3：返回 AgentServer 侧绝对路径）。
