@@ -36,6 +36,7 @@ from agent_gateway.message_handler.message_handler import MessageHandler
 from agent_gateway.routing.agent_client import AgentServerClient, AgentServerUnaryTimeout
 from agent_gateway.runtime.cron.cron_expr import is_croniter_no_next_date, next_cron_datetime
 from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES
+from agent_gateway.telemetry import bind_request_trace, current_request_trace, trace_operation
 from agent_gateway.common.request_identity import apply_routing_metadata
 
 logger = logging.getLogger(__name__)
@@ -1859,14 +1860,16 @@ class CronSchedulerService:
                 state.exec_request_id or chunk.request_id, state.exec_session_id,
             ):
                 chunk.payload = {**payload, "output_suppressed": True}
-        published = await self._message_handler.publish_stream_chunk(
-            chunk, session_id=state.exec_session_id,
-            request_metadata=apply_routing_metadata(
-                {CRON_SESSION_STREAM_KEY: True, "app_id": state.exec_app_id or ""},
-                {"user_id": state.exec_user_id or "", "group_id": state.exec_group_id or "",
-                 "bot_id": state.exec_bot_id or ""},
-            ),
-        )
+        # Web broadcasts have no originating socket and must not set the Cron run's outcome.
+        with bind_request_trace(None):
+            published = await self._message_handler.publish_stream_chunk(
+                chunk, session_id=state.exec_session_id,
+                request_metadata=apply_routing_metadata(
+                    {CRON_SESSION_STREAM_KEY: True, "app_id": state.exec_app_id or ""},
+                    {"user_id": state.exec_user_id or "", "group_id": state.exec_group_id or "",
+                     "bot_id": state.exec_bot_id or ""},
+                ),
+            )
         if published and str(payload.get("event_type") or "") in {"chat.error", "runtime.error"}:
             state.stream_error_seen = True
         return published
@@ -2618,32 +2621,39 @@ class CronSchedulerService:
                         "job_id=%s",
                         job.id,
                     )
-                if is_team_cron_mode(mode):
-                    timeout_seconds = resolve_cron_job_timeout_seconds(job)
-                    text, ok = await self._run_team_stream_job(
-                        envelope=envelope,
-                        exec_session_id=exec_session_id,
-                        cron_meta=cron_meta,
-                        mode=mode,
-                        timeout_seconds=timeout_seconds,
-                        state=state,
-                    )
-                    # Keep team writeback tied to a successful team result.
-                    record_session = ok
-                else:
-                    timeout_seconds = resolve_cron_job_timeout_seconds(job)
-                    # Some model adapters acknowledge a unary request with an
-                    # empty content envelope before their final answer is
-                    # available.  Cron must wait for chat.final, otherwise a
-                    # completed reminder is incorrectly reported as having no
-                    # result.  Keep normal user chats unchanged; only cron
-                    # execution uses the stream completion signal.
-                    envelope.is_stream = True
-                    text, ok, record_session = await self._run_stream_cron_job(
-                        envelope=envelope,
-                        timeout_seconds=timeout_seconds,
-                        state=state,
-                    )
+                timeout_seconds = resolve_cron_job_timeout_seconds(job)
+                # A run owns its chat, independently of the scheduler or a manual trigger.
+                with trace_operation("gw.cron.run", root=True, attributes={
+                    "request_id": envelope.request_id, "session_id": envelope.session_id,
+                    "channel_id": envelope.channel, "method": envelope.method,
+                }) as run:
+                    if run is not None:
+                        run.method = envelope.method  # Match the direct E2A delivery, not a derived RPC.
+                    if is_team_cron_mode(mode):
+                        text, ok = await self._run_team_stream_job(
+                            envelope=envelope,
+                            exec_session_id=exec_session_id,
+                            cron_meta=cron_meta,
+                            mode=mode,
+                            timeout_seconds=timeout_seconds,
+                            state=state,
+                        )
+                        # Keep team writeback tied to a successful team result.
+                        record_session = ok
+                    else:
+                        # A unary acknowledgement can be empty. Cron needs the final stream result.
+                        envelope.is_stream = True
+                        text, ok, record_session = await self._run_stream_cron_job(
+                            envelope=envelope,
+                            timeout_seconds=timeout_seconds,
+                            state=state,
+                        )
+                    if run is not None:
+                        if not ok:
+                            run.record_outcome("failed", reason="cron_result")
+                        elif run.outcome == "cancelled":
+                            # A complete team report or approval pause can close the reader early.
+                            run.outcome, run.reason = "success", ""
                 # 停在提问上时不把这一轮记成失败，也不取消智能体。
                 # 人点允许走这次点击自己的请求；写完后由消息处理擦掉纸条。
                 if state.status == "awaiting_approval":
@@ -3216,6 +3226,8 @@ class CronSchedulerService:
                 await self._cancel_agent_session(state, reason="interrupt")
             return result
         except asyncio.TimeoutError:
+            if run := current_request_trace():
+                run.record_outcome("timeout", reason="cron_timeout")
             timeout_min = max(1, int(timeout_seconds // 60))
             logger.warning(
                 "[Cron] stream request timed out after %ss request_id=%s",
@@ -3443,12 +3455,15 @@ class CronSchedulerService:
                 expected_execution_id=state.exec_execution_id if state is not None else None,
             )
             timeout_min = max(1, int(timeout_seconds // 60))
-            return _resolve_cron_team_timeout_result(
+            text, ok = _resolve_cron_team_timeout_result(
                 leader_text=str(round_state.get("leader_text") or ""),
                 workflow_text=str(round_state.get("workflow_text") or ""),
                 workflow_completed=bool(round_state.get("workflow_completed")),
                 timeout_min=timeout_min,
             )
+            if not ok and (run := current_request_trace()):
+                run.record_outcome("timeout", reason="cron_timeout")
+            return text, ok
         except Exception:
             logger.warning(
                 "[Cron] team stream failed request_id=%s",
