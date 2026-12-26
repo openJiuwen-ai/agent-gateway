@@ -7781,8 +7781,15 @@ class MessageHandler(ABC):
         tasks = getattr(self, "_fire_and_forget_tasks", None)
         if tasks is None:
             tasks = self._fire_and_forget_tasks = set()
+        leftovers = getattr(self, "_lingering_background_tasks", None)
         tasks.add(task)
-        task.add_done_callback(tasks.discard)
+
+        def _forget(done: asyncio.Task) -> None:
+            tasks.discard(done)
+            if leftovers is not None:
+                leftovers.discard(done)
+
+        task.add_done_callback(_forget)
         return task
 
     @staticmethod
@@ -7802,6 +7809,7 @@ class MessageHandler(ABC):
                 "[MessageHandler] 停机时留下的后台任务以异常结束: %s: %r",
                 task.get_name(),
                 exc,
+                exc_info=exc,
             )
 
     def spawn_background_task(
@@ -7821,8 +7829,15 @@ class MessageHandler(ABC):
         contract.
         """
         owned = getattr(self, "_fire_and_forget_tasks", None)
+        leftovers = getattr(self, "_lingering_background_tasks", None)
+        if leftovers is None:
+            leftovers = self._lingering_background_tasks = set()
         while owned:
-            tasks = tuple(owned)
+            # 上一轮超时留下的任务已在登记表里：不再重复 cancel/等待/挂回调，
+            # 否则同一次停机里第二次调用还会再等满一个超时窗口。
+            tasks = tuple(owned - leftovers)
+            if not tasks:
+                return
             for task in tasks:
                 if not task.done():
                     task.cancel()
@@ -7840,8 +7855,12 @@ class MessageHandler(ABC):
                     sorted(task.get_name() for task in pending),
                 )
                 # 遗留任务没人 await，异常必须由我们取走，否则 GC 时只剩一行
-                # "Task exception was never retrieved"。
+                # "Task exception was never retrieved"。登记到 leftovers 后再挂
+                # 回调，后续 drain 既不重复等待也不重复挂回调。
                 for task in pending:
+                    if task in leftovers:
+                        continue
+                    leftovers.add(task)
                     task.add_done_callback(self._consume_late_background_task_result)
                 return
 

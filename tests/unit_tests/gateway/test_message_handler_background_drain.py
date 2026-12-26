@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -99,10 +100,12 @@ async def test_leftover_task_result_is_consumed_when_it_fails_late(
         message_handler_module, "_BACKGROUND_TASK_DRAIN_TIMEOUT_SECONDS", 0.05
     )
     warnings: list[str] = []
+    warning_kwargs: list[dict[str, object]] = []
 
     class _Recorder:
-        def warning(self, fmt: str, *args: object) -> None:
+        def warning(self, fmt: str, *args: object, **kwargs: object) -> None:
             warnings.append(fmt % args)
+            warning_kwargs.append(dict(kwargs))
 
     monkeypatch.setattr(message_handler_module, "logger", _Recorder())
 
@@ -120,6 +123,40 @@ async def test_leftover_task_result_is_consumed_when_it_fails_late(
 
     assert any("停机时留下的后台任务以异常结束" in w for w in warnings), warnings
     assert any("late boom" in w for w in warnings), warnings
+    # 评审意见：异常日志要把堆栈带出来，否则只剩一行 repr。
+    assert any("exc_info" in kwargs for kwargs in warning_kwargs), warning_kwargs
+
+
+@pytest.mark.asyncio
+async def test_second_drain_in_same_stop_neither_waits_again_nor_duplicates_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同一次 stop_forwarding 会 drain 两次：第二次不得再等一个超时窗口，也不得重复挂回调。"""
+    monkeypatch.setattr(
+        message_handler_module, "_BACKGROUND_TASK_DRAIN_TIMEOUT_SECONDS", 0.2
+    )
+    warnings: list[str] = []
+
+    class _Recorder:
+        def warning(self, fmt: str, *args: object, **kwargs: object) -> None:
+            warnings.append(fmt % args)
+
+    monkeypatch.setattr(message_handler_module, "logger", _Recorder())
+
+    handler = _handler()
+    late = _LateFailureTask()
+    task = handler._track_background_task(asyncio.create_task(late(), name="late"))
+    await asyncio.wait_for(late.started.wait(), timeout=1.0)
+
+    await asyncio.wait_for(handler._drain_background_tasks(), timeout=2.0)
+    second_started = time.monotonic()
+    await asyncio.wait_for(handler._drain_background_tasks(), timeout=0.15)
+    assert time.monotonic() - second_started < 0.15
+
+    late.release.set()
+    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 1.0)
+
+    assert sum("停机时留下的后台任务以异常结束" in w for w in warnings) == 1, warnings
 
 
 @pytest.mark.asyncio
