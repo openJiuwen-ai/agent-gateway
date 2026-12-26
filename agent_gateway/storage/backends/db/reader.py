@@ -12,11 +12,34 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from agent_gateway.common.utils import logger
 
 _SAFE_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+class _ComparableValue:
+    """富类型组内的比较包装：优先原生比较，不可比较时退化为字符串序。
+
+    同一列混入 naive 与 aware datetime（或其他不可比较对象）时，sorted 会抛
+    TypeError；字符串序是确定且稳定的降级（检视意见）。aware datetime 先
+    归一为 UTC naive，使同一列内的时刻排序保持正确。
+    """
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: Any) -> None:
+        if isinstance(value, datetime) and value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        self.value = value
+
+    def __lt__(self, other: "_ComparableValue") -> bool:
+        try:
+            return bool(self.value < other.value)
+        except TypeError:
+            return str(self.value) < str(other.value)
 
 # foundation ``list_records`` 默认 limit=100；此处分页拉取全表行。
 # _PAGE_SIZE：单页行数；_TOTAL_LIMIT：安全上限，防止异常大表撑爆内存。
@@ -88,14 +111,33 @@ def sort_by_order(rows: list[dict[str, Any]], order_by: str) -> list[dict[str, A
     if not field:
         return rows
 
-    def _key(row: dict[str, Any]) -> Any:
+    def _key(row: dict[str, Any]) -> tuple:
+        # SQL ORDER BY 内存兜底语义：NULL 视为最小（ASC 最前 / DESC 最后，与
+        # sqlite 原生一致）。数值、字符串、其余富类型各自分组，组间首元素必
+        # 不同而短路，任何混合形态都不会跨类型比较抛 TypeError。
         value = row.get(field)
         if value is None:
-            return 0
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return value
+            return (-1, 0)
+        # 数值组内的 key 全部精确：int / Decimal 保留原值，数值串转 Decimal，
+        # 避免 float() 对超过 2^53 的整数（雪花 ID、纳秒时间戳）或高精度小数
+        # 丢精度导致相邻值同 key、稳定排序静默错序（检视意见）。int↔float↔
+        # Decimal 在 Python 中精确互比，不引入 TypeError。
+        if isinstance(value, bool):
+            # bool 是 int 子类：保持数值组语义（False/True → 0.0/1.0）
+            return (0, float(value))
+        if type(value) is int:
+            return (0, value)
+        if isinstance(value, (float, Decimal)):
+            return (0, value)
+        if isinstance(value, str):
+            try:
+                return (0, Decimal(value))
+            except (InvalidOperation, ValueError):
+                return (1, value)
+        # 其余富类型（datetime / date / uuid 等）按类型名分组，组内保留
+        # 原生比较；naive/aware datetime 等不可比较形态退化为字符串序，
+        # 任何混合形态都不再抛 TypeError（检视意见）。
+        return (2, type(value).__name__, _ComparableValue(value))
 
     return sorted(rows, key=_key, reverse=reverse)
 
