@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
 from types import SimpleNamespace
 
@@ -222,9 +221,6 @@ def _http_client(assembled):
     client._prepare_rest_call = prepare
     client._ensure_http = lambda: _Http()
     client._request_headers = lambda headers: headers
-    client._cancelled_request_ids = set()
-    client._cleanup_tasks = set()
-    client._stream_lock = asyncio.Lock()
     return client
 
 

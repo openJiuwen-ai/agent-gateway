@@ -94,6 +94,55 @@ async def test_http_transport_unary_and_stream_preserve_wire_and_source(monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reset", ["retry", "disconnect"])
+async def test_old_expiry_cannot_clear_reused_stream_id(monkeypatch, reset):
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    monkeypatch.setattr(loop, "time", lambda: now)
+
+    async def advance(seconds):
+        nonlocal now
+        await asyncio.sleep(0)
+        now += seconds
+        # Run all earlier deadlines before probing the stream again.
+        reached = asyncio.Event()
+        loop.call_at(now, reached.set)
+        await reached.wait()
+
+    async def respond(request):
+        if request.url.host == "unavailable":
+            raise httpx.ConnectError("offline", request=request)
+        return httpx.Response(200, text=(
+            'data: {"ok": true, "request_id": "shared"}\n\n'
+            'data: {"ok": true, "request_id": "other"}\n\n'
+        ))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = HttpSseConnection(http_client=http)
+
+        async def read(rid, url="http://pod"):
+            envelope = E2AEnvelope(method="chat.send", request_id=rid, session_id="s")
+            return [chunk.request_id async for chunk in client.send_request_stream(envelope, base_url=url)]
+
+        try:
+            with pytest.raises(httpx.ConnectError):
+                await read("shared", "http://unavailable")
+            if reset == "retry":
+                await client.clear_stream_cancelled("shared")
+            else:
+                await client.disconnect()
+            await advance(1)
+            assert await read("shared") == ["shared", "other"]
+            await advance(1.5)
+            assert await read("peer") == ["other"]
+            await advance(1)
+            assert await read("next") == ["shared", "other"]
+        finally:
+            await client.disconnect()
+        assert not http.is_closed
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("raised", "expected_code"),
     [
