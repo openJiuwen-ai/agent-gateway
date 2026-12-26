@@ -57,6 +57,8 @@ def test_startup_queries_are_control_plane():
 
 
 @pytest.mark.parametrize("method,params,sampled", [
+    ("project.get_cron_sessions", {"project_id": "default", "cron_id": "job"}, False),
+    ("session.input.intent", {"session_id": "session"}, False),
     ("command.mcp", {"action": "show"}, False),
     ("command.mcp", {"action": "install"}, True),
     ("webui.dispatch", {"event": "ui.ready"}, False),
