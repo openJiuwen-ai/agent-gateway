@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from types import SimpleNamespace
 
@@ -537,3 +538,39 @@ async def test_job_rpc_toggle_validation_order(checks_enabled_first, error) -> N
     assert controller.calls == []
     assert channel.responses[-1]["code"] == "BAD_REQUEST"
     assert channel.responses[-1]["error"] == error
+
+
+async def test_concurrent_job_queries_keep_unique_request_ids_and_sessions() -> None:
+    captured = []
+    stats = {"in_flight": 0, "max_in_flight": 0}
+
+    class Client:
+        async def send_request(self, envelope):  # noqa: ANN001
+            stats["in_flight"] += 1
+            stats["max_in_flight"] = max(stats["max_in_flight"], stats["in_flight"])
+            captured.append(envelope)
+            await asyncio.sleep(0)
+            stats["in_flight"] -= 1
+            if envelope.params["action"] == "get":
+                return SimpleNamespace(ok=False, payload={"code": "FORBIDDEN", "error": "denied"})
+            return SimpleNamespace(ok=True, payload={"result": {"jobs": [{"id": "job-1"}]}})
+
+    proxy = HeartbeatControllerProxy(Client())
+    results = await asyncio.gather(
+        proxy.get_job("job-1", access_session_id="session-a", user_id="user-a"),
+        proxy.list_jobs({}, access_session_id="session-b", user_id="user-b"),
+        return_exceptions=True,
+    )
+
+    assert stats["max_in_flight"] == 2
+    assert type(results[0]) is PermissionError
+    assert results[1] == {"jobs": [{"id": "job-1"}]}
+    request_ids = {envelope.request_id for envelope in captured}
+    assert len(request_ids) == 2
+    assert all(request_id.startswith("heartbeat-rpc-") for request_id in request_ids)
+    envelopes = {envelope.params["action"]: envelope for envelope in captured}
+    assert envelopes["get"].method == ReqMethod.HEARTBEAT_JOB.value
+    assert envelopes["get"].session_id == "session-a"
+    assert envelopes["get"].user_id == "user-a"
+    assert envelopes["list"].session_id == "session-b"
+    assert envelopes["list"].user_id == "user-b"
