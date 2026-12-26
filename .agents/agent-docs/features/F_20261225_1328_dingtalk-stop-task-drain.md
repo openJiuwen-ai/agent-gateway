@@ -5,7 +5,10 @@ type: F
 author: mingo007
 author_email: maoqiming1@huawei.com
 modules: [channel_manager/im_platforms/dingtalk]
-files: [agent_gateway/channel_manager/im_platforms/dingtalk/dingtalk_connect.py, tests/unit_tests/gateway/test_persistent_dingtalk_transport.py]
+files:
+  - agent_gateway/channel_manager/im_platforms/dingtalk/dingtalk_connect.py
+  - tests/unit_tests/gateway/test_persistent_dingtalk_transport.py
+  - tests/unit_tests/channel/test_im_inbound_allow_and_dedup.py
 designs: []
 design_note: 单个 channel 调整既有后台任务集合的停机等待顺序，不改变任务契约或跨模块设计，因此无需独立设计。
 ---
@@ -57,3 +60,19 @@ design_note: 单个 channel 调整既有后台任务集合的停机等待顺序�
 - 未覆盖：未连接真实钉钉 Stream 服务验证远端断连与回调重投时序；预算耗尽后残留任务只再发一次取消、不再等待，仍拒绝退出的回调在依赖关闭后的行为取决于宿主。
 - 流任务与 drain 共用 `_STOP_CANCEL_TIMEOUT_SECONDS`（5 秒），流任务的取消等待行为不变。
 - 既有问题：可选渠道生命周期测试存在任务完成但 runtime 状态未转为 FAILED 的基线竞态；本轮未扩大范围修复。
+
+## 2026-12-26：统一停机集合的登记入口
+
+`stop()` 依赖 `_background_tasks` 枚举普通消息和 JM 回调，但原来普通消息由 SDK 处理器直接修改渠道的私有集合，
+JM 路径另写一遍任务创建、登记和完成移除。现在两条路径都由 `DingTalkChannel._spawn_inbound_task` 管理，
+处理器不再读写集合。保留原有非阻塞 ACK、停机取消顺序和等待上限。群生命周期事件需等宿主确认，
+SDK 连接有独立的 `_stream_task`，两者都不纳入入站后台集合。
+
+在 `0aca99c8d` 与候选上使用相同的 Windows、Python 3.14.0 和锁定依赖（test、enterprise）。
+`python -m pytest --no-cov -q -o log_cli=false` 运行 `tests/unit_tests` 下全部 `*dingtalk*.py`、
+`test_im_inbound_allow_and_dedup.py`、`test_im_stream_whitespace.py`、`test_im_telemetry_events.py`、
+`test_protocol_runtime_import_contract.py`，基线 289 项、候选 290 项通过，均因 Windows 文件名和符号链接限制跳过 2 项。
+另跑 `test_optional_channels_lifecycle.py -k dingtalk`，两版均 9 项通过、仅上述 SDK 启动失败状态断言失败。
+
+去重与停机用例均从 `DingTalkHandler.process` 进入，在原实现及候选上通过。重投同一消息只处理一次，正常结束后集合为空；
+普通和 JM 回调阻塞时均先返回成功 ACK，停机时均在 HTTP 关闭前收到取消，任务最终为已取消状态。未连接真实钉钉服务。
