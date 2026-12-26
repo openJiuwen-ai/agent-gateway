@@ -37,7 +37,11 @@ from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
     new_web_proxy_client_session,
 )
 from agent_gateway.channel_manager.web import trusted_header_authenticator as _trusted
-from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound, HttpSseOutbound
+from agent_gateway.channel_manager.web.outbound import (
+    HttpJsonOutbound,
+    HttpSseOutbound,
+    _shared_user_route_session_id,
+)
 from agent_gateway.channel_manager.web.trusted_header_authenticator import TrustedHeaderAuthenticator
 from agent_gateway.common.mode_matrix import is_team_mode
 from agent_gateway.common.paths import get_gateway_logs_dir
@@ -3859,11 +3863,15 @@ class WebChannel(BaseWsChannel):
                     raise InvalidProtocolId("group_id and session_id must match")
                 _explicit_session_id = group_id
                 has_explicit_session = True
-            session_id = (
-                validate_session_id(_explicit_session_id)
-                if has_explicit_session
-                else make_session_id()
-            )
+            if has_explicit_session:
+                session_id = validate_session_id(_explicit_session_id)
+            elif method == "team.quota.get":
+                # Quota polling is session-agnostic; avoid allocating empty runtime sessions.
+                session_id = _shared_user_route_session_id(
+                    {"user_id": self._connection_user_id(ws)},
+                )
+            else:
+                session_id = make_session_id()
             if method in SWARMFLOW_CONTROL_METHODS:
                 validate_swarmflow_control_params(params)
         except InvalidProtocolId as exc:

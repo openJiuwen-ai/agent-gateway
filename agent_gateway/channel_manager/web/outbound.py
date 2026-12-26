@@ -31,6 +31,7 @@ _SHARED_ROUTE_READ_METHODS = frozenset(
         "project.get_cron_sessions",
         "config.get",
         "models.list",
+        "team.quota.get",
         "locale.get_conf",
     }
 )

@@ -813,7 +813,7 @@ team 模式由 `chat.send` / `session.create` 的 `mode` 参数进入。`Mode` �
 
 ### 5.2 team.* 方法
 
-均为白名单纯转发（`_FORWARD_NO_LOCAL_HANDLER_METHODS`），由 AgentServer 处理；错误码遵循 §3.2（AgentServer code 透传，缺省 BAD_REQUEST）。**企业版另有 team 控制面 7 方法**（team.create / get / stop / member.join / leave / members.list / quota.get，`app_web_handlers.py:699-707`）：仅企业版注册并转发；个人版从转发白名单剔除，WS 调用回 `METHOD_NOT_FOUND`，HTTP 路由同样按版本过滤（`http_routes/mapped.py:946-973`）。以下参数契约依据 AgentServer 仓 develop@475e3a3b64 核对。
+均为白名单纯转发（`_FORWARD_NO_LOCAL_HANDLER_METHODS`），由 AgentServer 处理；错误码遵循 §3.2（AgentServer code 透传，缺省 BAD_REQUEST）。**企业版另有 team 控制面 7 方法**（team.create / get / stop / member.join / leave / members.list / quota.get，`app_web_handlers.py:699-707`）：仅企业版注册并转发；个人版从转发白名单剔除，WS 调用回 `METHOD_NOT_FOUND`，HTTP 路由同样按版本过滤（`http_routes/mapped.py:946-973`）。`team.quota.get` 缺省不带 `session_id` 时使用用户级共享只读路由，不为每次查询创建会话；聊天请求仍保留原会话。以下参数契约依据 AgentServer 仓 develop@475e3a3b64 核对。
 
 #### team.templates.list
 
