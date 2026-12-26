@@ -8,7 +8,7 @@ import logging
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
@@ -25,7 +25,11 @@ from agent_gateway.common.cron_events import CRON_RUN_UPDATED_EVENT, CRON_SESSIO
 from agent_gateway.message_handler.message_handler import MessageHandler
 from agent_gateway.message_handler.web_status_recovery import WebStatusRecovery
 from agent_gateway.routing.agent_client import AgentServerClient, AgentServerUnaryTimeout
-from agent_gateway.cron.domain.cron_expr import is_croniter_no_next_date, next_cron_datetime
+from agent_gateway.cron.domain.cron_expr import (
+    cron_wake_datetime,
+    is_croniter_no_next_date,
+    next_cron_datetime,
+)
 from agent_gateway.cron.delivery.dingtalk_routing import (
     is_usable_dingtalk_staff_id,
     resolve_dingtalk_push_metadata,
@@ -2051,11 +2055,8 @@ class CronSchedulerService:
         # proactive.tick 无视 wake_offset——到点就执行，不提前 wake。
         # 否则 wake_dt = push_dt - offset 可能在过去，导致 reschedule 后立刻
         # 触发 → 每 6 秒循环（实测 14:26-14:28 反复 triggering 同一 run_id）。
-        if getattr(job, "mode", "") == "proactive.tick":
-            offset = 0
-        else:
-            offset = max(0, int(job.wake_offset_seconds or 0))
-        wake_dt = push_dt - timedelta(seconds=offset)
+        offset = 0 if getattr(job, "mode", "") == "proactive.tick" else job.wake_offset_seconds
+        wake_dt = cron_wake_datetime(push_dt, offset)
         run_id = f"{job.id}:{int(push_dt.timestamp())}"
         return push_dt, wake_dt, run_id
 
@@ -2085,11 +2086,8 @@ class CronSchedulerService:
             push_dt = await ensure_job_next_run_at(job)
         if push_dt is None:
             return None, None, ""
-        if getattr(job, "mode", "") == "proactive.tick":
-            offset = 0
-        else:
-            offset = max(0, int(job.wake_offset_seconds or 0))
-        wake_dt = push_dt - timedelta(seconds=offset)
+        offset = 0 if getattr(job, "mode", "") == "proactive.tick" else job.wake_offset_seconds
+        wake_dt = cron_wake_datetime(push_dt, offset)
         run_id = f"{job.id}:{int(push_dt.timestamp())}"
         return push_dt, wake_dt, run_id
 
@@ -2307,7 +2305,7 @@ class CronSchedulerService:
                 tz = ZoneInfo(job.timezone)
                 push_ts = int(ev.run_id.split(":")[-1])
                 push_dt = datetime.fromtimestamp(push_ts, tz=tz)
-                wake_dt = push_dt - timedelta(seconds=max(0, int(job.wake_offset_seconds or 0)))
+                wake_dt = cron_wake_datetime(push_dt, job.wake_offset_seconds)
                 state = CronRunState(
                     run_id=ev.run_id,
                     job_id=job.id,
@@ -2548,7 +2546,7 @@ class CronSchedulerService:
             except Exception:
                 push_ts = int(self._now_fn())
             push_dt = datetime.fromtimestamp(push_ts, tz=tz)
-            wake_dt = push_dt - timedelta(seconds=max(0, int(job.wake_offset_seconds or 0)))
+            wake_dt = cron_wake_datetime(push_dt, job.wake_offset_seconds)
             state = CronRunState(
                 run_id=run_id,
                 job_id=job.id,

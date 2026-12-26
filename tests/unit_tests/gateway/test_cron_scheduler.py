@@ -17,6 +17,7 @@ import pytest
 
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.message import EventType, ReqMethod
+from agent_gateway.cron.controller import CronController
 from agent_gateway.cron.domain.models import CronJob, CronRunState
 from agent_gateway.cron.scheduler import (
     CRON_INTERRUPT_RESULT_TEXT,
@@ -153,6 +154,9 @@ class _TestableScheduler(CronSchedulerService):
     def drop_run_events(self, run_ids):
         """Expose _drop_run_events for test use (G.CLS.11: access via subclass wrapper)."""
         return self._drop_run_events(run_ids)
+
+    def event_run(self, job, run_id):
+        return self._get_or_create_event_run(job, run_id)
 
     async def on_wake(self, job, run_id):
         return await self._on_wake(job, run_id)
@@ -801,6 +805,66 @@ def _make_scheduler(store, handler=None, agent_client=None, now_fn=None):
         message_handler=handler or FakeMessageHandler(),
         **({"now_fn": now_fn} if now_fn is not None else {}),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edition", ["personal", "enterprise"])
+@pytest.mark.parametrize(
+    ("day", "hour", "wake_at"),
+    [
+        ("2027-03-13", 3, "2027-03-13T02:55:00-05:00"),
+        ("2027-03-14", 3, "2027-03-14T01:55:00-05:00"),
+        ("2027-11-07", 2, "2027-11-07T01:55:00-05:00"),
+    ],
+)
+async def test_wake_offset_uses_elapsed_seconds_across_dst(monkeypatch, edition, day, hour, wake_at):
+    monkeypatch.setenv("JIUWENSWARM_EDITION", edition)
+    tz = ZoneInfo("America/New_York")
+    base = datetime.fromisoformat(day).replace(tzinfo=tz)
+    push = base.replace(hour=hour, minute=10)
+    owner = dict(user_id="alice", group_id="group", bot_id="bot")
+    job = _make_job(
+        timezone=tz.key, cron_expr=f"10 {hour} * * *", wake_offset_seconds=900,
+        next_run_at=push.timestamp(), targets="web", **owner,
+    )
+    store = SimpleNamespace(
+        list_jobs=AsyncMock(return_value=[job]), get_job=AsyncMock(return_value=job),
+        get_revision=AsyncMock(return_value=1),
+    )
+    scheduler = _make_scheduler(store, now_fn=base.timestamp)
+    await scheduler.reload()
+
+    wake_event, push_event = [event for _, _, event in sorted(scheduler.events)]
+    assert (wake_event.kind, push_event.kind) == ("wake", "push")
+    assert push_event.at_ts == push.timestamp()
+    assert push_event.at_ts - wake_event.at_ts == 900
+    state = scheduler.event_run(job, wake_event.run_id)
+    assert state.wake_at_iso == wake_at
+
+    clock = SimpleNamespace(now=lambda tz: base.astimezone(tz))
+    monkeypatch.setattr("agent_gateway.cron.controller.datetime", clock)
+    controller = CronController(store=store, scheduler=scheduler)
+    assert await controller.preview_job(job.id, count=1, **owner) == [
+        {"wake_at": wake_at, "push_at": push.isoformat()}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_zero_wake_offset_keeps_second_occurrence_of_repeated_hour(monkeypatch):
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    tz = ZoneInfo("America/New_York")
+    push = datetime(2027, 11, 7, 1, 30, tzinfo=tz, fold=1)
+    job = _make_job(
+        timezone=tz.key, cron_expr="30 1 * * *", wake_offset_seconds=0,
+        next_run_at=push.timestamp(), targets="web",
+    )
+    store = SimpleNamespace(list_jobs=AsyncMock(return_value=[job]), get_revision=AsyncMock(return_value=1))
+    scheduler = _make_scheduler(store, now_fn=lambda: push.timestamp() - 7200)
+    await scheduler.reload()
+
+    assert [(event.kind, ts) for ts, _, event in sorted(scheduler.events)] == [
+        ("wake", push.timestamp()), ("push", push.timestamp()),
+    ]
 
 
 @pytest.mark.asyncio

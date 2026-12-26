@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime
 from functools import wraps
 from typing import Any, ClassVar
 
@@ -24,6 +24,7 @@ from agent_gateway.cron.proactive_cron_sync import PROACTIVE_JOB_ID
 from agent_gateway.cron.scheduler import CronSchedulerService, _cron_next_push_dt
 from agent_gateway.cron.domain.cron_expr import (
     clamp_wake_offset_for_delay_seconds,
+    cron_wake_datetime,
     normalize_cron_expr,
 )
 from agent_gateway.cron.domain.cron_job_mutations import (
@@ -1293,9 +1294,7 @@ class CronController:
                 raise
             if out and push_dt.isoformat() == out[-1]["push_at"]:
                 break
-            wake_dt = push_dt - timedelta(
-                seconds=max(0, int(job.wake_offset_seconds or 0))
-            )
+            wake_dt = cron_wake_datetime(push_dt, job.wake_offset_seconds)
             out.append({"wake_at": wake_dt.isoformat(), "push_at": push_dt.isoformat()})
         return out
 
