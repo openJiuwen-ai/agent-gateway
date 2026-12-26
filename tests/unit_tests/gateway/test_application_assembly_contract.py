@@ -412,7 +412,8 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     inbound, outbound = object(), object()
     monkeypatch.setattr(im_inbound, 'IMInboundPipeline', Mock(return_value=inbound))
     monkeypatch.setattr(im_outbound, 'IMOutboundPipeline', Mock(return_value=outbound))
-    store = object()
+    from agent_gateway.runtime.cron.etcd_store import EtcdCronJobStore
+    store = Mock(spec=EtcdCronJobStore) if backend == 'etcd' and not enterprise else object()
     monkeypatch.setattr(cron, 'create_gateway_cron_store', AsyncMock(return_value=store))
     monkeypatch.setattr(model_migration, 'migrate_legacy_cron_selections', AsyncMock())
     scheduler = SimpleNamespace(set_credential_access=Mock(), start=AsyncMock())

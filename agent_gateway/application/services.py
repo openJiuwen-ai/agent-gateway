@@ -281,8 +281,7 @@ async def assemble_services(
 
     # Shared etcd jobs need the target user's catalog; that migration runs on
     # the per-user resource/reference boundary, never using Gateway's catalog.
-    cron_backend = load_cron_store_settings(get_config()).backend
-    if cron_backend == "file":
+    if load_cron_store_settings(get_config()).backend == "file":
         try:
             from agent_gateway.common.remote_model_catalog import (
                 RemoteModelCatalog,
@@ -318,10 +317,12 @@ async def assemble_services(
     message_handler.set_cron_controller(cron_controller)
     from agent_gateway.routing.e2a_proxy import is_agentos_routing_client
 
+    from agent_gateway.runtime.cron.etcd_store import EtcdCronJobStore
+
     agentos_client = is_agentos_routing_client(client)
     cron_config = gateway_config.get("cron")
     if (
-        agentos_client and not is_enterprise() and cron_backend == "etcd" and isinstance(cron_config, dict)
+        agentos_client and isinstance(cron_store, EtcdCronJobStore) and isinstance(cron_config, dict)
         and cron_config.get("reconcile_owner_on_login", True) is True
     ):
         client.set_cron_owner_reconciler(cron_controller.reconcile_owner)

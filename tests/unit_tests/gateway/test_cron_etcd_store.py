@@ -100,6 +100,52 @@ def _store(client: FakeEtcdJsonClient | None = None) -> tuple[EtcdCronJobStore, 
 
 
 @pytest.mark.asyncio
+async def test_owner_normalizes_legacy_ids_and_retired_history():
+    store, fake = _store()
+    owner = b"/jiuwenswarm/cron/jobs-owners/alice"
+    await fake.put(owner, b'{"iam_id":"Aa-Bb","retired":["C-D"]}')
+    job = store._job_key("legacy")
+    await fake.put(job, b'{"user_id":"alice"}')
+    assert await store.reconcile_owner(" alice ", " AA-bb ") is False
+    with pytest.raises(PermissionError):
+        await store.reconcile_owner("alice", "c-d")
+    assert job in fake.kvs
+    assert await store.reconcile_owner("alice", "E-F") is True
+    with pytest.raises(PermissionError):
+        await store.reconcile_owner("alice", "aA-BB")
+
+
+@pytest.mark.asyncio
+async def test_owner_switch_batches_resume_after_interruption():
+    store, fake = _store()
+    await store.reconcile_owner("alice", "old")
+    for i in range(255):
+        await fake.put(store._job_key(str(i)), b'{"user_id":"alice"}')
+    other = store._job_key("other")
+    await fake.put(other, b'{"user_id":"bob"}')
+    txn = fake.put_and_delete_if_unchanged
+    batches = []
+
+    async def interrupt(*args, **kwargs):
+        batches.append(len(kwargs["delete_keys"]))
+        if len(batches) == 2:
+            raise EtcdError("interrupted")
+        return await txn(*args, **kwargs)
+
+    fake.put_and_delete_if_unchanged = interrupt
+    with pytest.raises(EtcdError, match="interrupted"):
+        await store.reconcile_owner("alice", "new")
+    restarted, _ = _store(fake)
+    for identity in ("old", "unrelated"):
+        with pytest.raises(PermissionError):
+            await restarted.reconcile_owner("alice", identity)
+    assert await restarted.reconcile_owner("alice", "NEW") is True
+    assert batches == [127, 127, 127, 1]
+    assert fake._matches(store._prefix_bytes(), prefix_range_end(store._prefix_bytes())) == [other]
+    assert await store.reconcile_owner("alice", "new") is False
+
+
+@pytest.mark.asyncio
 async def test_owner_switch_persists_history_and_only_deletes_matching_raw_keys():
     store, fake = _store()
     assert await store.reconcile_owner("alice", "a") is False
