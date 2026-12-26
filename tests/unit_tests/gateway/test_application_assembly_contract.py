@@ -780,10 +780,13 @@ def test_runtime_config_loading_does_not_call_removed_message_handler_api(
 
 
 @pytest.mark.parametrize('enterprise', [False, True])
-@pytest.mark.parametrize('extension_client', [False, True])
+@pytest.mark.parametrize('extension_client, etcd, reconcile', [
+    (False, False, None), (True, False, None), (False, True, None),
+    (True, True, None), (True, True, False), (True, True, True),
+])
 async def test_service_assembly_preserves_selection_storage_order_and_single_instances(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-    enterprise: bool, extension_client: bool,
+    enterprise: bool, extension_client: bool, etcd: bool, reconcile: bool | None,
 ) -> None:
     from agent_gateway.application import services
     from agent_gateway.application import cron_startup
@@ -805,6 +808,8 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
 
     events = []
     snapshots = {'channels': {'telegram': {'enabled': False}}, 'health_check': {'every': 60}}
+    if reconcile is not None:
+        snapshots['gateway'] = {'cron': {'reconcile_owner_on_login': reconcile}}
     monkeypatch.setattr(config, 'get_config', lambda: snapshots)
     monkeypatch.setattr(enterprise_module, 'is_enterprise', lambda: enterprise)
     from agent_gateway.startup.deployment_profile import DeploymentProfile
@@ -845,6 +850,7 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
             self.shared_directory_layout = shared_directory_layout
     monkeypatch.setattr(static_client, 'build_static_client', StaticClient)
     selected = SimpleNamespace(
+        managed_routing=True, set_cron_owner_reconciler=Mock(),
         connect=AsyncMock(side_effect=lambda uri: events.append('extension.connected')),
         disconnect=AsyncMock(),
         set_or_update_server_config=Mock(),
@@ -901,6 +907,9 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
 
     monkeypatch.setattr(cron_startup, 'CronStartup', CapturedCronStartup)
     store = GatewayDbCronJobStore() if enterprise else FileCronJobStore(path=Path("cron_jobs.json"))
+    if etcd and not enterprise:
+        from agent_gateway.cron.storage.etcd_store import EtcdCronJobStore
+        store = Mock(spec=EtcdCronJobStore)
     monkeypatch.setattr(cron, 'create_gateway_cron_store', AsyncMock(return_value=store))
     monkeypatch.setattr(model_migration, 'migrate_legacy_cron_selections', AsyncMock())
     scheduler = SimpleNamespace(
@@ -910,7 +919,7 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     )
     scheduler_factory = Mock(return_value=scheduler)
     monkeypatch.setattr(cron, 'CronSchedulerService', scheduler_factory)
-    controller = SimpleNamespace(set_credential_access=Mock(), set_on_channels_changed=Mock(), bind_agent_client=Mock(), bind_startup_waiter=Mock())
+    controller = SimpleNamespace(reconcile_owner=AsyncMock(), set_credential_access=Mock(), set_on_channels_changed=Mock(), bind_agent_client=Mock(), bind_startup_waiter=Mock())
     monkeypatch.setattr(cron.CronController, 'get_instance', Mock(return_value=controller))
     provider_register = Mock()
     monkeypatch.setattr(external_providers, 'register', provider_register)
@@ -960,12 +969,21 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
             value.client, session_login_bindings=bindings_seen[0],
         )
         cm_factory.assert_called_once_with(handler, config={}, im_attachment_guard=ANY)
-        cm_factory.call_args.kwargs["im_attachment_guard"]()
+        guard = cm_factory.call_args.kwargs["im_attachment_guard"]
+        if extension_client:
+            with pytest.raises(RuntimeError, match="authenticated AgentOS user_id"):
+                guard()
+        else:
+            guard()
         handler.set_channel_manager.assert_called_once_with(cm)
         handler.set_inbound_pipeline.assert_called_once_with(inbound)
         handler.set_outbound_pipeline.assert_called_once_with(outbound)
         handler.set_cron_controller.assert_called_once_with(controller)
         controller.bind_agent_client.assert_called_once_with(value.client)
+        if extension_client and etcd and not enterprise and reconcile is not False:
+            selected.set_cron_owner_reconciler.assert_called_once_with(controller.reconcile_owner)
+        else:
+            selected.set_cron_owner_reconciler.assert_not_called()
         cm.set_persistent_output_file_resolver.assert_called_once_with(resolve_output_file)
         scheduler_factory.assert_called_once_with(store=store, agent_client=value.client, message_handler=handler)
         session_bind.assert_called_once_with(value.client)

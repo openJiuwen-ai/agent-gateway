@@ -101,6 +101,11 @@ async def _jobs_of_account(controller: Any, mark: DeletionMark, *, report: bool)
             continue
         try:
             found = await controller.jobs_of_user(identity)
+            # Check after the snapshot: a delayed retry may now see the new owner's jobs.
+            matches = getattr(controller, "owner_matches", None)
+            if found and identity == mark.username and callable(matches):
+                if not await matches(identity, mark.user_id):
+                    continue
         except Exception as exc:  # noqa: BLE001 - the other identity and the jobs found so far still get their turn
             if report:
                 log_agentos(
