@@ -47,6 +47,7 @@ files:
 - `ManagedAgentClient._resolve_agent` 取得新建或复用的实例后，先恢复 WebSocket 就绪上下文，再调用 `_prepare_runtime`。默认不做额外准备。ADX 仅在内置实例配置了 `network` 时检查网络。中断、仅清理等只查询已有实例的路径不进入准备流程。
 - 取实例阶段，ADX 仅将透出的 `AdxControlError` 转为 `AgentCreateFailed`。网络准备阶段的 `AdxControlError` 由 ADX 映射为 `NETWORK_UPDATE_FAILED`，阶段为 `network_update`。两者均保留原始异常链，其他错误和取消原样传递。
 - 准备失败或被取消时，仅 `acquire=True` 的本次引用由父类按 `runtime.key` 和 `expected_agent_id` 受保护地释放一次。成功后由调用方在请求或会话结束时释放。SSH 中继透传 `trace_id`，中继期间持有引用。关闭未连接过的客户端也要释放 ADX 控制端 HTTP 资源。
+- 提前关闭响应流时，托管客户端先等待本次 WebSocket 请求流清理队列，再归还实例活动引用；不关闭共享连接或其他请求流。见[双流释放回归](../../bugfix/southbound/B_20261226_1959_managed-stream-release.md)。
 - V2 的 `ops.targets()` 按当前已验证用户读取本进程中已有且带实例 ID 的记录，逐条核对归属。仅声明身份或匿名访问被拒绝。每条结果仅暴露 `instance_id`、`agent_type`、`status`，跨用户筛选返回空页。查询不创建实例、不触发连接。
 
 ## 验证入口

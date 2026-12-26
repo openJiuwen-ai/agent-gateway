@@ -2339,8 +2339,10 @@ class ManagedAgentClient(SouthboundAgentClient):
             if envelope.method != ReqMethod.JIUWENMATE_CHANNEL_CONFIG_SYNC.value:
                 await self._channel_sync.ensure_current(runtime, ws_client)
             self._log_route("route.stream", envelope, runtime)
+            stream = None
             try:
-                async for chunk in ws_client.send_request_stream(envelope):
+                stream = ws_client.send_request_stream(envelope)
+                async for chunk in stream:
                     yield chunk
             except Exception as exc:
                 if not _is_agent_network_error(exc):
@@ -2354,6 +2356,11 @@ class ManagedAgentClient(SouthboundAgentClient):
                 )
                 yield self._routing_error_chunk(envelope, error)
                 return
+            finally:
+                # Finish the request queue before the instance becomes idle.
+                close = getattr(stream, "aclose", None)
+                if close is not None:
+                    await close()
         finally:
             await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
 

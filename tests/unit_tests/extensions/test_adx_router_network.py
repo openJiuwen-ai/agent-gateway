@@ -185,6 +185,41 @@ async def test_wss_proxy_isolates_users_reuses_connections_and_multiplexes_strea
         assert all(METADATA_KEY not in request["channel_context"] for request in requests)
 
 
+async def test_early_close_drains_only_its_ws_queue_before_instance_release(tmp_path, monkeypatch):
+    monkeypatch.delenv("JIUWENSWARM_EDITION", raising=False)
+    async with _network(tmp_path, monkeypatch) as (router, requests, handshakes, _):
+        first = router.send_request_stream(_request(rid="first"))
+        second = router.send_request_stream(_request(rid="second"))
+        try:
+            assert (await anext(first)).payload["index"] == 0
+            assert (await anext(second)).payload["index"] == 0
+            connection, = router._ws_pool.clients.values()
+            manager = router._agent_manager
+            assert (await manager.get_agent("alice", "jiuwenswarm")).task_count == 2
+            release = manager.release
+            queues_at_release = []
+
+            async def observe_release(*args, **kwargs):
+                queues_at_release.append(set(connection._message_queues))
+                await release(*args, **kwargs)
+
+            monkeypatch.setattr(manager, "release", observe_release)
+            await first.aclose()
+            assert queues_at_release == [{"second"}]
+            assert (await manager.get_agent("alice", "jiuwenswarm")).task_count == 1
+            assert (await anext(second)).payload["index"] == 1
+        finally:
+            await first.aclose()
+            await second.aclose()
+
+        assert queues_at_release == [{"second"}, set()]
+        runtime = await manager.get_agent("alice", "jiuwenswarm")
+        assert runtime.is_ready() and runtime.task_count == 0
+        assert (await router.send_request(_request(rid="next"))).ok
+        assert len(handshakes) == 1
+        assert [request["request_id"] for request in requests] == ["first", "second", "next"]
+
+
 async def test_managed_connection_delivers_push_separately_from_reply(tmp_path, monkeypatch):
     async with _network(tmp_path, monkeypatch) as (router, _, _, _):
         pushes = asyncio.Queue()

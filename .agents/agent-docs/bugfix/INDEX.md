@@ -36,6 +36,7 @@ generated: true
 | [southbound/data](#module-southbound-data) |
 | [southbound/orchestration](#module-southbound-orchestration) |
 | [southbound/orchestration/delegated](#module-southbound-orchestration-delegated) |
+| [southbound/orchestration/managed](#module-southbound-orchestration-managed) |
 | [startup](#module-startup) |
 | [storage_assembly](#module-storage_assembly) |
 
@@ -238,6 +239,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261218_1725_ag-ui-claim-recovery](ag_ui/B_20261218_1725_ag-ui-claim-recovery.md) | B | AG-UI 未派发请求的占用恢复与主备选库 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+
+<a id="module-southbound-orchestration-managed"></a>
+
+## southbound/orchestration/managed
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261226_1959_managed-stream-release](southbound/B_20261226_1959_managed-stream-release.md) | B | 托管路由提前关流时实例引用先于请求队列释放 | mingo007 | 无独立 D：在托管路由内落实既有请求资源边界，不修改连接池、实例回收策略或传输协议。 |
 
 <a id="module-startup"></a>
 
