@@ -226,6 +226,54 @@ async def test_failed_migration_does_not_block_other_jobs(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_owner_normalizes_legacy_ids_and_retired_history():
+    store, fake = _store()
+    owner = b"/jiuwenswarm/cron/jobs-owners/alice"
+    await fake.put(owner, b'{"iam_id":"Aa-Bb","retired":["C-D"]}')
+    job = store._job_key("legacy")
+    await fake.put(job, b'{"user_id":"alice"}')
+    assert await store.reconcile_owner(" alice ", " AA-bb ") is False
+    with pytest.raises(PermissionError):
+        await store.reconcile_owner("alice", "c-d")
+    assert await store.owner_matches(" alice ", "aa-bb")
+    assert not await store.owner_matches(" alice ", "c-d")
+    assert job in fake.kvs
+    assert await store.reconcile_owner("alice", "E-F") is True
+    with pytest.raises(PermissionError):
+        await store.reconcile_owner("alice", "aA-BB")
+
+
+@pytest.mark.asyncio
+async def test_owner_switch_batches_resume_after_interruption():
+    store, fake = _store()
+    await store.reconcile_owner("alice", "old")
+    for i in range(255):
+        await fake.put(store._job_key(str(i)), b'{"user_id":"alice"}')
+    other = store._job_key("other")
+    await fake.put(other, b'{"user_id":"bob"}')
+    txn = fake.put_and_delete_if_unchanged
+    batches = []
+
+    async def interrupt(*args, **kwargs):
+        batches.append(len(kwargs["delete_keys"]))
+        if len(batches) == 2:
+            raise EtcdError("interrupted")
+        return await txn(*args, **kwargs)
+
+    fake.put_and_delete_if_unchanged = interrupt
+    with pytest.raises(EtcdError, match="interrupted"):
+        await store.reconcile_owner("alice", "new")
+    restarted, _ = _store(fake)
+    for identity in ("old", "unrelated"):
+        with pytest.raises(PermissionError):
+            await restarted.reconcile_owner("alice", identity)
+    assert await restarted.reconcile_owner("alice", "NEW") is True
+    assert batches == [127, 127, 127, 1]
+    assert fake._matches(store._prefix_bytes(), prefix_range_end(store._prefix_bytes())) == [other]
+    assert await store.reconcile_owner("alice", "new") is False
+
+
+@pytest.mark.asyncio
 async def test_owner_switch_persists_history_and_only_deletes_matching_raw_keys():
     store, fake = _store()
     assert await store.reconcile_owner("alice", "a") is False
@@ -743,7 +791,7 @@ async def test_controller_owner_change_clears_schedule_and_preserves_new_jobs():
     assert set(scheduler._jobs) == {other.id}
     assert all(event.job_id != old.id for _, _, event in scheduler._events)
     new = await create("alice")
-    delayed = SimpleNamespace(username="alice", user_id="old")
+    delayed = SimpleNamespace(username=" alice ", user_id="OLD")
     assert await delete_account_jobs(controller, delayed) == 0
     await controller.reconcile_owner("alice", "new")
     with pytest.raises(PermissionError):
