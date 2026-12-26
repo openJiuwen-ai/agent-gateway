@@ -25,6 +25,7 @@ def setup_client():
     client._is_ssh_relay_request = Mock(return_value=False)
     client._inject_external_cli_agents = AsyncMock()
     client._prepare_envelope = Mock()
+    client._envelope_preparer = AsyncMock()
     client._ensure_connected = Mock()
     client._authorize = AsyncMock(return_value=None)
     client._resolve_agent = AsyncMock(side_effect=AssertionError("cold start"))
@@ -217,6 +218,8 @@ async def test_managed_native_result_and_release(monkeypatch, state, expected):
     monkeypatch.setattr(business_runtime, "invoke_business", invoke)
     response = await invoke_entry(client, envelope())
     assert isinstance(seen[0], expected)
+    client._agent_manager.get_agent.assert_awaited_once()
+    assert client._agent_manager.get_agent.await_args.kwargs["acquire"] is True
     if state == "rejected":
         assert response.ok is False
         assert response.payload == {"error": "denied"}
@@ -256,6 +259,8 @@ async def test_connection_cleanup_not_ready_runtime_stays_noop():
     response = await invoke_entry(client, cleanup)
     assert response.ok
     assert response.payload == {"status": "closed"}
+    client._agent_manager.get_agent.assert_awaited_once()
+    assert client._agent_manager.get_agent.await_args.kwargs["acquire"] is True
     client._agent_manager.release.assert_not_awaited()
 
 
@@ -306,11 +311,13 @@ async def test_request_failure_keeps_prefix_and_cleans_up(monkeypatch):
     client._agent_manager.release.assert_awaited_once()
 
 
-@pytest.mark.parametrize("change,message", [
-    ({"run_id": object()}, "cancel run_id must be text"),
-    ({"reason": object()}, "cancel reason must be text"),
+@pytest.mark.parametrize("change,expected_params", [
+    ({"run_id": 7}, {"run_id": 7, "reason": "stop"}),
+    ({"run_id": None}, {"reason": "stop"}),
+    ({"reason": {"text": "stop"}}, {"run_id": "run", "reason": {"text": "stop"}}),
+    ({"reason": 7}, {"run_id": "run", "reason": 7}),
 ])
-async def test_rewritten_cancel_arguments_must_be_text(monkeypatch, change, message):
+async def test_rewritten_cancel_arguments_pass_through(monkeypatch, change, expected_params):
     client, runtime = setup_client()
 
     async def invoke(name, value, native):
@@ -318,23 +325,134 @@ async def test_rewritten_cancel_arguments_must_be_text(monkeypatch, change, mess
 
     monkeypatch.setattr(business_runtime, "invoke_business", invoke)
     response = await invoke_entry(client, envelope())
-    assert response.ok is False
-    assert response.payload == {"error": message}
-    client._agent_manager.get_agent.assert_not_awaited()
+    assert response.ok is True
+    client._agent_manager.get_agent.assert_awaited_once()
+    client._agent_manager.release.assert_awaited_once()
+    sender = client._get_ws_client.return_value.send_request
+    sender.assert_awaited_once()
+    assert sender.call_args.args[0].params == expected_params
 
 
 @pytest.mark.parametrize("targets", ["runs", (1,), None])
-async def test_invalid_cancelled_targets_rejected(monkeypatch, targets):
+@pytest.mark.parametrize("call_native", [True, False])
+async def test_invalid_cancelled_targets_ignored_falls_back_to_native(monkeypatch, targets, call_native):
     client, runtime = setup_client()
+    sender = client._get_ws_client.return_value.send_request
+    baseline = sender.return_value
 
     async def invoke(name, value, native):
+        if call_native:
+            await native(value)
         return Cancelled(targets)
 
     monkeypatch.setattr(business_runtime, "invoke_business", invoke)
     response = await invoke_entry(client, envelope())
-    assert response.ok is False
-    assert response.payload == {"code": "INVALID_ARGUMENT", "error": "invalid cancel targets"}
-    client._agent_manager.get_agent.assert_not_awaited()
+    assert response is baseline
+    assert response.ok is True
+    client._agent_manager.get_agent.assert_awaited_once()
+    client._agent_manager.release.assert_awaited_once()
+    sender.assert_awaited_once()
+    assert sender.call_args.args[0].params == {"run_id": "run", "reason": "stop"}
+
+
+async def test_invalid_cancelled_targets_after_swallowed_native_error_reraises(monkeypatch):
+    client, runtime = setup_client()
+    sender = client._get_ws_client.return_value.send_request
+    sender.side_effect = RuntimeError("network down")
+
+    async def invoke(name, value, native):
+        try:
+            await native(value)
+        except RuntimeError:
+            pass
+        return Cancelled("runs")
+
+    monkeypatch.setattr(business_runtime, "invoke_business", invoke)
+    with pytest.raises(RuntimeError, match="network down"):
+        await invoke_entry(client, envelope())
+    sender.assert_awaited_once()
+    client._agent_manager.release.assert_awaited_once()
+
+
+async def test_cancel_prepares_outbound_envelope_before_send(monkeypatch):
+    client, runtime = setup_client()
+    events = []
+    baseline = AgentResponse(request_id="request", channel_id="web", ok=True,
+                             payload={"success": True, "killed": 1})
+
+    async def prepare(current):
+        events.append(("prepare", current))
+
+    async def send(current, timeout=None):
+        events.append(("send", current))
+        return baseline
+
+    client._envelope_preparer = prepare
+    sender = AsyncMock(side_effect=send)
+    client._get_ws_client.return_value.send_request = sender
+    native_only(monkeypatch)
+    response = await invoke_entry(client, envelope())
+    assert response is baseline
+    assert [event for event, _ in events] == ["prepare", "send"]
+    assert events[0][1] is events[1][1]
+
+
+async def test_no_handler_managed_cancel_matches_baseline(monkeypatch):
+    bus, _ = await real_bus()
+    enable_bus(monkeypatch, bus)
+    client, runtime = setup_client()
+    sender = client._get_ws_client.return_value.send_request
+    baseline = sender.return_value
+    response = await invoke_entry(client, envelope())
+    assert response is baseline
+    assert response.ok is True
+    sender.assert_awaited_once()
+    sent = sender.call_args.args[0]
+    assert sent.params == {"run_id": "run", "reason": "stop"}
+    client._envelope_preparer.assert_awaited_once_with(sent)
+    client._agent_manager.release.assert_awaited_once()
+
+
+async def test_no_handler_cancel_cancellation_propagates_to_native(monkeypatch):
+    client, runtime = setup_client()
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: None)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    sender = client._get_ws_client.return_value.send_request
+
+    async def slow_send(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return AgentResponse(request_id="request", channel_id="web", ok=True,
+                             payload={"success": True, "killed": 1})
+
+    sender.side_effect = slow_send
+    task = asyncio.create_task(invoke_entry(client, envelope()))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    sender.assert_awaited_once()
+    client._envelope_preparer.assert_awaited_once()
+    client._agent_manager.release.assert_awaited_once()
+
+
+async def test_no_handler_managed_cancel_error_matches_baseline(monkeypatch):
+    bus, _ = await real_bus()
+    enable_bus(monkeypatch, bus)
+    client, runtime = setup_client()
+    error = RuntimeError("duplicate request")
+    sender = client._get_ws_client.return_value.send_request
+    sender.side_effect = error
+    route_errors = []
+    client._log_route = Mock(side_effect=lambda event, *args, **kwargs: route_errors.append((event, args, kwargs)))
+    with pytest.raises(RuntimeError) as raised:
+        await invoke_entry(client, envelope())
+    assert raised.value is error
+    sender.assert_awaited_once()
+    client._envelope_preparer.assert_awaited_once()
+    client._agent_manager.release.assert_awaited_once()
+    assert any(event == "route.error" for event, _, _ in route_errors)
 
 
 async def test_unknown_cancel_exception_is_reraised_and_logged(monkeypatch):

@@ -5871,12 +5871,6 @@ class ManagedRouter(SouthboundAgentClient):
         initial_run_id = source_params.get("run_id")
         initial_reason = str(source_params.get("reason") or "")
         if value.run_id != initial_run_id or value.reason != initial_reason:
-            # Only rewritten values are validated; untouched wire params keep
-            # the pre-event pass-through.
-            if value.run_id != initial_run_id and value.run_id is not None and not isinstance(value.run_id, str):
-                return Rejected("INVALID_ARGUMENT", "cancel run_id must be text"), None
-            if value.reason != initial_reason and not isinstance(value.reason, str):
-                return Rejected("INVALID_ARGUMENT", "cancel reason must be text"), None
             params = deepcopy(source_params)
             if value.run_id != initial_run_id:
                 if value.run_id is not None:
@@ -5908,6 +5902,7 @@ class ManagedRouter(SouthboundAgentClient):
                     f"agent_type={runtime.info.agent_type} does not use websocket; "
                     "use 3rdagent.switch / SSH",
                 ), None
+            await self._prepare_outbound_envelope(current)
             try:
                 ws_client = await self._get_ws_client(runtime)
             except ValueError as exc:
@@ -5978,6 +5973,7 @@ class ManagedRouter(SouthboundAgentClient):
                     return native_result
 
                 native_task = asyncio.ensure_future(run_native())
+                return await native_task
             return await asyncio.shield(native_task)
 
         source_params = dict(envelope.params) if isinstance(envelope.params, Mapping) else {}
@@ -6005,6 +6001,18 @@ class ManagedRouter(SouthboundAgentClient):
             # "not cancelled" answer.
             return response
         reply = self._cancel_noop_response(envelope)
+        if isinstance(result, Cancelled) and result is not native_result:
+            targets = result.targets
+            if not isinstance(targets, (list, tuple)) or not all(
+                isinstance(target, Mapping) for target in targets
+            ):
+                if native_task is None:
+                    await native(value)
+                else:
+                    await asyncio.shield(native_task)
+                if response is not None:
+                    return response
+                result = native_result
         if isinstance(result, Rejected):
             if result is native_result:
                 if result.code == _CANCEL_UNAVAILABLE_CODE:
@@ -6024,13 +6032,10 @@ class ManagedRouter(SouthboundAgentClient):
             reply.payload["not_found"] = True
         elif isinstance(result, Cancelled):
             targets = result.targets
-            if not isinstance(targets, (list, tuple)) or not all(
+            if isinstance(targets, (list, tuple)) and all(
                 isinstance(target, Mapping) for target in targets
             ):
-                return AgentResponse(request_id=str(envelope.request_id or ""),
-                                     channel_id=str(envelope.channel or ""), ok=False,
-                                     payload={"code": "INVALID_ARGUMENT", "error": "invalid cancel targets"})
-            reply.payload["cancelled_runs"] = [dict(target) for target in targets]
+                reply.payload["cancelled_runs"] = [dict(target) for target in targets]
         return reply
 
     @staticmethod
