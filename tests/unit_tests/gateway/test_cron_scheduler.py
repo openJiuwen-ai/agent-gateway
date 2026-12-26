@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import heapq
+import logging
 import tempfile
 import time
 from datetime import datetime, timedelta
@@ -200,6 +201,18 @@ class _TestableScheduler(CronSchedulerService):
     def mark_permission_resume(self, session_id):
         self.mark_permission_resume_succeeded(session_id)
 
+    def schedule_permission_hold_write(self, job_id, session_id, ttl):
+        self._schedule_hold_redis_write(job_id, session_id, ttl)
+
+    @property
+    def background_tasks(self):
+        return self._background_tasks
+
+    @property
+    def store(self):
+        """Expose _store for shutdown-order assertions (G.CLS.11: subclass property)."""
+        return self._store
+
     async def run_team_stream_job(
         self,
         *,
@@ -330,6 +343,70 @@ class FailingAgentClient(FakeAgentClient):
                 yield chunk
             return
         raise RuntimeError("agent unavailable")
+
+
+@pytest.mark.asyncio
+async def test_stop_cancels_and_drains_scheduler_background_tasks(
+    tmp_path, monkeypatch,
+):
+    svc = _make_scheduler(CronJobStore(path=tmp_path / "jobs.json"))
+    started = asyncio.Event()
+
+    async def blocked_write(_job_id, _session_id, _ttl):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(svc, "_redis_write_permission_hold", blocked_write)
+    svc.schedule_permission_hold_write("job-1", "session-1", 60)
+    await started.wait()
+    task = next(iter(svc.background_tasks))
+
+    await svc.stop()
+
+    assert task.cancelled()
+    assert svc.background_tasks == set()
+
+    svc.schedule_permission_hold_write("job-2", "session-2", 60)
+    assert svc.background_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_stop_gives_up_on_background_tasks_that_ignore_cancellation(
+    tmp_path, monkeypatch, caplog,
+):
+    """A cancel-resistant side effect must not hold shutdown hostage."""
+    svc = _make_scheduler(CronJobStore(path=tmp_path / "jobs.json"))
+    started = asyncio.Event()
+    release = asyncio.Event()
+    store_closed: list[bool] = []
+
+    async def stubborn_write(_job_id, _session_id, _ttl):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await release.wait()
+
+    async def recording_aclose():
+        store_closed.append(True)
+
+    monkeypatch.setattr(svc, "_redis_write_permission_hold", stubborn_write)
+    monkeypatch.setattr(cron_scheduler_module, "_BACKGROUND_DRAIN_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(svc.store, "aclose", recording_aclose, raising=False)
+    svc.schedule_permission_hold_write("job-1", "session-1", 60)
+    await started.wait()
+    task = next(iter(svc.background_tasks))
+
+    with caplog.at_level(logging.WARNING, logger="agent_gateway.cron.scheduler"):
+        await asyncio.wait_for(svc.stop(), 5)
+
+    assert not task.done()
+    assert svc.background_tasks == set()
+    assert store_closed == [True]
+    assert "still running after" in caplog.text
+
+    release.set()
+    await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
