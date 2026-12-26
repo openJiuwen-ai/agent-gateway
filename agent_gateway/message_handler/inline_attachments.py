@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import codecs
+import errno
 import os
 import re
+import stat
 import unicodedata
 from dataclasses import dataclass
 from html import escape
 from pathlib import Path
+from typing import BinaryIO
 
 DEFAULT_TOTAL_INLINE_BYTES = 256 * 1024
 _SNIFF_BYTES = 1024
@@ -85,21 +88,75 @@ def _non_text_type(path: Path, prefix: bytes) -> str | None:
     return None
 
 
-def read_inline_file(path: Path, max_bytes: int) -> InlineFile:
-    """Read at most the body budget plus a fixed file-type probe.
+def open_confined_file(path: Path, anchor_root: Path) -> int:
+    """Open *path* strictly beneath *anchor_root* without following symlinks.
 
-    UTF-8 decoding is strict except for an incomplete character at a real
-    truncation boundary, which the incremental decoder leaves unread.
+    Binding the boundary check to an opened file descriptor prevents TOCTOU
+    symlink-replacement races between path resolution and reading.
     """
-    with path.open("rb") as handle:
-        original_size = os.fstat(handle.fileno()).st_size
-        prefix = handle.read(_SNIFF_BYTES + _PDF_HEADER_LENGTH - 1)
-        file_type = _non_text_type(path, prefix)
-        if file_type:
-            return InlineFile(file_type, original_size, reason="non_text")
-        if max_bytes <= 0:
-            return InlineFile("file", original_size, reason="inline_budget_exhausted")
-        data = prefix + handle.read(max(0, max_bytes + 1 - len(prefix)))
+    rel = path.relative_to(anchor_root)
+    if not rel.parts:
+        raise IsADirectoryError(errno.EISDIR, "Target path is the anchor root directory", str(path))
+
+    if hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd:
+        o_dir = getattr(os, "O_DIRECTORY", 0)
+        o_cloexec = getattr(os, "O_CLOEXEC", 0)
+        dir_fd = os.open(anchor_root, os.O_RDONLY | o_dir | o_cloexec)
+        try:
+            for part in rel.parts[:-1]:
+                next_fd = os.open(
+                    part,
+                    os.O_RDONLY | o_dir | os.O_NOFOLLOW | o_cloexec,
+                    dir_fd=dir_fd,
+                )
+                os.close(dir_fd)
+                dir_fd = next_fd
+            file_fd = os.open(
+                rel.parts[-1],
+                os.O_RDONLY | os.O_NOFOLLOW | o_cloexec,
+                dir_fd=dir_fd,
+            )
+        finally:
+            os.close(dir_fd)
+        try:
+            st = os.fstat(file_fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, "Target path is not a regular file", str(path))
+        except Exception:
+            os.close(file_fd)
+            raise
+        return file_fd
+
+    # Windows / platforms without dir_fd + O_NOFOLLOW: reject symlinks/reparse
+    # points on every segment below anchor_root and verify handle identity.
+    current = anchor_root
+    for part in rel.parts:
+        current = current / part
+        if current.is_symlink():
+            raise OSError(errno.ELOOP, "Refusing to follow symbolic link", str(current))
+    file_fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "Target path is not a regular file", str(path))
+        lstat = os.lstat(path)
+        if stat.S_ISLNK(lstat.st_mode) or (st.st_dev, st.st_ino) != (lstat.st_dev, lstat.st_ino):
+            raise OSError(errno.ELOOP, "File changed concurrently during open", str(path))
+    except Exception:
+        os.close(file_fd)
+        raise
+    return file_fd
+
+
+def _read_inline_handle(handle: BinaryIO, path: Path, max_bytes: int) -> InlineFile:
+    original_size = os.fstat(handle.fileno()).st_size
+    prefix = handle.read(_SNIFF_BYTES + _PDF_HEADER_LENGTH - 1)
+    file_type = _non_text_type(path, prefix)
+    if file_type:
+        return InlineFile(file_type, original_size, reason="non_text")
+    if max_bytes <= 0:
+        return InlineFile("file", original_size, reason="inline_budget_exhausted")
+    data = prefix + handle.read(max(0, max_bytes + 1 - len(prefix)))
     truncated = len(data) > max_bytes
     decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
     try:
@@ -109,6 +166,27 @@ def read_inline_file(path: Path, max_bytes: int) -> InlineFile:
     if any(unicodedata.category(char) == "Cc" and char not in "\t\n\r" for char in text):
         return InlineFile("binary", original_size, reason="non_text")
     return InlineFile("text", original_size, text=text, truncated=truncated)
+
+
+def read_inline_file_from_fd(fd: int, path: Path, max_bytes: int) -> InlineFile:
+    """Read an inline file directly from an already-opened descriptor (closes *fd*)."""
+    try:
+        handle = os.fdopen(fd, "rb", closefd=True)
+    except Exception:
+        os.close(fd)
+        raise
+    with handle:
+        return _read_inline_handle(handle, path, max_bytes)
+
+
+def read_inline_file(path: Path, max_bytes: int) -> InlineFile:
+    """Read at most the body budget plus a fixed file-type probe.
+
+    UTF-8 decoding is strict except for an incomplete character at a real
+    truncation boundary, which the incremental decoder leaves unread.
+    """
+    with path.open("rb") as handle:
+        return _read_inline_handle(handle, path, max_bytes)
 
 
 def file_reference(path: Path, file_type: str, reason: str) -> str:

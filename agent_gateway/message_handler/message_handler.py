@@ -84,7 +84,9 @@ from agent_gateway.message_handler.join_exit_handlers import JoinExitHandlers
 from agent_gateway.message_handler.inline_attachments import (
     DEFAULT_TOTAL_INLINE_BYTES,
     file_reference,
+    open_confined_file,
     read_inline_file,
+    read_inline_file_from_fd,
 )
 from agent_gateway.message_handler.prompts.review_prompt import build_review_prompt
 from agent_gateway.message_handler.prompts.security_review_prompt import (
@@ -113,6 +115,16 @@ from agent_gateway.extensions_v2.business_models import (
 from agent_gateway.extensions_v2.business_runtime import invoke_business
 
 logger = logging.getLogger(__name__)
+_DEFAULT_READ_INLINE_FILE = read_inline_file
+_SENSITIVE_WORKSPACE_ROOTS = frozenset({
+    "/etc",
+    "/private/etc",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/root",
+    "/boot",
+})
 
 
 def _audit_chat_interrupt(msg: Any, *, success: bool, message: str) -> None:
@@ -4132,19 +4144,76 @@ class MessageHandler(ABC):
         return bound[0] if bound else sid
 
     @staticmethod
+    def _resolve_workspace_root(
+        working_dir: str,
+        allowed_roots: tuple[Path, ...] | None = None,
+    ) -> Path | None:
+        """Resolve and validate the workspace root for ``@file`` confinement (fail-closed)."""
+        try:
+            workspace_root = Path(working_dir).resolve()
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning(
+                "Failed to resolve workspace root %r; skipping @file expansion: %s",
+                working_dir,
+                exc,
+            )
+            return None
+
+        if workspace_root == workspace_root.parent:
+            logger.warning(
+                "Rejected filesystem root %r as workspace boundary for @file expansion",
+                str(workspace_root),
+            )
+            return None
+
+        if os.name != "nt" and str(workspace_root) in _SENSITIVE_WORKSPACE_ROOTS:
+            logger.warning(
+                "Rejected sensitive system directory %r as workspace boundary for @file expansion",
+                str(workspace_root),
+            )
+            return None
+
+        if allowed_roots is not None:
+            in_allowed = False
+            for root in allowed_roots:
+                try:
+                    workspace_root.relative_to(root)
+                    in_allowed = True
+                    break
+                except ValueError:
+                    continue
+            if not in_allowed:
+                logger.warning(
+                    "Rejected workspace root %r outside configured allowed_roots for @file expansion",
+                    str(workspace_root),
+                )
+                return None
+
+        return workspace_root
+
+    @staticmethod
     def resolve_at_file_references(
         content: str,
         cwd: str | None = None,
         max_file_size: int | None = _DEFAULT_INLINE_FILE_SIZE_LIMIT,
         *,
         max_total_inline_bytes: int = DEFAULT_TOTAL_INLINE_BYTES,
+        allowed_roots: list[str | Path] | tuple[str | Path, ...] | None = None,
+        allowed_paths: list[str | Path] | tuple[str | Path, ...] | None = None,
     ) -> str:
-        """Parse ``@path`` references in *content* and inline the file text.
+        """Parse ``@path`` references in *content* and inline confined file text.
 
         Supported forms:
-        - ``@relative/path`` / ``@/absolute/path`` — resolved against *cwd*
+        - ``@relative/path`` / ``@/absolute/path`` — resolved against *cwd* and
+          confined inside the resolved workspace root (fail-closed if *cwd*
+          cannot be resolved or points to a filesystem/system root).
         - ``@"path with spaces"`` — quoted paths
         - ``@path#L10-20`` — line-range suffix (ignored for now, whole file read)
+
+        Optional *allowed_roots* restricts which workspace roots are accepted.
+        Optional *allowed_paths* allows explicitly trusted file paths (such as
+        server-provided structured attachments) without relaxing the workspace
+        boundary for untrusted ``@`` tokens in user text.
 
         Only UTF-8 text is inlined, bounded by per-file and per-message byte
         limits. Other files retain escaped absolute-path references for tools.
@@ -4152,12 +4221,41 @@ class MessageHandler(ABC):
         consume the remaining budget. XML wrappers, path attributes and
         deferred file references are excluded, so rendered output may be larger.
         ``max_file_size=None`` disables only the per-file limit. If a file
-        cannot be read, the original ``@path`` is kept unchanged.
+        cannot be read or falls outside the allowed boundary, the original
+        ``@path`` is kept unchanged.
         """
         if not content:
             return content
 
+        resolved_allowed_roots: tuple[Path, ...] | None = None
+        if allowed_roots is not None:
+            roots: list[Path] = []
+            for raw_root in allowed_roots:
+                try:
+                    roots.append(Path(raw_root).resolve())
+                except (OSError, ValueError, RuntimeError) as exc:
+                    logger.warning("Ignoring invalid allowed_root %r: %s", raw_root, exc)
+            resolved_allowed_roots = tuple(roots)
+
+        allowed_exact_paths: dict[str, Path] = {}
+        if allowed_paths is not None:
+            for raw_allowed in allowed_paths:
+                try:
+                    resolved_allowed = Path(raw_allowed).resolve()
+                except (OSError, ValueError, RuntimeError) as exc:
+                    logger.warning("Ignoring invalid allowed_path %r: %s", raw_allowed, exc)
+                    continue
+                if resolved_allowed != resolved_allowed.parent:
+                    allowed_exact_paths[os.path.normcase(str(resolved_allowed))] = resolved_allowed
+
         working_dir = cwd or os.getcwd()
+        workspace_root = MessageHandler._resolve_workspace_root(
+            working_dir,
+            allowed_roots=resolved_allowed_roots,
+        )
+        if workspace_root is None and not allowed_exact_paths:
+            return content
+
         remaining_bytes = max(0, max_total_inline_bytes)
         seen_paths: dict[str, str] = {}
 
@@ -4181,6 +4279,8 @@ class MessageHandler(ABC):
             elif MessageHandler._is_absolute_reference_path(raw):
                 resolved = raw
             else:
+                if workspace_root is None:
+                    return m.group(0)
                 resolved = os.path.join(working_dir, raw)
 
             try:
@@ -4189,16 +4289,38 @@ class MessageHandler(ABC):
                 logger.warning("Failed to resolve file reference %r: %s", raw, exc)
                 return m.group(0)
 
+            path_key = os.path.normcase(str(path))
+            anchor_root: Path | None = None
+            if workspace_root is not None:
+                try:
+                    path.relative_to(workspace_root)
+                    anchor_root = workspace_root
+                except ValueError:
+                    anchor_root = None
+
+            if anchor_root is None and path_key in allowed_exact_paths:
+                anchor_root = path.parent
+
+            if anchor_root is None:
+                logger.warning(
+                    "Rejected @file reference outside workspace boundary %r (workspace=%s)",
+                    raw,
+                    workspace_root,
+                )
+                return m.group(0)
+
             try:
-                if not path.is_file():
-                    return m.group(0)
-                path_key = os.path.normcase(str(path))
                 if path_key in seen_paths:
                     return file_reference(path, seen_paths[path_key], "already_inlined")
+                fd = open_confined_file(path, anchor_root)
                 file_limit = remaining_bytes if max_file_size is None else max(0, max_file_size)
                 limit = min(file_limit, remaining_bytes)
                 message_limited = remaining_bytes <= file_limit
-                result = read_inline_file(path, limit)
+                if read_inline_file is _DEFAULT_READ_INLINE_FILE:
+                    result = read_inline_file_from_fd(fd, path, limit)
+                else:
+                    os.close(fd)
+                    result = read_inline_file(path, limit)
                 seen_paths[path_key] = result.file_type
                 if result.text is None:
                     return file_reference(path, result.file_type, result.reason)
@@ -4346,7 +4468,11 @@ class MessageHandler(ABC):
         prefix = " ".join(f'@"{item["path"]}"' for item in normalized)
         cleaned_content = cls.strip_attached_mentions(content, normalized, cwd)
         merged_content = f"{prefix} {cleaned_content}".strip()
-        return cls.resolve_at_file_references(merged_content, cwd=cwd)
+        return cls.resolve_at_file_references(
+            merged_content,
+            cwd=cwd,
+            allowed_paths=[item["path"] for item in normalized],
+        )
 
     @staticmethod
     def message_to_e2a(msg: "Message") -> "E2AEnvelope":
