@@ -141,6 +141,56 @@ _ENTERPRISE_SKILL_ALLOWED = frozenset({
 })
 
 
+import os
+
+_CONTROL_PLANE_ASSET_METHODS = frozenset({
+    "skills.import_upload",
+    SKILL_UPLOAD_STAGE,
+    SKILL_UPLOAD_FINALIZE,
+    "skills.list_page",
+    "skills.source.providers",
+    "skills.source.search",
+    "skills.source.install",
+    "skills.install",
+    "skills.uninstall",
+    "skills.uninstall_batch",
+    "skills.update",
+    "skills.updates.check",
+    "agent_templates.install",
+    "agent_templates.uninstall",
+    "agent_groups.install",
+    "agent_groups.uninstall",
+    "mcp.sources.providers",
+    "mcp.install",
+    "mcp.uninstall",
+    "plugin_packages.install",
+    "plugin_packages.uninstall",
+})
+_CONTROL_PLANE_ASSET_PREFIXES = (
+    "skills.marketplace.",
+    "skills.online_search.",
+    "assets.publish.",
+)
+
+
+def enterprise_workspace_assets_control_plane_denial(
+    method: str,
+) -> tuple[str, str] | None:
+    """Block direct asset/marketplace RPCs on agent-gateway when control plane owns assets."""
+    if not is_enterprise():
+        return None
+    enabled = os.getenv("GATEWAY_WORKSPACE_ASSETS_CONTROL_PLANE", "").strip().lower()
+    if enabled not in {"1", "true", "yes", "on"}:
+        return None
+    if method in _CONTROL_PLANE_ASSET_METHODS or method.startswith(_CONTROL_PLANE_ASSET_PREFIXES):
+        return (
+            "Enterprise workspace assets and marketplace operations are served by control-plane "
+            "/manager-api/v1/workspace-assets/* and must not traverse agent-gateway.",
+            "CONTROL_PLANE_REQUIRED",
+        )
+    return None
+
+
 def is_enterprise_write_forbidden(method: str) -> bool:
     """Central write guard shared by Web, ACP and TUI ingress."""
     if not is_enterprise():
@@ -266,6 +316,20 @@ async def dispatch_web_request(
     metadata = user_message.metadata if isinstance(user_message.metadata, dict) else None
     agent_identity = read_agent_identity(metadata)
     agent_template_id = agent_identity.get("agent_template_id")
+
+    denial = enterprise_workspace_assets_control_plane_denial(method)
+    if denial is not None:
+        error, code = denial
+        logger.warning(
+            "[WebChannel] workspace asset RPC denied on gateway method=%s request_id=%s code=%s",
+            method,
+            request_id,
+            code,
+        )
+        await channel.send_response(
+            outbound, request_id, ok=False, error=error, code=code,
+        )
+        return
 
     denial = await enterprise_skill_upload_denial(
         method=method,
