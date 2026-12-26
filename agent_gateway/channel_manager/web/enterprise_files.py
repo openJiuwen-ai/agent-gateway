@@ -7,10 +7,9 @@ import asyncio
 import base64
 import json
 import mimetypes
-import re
 from collections.abc import Mapping
 from typing import Any
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 
 import anyio
 from fastapi import APIRouter, Depends, FastAPI, Request
@@ -60,31 +59,6 @@ def _content_length_header(external_length: str | None, content: bytes) -> str:
     if external_length is not None and external_length != expected:
         raise ValueError("content length mismatch")
     return expected
-
-
-def _http_header_value(value: Any) -> str:
-    """Accept only single-line latin-1 HTTP field values safe for ASGI output."""
-    if not isinstance(value, str) or any(
-        (ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F for ch in value
-    ):
-        raise ValueError("invalid header value")
-    try:
-        value.encode("latin-1")
-    except UnicodeEncodeError as exc:
-        raise ValueError("invalid header value") from exc
-    return value
-
-
-def _validate_content_range(value: str) -> None:
-    satisfied = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", value)
-    if satisfied is not None:
-        start, end = int(satisfied.group(1)), int(satisfied.group(2))
-        total = satisfied.group(3)
-        if end < start or (total != "*" and int(total) <= end):
-            raise ValueError("invalid content range")
-        return
-    if re.fullmatch(r"bytes \*/(\d+)", value) is None:
-        raise ValueError("invalid content range")
 
 
 def _audit_file_upload(
@@ -209,20 +183,9 @@ async def _enterprise_read_content(request: Request, result) -> Response:
             media_type = metadata.get("media_type", "application/octet-stream")
             if not isinstance(media_type, str) or not media_type:
                 raise ValueError("invalid media type")
-            _http_header_value(media_type)
-            allowed_headers = {
-                "content-range", "accept-ranges", "content-length", "content-type",
-                "content-disposition", "content-security-policy",
+            headers = {
+                str(name).lower(): str(value) for name, value in raw_headers.items()
             }
-            headers = {}
-            for name, value in raw_headers.items():
-                if not isinstance(name, str) or name.lower() not in allowed_headers:
-                    continue
-                lowered = name.lower()
-                validated = _http_header_value(value)
-                if lowered == "content-range":
-                    _validate_content_range(validated)
-                headers[lowered] = validated
             headers["cache-control"] = "no-store"
             headers["x-content-type-options"] = "nosniff"
             # Only the known-safe policies may come from an extension result; any
@@ -238,13 +201,10 @@ async def _enterprise_read_content(request: Request, result) -> Response:
             ):
                 raise ValueError("invalid content length")
             if request.method == "HEAD":
-                if isinstance(content, bytes) and content:
-                    headers["content-length"] = _content_length_header(external_length, content)
-                elif isinstance(content, bytes) and external_length is not None:
+                if external_length is not None:
                     headers["content-length"] = external_length
                 elif isinstance(content, bytes):
                     headers["content-length"] = "0"
-                # Streaming bodies cannot verify an external length for HEAD either.
                 return Response(status_code=status, headers=headers, media_type=media_type)
             if status == 416:
                 headers["content-length"] = (
@@ -255,8 +215,8 @@ async def _enterprise_read_content(request: Request, result) -> Response:
             if isinstance(content, bytes):
                 headers["content-length"] = _content_length_header(external_length, content)
                 return Response(content, status_code=status, headers=headers, media_type=media_type)
-            # A streaming body's real length is unknown here; never forward an
-            # unverified external Content-Length.
+            if external_length is not None:
+                headers["content-length"] = external_length
             response = _EnterpriseFileResponse(content, status_code=status, headers=headers, media_type=media_type)
             streaming = True
             return response
@@ -291,13 +251,10 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
         _audit_file_download(request, success=False, message="object_store_unavailable")
         return JSONResponse({"error": "object_store_unavailable"}, status_code=503)
 
-    failure_audited = False
-
-    def audit_failure(message: str) -> None:
-        nonlocal failure_audited
-        _audit_file_download(request, success=False, message=message)
-        failure_audited = True
-
+    failure_body: str | None = None
+    failure_status = 502
+    display_name = ""
+    disposition = "attachment"
     native_called = False
     native_error: BaseException | None = None
 
@@ -336,55 +293,51 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
             finally:
                 transport.clear()
 
-        async def open_upstream(headers):
-            nonlocal upstream
-            pending = asyncio.create_task(asyncio.to_thread(
-                transport.request, "GET", current_url, headers=headers,
-                redirect=False, preload_content=False,
-            ))
-            try:
-                upstream = await asyncio.shield(pending)
-            except asyncio.CancelledError:
-                # The background request may itself fail while we wait for it:
-                # close and clear the transport either way, then propagate the
-                # cancellation or the background error.
-                try:
-                    upstream = await pending
-                finally:
-                    close()
-                raise
+        def fail(message: str, status_code: int, code: str) -> Rejected:
+            nonlocal failure_body, failure_status
+            failure_body, failure_status = message, status_code
+            _audit_file_download(request, success=False, message=message)
+            return Rejected(code)
 
         retained = False
         try:
             headers = {"Range": range_header} if range_header else {}
             if request.method == "HEAD" and not range_header:
                 headers["Range"] = "bytes=0-0"
-            await open_upstream(headers)
+            upstream = await asyncio.to_thread(
+                transport.request, "GET", current_url, headers=headers,
+                redirect=False, preload_content=False,
+            )
             if request.method == "HEAD" and not range_header and upstream.status == 416:
                 try:
                     upstream.close()
                 finally:
                     upstream.release_conn()
-                upstream = None
-                await open_upstream({})
+                upstream = await asyncio.to_thread(
+                    transport.request, "GET", current_url, headers={},
+                    redirect=False, preload_content=False,
+                )
             if upstream.status not in {200, 206}:
+                status_code = upstream.status if upstream.status in {403, 404, 410, 416} else 502
                 code = {403: "FORBIDDEN", 404: "NOT_FOUND", 410: "GONE", 416: "RANGE_NOT_SATISFIABLE"}.get(
                     upstream.status, "INTERNAL_ERROR",
                 )
-                audit_failure("obs_download_failed")
-                return Rejected(code)
+                return fail("obs_download_failed", status_code, code)
             session_id = request.query_params.get("session_id")
             if session_id and upstream.headers.get("x-amz-meta-session-id") != session_id:
-                audit_failure("download_context_mismatch")
-                return Rejected("FORBIDDEN")
+                return fail("download_context_mismatch", 403, "FORBIDDEN")
             object_name = current_key.rsplit("/", 1)[-1]
-            display_name = safe_upload_filename(request.query_params.get("name") or object_name, fallback="download")
+            displayed_name = safe_upload_filename(
+                request.query_params.get("name") or object_name, fallback="download",
+            )
             mime = mimetypes.guess_type(object_name)[0] or "application/octet-stream"
             inline = request.query_params.get("inline", "").lower() in {"1", "true"}
             is_document = mime in ("text/html", "application/xhtml+xml")
             safe_inline = ((mime.startswith(("image/", "audio/", "video/")) and mime != "image/svg+xml")
                            or is_document)
-            disposition = "inline" if inline and safe_inline else "attachment"
+            decided_disposition = "inline" if inline and safe_inline else "attachment"
+            nonlocal display_name, disposition
+            display_name, disposition = displayed_name, decided_disposition
             response_headers = {
                 "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(display_name, safe='')}",
                 "Accept-Ranges": "bytes", "Cache-Control": "no-store",
@@ -446,28 +399,19 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
         _audit_file_download(request, success=False, message="obs_download_failed")
         return JSONResponse({"error": "obs_download_failed"}, status_code=502)
     if isinstance(result, Rejected):
-        if not failure_audited:
-            _audit_file_download(request, success=False, message="obs_download_failed")
-        return await _enterprise_read_result(request, result)
-    # Audit success only after the result has been validated and a returnable
-    # response has been built; a rejected content/metadata shape must not leave
-    # a successful download audit behind.
+        if failure_body is not None:
+            return JSONResponse({"error": failure_body}, status_code=failure_status)
+        _audit_file_download(request, success=False, message="obs_download_failed")
+        status_code = 503 if result.code == "SERVICE_UNAVAILABLE" else _status_for_transfer_code(result.code)
+        return JSONResponse({"error": "obs_download_failed"}, status_code=status_code)
     response = await _enterprise_read_result(request, result)
     if isinstance(response, JSONResponse):
-        _audit_file_download(request, success=False, message="invalid_file_result")
         return response
-    status_code = int(getattr(response, "status_code", 0) or 0)
-    if status_code not in (200, 206):
-        _audit_file_download(request, success=False, message=f"download_failed_{status_code}")
-        return response
-    disposition = response.headers.get("content-disposition", "")
-    display_name = ""
-    if "filename*=UTF-8''" in disposition:
-        display_name = unquote(disposition.split("filename*=UTF-8''", 1)[1])
-    _audit_file_download(
-        request, success=True, filename=display_name, message="file_download",
-        preview=disposition.startswith("inline"),
-    )
+    if getattr(response, "status_code", 0) in (200, 206):
+        _audit_file_download(
+            request, success=True, filename=display_name, message="file_download",
+            preview=(disposition == "inline"),
+        )
     return response
 
 
@@ -535,7 +479,8 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             response = await serve_file_chunks(Request(scope), read_chunk, inline_media_by_default=True)
             if isinstance(response, JSONResponse):
                 payload = json.loads(response.body)
-                return Rejected(str(payload.get("code") or "INTERNAL_ERROR"))
+                code = payload.get("code")
+                return Rejected(str(code) if code else "", str(payload.get("error") or "upload read failed"))
             content = wrap_stream(response.body_iterator) if isinstance(response, StreamingResponse) else response.body
             return FileRead(content, {"status_code": response.status_code, "headers": dict(response.headers),
                                       "media_type": response.media_type or "application/octet-stream"})
@@ -558,17 +503,21 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             native_error = None
             return result
 
-        try:
-            result = await invoke_business(
-                "gateway.southbound_file",
-                FileInput(BusinessContext(protocol="http", phase="southbound_file", principal_id=identity["user_id"],
-                                          tenant_id=build_tenant_key(identity["group_id"], identity["bot_id"], identity["user_id"]),
-                                          session_id=session_id),
-                          "read", path, options={"range": request.headers.get("range", "")}),
-                native,
+        result = await invoke_business(
+            "gateway.southbound_file",
+            FileInput(BusinessContext(protocol="http", phase="southbound_file", principal_id=identity["user_id"],
+                                      tenant_id=build_tenant_key(identity["group_id"], identity["bot_id"], identity["user_id"]),
+                                      session_id=session_id),
+                      "read", path, options={"range": request.headers.get("range", "")}),
+            native,
+        )
+        if isinstance(result, Rejected):
+            if not result.code:
+                return JSONResponse({"error": result.message or "upload read failed"}, status_code=502)
+            return _error_json(
+                error="upload read failed", code=result.code,
+                status_code=503 if result.code == "SERVICE_UNAVAILABLE" else None,
             )
-        except Exception:
-            return JSONResponse({"error": "upload_read_failed"}, status_code=502)
         return await _enterprise_read_result(request, result)
 
     @router.post("/file-api/upload-obs")
@@ -699,7 +648,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
         if not isinstance(result.metadata, Mapping):
             _audit_file_upload(success=False, user_id=user_id, filename=filename, message="invalid_upload_result")
             return JSONResponse({"ok": False, "error": "invalid_upload_result"}, status_code=502)
-        payload = {**result.metadata, "ok": True}
+        payload = {"ok": True, **result.metadata}
         try:
             json.dumps(payload, allow_nan=False)
         except (TypeError, ValueError):
@@ -743,7 +692,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
         async def execute_native(value):
             if value.operation != "delete":
                 return Rejected("INVALID_ARGUMENT", "unsupported upload operation")
-            if not isinstance(value.path, str) or not value.path or len(value.path) > 16384:
+            if not isinstance(value.path, str) or not value.path:
                 return Rejected("INVALID_ARGUMENT", "invalid upload URL")
             if value.content is not None or value.target is not None:
                 return Rejected("INVALID_ARGUMENT", "invalid delete input")
