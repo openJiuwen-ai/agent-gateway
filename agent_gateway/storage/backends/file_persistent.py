@@ -66,13 +66,20 @@ def _json_records(items: list[Any], path: Path, *, strict: bool) -> list[dict[st
     return records
 
 
+_ORDER_DIRECTION = re.compile(r"^(?P<field>.+?)\s+(?P<direction>asc|desc)$", re.IGNORECASE)
+
+
 def _apply_order(rows: list[dict[str, Any]], order_by: str) -> list[dict[str, Any]]:
-    """按 ``order_by``（``field`` / ``field DESC``）原地排序。"""
+    """按 ``order_by``（``field`` / ``field ASC|DESC``）原地排序。
+
+    方向词只认结尾的独立单词，字段名内部出现 ``desc`` / ``DESC`` 不受影响。
+    """
     if not order_by:
         return rows
-    reverse = " DESC" in order_by.upper()
-    field = order_by.replace(" DESC", "").replace(" desc", "")
-    field = field.replace(" ASC", "").replace(" asc", "").strip()
+    stripped = order_by.strip()
+    match = _ORDER_DIRECTION.fullmatch(stripped)
+    field = match.group("field").strip() if match else stripped
+    reverse = bool(match) and match.group("direction").lower() == "desc"
     if not field:
         return rows
     rows.sort(
