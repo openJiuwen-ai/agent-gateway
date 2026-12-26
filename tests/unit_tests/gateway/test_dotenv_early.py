@@ -182,3 +182,28 @@ def test_desktop_ports_survive_override_and_url_is_dropped(
     assert os.environ["WEB_PORT"] == "20000"
     assert os.environ["GATEWAY_PORT"] == "20001"
     assert "AGENT_SERVER_URL" not in os.environ
+
+
+def test_launcher_keys_survive_a_failed_load(tmp_path: Path, monkeypatch) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "WEB_PORT=11111\nAGENT_SERVER_URL=ws://127.0.0.1:18092\n",
+        encoding="utf-8",
+    )
+
+    def partially_applied_load(*args, **kwargs):
+        os.environ["WEB_PORT"] = "11111"
+        os.environ["AGENT_SERVER_URL"] = "ws://127.0.0.1:18092"
+        raise ValueError("decode failed after the first assignment")
+
+    monkeypatch.setattr("dotenv.load_dotenv", partially_applied_load)
+    monkeypatch.setenv("JIUWENSWARM_DESKTOP", "1")
+    monkeypatch.delenv(CLI_PORTS_ENV_FLAG, raising=False)
+    monkeypatch.setenv("WEB_PORT", "20000")
+    monkeypatch.delenv("AGENT_SERVER_URL", raising=False)
+
+    with pytest.raises(ValueError, match="decode failed"):
+        load_dotenv_runtime(env_file, override=True)
+
+    assert os.environ["WEB_PORT"] == "20000"
+    assert "AGENT_SERVER_URL" not in os.environ

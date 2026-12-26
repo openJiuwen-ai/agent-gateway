@@ -151,12 +151,12 @@ def load_dotenv_runtime(dotenv_path: str | Path | None, *, override: bool = True
             os.environ.pop(HARMONY_RUNTIME_ENV, None)
         else:
             os.environ[HARMONY_RUNTIME_ENV] = harmony
-    if saved:
-        os.environ.update(saved)
-    if deploy_saved:
-        os.environ.update(deploy_saved)
-    if preserve:
-        os.environ.pop("AGENT_SERVER_URL", None)
+        if saved:
+            os.environ.update(saved)
+        if deploy_saved:
+            os.environ.update(deploy_saved)
+        if preserve:
+            os.environ.pop("AGENT_SERVER_URL", None)
     return loaded
 
 
