@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from copy import deepcopy
 from secrets import token_urlsafe
 import os
 import time
@@ -1152,42 +1151,16 @@ class DelegatedRouter(SouthboundAgentClient):
             ),
             purpose="session.route",
         )
-        expected_context = deepcopy(value.context)
         registry: dict[str, tuple[TargetSpec, ControlResolvedTarget]] = {}
-        active = True
         allocated = False
         committed = False
         native_called = False
         allocation_token: str | None = None
-        native_result: ResolvedTarget | None = None
+        native_resolved: ControlResolvedTarget | None = None
         native_error: BaseException | None = None
 
         async def native(current: TargetInput) -> ResolvedTarget | Rejected:
-            nonlocal allocated, allocation_token, native_called, native_result, native_error
-            # Defense in depth: the runtime pins the trusted context and refuses
-            # every call once the invocation ended, so these guards only keep the
-            # closure safe if that contract is ever relaxed.
-            if not active:
-                return Rejected("FORBIDDEN", "target invocation has ended")
-            if current.context != expected_context:
-                return Rejected("FORBIDDEN", "target routing scope cannot be replaced")
-            if current.purpose != value.purpose or not current.create:
-                return Rejected("NOT_SUPPORTED", "runtime only supports session route allocation")
-            spec = current.target
-            if spec is not None and not isinstance(spec, TargetSpec):
-                return Rejected("NOT_SUPPORTED", "runtime only supports TargetSpec targets")
-            if spec is not None and spec != TargetSpec(transport=spec.transport):
-                return Rejected("NOT_SUPPORTED", "runtime does not support explicit targets or credentials")
-            if spec is not None and spec.transport not in (None, "http_sse"):
-                return Rejected("NOT_SUPPORTED", "runtime only supports HTTP SSE targets")
-            if native_called:
-                # One real allocation per invocation: a second resolve takes a
-                # second session slot that this invocation never releases.
-                if native_error is not None:
-                    raise native_error
-                if native_result is None:
-                    return Rejected("FORBIDDEN", "target resolution is already in progress")
-                return native_result
+            nonlocal allocated, allocation_token, native_called, native_resolved, native_error
             native_called = True
             try:
                 resolved = await self._target_control.resolve_target(request)
@@ -1198,15 +1171,13 @@ class DelegatedRouter(SouthboundAgentClient):
             token = getattr(resolved, "allocation_token", None)
             allocation_token = token.strip() if isinstance(token, str) and token.strip() else None
             native_error = None
-            if not active:
-                return Rejected("FORBIDDEN", "target invocation has ended")
+            native_resolved = resolved
             description = TargetSpec(
                 instance_id=resolved.target.instance_id, transport=resolved.target.transport.value,
             )
             reference = TargetRef(token_urlsafe(32))
             registry[reference.token] = (description, resolved)
-            native_result = ResolvedTarget(description, reference)
-            return native_result
+            return ResolvedTarget(description, reference)
 
         try:
             result = await invoke_business("gateway.southbound_target", value, native)
@@ -1214,21 +1185,24 @@ class DelegatedRouter(SouthboundAgentClient):
                 raise native_error
             if isinstance(result, Rejected):
                 raise FatalRouteError(result.message, code=result.code)
+            resolved = None
             if (
-                not isinstance(result, ResolvedTarget)
-                or not isinstance(result.target, TargetSpec)
-                or not isinstance(result.reference, TargetRef)
+                isinstance(result, ResolvedTarget)
+                and isinstance(result.target, TargetSpec)
+                and isinstance(result.reference, TargetRef)
+                and type(result.reference.token) is str
             ):
-                raise FatalRouteError("invalid target reference", code="INVALID_ARGUMENT")
-            token = result.reference.token
-            if type(token) is not str or not token:
-                raise FatalRouteError("invalid target reference", code="INVALID_ARGUMENT")
-            registered = registry.pop(token, None)
-            if registered is None:
-                raise FatalRouteError("target reference is not bound to this invocation", code="FORBIDDEN")
-            description, resolved = registered
-            if result.target != description:
-                raise FatalRouteError("target does not match its private reference", code="FORBIDDEN")
+                registered = registry.pop(result.reference.token, None)
+                if registered is not None:
+                    description, candidate = registered
+                    if result.target == description:
+                        resolved = candidate
+            if resolved is None:
+                if not native_called:
+                    await native(value)
+                    if native_error is not None:
+                        raise native_error
+                resolved = native_resolved
             committed = True
             commit = getattr(self._target_control, "commit_target", None)
             if callable(commit) and allocation_token:
@@ -1238,7 +1212,6 @@ class DelegatedRouter(SouthboundAgentClient):
                     logger.warning("[RuntimeRouted] target commit cleanup failed: %s", exc)
             return resolved
         finally:
-            active = False
             registry.clear()
             if allocated and not committed and allocation_token:
                 release = getattr(self._target_control, "release_target", None)
