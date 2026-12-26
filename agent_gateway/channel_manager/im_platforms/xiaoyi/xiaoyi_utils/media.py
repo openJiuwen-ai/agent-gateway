@@ -127,13 +127,26 @@ class _PublicMediaResolver(ThreadedResolver):
         return addresses
 
 
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset({
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+
 def _safe_media_file_path(base_dir: Path, file_name: str) -> tuple[Path, str]:
     """Resolve a sanitized single-segment filename strictly inside base_dir."""
     raw = (file_name or "").strip()
     if not raw or "\x00" in raw:
         raise ValueError("Invalid media file_name")
-    if "/" in raw or "\\" in raw or raw in {".", ".."}:
+    if "/" in raw or "\\" in raw or ":" in raw or raw in {".", ".."}:
         raise ValueError(f"Unsafe media file_name (path traversal rejected): {file_name!r}")
+    stem = raw.rstrip(". ").split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED_DEVICE_NAMES:
+        raise ValueError(f"Unsafe media file_name (reserved device name rejected): {file_name!r}")
     base_resolved = base_dir.resolve()
     target = (base_resolved / raw).resolve()
     try:
@@ -162,13 +175,15 @@ async def _fetch_from_url(
 
     try:
         connector = aiohttp.TCPConnector(resolver=_PublicMediaResolver())
-        async with aiohttp.ClientSession(connector=connector) as session:
-            async with session.get(
+        async with (
+            aiohttp.ClientSession(connector=connector) as session,
+            session.get(
                 media_url,
                 timeout=timeout,
                 allow_redirects=False,
-                headers={"User-Agent": "XiaoYi-Channel/1.0"}
-            ) as response:
+                headers={"User-Agent": "XiaoYi-Channel/1.0"},
+            ) as response,
+        ):
                 if 300 <= response.status < 400:
                     raise ValueError(f"Redirects are not allowed for media download (HTTP {response.status})")
                 response.raise_for_status()

@@ -10,6 +10,7 @@ import sys
 import tempfile
 import types
 from pathlib import Path
+from typing import Self
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -36,6 +37,7 @@ except ModuleNotFoundError:
     )
     assert _spec and _spec.loader
     media = importlib.util.module_from_spec(_spec)
+    sys.modules[_spec.name] = media
     _spec.loader.exec_module(media)
 
 
@@ -51,21 +53,28 @@ except ModuleNotFoundError:
         ".",
         "",
         "evil\x00.png",
+        "NUL",
+        "con.txt",
+        "COM1.log",
+        "LPT9",
+        "aux.",
+        "report.txt:stream",
+        "C:escape.txt",
     ],
 )
 def test_download_and_save_media_rejects_traversal_filenames(tmp_path: Path, bad_name: str) -> None:
     with (
         patch.object(media, "_TMP_MEDIA_PATH", tmp_path),
         patch.object(media, "_fetch_from_url", new=AsyncMock(return_value=(b"abc", "image/png"))) as mock_fetch,
+        pytest.raises(ValueError),
     ):
-        with pytest.raises(ValueError):
-            asyncio.run(
-                media.download_and_save_media(
-                    url="https://example.com/a.png",
-                    mime_type="image/png",
-                    file_name=bad_name,
-                )
+        asyncio.run(
+            media.download_and_save_media(
+                url="https://example.com/a.png",
+                mime_type="image/png",
+                file_name=bad_name,
             )
+        )
     mock_fetch.assert_not_awaited()
 
 
@@ -115,3 +124,73 @@ async def test_media_connector_rejects_non_public_dns_results(monkeypatch):
     with pytest.raises(ValueError, match="Blocked non-public media URL IP"):
         await media._fetch_from_url("https://media.example.com/photo.png", 1024, 1000)
     resolver.assert_awaited_once()
+
+
+class _FakeStreamContent:
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+
+    async def iter_chunked(self, _size: int):
+        for chunk in self._chunks:
+            yield chunk
+
+
+class _FakeResponse:
+    def __init__(
+        self,
+        *,
+        status: int = 200,
+        headers: dict[str, str] | None = None,
+        chunks: list[bytes] | None = None,
+    ) -> None:
+        self.status = status
+        self.headers = headers or {}
+        self.content = _FakeStreamContent(chunks or [])
+
+    def raise_for_status(self) -> None:
+        return None
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+
+class _FakeSession:
+    def __init__(self, response: _FakeResponse) -> None:
+        self._response = response
+        self.calls: list[dict[str, object]] = []
+
+    def get(self, url: object, **kwargs: object) -> _FakeResponse:
+        self.calls.append({"url": url, **kwargs})
+        return self._response
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_fetch_from_url_rejects_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _FakeSession(_FakeResponse(status=302, headers={"location": "http://127.0.0.1/"}))
+    monkeypatch.setattr(media.aiohttp, "TCPConnector", lambda **_kw: object())
+    monkeypatch.setattr(media.aiohttp, "ClientSession", lambda **_kw: session)
+
+    with pytest.raises(ValueError, match="Redirects are not allowed"):
+        await media._fetch_from_url("https://media.example.com/photo.png", 1024, 1000)
+    assert session.calls[0]["allow_redirects"] is False
+
+
+@pytest.mark.asyncio
+async def test_fetch_from_url_enforces_streaming_max_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _FakeSession(_FakeResponse(status=200, chunks=[b"a" * 8, b"b" * 8]))
+    monkeypatch.setattr(media.aiohttp, "TCPConnector", lambda **_kw: object())
+    monkeypatch.setattr(media.aiohttp, "ClientSession", lambda **_kw: session)
+
+    with pytest.raises(ValueError, match="File too large"):
+        await media._fetch_from_url("https://media.example.com/photo.png", 10, 1000)
