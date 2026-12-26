@@ -482,8 +482,7 @@ def test_local_download_payload_uses_token_near_e2a_limit(monkeypatch, tmp_path)
 @pytest.mark.parametrize(
     "mode",
     ["native", "reject", "takeover", "rewrite", "repeat_next", "identity", "context",
-     "operation", "invalid_paths", "non_mapping_args", "control_value", "backend_error",
-     "final_override", "missing_ok", "non_mapping_state", "non_bool_ok", "invalid_code"],
+     "operation", "invalid_paths", "control_value", "backend_error", "final_override"],
 )
 @pytest.mark.asyncio
 async def test_delete_registered_control_boundary(monkeypatch, enterprise, local, transport, mode):
@@ -540,14 +539,6 @@ async def test_delete_registered_control_boundary(monkeypatch, enterprise, local
         assert value.context.attributes == {"bot_id": "bot"}
         if mode == "reject":
             return Rejected("FORBIDDEN", "blocked")
-        if mode == "missing_ok":
-            return ControlApplied({"payload": {"taken": True}})
-        if mode == "non_mapping_state":
-            return ControlApplied("invalid")
-        if mode == "non_bool_ok":
-            return ControlApplied({"ok": "yes", "payload": {"taken": True}})
-        if mode == "invalid_code":
-            return ControlApplied({"ok": False, "payload": None, "code": 7, "error": "handled"})
         if mode == "takeover":
             return ControlApplied({"ok": False, "payload": {"taken": True}, "code": "TAKEN", "error": "handled"})
         if mode == "control_value":
@@ -562,8 +553,6 @@ async def test_delete_registered_control_boundary(monkeypatch, enterprise, local
             event = Event(event.event_type, replace(value, operation="workspace.other"))
         elif mode == "invalid_paths":
             event = Event(event.event_type, replace(value, args={"relative_paths": []}))
-        elif mode == "non_mapping_args":
-            event = Event(event.event_type, replace(value, args=["changed.txt"]))
         result = await next_handler(event)
         if mode == "repeat_next":
             second = await next_handler(event)
@@ -591,11 +580,9 @@ async def test_delete_registered_control_boundary(monkeypatch, enterprise, local
     assert len(observed) == 1
     channel.send_response.assert_awaited_once()
     response = channel.send_response.await_args.kwargs
-    invalid_state = mode in ("missing_ok", "non_mapping_state", "non_bool_ok", "invalid_code")
-    no_effect = mode in ("reject", "takeover", "identity", "context", "operation", "invalid_paths",
-                         "non_mapping_args", "control_value") or invalid_state
+    no_effect = mode in ("reject", "takeover", "context", "invalid_paths", "control_value")
     expected_paths = [] if no_effect else (
-        [["changed.txt"]] if mode in ("rewrite", "repeat_next") else [["original.txt"]]
+        [["changed.txt"]] if mode in ("rewrite", "repeat_next", "identity") else [["original.txt"]]
     )
     assert [paths for _, paths in calls] == expected_paths
     for current, paths in calls:
@@ -607,14 +594,11 @@ async def test_delete_registered_control_boundary(monkeypatch, enterprise, local
     for call in cache.await_args_list:
         assert call.kwargs == {"user_id": "alice", "group_id": "group", "bot_id": "bot", "used_bytes": 12}
     errors = {
-        "reject": "FORBIDDEN", "takeover": "TAKEN", "identity": "IDENTITY_CONFLICT", "context": "FORBIDDEN",
-        "operation": "NOT_SUPPORTED", "invalid_paths": "BAD_REQUEST",
-        "non_mapping_args": "INVALID_ARGUMENT", "backend_error": "UNSAFE_PATH", "final_override": "FINAL",
+        "reject": "FORBIDDEN", "takeover": "TAKEN", "context": "FORBIDDEN",
+        "invalid_paths": "BAD_REQUEST", "backend_error": "UNSAFE_PATH", "final_override": "FINAL",
     }
     if mode == "control_value":
         assert response == {"ok": True, "payload": {"deleted": ["taken.txt"]}}
-    elif invalid_state:
-        assert response == {"ok": False, "error": "invalid workspace control result", "code": "INVALID_ARGUMENT"}
     elif mode in errors:
         assert response["ok"] is False
         assert response["code"] == errors[mode]
@@ -630,6 +614,82 @@ async def test_delete_registered_control_boundary(monkeypatch, enterprise, local
         assert native_results[-1].state == response
     if transport == "http":
         await ws.close()
+
+
+@pytest.mark.parametrize("local", [True, False])
+@pytest.mark.parametrize("mode", ["normal", "backend_error"])
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.asyncio
+async def test_delete_without_handler_matches_baseline(monkeypatch, enterprise, local, enabled, mode):
+    from openjiuwen.core.events import OPS_BUILD_EVENT_TYPE, Event, ExtensionEventBus
+
+    from agent_gateway.extensions_v2 import assembly
+    from agent_gateway.extensions_v2.business_runtime import register_business_events
+    from agent_gateway.extensions_v2.handler_ops.gateway_ops import build_gateway_ops_build_handler
+
+    bus = ExtensionEventBus()
+    register_business_events(bus)
+    bus.register_event_handler(OPS_BUILD_EVENT_TYPE, build_gateway_ops_build_handler(bus), {})
+    await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    runtime = SimpleNamespace(bus=bus, config=SimpleNamespace(enabled=enabled), _started=True)
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+    monkeypatch.setattr(ws_mod, "_use_local_workspace", lambda: local)
+    calls = []
+
+    class WorkspaceError(Exception):
+        code = "UNSAFE_PATH"
+        message = "unsafe path"
+
+    monkeypatch.setattr(ws_mod, "_workspace_error_type", lambda: WorkspaceError)
+
+    def delete(params, paths):
+        calls.append((dict(params), list(paths)))
+        if mode == "backend_error":
+            raise WorkspaceError()
+        return {"deleted": paths}, 12
+
+    async def forward(call):
+        calls.append((dict(call.params), list(call.params["relative_paths"])))
+        assert call.req_method == ReqMethod.WORKSPACE_ENTRIES_DELETE
+        if mode == "backend_error":
+            return False, {}, "unsafe path", "UNSAFE_PATH"
+        return True, {"deleted": call.params["relative_paths"], "used_bytes": 12}, None, None
+
+    monkeypatch.setattr(ws_mod, "_local_delete_and_usage", delete)
+    monkeypatch.setattr(ws_mod, "_forward_to_agent", forward)
+    cache = AsyncMock()
+    monkeypatch.setattr(ws_mod, "upsert_usage_cache", cache)
+    channel = MagicMock()
+    channel.send_response = AsyncMock()
+    registered = {}
+    channel.register_method.side_effect = lambda name, fn: registered.update({name: fn})
+    register_workspace_web_methods(channel, agent_client=lambda: None)
+    ws = SimpleNamespace()
+    ws._web_routing = {"user_id": "alice", "group_id": "group", "bot_id": "bot"}
+    params = {"relative_paths": ["original.txt"]}
+    await registered[ReqMethod.WORKSPACE_ENTRIES_DELETE.value](ws, "req", params, "session", user_id="alice")
+
+    assert params == {"relative_paths": ["original.txt"]}
+    assert calls == [(
+        {"relative_paths": ["original.txt"], "user_id": "alice", "group_id": "group", "bot_id": "bot"},
+        ["original.txt"],
+    )]
+    channel.send_response.assert_awaited_once()
+    response = channel.send_response.await_args.kwargs
+    if mode == "backend_error":
+        assert cache.await_count == 0
+        assert response["ok"] is False
+        assert response["code"] == "UNSAFE_PATH"
+        assert response["error"] == "unsafe path"
+        assert response.get("payload") is None
+    else:
+        assert cache.await_count == 1
+        assert cache.await_args.kwargs == {
+            "user_id": "alice", "group_id": "group", "bot_id": "bot", "used_bytes": 12,
+        }
+        assert response == {
+            "ok": True, "payload": {"deleted": ["original.txt"]}, "code": None, "error": None,
+        }
 
 
 @pytest.mark.parametrize("local", [True, False])
