@@ -166,6 +166,8 @@ Gateway 过了提交点会先完成收尾再抛出取消，调用方收到的仍
 `pending_conflict` 表示尚未批准开启，直接返回给前端展示弹窗。只有正常受理、已经进入加载流程的 `pending` 才等待加载回执，最长 30 秒，配置更短时取更短值。加载失败回传具体原因，到期仍无法确认时，回执错误码为
 `EXTENSION_ENABLE_TIMEOUT`。等待超时不取消宿主的加载，不改写安装状态，可通过查询取得后续结果。
 
+组合包管理请求转发期间，Gateway 在轮询本域成员同步时持有转发任务。调用方取消时，helper 先取消并等待转发任务真正结束，再把取消传播给调用方；独立 Gateway 包启用回执路径不创建额外转发任务。
+
 ## 4. 事件契约
 
 | 事件 | 输入 | 输出 | CORE 默认 |
@@ -339,6 +341,7 @@ USER handler 返回 `deny` 或 `consume` 时，内层 UI 分派器及 CORE 均�
 | 本地方法表 | `test_gateway_request.py` |
 | 渲染与槽位契约 | `test_gateway_ui_render.py`（契约细节见 [S_02](S_02_ui-render.md)） |
 | 出站 HTTP 白名单与预算 | `test_gateway_http_fetch.py`（契约细节见 [S_05](S_05_http-fetch.md)） |
+| 组合包管理转发任务的取消收尾 | `test_management_sync.py` |
 | 包存储、数据目录、数据素材与卸载清理；在途调用与已释放激活的数据调用（不变量 12） | `test_gateway_package_data.py` |
 | 版本切换：准备与提交、一条事件链只经过一个版本、提交点后的取消收尾、停机终止准备项（第 3.2 节、不变量 14） | `test_gateway_application_settings.py`、`test_gateway_package_data.py` |
 | 应用级 UI 包与素材路由 | `test_gateway_application_assets.py` |
