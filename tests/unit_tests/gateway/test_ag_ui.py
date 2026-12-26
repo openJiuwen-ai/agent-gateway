@@ -596,6 +596,43 @@ async def test_missing_client_or_host_history_is_rejected(tmp_path):
     assert len(host.inputs) == 1
 
 
+@pytest.mark.parametrize("stored_id", [None, ["legacy"], {"id": "legacy"}])
+async def test_host_history_requires_both_roles_and_a_qualifying_assistant_event(tmp_path, stored_id):
+    app, host, store = make_app(tmp_path)
+    async with client(app) as http:
+        first = decode(await http.post(RUN_PATH, json=body()))
+        mid = next(event["messageId"] for event in first if event["type"] == "TEXT_MESSAGE_START")
+        messages = [user(), {"id": mid, "role": "assistant", "content": "hello world"}, user("u2", "next")]
+        _, sid, request_id, _ = host.inputs[0]
+        if stored_id is not None:
+            thread = store.claim("alice", "thread", "seed")
+            request_id = stored_id
+            for message in thread["messages"]:
+                message["request_id"] = request_id
+            store.save("alice", "thread", thread, release=True)
+        saved, _ = store.load("alice", "thread")
+        host.records[sid] = [
+            None, {"role": "user", "request_id": []},
+            {"role": "assistant", "request_id": request_id, "event_type": "chat.delta"},
+            {"role": "assistant", "request_id": "other", "event_type": "chat.final"},
+            {"role": "user", "request_id": request_id},
+            {"role": "user", "request_id": request_id},
+        ]
+        rejected = await http.post(RUN_PATH, json=body(messages, "incomplete"))
+        assert rejected.status_code == 409
+        assert rejected.json()["code"] == "HISTORY_MISMATCH"
+        assert store.load("alice", "thread") == (saved, None)
+        assert len(host.inputs) == 1
+
+        host.records[sid].insert(0, {"role": "assistant", "request_id": request_id, "event_type": "chat.tool_call"})
+        duplicate = await http.post(RUN_PATH, json=body(messages, "incomplete"))
+        assert duplicate.status_code == 409
+        assert duplicate.json()["code"] == "DUPLICATE_RUN"
+        resumed = decode(await http.post(RUN_PATH, json=body(messages, "restored")))
+        assert resumed[-1]["type"] == "RUN_FINISHED"
+        assert host.inputs[1][3]["query"] == "next"
+
+
 async def test_real_e2a_envelopes_and_shared_stream_preparation(tmp_path):
     from e2a.agent_models import AgentResponse
     from e2a.message import ReqMethod

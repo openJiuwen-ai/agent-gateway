@@ -239,23 +239,44 @@ async def _normalize_run(
 
 
 def _verify_history(thread: dict, records: list[dict]) -> None:
+    # A user and an assistant can share a request ID. Tool results refer to a call instead.
+    available: set[tuple[str, str]] = set()
+    other_keys: list[tuple[str, Any]] = []
+    has_records = False
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        has_records = True
+        role = record.get("role")
+        if role == "tool":
+            identity = record.get("tool_call_id")
+            if identity is None:
+                continue
+        elif role in ("user", "assistant"):
+            if role == "assistant" and record.get("event_type") not in (
+                "chat.final", "chat.tool_call", "chat.client_tool_request",
+            ):
+                continue
+            identity = record.get("request_id")
+        else:
+            continue
+        if isinstance(identity, str):
+            available.add((role, identity))
+        else:
+            # Preserve equality matching for non-string JSON values, including lists and objects.
+            other_keys.append((role, identity))
+
     for message in thread["messages"]:
         if message.get("local"):
             # 扩展短路产生的输入/回复没有下发宿主，不能要求宿主历史中出现。
             continue
-        matched = any(
-            (message["role"] in ("user", "assistant")
-                and record.get("request_id") == message["request_id"]
-                and record.get("role") == message["role"]
-                and (message["role"] == "user" or record.get("event_type") in (
-                    "chat.final", "chat.tool_call", "chat.client_tool_request")))
-            or (message["role"] == "tool" and message.get("tool_call_id") is not None
-                and record.get("role") == "tool"
-                and record.get("tool_call_id") == message["tool_call_id"])
-            for record in records if isinstance(record, dict)
-        )
-        if not matched:
-            raise AGUIError("host history no longer matches this thread", "HISTORY_MISMATCH", 409)
+        if has_records:
+            role = message["role"]
+            identity = message["request_id"] if role in ("user", "assistant") else message.get("tool_call_id")
+            keys = available if isinstance(role, str) and isinstance(identity, str) else other_keys
+            if (role, identity) in keys:
+                continue
+        raise AGUIError("host history no longer matches this thread", "HISTORY_MISMATCH", 409)
 
 
 def attach_ag_ui_routes(
