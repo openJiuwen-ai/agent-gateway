@@ -531,7 +531,7 @@ def stream_source(opened):
 
 
 @pytest.mark.parametrize("stream_entry", [False, True])
-async def test_real_bus_ops_dispatch_reentry_sends_one_request(monkeypatch, stream_entry):
+async def test_real_bus_repeated_next_reuses_dispatch_native_result(monkeypatch, stream_entry):
     bus, _ = await real_bus(monkeypatch)
     client = object.__new__(StaticAgentClient)
     client._send_request_native = AsyncMock(return_value=response())
@@ -540,31 +540,26 @@ async def test_real_bus_ops_dispatch_reentry_sends_one_request(monkeypatch, stre
     seen = []
 
     async def handler(event, ops, next_handler):
-        from agent_gateway.extensions_v2.business_runtime import execute_operation
-
         first = await next_handler(event)
-        second = await execute_operation(
-            ops, "gateway.southbound_dispatch",
-            {"method": "history.get", "params": {"changed": True}},
-        )
+        second = await next_handler(event)
         seen.append((first, second))
         return first
 
-    bind_ops(bus, "gateway.southbound_dispatch", handler)
+    bus.register_event_handler("gateway.southbound_dispatch", handler, {})
     if stream_entry:
         chunks = [chunk async for chunk in client.send_request_stream(envelope())]
         assert [chunk.payload for chunk in chunks] == [{"text": "before"}]
         assert len(opened) == 1
         assert opened[0].method == "chat.send"
+        assert seen[0][0] is seen[0][1]
         assert isinstance(seen[0][0], EventStreamResult)
-        assert isinstance(seen[0][1], Rejected)
-        assert seen[0][1].code == "CONFLICT"
     else:
         result = await client.send_request(envelope())
         assert result.payload == {"text": "taken"}
         assert client._send_request_native.await_count == 1
         assert client._send_request_native.call_args.args[0].method == "chat.send"
         assert seen[0][0] is seen[0][1]
+        assert isinstance(seen[0][0], UnaryResult)
 
 
 @pytest.mark.parametrize("stream_entry", [False, True])
@@ -594,7 +589,7 @@ async def test_real_bus_rewritten_dispatch_reaches_native_once(monkeypatch, stre
         assert client._send_request_native.call_args.args[0].params == {"changed": True}
 
 
-async def test_real_bus_ops_dispatch_reentry_reraises_same_native_error(monkeypatch):
+async def test_real_bus_dispatch_reentry_reraises_same_native_error(monkeypatch):
     bus, _ = await real_bus(monkeypatch)
     client = object.__new__(StaticAgentClient)
     error = RuntimeError("agent server down")
@@ -602,22 +597,14 @@ async def test_real_bus_ops_dispatch_reentry_reraises_same_native_error(monkeypa
     seen = []
 
     async def handler(event, ops, next_handler):
-        from agent_gateway.extensions_v2.business_runtime import execute_operation
-
-        try:
-            await next_handler(event)
-        except Exception as exc:
-            seen.append(exc)
-        try:
-            await execute_operation(
-                ops, "gateway.southbound_dispatch",
-                {"method": "history.get", "params": {"changed": True}},
-            )
-        except Exception as exc:
-            seen.append(exc)
+        for _ in range(2):
+            try:
+                await next_handler(event)
+            except Exception as exc:
+                seen.append(exc)
         return UnaryResult(response())
 
-    bind_ops(bus, "gateway.southbound_dispatch", handler)
+    bus.register_event_handler("gateway.southbound_dispatch", handler, {})
     result = await client.send_request(envelope())
     assert len(seen) == 2
     assert seen[0] is error
@@ -626,182 +613,49 @@ async def test_real_bus_ops_dispatch_reentry_reraises_same_native_error(monkeypa
     assert result.payload == {"text": "taken"}
 
 
-@pytest.mark.parametrize("stream_entry", [False, True])
-async def test_real_bus_ops_dispatch_concurrent_reentry_sends_one_request(monkeypatch, stream_entry):
+async def test_no_handler_control_stream_matches_native_stream(monkeypatch):
     bus, _ = await real_bus(monkeypatch)
     client = object.__new__(StaticAgentClient)
-    started = asyncio.Event()
-    release = asyncio.Event()
-
-    async def slow_response(current, **kwargs):
-        started.set()
-        await release.wait()
-        return response()
-
-    client._send_request_native = AsyncMock(side_effect=slow_response)
     opened = []
-    client._send_request_stream_native = stream_source(opened)
-    seen = []
+    closed = []
 
-    async def handler(event, ops, next_handler):
-        from agent_gateway.extensions_v2.business_runtime import execute_operation
+    async def source(current):
+        opened.append(current)
+        try:
+            yield AgentResponseChunk(request_id="request", channel_id="web", payload={"native": True})
+            await asyncio.Event().wait()
+        finally:
+            closed.append(True)
 
-        async def dispatch():
-            return await execute_operation(
-                ops, "gateway.southbound_dispatch",
-                {"method": "history.get", "params": {"changed": True}},
-            )
-
-        first = asyncio.ensure_future(dispatch())
-        if not stream_entry:
-            await started.wait()
-        second = asyncio.ensure_future(dispatch())
-        await asyncio.sleep(0)
-        release.set()
-        values = await asyncio.gather(first, second)
-        seen.extend(values)
-        return values[0]
-
-    bind_ops(bus, "gateway.southbound_dispatch", handler)
-    if stream_entry:
-        chunks = [chunk async for chunk in client.send_request_stream(envelope())]
-        assert [chunk.payload for chunk in chunks] == [{"changed": True}]
-        assert len(opened) == 1
-        assert opened[0].method == "history.get"
-        assert isinstance(seen[0], EventStreamResult)
-        assert isinstance(seen[1], Rejected)
-        assert seen[1].code == "CONFLICT"
-    else:
-        result = await client.send_request(envelope())
-        assert result.payload == {"text": "taken"}
-        assert client._send_request_native.await_count == 1
-        assert seen[0] is seen[1]
+    client._send_request_stream_native = source
+    original = replace(envelope(), method="browser.runtime_restart")
+    stream = client.send_request_stream(original)
+    chunk = await anext(stream)
+    assert chunk.payload == {"native": True}
+    assert len(opened) == 1
+    assert opened[0].method == "browser.runtime_restart"
+    assert opened[0].params == {"text": "before"}
+    assert opened[0].is_stream is True
+    assert opened[0].user_id == original.user_id
+    assert opened[0].agent_ref == original.agent_ref
+    await stream.aclose()
+    assert closed == [True]
 
 
-@pytest.mark.parametrize("stream_entry", [False, True])
-async def test_real_bus_ops_dispatch_concurrent_reentry_shares_error(monkeypatch, stream_entry):
+async def test_no_handler_control_stream_propagates_native_error(monkeypatch):
     bus, _ = await real_bus(monkeypatch)
     client = object.__new__(StaticAgentClient)
-    started = asyncio.Event()
-    release = asyncio.Event()
-    error = RuntimeError("agent server down")
+    error = RuntimeError("stream unavailable")
 
-    async def slow_failure(current, **kwargs):
-        started.set()
-        await release.wait()
+    async def source(current):
+        for _ in ():
+            yield current  # pragma: no cover
         raise error
 
-    def failing_source(current):
-        raise error
-
-    client._send_request_native = AsyncMock(side_effect=slow_failure)
-    client._send_request_stream_native = failing_source
-    seen = []
-
-    async def handler(event, ops, next_handler):
-        from agent_gateway.extensions_v2.business_runtime import execute_operation
-
-        async def dispatch():
-            return await execute_operation(
-                ops, "gateway.southbound_dispatch",
-                {"method": "history.get", "params": {"changed": True}},
-            )
-
-        first = asyncio.ensure_future(dispatch())
-        if not stream_entry:
-            await started.wait()
-        second = asyncio.ensure_future(dispatch())
-        await asyncio.sleep(0)
-        release.set()
-        seen.extend(await asyncio.gather(first, second, return_exceptions=True))
-        return UnaryResult(response())
-
-    bind_ops(bus, "gateway.southbound_dispatch", handler)
-    if stream_entry:
-        chunks = [chunk async for chunk in client.send_request_stream(envelope())]
-        assert chunks[0].payload == {"text": "taken"}
-    else:
-        result = await client.send_request(envelope())
-        assert result.payload == {"text": "taken"}
-        assert client._send_request_native.await_count == 1
-    assert len(seen) == 2
-    assert seen[0] is error
-    assert seen[1] is error
+    client._send_request_stream_native = source
+    stream = client.send_request_stream(replace(envelope(), method="browser.runtime_restart"))
+    with pytest.raises(RuntimeError) as excinfo:
+        await anext(stream)
+    assert excinfo.value is error
 
 
-async def test_single_flight_rejects_second_stream_consumer_without_sharing():
-    gate = asyncio.Event()
-    opened = []
-
-    async def operation(value):
-        opened.append(value)
-        await gate.wait()
-
-        async def chunks():
-            yield {"seq": 1}
-            yield {"seq": 2}
-
-        return EventStreamResult(wrap_stream(chunks(), sources=()))
-
-    native = client_module._SingleFlightNativeCall(operation)
-    first = asyncio.ensure_future(native("first"))
-    second = asyncio.ensure_future(native("second"))
-    await asyncio.sleep(0)
-    gate.set()
-    first_result, second_result = await asyncio.gather(first, second)
-    assert opened == ["first"]
-    assert isinstance(first_result, EventStreamResult)
-    assert isinstance(second_result, Rejected)
-    assert second_result.code == "CONFLICT"
-    assert [chunk async for chunk in first_result.stream] == [{"seq": 1}, {"seq": 2}]
-
-
-async def test_single_flight_detaches_cancelled_task_before_cleanup():
-    started = asyncio.Event()
-    cleanup_entered = asyncio.Event()
-    cleanup_release = asyncio.Event()
-    calls = []
-
-    async def operation(value):
-        calls.append(value)
-        if value == "first":
-            started.set()
-            try:
-                await asyncio.Future()
-            except asyncio.CancelledError:
-                cleanup_entered.set()
-                await cleanup_release.wait()
-                raise
-        return f"result:{value}"
-
-    native = client_module._SingleFlightNativeCall(operation)
-    first = asyncio.ensure_future(native("first"))
-    await started.wait()
-    first.cancel()
-    await cleanup_entered.wait()
-    assert await native("second") == "result:second"
-    assert calls == ["first", "second"]
-    cleanup_release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await first
-
-
-async def test_single_flight_cancelling_one_waiter_keeps_native_result_for_other():
-    release = asyncio.Event()
-    calls = []
-
-    async def operation(value):
-        calls.append(value)
-        await release.wait()
-        return f"result:{value}"
-
-    native = client_module._SingleFlightNativeCall(operation)
-    winner = asyncio.ensure_future(native("first"))
-    cancelled = asyncio.ensure_future(native("second"))
-    await asyncio.sleep(0)
-    cancelled.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await cancelled
-    release.set()
-    assert await winner == "result:first"
-    assert calls == ["first"]

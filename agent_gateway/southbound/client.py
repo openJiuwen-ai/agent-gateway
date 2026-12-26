@@ -8,7 +8,6 @@ SouthboundAgentClient 复用业务分发，并分别实现单次和流式发送�
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import uuid
 from abc import ABC, abstractmethod
@@ -68,54 +67,11 @@ def clone_envelope(envelope: E2AEnvelope, *, request_id: str | None = None) -> E
     return cloned
 
 
-class _SingleFlightNativeCall:
-    """Share the first native invocation with every re-entrant business caller."""
+class _StreamControlTarget:
+    __slots__ = ("envelope",)
 
-    def __init__(self, operation: Callable[[Any], Awaitable[Any]]) -> None:
-        self._operation = operation
-        self._task: asyncio.Task[Any] | None = None
-        self._waiters = 0
-        self._stream_claimed = False
-
-    async def __call__(self, value: Any) -> Any:
-        task = self._task
-        if task is None:
-            task = asyncio.ensure_future(self._operation(value))
-            task.add_done_callback(self._consume_exception)
-            self._task = task
-        self._waiters += 1
-        try:
-            result = await asyncio.shield(task)
-        except asyncio.CancelledError:
-            if self._waiters == 1 and not task.done():
-                # Detach the task before cancelling so callers arriving during
-                # cleanup start a fresh native invocation instead of joining
-                # the cancelled one.
-                if self._task is task:
-                    self._task = None
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-                except Exception:  # noqa: BLE001 - cancellation wins over native failure
-                    pass
-            raise
-        finally:
-            self._waiters -= 1
-        if isinstance(result, EventStreamResult) and isinstance(result.stream, ManagedStream):
-            if self._stream_claimed:
-                return Rejected(
-                    "CONFLICT",
-                    "concurrent callers cannot share one native stream",
-                )
-            self._stream_claimed = True
-        return result
-
-    @staticmethod
-    def _consume_exception(task: asyncio.Task[Any]) -> None:
-        if not task.cancelled():
-            task.exception()
+    def __init__(self, envelope: Any) -> None:
+        self.envelope = envelope
 
 
 class AgentServerClient(ABC):
@@ -280,56 +236,39 @@ class SouthboundAgentClient(AgentServerClient):
             timeout=timeout,
         )
 
+    @staticmethod
+    def _control_input(envelope: E2AEnvelope) -> ControlInput:
+        channel = getattr(envelope, "channel", None)
+        params = getattr(envelope, "params", None) or {}
+        return ControlInput(
+            BusinessContext(
+                protocol=str(channel or "e2a"),
+                phase="southbound_control",
+                session_id=getattr(envelope, "session_id", None) or None,
+            ),
+            envelope.method,
+            deepcopy({key: item for key, item in params.items() if key != "relay_session"}),
+        )
+
     async def _execute_control_native(
         self, envelope: E2AEnvelope, value: ControlInput, *, timeout: float | None,
-    ) -> ControlApplied | Rejected:
-        if value.operation != "browser.runtime_restart" or value.target is not None:
-            return Rejected("NOT_SUPPORTED", "unsupported native control operation or target")
-        if not isinstance(value.args, Mapping):
-            return Rejected("INVALID_ARGUMENT", "invalid control arguments")
-        if "relay_session" in value.args:
-            return Rejected("FORBIDDEN", "transport resources cannot be supplied by business handlers")
-        params = deepcopy(dict(value.args))
+    ) -> ControlValue:
+        host_params = getattr(envelope, "params", None) or {}
+        args = value.args if isinstance(value.args, Mapping) else host_params
+        params = deepcopy({key: item for key, item in args.items() if key != "relay_session"})
+        relay_session = host_params.get("relay_session")
+        if relay_session is not None:
+            params["relay_session"] = relay_session
         if is_dataclass(envelope):
-            current = replace(envelope, method=value.operation, params=params)
+            current = replace(envelope, params=params)
         else:
             current = copy(envelope)
-            current.method = value.operation
             current.params = params
         response = await self._send_request_native(current, timeout=timeout)
-        return ControlApplied({
-            "ok": response.ok, "payload": response.payload, "metadata": response.metadata,
-        })
+        return ControlValue(response)
 
-    async def _execute_unary_business(
-        self, envelope: E2AEnvelope, *, timeout: float | None,
-    ) -> AgentResponse:
-        """Run one control operation through ``gateway.southbound_control``.
-
-        The caller decides which method reaches this boundary; every other
-        unary request is sent by ``_send_request_native`` directly.
-        """
-        # ``ops.gateway.control`` bypasses the runtime result cache, so every
-        # re-entrant caller must await the first native call instead of running
-        # the control operation twice.
-        native = _SingleFlightNativeCall(
-            lambda value: self._execute_control_native(envelope, value, timeout=timeout),
-        )
-
-        context = BusinessContext(
-            protocol=str(getattr(envelope, "channel", None) or "e2a"),
-            phase="southbound_control",
-            session_id=getattr(envelope, "session_id", None) or None,
-        )
-        params = getattr(envelope, "params", None) or {}
-        result = await invoke_business(
-            "gateway.southbound_control",
-            # A live SSH relay belongs to the transport and is never copied
-            # into the business input; only a handler may inject one.
-            ControlInput(context, envelope.method,
-                         deepcopy({key: item for key, item in params.items() if key != "relay_session"})),
-            native,
-        )
+    @staticmethod
+    def _control_response(envelope: E2AEnvelope, result: Any) -> AgentResponse:
         if isinstance(result, ControlValue):
             raw = result.value
             if isinstance(raw, AgentResponse):
@@ -357,13 +296,49 @@ class SouthboundAgentClient(AgentServerClient):
             payload={"code": result.code, "error": result.message},
         )
 
+    async def _execute_unary_business(
+        self, envelope: E2AEnvelope, *, timeout: float | None,
+    ) -> AgentResponse:
+        async def native(value: ControlInput) -> ControlValue:
+            return await self._execute_control_native(envelope, value, timeout=timeout)
+
+        result = await invoke_business(
+            "gateway.southbound_control", self._control_input(envelope), native,
+        )
+        return self._control_response(envelope, result)
+
+    async def _execute_stream_business(self, envelope: E2AEnvelope) -> EventStreamResult:
+        host_params = getattr(envelope, "params", None) or {}
+        relay_session = host_params.get("relay_session")
+
+        def current_envelope(value: ControlInput) -> E2AEnvelope:
+            args = value.args if isinstance(value.args, Mapping) else host_params
+            params = deepcopy({key: item for key, item in args.items() if key != "relay_session"})
+            if relay_session is not None:
+                params["relay_session"] = relay_session
+            if is_dataclass(envelope):
+                return replace(envelope, params=params)
+            current = copy(envelope)
+            current.params = params
+            return current
+
+        async def native(value: ControlInput) -> ControlValue:
+            return ControlValue(_StreamControlTarget(current_envelope(value)))
+
+        result = await invoke_business(
+            "gateway.southbound_control", self._control_input(envelope), native,
+        )
+        if isinstance(result, ControlValue) and isinstance(result.value, _StreamControlTarget):
+            return EventStreamResult(
+                wrap_stream(self._send_request_stream_native(result.value.envelope), sources=())
+            )
+        return UnaryResult(self._control_response(envelope, result))
+
     async def _execute_dispatch_native(
         self, envelope: E2AEnvelope, value: DispatchInput,
     ) -> UnaryResult | EventStreamResult | Rejected:
         if value.mode not in ("unary", "stream") or value.headers:
             return Rejected("NOT_SUPPORTED", "native dispatch cannot apply mode or header overrides")
-        if value.mode == "stream" and value.method == "browser.runtime_restart":
-            return Rejected("NOT_SUPPORTED", "streaming control operations are not supported")
         if value.target is not None:
             return Rejected("NOT_SUPPORTED", "target overrides require static routing")
         if "relay_session" in value.params:
@@ -390,6 +365,8 @@ class SouthboundAgentClient(AgentServerClient):
             if hasattr(current, "is_stream"):
                 current.is_stream = value.mode == "stream"
         if value.mode == "stream":
+            if value.method == "browser.runtime_restart":
+                return await self._execute_stream_business(current)
             return EventStreamResult(wrap_stream(self._send_request_stream_native(current), sources=()))
         if value.method == "browser.runtime_restart":
             return UnaryResult(await self._execute_unary_business(current, timeout=value.timeout))
@@ -413,12 +390,9 @@ class SouthboundAgentClient(AgentServerClient):
 
     async def send_request(self, envelope: E2AEnvelope, *, timeout: float | None = None) -> AgentResponse:
         value = self._dispatch_input(envelope, mode="unary", timeout=timeout)
-        # ``ops.gateway.dispatch`` bypasses the runtime result cache, so every
-        # re-entrant caller must await the first native call instead of sending
-        # a second request to AgentServer.
-        native = _SingleFlightNativeCall(
-            lambda current: self._execute_dispatch_native(envelope, current),
-        )
+
+        async def native(current: DispatchInput) -> UnaryResult | EventStreamResult | Rejected:
+            return await self._execute_dispatch_native(envelope, current)
 
         result = await invoke_business(
             "gateway.southbound_dispatch", value, native,
@@ -438,12 +412,9 @@ class SouthboundAgentClient(AgentServerClient):
 
     async def send_request_stream(self, envelope: E2AEnvelope) -> AsyncIterator[AgentResponseChunk]:
         value = self._dispatch_input(envelope, mode="stream")
-        # ``ops.gateway.dispatch`` bypasses the runtime result cache, so every
-        # re-entrant caller must await the first native call instead of opening
-        # a second stream to AgentServer.
-        native = _SingleFlightNativeCall(
-            lambda current: self._execute_dispatch_native(envelope, current),
-        )
+
+        async def native(current: DispatchInput) -> UnaryResult | EventStreamResult | Rejected:
+            return await self._execute_dispatch_native(envelope, current)
 
         result = await invoke_business(
             "gateway.southbound_dispatch", value, native,
