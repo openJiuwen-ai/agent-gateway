@@ -262,6 +262,77 @@ def test_reply_sends_when_the_group_lists_no_assistant_member(tmp_path):
     assert confirmed['learned_sender'] == 'dig_reader_new'
 
 
+def test_two_journals_share_one_file_without_losing_receipt_ownership(tmp_path):
+    from agent_gateway.channel_manager.im_platforms.welink.welink_delivery import DeliveryJournal
+    path = tmp_path / 'receipts.sqlite3'
+    first = DeliveryJournal(path)
+    second = DeliveryJournal(path)
+    assert first.prepare('key', 'g', 'answer', '10', {'dig_reader_assistant'})
+    assert not second.prepare('key', 'g', 'answer', '10', {'dig_reader_assistant'})
+    assert second.get('key')['status'] == 'unknown'
+    # 相同文本按群隔离：另一个群可以直接登记同文投递。
+    assert second.prepare('elsewhere', 'g2', 'answer', '10', {'dig_reader_assistant'})
+    # 允许同文不同意图时，同群第二条在途投递也能登记。
+    assert second.prepare('second-intent', 'g', 'answer', '10', {'dig_reader_assistant'}, serialize_identical=False)
+    first.mark_wire('key', 'wire-1', 'session-1', 'trace-1')
+    second.mark_wire('second-intent', 'wire-1', 'session-2', 'trace-2')
+    assert first.get('second-intent')['tool_session_id'] == 'session-2'
+    assert first.reconcile('key', [message('wire-1')])['outcome'] == 'delivered'
+    # wire-1 已被 key 占用，second-intent 不能拿同一条历史确认第二笔回执。
+    assert second.reconcile('second-intent', [message('wire-1')])['outcome'] == 'unknown'
+
+
+def test_concurrent_prepare_admits_exactly_one_writer(tmp_path, monkeypatch):
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from agent_gateway.channel_manager.im_platforms.welink import welink_delivery
+    from agent_gateway.channel_manager.im_platforms.welink.welink_delivery import DeliveryJournal
+
+    path = tmp_path / 'receipts.sqlite3'
+    journals = [DeliveryJournal(path), DeliveryJournal(path)]
+    ready = Barrier(2, timeout=5)
+    real_connect = sqlite3.connect
+
+    class GatedConnection:
+        def __init__(self, conn):
+            self._conn = conn
+
+        @property
+        def row_factory(self):
+            return self._conn.row_factory
+
+        @row_factory.setter
+        def row_factory(self, value):
+            self._conn.row_factory = value
+
+        def execute(self, sql, *args):
+            if sql == 'BEGIN IMMEDIATE':
+                ready.wait()
+            return self._conn.execute(sql, *args)
+
+        def commit(self):
+            self._conn.commit()
+
+        def rollback(self):
+            self._conn.rollback()
+
+        def close(self):
+            self._conn.close()
+
+    def gated_connect(*args, **kwargs):
+        return GatedConnection(real_connect(*args, **kwargs))
+
+    monkeypatch.setattr(welink_delivery, 'sqlite3', SimpleNamespace(connect=gated_connect, Row=sqlite3.Row))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(
+            lambda job: job[1].prepare(job[0], 'g', 'answer', '10', {'dig_reader_assistant'}),
+            (('thread-a', journals[0]), ('thread-b', journals[1]))))
+    assert sorted(outcomes) == [False, True]
+    with sqlite3.connect(path) as conn:
+        assert conn.execute('SELECT COUNT(*) FROM receipts').fetchone()[0] == 1
+
+
 def test_manager_passes_private_idempotency_key(tmp_path):
     from unittest.mock import AsyncMock
     from agent_gateway.channel_manager.channel_manager import ChannelManager
