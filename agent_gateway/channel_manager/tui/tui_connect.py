@@ -8,6 +8,7 @@ import logging
 import os
 import secrets
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -1409,17 +1410,43 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         )
 
     async def _3rdagent_list(ws, req_id, params, session_id, user_id=None):
-        params = params if isinstance(params, dict) else {}
-        current = str(
+        from agent_gateway.extensions_v2.business_models import (
+            BusinessContext, ControlApplied, ControlInput, ControlValue, Rejected,
+        )
+        from agent_gateway.extensions_v2.business_runtime import invoke_business
+
+        params = dict(params) if isinstance(params, Mapping) else {}
+        params["agent_type"] = str(
             getattr(ws, "_gateway_agent_type", None)
             or params.get("agent_type")
             or "jiuwenswarm"
         ).strip() or "jiuwenswarm"
-        try:
+        uid = str(user_id or "").strip()
+
+        async def native(value):
+            current = str(
+                value.args.get("agent_type")
+                or getattr(ws, "_gateway_agent_type", None)
+                or "jiuwenswarm"
+            ).strip() or "jiuwenswarm"
             result = await third_agent.thirdagent_list(
                 user_id=user_id or "",
                 current_agent_type=current,
                 access_mode="tui",
+            )
+            return ControlValue(result)
+
+        try:
+            result = await invoke_business(
+                "gateway.southbound_control",
+                ControlInput(
+                    BusinessContext(
+                        protocol="tui", phase="southbound_control", principal_id=uid or None,
+                        session_id=session_id or None,
+                    ),
+                    "3rdagent.list", params,
+                ),
+                native,
             )
         except Exception as exc:
             logger.warning("[3rdagent.list] %s", exc)
@@ -1427,38 +1454,59 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR"
             )
             return
-        if not result.get("ok"):
+        if isinstance(result, Rejected):
+            await channel.send_response(ws, req_id, ok=False, error=result.message, code=result.code)
+            return
+        if isinstance(result, ControlValue):
+            response = result.value
+        elif isinstance(result, ControlApplied):
+            response = result.state
+        else:
+            response = {}
+        if not response.get("ok"):
             await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error=str(result.get("error") or "3rdagent.list unsupported"),
-                code=str(result.get("code") or "UNSUPPORTED"),
+                ws, req_id, ok=False,
+                error=str(response.get("error") or "3rdagent.list unsupported"),
+                code=str(response.get("code") or "UNSUPPORTED"),
             )
             return
         await channel.send_response(
-            ws, req_id, ok=True, payload=dict(result.get("payload") or {})
+            ws, req_id, ok=True, payload=dict(response.get("payload") or {})
         )
 
     async def _3rdagent_switch(ws, req_id, params, session_id, user_id=None):
-        del session_id  # do not use gateway req_id fallback; require explicit params.session_id
-        params = params if isinstance(params, dict) else {}
-        explicit_session_id = resolve_3rdagent_switch_session_id(params)
-        if not explicit_session_id:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="session_id is required for 3rdagent.switch",
-                code="BAD_REQUEST",
-            )
-            return
-        try:
+        from agent_gateway.extensions_v2.business_models import (
+            BusinessContext, ControlApplied, ControlInput, ControlValue, Rejected,
+        )
+        from agent_gateway.extensions_v2.business_runtime import invoke_business
+
+        params = dict(params) if isinstance(params, Mapping) else {}
+        uid = str(user_id or "").strip()
+
+        async def native(value):
+            args = dict(value.args)
+            explicit_session_id = resolve_3rdagent_switch_session_id(args)
+            if not explicit_session_id:
+                return Rejected("BAD_REQUEST", "session_id is required for 3rdagent.switch")
             result = await third_agent.thirdagent_switch(
                 user_id=user_id or "",
-                agent_type=str(params.get("agent_type") or ""),
+                agent_type=str(args.get("agent_type") or ""),
                 session_id=explicit_session_id,
-                params=params,
+                params=args,
+            )
+            return ControlApplied(result)
+
+        try:
+            result = await invoke_business(
+                "gateway.southbound_control",
+                ControlInput(
+                    BusinessContext(
+                        protocol="tui", phase="southbound_control", principal_id=uid or None,
+                        session_id=session_id or None,
+                    ),
+                    "3rdagent.switch", params,
+                ),
+                native,
             )
         except Exception as exc:
             logger.warning("[3rdagent.switch] %s", exc)
@@ -1466,16 +1514,23 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR"
             )
             return
-        if not result.get("ok"):
+        if isinstance(result, Rejected):
+            await channel.send_response(ws, req_id, ok=False, error=result.message, code=result.code)
+            return
+        if isinstance(result, ControlValue):
+            response = result.value
+        elif isinstance(result, ControlApplied):
+            response = result.state
+        else:
+            response = {}
+        if not response.get("ok"):
             await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error=str(result.get("error") or "3rdagent.switch unsupported"),
-                code=str(result.get("code") or "UNSUPPORTED"),
+                ws, req_id, ok=False,
+                error=str(response.get("error") or "3rdagent.switch unsupported"),
+                code=str(response.get("code") or "UNSUPPORTED"),
             )
             return
-        payload = dict(result.get("payload") or {})
+        payload = dict(response.get("payload") or {})
         switched = str(payload.get("agent_type") or "").strip()
         if switched:
             setattr(ws, "_gateway_agent_type", switched)
