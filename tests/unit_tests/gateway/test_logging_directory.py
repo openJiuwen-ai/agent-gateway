@@ -36,9 +36,10 @@ def isolated_global_logger_state(monkeypatch, caplog):
     monkeypatch.setattr(logging_setup, "_reconfigure_stdio_utf8", lambda: None)
 
     states: dict[str, dict[str, Any]] = {}
-    for name in ("gateway", "jiuwenswarm"):
+    for name in ("gateway", "jiuwenswarm", "agent_gateway"):
         logger = logging.getLogger(name)
         states[name] = {
+            "parent": logger.parent,
             "handlers": list(logger.handlers),
             "level": logger.level,
             "propagate": logger.propagate,
@@ -64,7 +65,8 @@ def isolated_global_logger_state(monkeypatch, caplog):
             if handler not in original_handlers:
                 handler.close()
         logger.handlers = original_handlers
-        logger.level = state["level"]
+        logger.parent = state["parent"]
+        logger.setLevel(state["level"])
         logger.propagate = state["propagate"]
         logger.disabled = state["disabled"]
         for attr in (_CONFIGURED_ATTR, _EXPLICIT_ATTR, _LOG_DIRECTORY_ATTR):
@@ -91,7 +93,7 @@ def _flush(logger: logging.Logger) -> None:
 
 
 def _clear_capture_handlers() -> None:
-    for name in ("gateway", "jiuwenswarm"):
+    for name in ("gateway", "jiuwenswarm", "agent_gateway"):
         logging.getLogger(name).handlers.clear()
 
 
@@ -133,6 +135,23 @@ def test_default_without_mother_handlers_uses_default_and_gateway_paths(tmp_path
     assert len(paths) == len(_file_paths(root))
 
 
+def test_standalone_package_logger_follows_gateway_level(tmp_path, capsys):
+    _clear_capture_handlers()
+    root = logging_setup.setup_gateway_logger(log_directory=tmp_path)
+    module = logging.getLogger("agent_gateway.message_handler.acceptance")
+    logging_setup.update_gateway_log_levels(gateway="DEBUG")
+    module.debug("package-debug")
+    logging_setup.update_gateway_log_levels(gateway="ERROR")
+    module.info("package-info")
+    _flush(root)
+    gateway = (tmp_path / "gateway.log").read_text(encoding="utf-8")
+    assert gateway.count("package-debug") == 1
+    assert "package-info" not in gateway
+    console = capsys.readouterr().err
+    assert "package-debug" not in console
+    assert console.count("package-info") == 1
+
+
 def test_default_gateway_override_falls_back_when_not_writable(tmp_path, monkeypatch):
     _clear_capture_handlers()
     logs_root = tmp_path
@@ -159,6 +178,9 @@ def test_explicit_directory_isolates_files_and_keeps_mother_handlers_untouched(t
     mother_handler = logging.FileHandler(mother_dir / "gateway.log")
     mother_handler.setLevel(logging.INFO)
     mother_root.addHandler(mother_handler)
+    package_logger = logging.getLogger("agent_gateway")
+    package_logger.parent = mother_root
+    package_logger.propagate = True
 
     root = logging_setup.setup_gateway_logger(log_directory=explicit_dir)
     paths = _file_paths(root)
@@ -175,6 +197,10 @@ def test_explicit_directory_isolates_files_and_keeps_mother_handlers_untouched(t
     assert "explicit directory token=" in (explicit_dir / "gateway.log").read_text(encoding="utf-8")
     for path in paths:
         assert token not in path.read_text(encoding="utf-8")
+
+    package_logger.warning("host package log entry")
+    assert "host package log entry" in (mother_dir / "gateway.log").read_text(encoding="utf-8")
+    assert "host package log entry" not in (explicit_dir / "gateway.log").read_text(encoding="utf-8")
 
     gateway_handler = next(path for path in paths if path.name == "gateway.log")
     logging_setup.update_gateway_log_levels(gateway="WARNING")

@@ -21,20 +21,24 @@ def workspace_node_ips() -> dict[str, str]:
 
 
 @pytest.fixture(autouse=True)
-def _agent_gateway_logs_reach_caplog(
+def _isolate_agent_gateway_logger(
     request: pytest.FixtureRequest,
 ) -> Generator[None, None, None]:
-    """Let ``caplog`` see records from the ``agent_gateway`` logger tree."""
-    if "caplog" not in request.fixturenames:
-        yield
-        return
+    """Keep package logger setup local to the test and let caplog see its records."""
     logger = logging.getLogger("agent_gateway")
-    previous = logger.propagate
-    logger.propagate = True
+    parent, level, propagate = logger.parent, logger.level, logger.propagate
+    if "caplog" in request.fixturenames:
+        if parent is not logging.root:
+            logger.parent = logging.root
+            logger.setLevel(level)
+        logger.propagate = True
     try:
         yield
     finally:
-        logger.propagate = previous
+        if logger.parent is not parent or logger.level != level:
+            logger.parent = parent
+            logger.setLevel(level)
+        logger.propagate = propagate
 
 
 @pytest.fixture(autouse=True)
