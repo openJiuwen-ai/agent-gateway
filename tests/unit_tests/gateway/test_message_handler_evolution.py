@@ -423,6 +423,137 @@ async def test_execution_completion_marker_is_filtered_after_e2a_roundtrip() -> 
 
 
 @pytest.mark.asyncio
+async def test_cancel_for_empty_session_cleans_unscoped_stream_task() -> None:
+    handler = _TestMessageHandler.create()
+    started = asyncio.Event()
+
+    async def pending() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    task = asyncio.create_task(pending())
+    handler._stream_tasks["rid-none"] = task
+    handler._stream_sessions["rid-none"] = None
+    handler._stream_channels["rid-none"] = "web"
+    await started.wait()
+    assert await handler._cancel_agent_work_for_session(_message(ReqMethod.CHAT_CANCEL), None) is True
+    assert task.cancelled()
+    assert "rid-none" not in handler._stream_tasks
+    assert "rid-none" not in handler._stream_sessions
+
+
+@pytest.mark.asyncio
+async def test_cancel_for_empty_session_keeps_unary_started_after_snapshot() -> None:
+    handler = _TestMessageHandler.create()
+    cancelled, release, started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def stubborn_stream() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # Cancellation proves the snapshot is already taken.
+            cancelled.set()
+            await release.wait()
+            raise
+
+    async def pending() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    stream_task = asyncio.create_task(stubborn_stream())
+    handler._stream_tasks["rid-stream"] = stream_task
+    handler._stream_sessions["rid-stream"] = None
+    handler._stream_channels["rid-stream"] = "web"
+    old_unary = asyncio.create_task(pending())
+    handler._non_stream_chat_tasks["rid-old"] = old_unary
+    handler._non_stream_chat_messages["rid-old"] = Message(
+        id="rid-old", type="req", channel_id="web", session_id=None, params={}, timestamp=0, ok=True,
+    )
+    await started.wait()
+    newer = None
+    operation = asyncio.create_task(
+        handler._cancel_agent_work_for_session(_message(ReqMethod.CHAT_CANCEL), None),
+    )
+    try:
+        await asyncio.wait_for(cancelled.wait(), timeout=5)
+        newer = asyncio.create_task(pending())
+        handler._non_stream_chat_tasks["rid-new"] = newer
+        handler._non_stream_chat_messages["rid-new"] = Message(
+            id="rid-new", type="req", channel_id="web", session_id=None, params={}, timestamp=0, ok=True,
+        )
+        release.set()
+        assert await operation is True
+        assert stream_task.cancelled()
+        assert old_unary.cancelled()
+        assert not newer.done()
+        assert handler._non_stream_chat_tasks.get("rid-new") is newer
+        assert "rid-stream" not in handler._stream_tasks
+    finally:
+        release.set()
+        pending_tasks = [stream_task, old_unary] + ([newer] if newer is not None else [])
+        for pending_task in pending_tasks:
+            pending_task.cancel()
+        await asyncio.gather(*pending_tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancel_for_empty_session_stops_unary_before_stream_exit() -> None:
+    """Cancelling governance while a stream unwinds must not leave unary work running."""
+    from unittest.mock import Mock
+
+    handler = _TestMessageHandler.create()
+    handler._clear_session_evolution_states = clear = Mock()
+    stream_cancelled, release = asyncio.Event(), asyncio.Event()
+
+    async def stubborn_stream() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            stream_cancelled.set()
+            await release.wait()
+            raise
+
+    unary_started = asyncio.Event()
+
+    async def pending() -> None:
+        unary_started.set()
+        await asyncio.Event().wait()
+
+    stream_task = asyncio.create_task(stubborn_stream())
+    handler._stream_tasks["rid-stream"] = stream_task
+    handler._stream_sessions["rid-stream"] = None
+    handler._stream_channels["rid-stream"] = "web"
+    unary_task = asyncio.create_task(pending())
+    handler._non_stream_chat_tasks["rid-unary"] = unary_task
+    handler._non_stream_chat_messages["rid-unary"] = Message(
+        id="rid-unary", type="req", channel_id="web", session_id=None, params={}, timestamp=0, ok=True,
+    )
+    await unary_started.wait()
+    operation = asyncio.create_task(
+        handler._cancel_agent_work_for_session(_message(ReqMethod.CHAT_CANCEL), None),
+    )
+    try:
+        await asyncio.wait_for(stream_cancelled.wait(), timeout=5)
+        for _ in range(10):
+            if unary_task.done():
+                break
+            await asyncio.sleep(0)
+        # Unary targets are cancelled before governance waits for stream exit.
+        assert unary_task.cancelled()
+        operation.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await operation
+        # Even a cancelled governance pops tracking and clears session state.
+        assert "rid-stream" not in handler._stream_tasks
+        clear.assert_called_once_with(None)
+    finally:
+        release.set()
+        await asyncio.gather(stream_task, unary_task, return_exceptions=True)
+    assert stream_task.cancelled()
+    assert unary_task.cancelled()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("payload", "complete"), [
     ({"event_type": "chat.final", "content": "", "execution_id": "execution-1"}, True),
     ({"is_complete": True, "content": "answer", "execution_id": "execution-1"}, True),
@@ -1662,3 +1793,501 @@ def test_message_handler_builds_explicit_gateway_cron_scheduler(
         "agent_client": client,
         "message_handler": handler,
     }
+
+
+async def _governance_bus(monkeypatch):
+    """Enable the real business event bus behind the managed cancel boundary."""
+    from openjiuwen.core.events import Event, ExtensionEventBus, OPS_BUILD_EVENT_TYPE
+    from agent_gateway.extensions_v2 import assembly, business_runtime
+    from agent_gateway.extensions_v2.handler_ops.gateway_ops import build_gateway_ops_build_handler
+
+    bus = ExtensionEventBus()
+    business_runtime.register_business_events(bus)
+    bus.register_event_handler(OPS_BUILD_EVENT_TYPE, build_gateway_ops_build_handler(bus), {})
+    await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    runtime = SimpleNamespace(bus=bus, config=SimpleNamespace(enabled=True), _started=True)
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+    return bus
+
+
+def _governance_router():
+    """Cancel boundary that runs the real business event with a stubbed native call."""
+    from unittest.mock import AsyncMock
+    from e2a.agent_models import AgentResponse
+    from agent_gateway.extensions_v2.business_models import BusinessContext, CancelInput, Cancelled
+    from agent_gateway.extensions_v2.business_runtime import invoke_business
+
+    router = SimpleNamespace()
+    router._send_cancel_native = AsyncMock(return_value=(
+        Cancelled(({"session_id": "session", "run_id": None},)),
+        AgentResponse(request_id="interrupt", channel_id="web", ok=True,
+                      payload={"event_type": "chat.interrupt_result", "success": True}),
+    ))
+
+    async def send_cancel_business(env):
+        response = None
+
+        async def native(value):
+            nonlocal response
+            result, response = await router._send_cancel_native(value, env)
+            return result
+
+        await invoke_business(
+            "gateway.southbound_cancel",
+            CancelInput(
+                BusinessContext(protocol="e2a", phase="southbound_cancel", session_id=env.session_id),
+                source="managed_router",
+            ),
+            native,
+        )
+        if response is not None:
+            return response
+        return AgentResponse(
+            request_id=str(env.request_id or ""),
+            channel_id=str(env.channel or ""),
+            ok=True,
+            payload={
+                "event_type": "chat.interrupt_result",
+                "success": True,
+                "session_id": str(env.session_id or ""),
+            },
+        )
+
+    router._send_cancel_business = send_cancel_business
+    return router
+
+
+def _governance_handler(router):
+    from unittest.mock import AsyncMock, Mock
+
+    handler = _TestMessageHandler.create()
+
+    async def send_in_child(env):
+        return await asyncio.create_task(router._send_cancel_business(env))
+
+    handler._send_non_stream_agent_request = send_in_child
+    handler._send_cancelled_tool_results = AsyncMock()
+    handler._finish_cancelled_cron_session_runs = AsyncMock()
+    handler._clear_session_evolution_states = Mock()
+    return handler
+
+
+def _seed_governance_work(handler, rid, *, unary=False, scheduler=False, session="session"):
+    task = asyncio.create_task(asyncio.Event().wait())
+    if unary:
+        handler._non_stream_chat_tasks[rid] = task
+        handler._non_stream_chat_messages[rid] = Message(
+            id=rid, type="req", channel_id="web", session_id=session, params={}, timestamp=0, ok=True,
+        )
+    else:
+        handler._stream_tasks[rid] = task
+        handler._stream_sessions[rid] = session
+        handler._stream_channels[rid] = "web"
+        if scheduler:
+            handler._scheduler_stream_ids.add(rid)
+    return task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("outcome", [
+    "native", "rejected", "takeover", "missing", "exception", "terminal", "terminal_run",
+    "terminal_request", "terminal_team", "empty", "unscoped", "narrow", "narrow_tracked",
+    "malformed",
+])
+async def test_interrupt_governance_uses_real_bus_final_result(monkeypatch, background, outcome):
+    """Every managed cancel outcome stops local consumers; scope keys only narrow them."""
+    from agent_gateway.extensions_v2.business_models import (
+        AlreadyTerminal, Cancelled, CancelNotFound, Rejected,
+    )
+
+    bus = await _governance_bus(monkeypatch)
+    router = _governance_router()
+    if outcome == "exception":
+        router._send_cancel_native.side_effect = RuntimeError("cancel transport failed")
+    handler = _governance_handler(router)
+    clear = handler._clear_session_evolution_states
+    entered, release = asyncio.Event(), asyncio.Event()
+    events = []
+
+    async def middleware(event, ops, next_handler):
+        events.append(event.event_type)
+        native = None
+        if outcome != "takeover":
+            native = await next_handler(event)
+        entered.set()
+        await release.wait()
+        if outcome == "native":
+            return native
+        if outcome == "rejected":
+            return Rejected("FORBIDDEN", "final refusal")
+        if outcome == "missing":
+            return CancelNotFound()
+        if outcome == "terminal_run":
+            return AlreadyTerminal("selected-run")
+        if outcome in ("terminal", "terminal_request", "terminal_team"):
+            return AlreadyTerminal()
+        if outcome == "empty":
+            return Cancelled()
+        if outcome == "unscoped":
+            return Cancelled(({},))
+        if outcome == "malformed":
+            return Cancelled(("not-a-mapping",))
+        if outcome.startswith("narrow"):
+            return Cancelled(({"session_id": "session", "run_id": "other"},))
+        return Cancelled(({"session_id": "session"},))
+
+    bus.register_event_handler("gateway.southbound_cancel", middleware, {})
+    tasks = [
+        _seed_governance_work(handler, "stream"),
+        _seed_governance_work(handler, "unary", unary=True),
+        _seed_governance_work(handler, "cron", scheduler=True),
+        _seed_governance_work(handler, "other-session", session="other"),
+    ]
+    old_stream, old_unary, cron, other_session = tasks
+    scoped_params = {}
+    if outcome == "terminal_run":
+        scoped_params = {"run_id": "selected-run"}
+        handler._stream_run_ids["stream"] = "selected-run"
+    elif outcome == "terminal_request":
+        scoped_params = {"target_request_id": "stream"}
+    elif outcome == "terminal_team":
+        scoped_params = {"target_team_id": "selected-team"}
+        handler._stream_team_ids["stream"] = "selected-team"
+    elif outcome == "narrow_tracked":
+        handler._stream_run_ids["stream"] = "selected-run"
+    message = Message(id="cancel", type="req", channel_id="web", session_id="session",
+                      params=scoped_params, timestamp=0, ok=True)
+    operation = asyncio.create_task(handler._cancel_agent_work_for_session(
+        message, "session", channel_id="web", publish_interrupt_result=False,
+        agent_notify="fire_and_forget" if background else "await",
+    ))
+    try:
+        if outcome != "exception":
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert not old_stream.done() and not old_unary.done()
+            release.set()
+        await operation
+        if handler._fire_and_forget_tasks:
+            await asyncio.gather(*list(handler._fire_and_forget_tasks))
+        stream_governed = outcome != "narrow_tracked"
+        assert old_stream.cancelled() is stream_governed
+        assert old_unary.cancelled() is (outcome != "terminal_request")
+        assert ("stream" not in handler._stream_tasks) is stream_governed
+        assert not cron.done() and not other_session.done()
+        assert events == ["gateway.southbound_cancel"]
+        assert router._send_cancel_native.await_count == (0 if outcome == "takeover" else 1)
+        if outcome in ("narrow", "narrow_tracked", "terminal_run", "terminal_request", "terminal_team"):
+            clear.assert_not_called()
+        else:
+            clear.assert_called_once_with("session")
+        if outcome == "exception":
+            handler._finish_cancelled_cron_session_runs.assert_not_awaited()
+        else:
+            handler._finish_cancelled_cron_session_runs.assert_awaited_once()
+    finally:
+        release.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("takeover", [True, False])
+async def test_interrupt_governance_rejected_final_result_does_not_settle_cron(monkeypatch, takeover):
+    """A handler rejection — before or after native success — is not a cancel ACK."""
+    from unittest.mock import AsyncMock
+
+    from agent_gateway.extensions_v2.business_models import Rejected
+
+    bus = await _governance_bus(monkeypatch)
+    router = _governance_router()
+    handler = _governance_handler(router)
+    del handler._finish_cancelled_cron_session_runs
+    finish = AsyncMock()
+    handler._cron_controller = SimpleNamespace(finish_cancelled_session_runs=finish)
+
+    async def middleware(event, ops, next_handler):
+        if not takeover:
+            await next_handler(event)
+        return Rejected("FORBIDDEN", "cancel denied")
+
+    bus.register_event_handler("gateway.southbound_cancel", middleware, {})
+    tasks = [_seed_governance_work(handler, "stream")]
+    message = Message(id="cancel", type="req", channel_id="web", session_id="session",
+                      params={}, timestamp=0, ok=True)
+    try:
+        accepted = await handler._cancel_agent_work_for_session(
+            message, "session", channel_id="web", publish_interrupt_result=False,
+        )
+        assert accepted is False
+        assert tasks[0].cancelled()
+        assert ("stream" not in handler._stream_tasks)
+        finish.assert_not_awaited()
+        assert router._send_cancel_native.await_count == (0 if takeover else 1)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_interrupt_governance_keeps_newer_work(monkeypatch):
+    """A stream started while the cancel is in flight stays alive and blocks cleanup."""
+    from agent_gateway.extensions_v2.business_models import Cancelled
+
+    bus = await _governance_bus(monkeypatch)
+    router = _governance_router()
+    handler = _governance_handler(router)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def middleware(event, ops, next_handler):
+        await next_handler(event)
+        entered.set()
+        await release.wait()
+        return Cancelled(({"session_id": "session"},))
+
+    bus.register_event_handler("gateway.southbound_cancel", middleware, {})
+    tasks = [
+        _seed_governance_work(handler, "stream"),
+        _seed_governance_work(handler, "unary", unary=True),
+    ]
+    old_stream, old_unary = tasks
+    message = Message(id="cancel", type="req", channel_id="web", session_id="session",
+                      params={}, timestamp=0, ok=True)
+    operation = asyncio.create_task(handler._cancel_agent_work_for_session(
+        message, "session", channel_id="web", publish_interrupt_result=False,
+    ))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        newer = _seed_governance_work(handler, "newer")
+        tasks.append(newer)
+        release.set()
+        await operation
+        assert old_stream.cancelled() and old_unary.cancelled()
+        assert not newer.done()
+        assert handler._stream_tasks["newer"] is newer
+        handler._clear_session_evolution_states.assert_not_called()
+        # Cron waiters settle on the successful cancel ACK itself; newer work only
+        # blocks the session-level evolution state cleanup.
+        handler._finish_cancelled_cron_session_runs.assert_awaited_once()
+    finally:
+        release.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_interrupt_governance_keeps_evolution_state_for_unselected_old_task(monkeypatch):
+    """A targeted result that skips a running old task keeps session-level state."""
+    from agent_gateway.extensions_v2.business_models import Cancelled
+
+    bus = await _governance_bus(monkeypatch)
+    router = _governance_router()
+    handler = _governance_handler(router)
+    clear = handler._clear_session_evolution_states
+
+    async def middleware(event, ops, next_handler):
+        await next_handler(event)
+        return Cancelled(({"session_id": "session", "run_id": "selected-run"},))
+
+    bus.register_event_handler("gateway.southbound_cancel", middleware, {})
+    tasks = [_seed_governance_work(handler, "old-stream")]
+    old_stream = tasks[0]
+    handler._stream_run_ids["old-stream"] = "another-run"
+    message = Message(id="cancel", type="req", channel_id="web", session_id="session",
+                      params={}, timestamp=0, ok=True)
+    try:
+        assert await handler._cancel_agent_work_for_session(
+            message, "session", channel_id="web", publish_interrupt_result=False,
+        ) is True
+        assert not old_stream.done()
+        assert handler._stream_tasks["old-stream"] is old_stream
+        clear.assert_not_called()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_interrupt_governance_stops_consumers_when_cancelled():
+    """A shutdown timeout cancels the cancel itself: consumers must still stop."""
+    from unittest.mock import AsyncMock, Mock
+
+    handler = _TestMessageHandler.create()
+    entered = asyncio.Event()
+
+    async def hang(_env):
+        entered.set()
+        await asyncio.Event().wait()
+
+    handler._send_non_stream_agent_request = hang
+    handler._finish_cancelled_cron_session_runs = AsyncMock()
+    handler._clear_session_evolution_states = clear = Mock()
+    tasks = [
+        _seed_governance_work(handler, "stream"),
+        _seed_governance_work(handler, "unary", unary=True),
+    ]
+    stream_task, unary_task = tasks
+    message = Message(id="cancel", type="req", channel_id="web", session_id="session",
+                      params={}, timestamp=0, ok=True)
+    operation = asyncio.create_task(handler._cancel_agent_work_for_session(
+        message, "session", channel_id="web", publish_interrupt_result=False,
+    ))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        assert not stream_task.done()
+        operation.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await operation
+        assert stream_task.cancelled() and unary_task.cancelled()
+        assert "stream" not in handler._stream_tasks
+        clear.assert_called_once_with("session")
+        handler._finish_cancelled_cron_session_runs.assert_not_awaited()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_interrupt_governance_times_out_waiting_for_agent_response(monkeypatch):
+    """A stalled AgentServer RPC must not delay local consumer cancellation."""
+    from unittest.mock import AsyncMock, Mock
+    from agent_gateway.message_handler import message_handler as message_handler_module
+
+    monkeypatch.setattr(message_handler_module, "_CANCEL_GOVERNANCE_TIMEOUT_S", 0.05)
+    handler = _TestMessageHandler.create()
+
+    async def hang(_env):
+        await asyncio.Event().wait()
+
+    handler._send_non_stream_agent_request = hang
+    handler._finish_cancelled_cron_session_runs = AsyncMock()
+    handler._clear_session_evolution_states = clear = Mock()
+    tasks = [
+        _seed_governance_work(handler, "stream"),
+        _seed_governance_work(handler, "unary", unary=True),
+    ]
+    stream_task, unary_task = tasks
+    message = Message(id="cancel", type="req", channel_id="web", session_id="session",
+                      params={}, timestamp=0, ok=True)
+    try:
+        assert await asyncio.wait_for(
+            handler._cancel_agent_work_for_session(
+                message, "session", channel_id="web", publish_interrupt_result=False,
+            ),
+            timeout=2,
+        ) is False
+        assert stream_task.cancelled() and unary_task.cancelled()
+        assert "stream" not in handler._stream_tasks
+        clear.assert_called_once_with("session")
+        handler._finish_cancelled_cron_session_runs.assert_not_awaited()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_interrupt_governance_receipt_failure_still_stops_consumers(monkeypatch):
+    """A failed ACP receipt is best effort: cancel, gather and cleanup still run."""
+    from unittest.mock import AsyncMock
+
+    bus = await _governance_bus(monkeypatch)
+    router = _governance_router()
+    handler = _governance_handler(router)
+    handler._resolve_acp_internal_session_id = AsyncMock(return_value=("session", False))
+    notified = []
+
+    async def failing_notification(rid, *args, **kwargs):
+        notified.append(rid)
+        if rid == "stream":
+            raise RuntimeError("acp receipt publish failed")
+
+    handler._send_interrupt_result_notification = failing_notification
+    tasks = [
+        _seed_governance_work(handler, "stream"),
+        _seed_governance_work(handler, "unary", unary=True),
+    ]
+    stream_task, unary_task = tasks
+    handler._stream_channels["stream"] = "acp"
+    message = Message(id="cancel", type="req", channel_id="acp", session_id="session",
+                      params={}, timestamp=0, ok=True)
+    try:
+        assert await handler._cancel_agent_work_for_session(message, "session") is True
+        assert "stream" in notified
+        assert stream_task.cancelled() and unary_task.cancelled()
+        assert "stream" not in handler._stream_tasks
+        handler._clear_session_evolution_states.assert_called_once_with("session")
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_interrupt_governance_hanging_acp_receipt_still_stops_consumers(monkeypatch):
+    """A full outbound queue must not block local cancellation past the receipt timeout."""
+    from unittest.mock import AsyncMock
+    from agent_gateway.message_handler import message_handler as message_handler_module
+
+    monkeypatch.setattr(message_handler_module, "_ACP_CANCEL_RECEIPT_TIMEOUT_S", 0.05)
+    bus = await _governance_bus(monkeypatch)
+    router = _governance_router()
+    handler = _governance_handler(router)
+    handler._resolve_acp_internal_session_id = AsyncMock(return_value=("session", False))
+    handler._robot_messages = asyncio.Queue(maxsize=1)
+    handler._robot_messages.put_nowait(Message(
+        id="blocker", type="event", channel_id="acp", session_id="session",
+        params={}, timestamp=0, ok=True,
+    ))
+    tasks = [
+        _seed_governance_work(handler, "stream"),
+        _seed_governance_work(handler, "unary", unary=True),
+    ]
+    stream_task, unary_task = tasks
+    handler._stream_channels["stream"] = "acp"
+    message = Message(id="cancel", type="req", channel_id="acp", session_id="session",
+                      params={}, timestamp=0, ok=True)
+    operation = asyncio.create_task(handler._cancel_agent_work_for_session(message, "session"))
+    try:
+        for _ in range(50):
+            if stream_task.cancelled() and "stream" not in handler._stream_tasks:
+                break
+            await asyncio.sleep(0.02)
+        # Local cancellation and tracking cleanup happen despite the stalled receipt.
+        assert stream_task.cancelled() and unary_task.cancelled()
+        assert "stream" not in handler._stream_tasks
+        handler._clear_session_evolution_states.assert_called_once_with("session")
+    finally:
+        # Unblock the outbound queue so the trailing interrupt-result publish finishes.
+        while not handler._robot_messages.empty():
+            handler._robot_messages.get_nowait()
+        assert await asyncio.wait_for(operation, timeout=2) is True
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("params,expected", [
+    ({}, True),
+    ({"run_id": "run-1"}, False),
+    ({"target_request_id": "req-1"}, False),
+])
+async def test_cancelled_cron_finish_only_for_session_level_cancel(params, expected):
+    """A run-scoped cancel must not settle every cron waiter of the session."""
+    from unittest.mock import AsyncMock
+    from e2a.agent_models import AgentResponse
+
+    handler = _TestMessageHandler.create()
+    finish = AsyncMock()
+    handler._cron_controller = SimpleNamespace(finish_cancelled_session_runs=finish)
+    env = SimpleNamespace(session_id="session", user_id="user", params={"intent": "cancel", **params})
+    response = AgentResponse(request_id="request", channel_id="web", ok=True,
+                             payload={"success": True})
+    await handler._finish_cancelled_cron_session_runs(env, response)
+    assert finish.await_count == (1 if expected else 0)

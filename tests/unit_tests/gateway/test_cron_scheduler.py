@@ -2069,6 +2069,7 @@ class TestCronMultiModeCancellation:
             "project_dir": "D:/workspace/team-project",
         }
         assert kwargs["channel_id"] == "tui"
+        # cron 自己结算网关侧消费者：handler 不再取消本地任务，该开关现在真实生效。
         assert kwargs["cancel_gateway_tasks"] is False
 
 
