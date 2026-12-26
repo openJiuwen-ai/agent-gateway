@@ -2603,6 +2603,45 @@ async def test_config_save_handlers_respond_before_agent_reload_finishes(monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["health_check.set_conf", "project.create", "project.remove", "project.restore"])
+async def test_web_maintenance_task_is_retained_until_completion(monkeypatch, method):
+    monkeypatch.setattr("agent_gateway.runtime.agent_prewarm.prewarm_enabled_by_env", lambda: True)
+    monkeypatch.setattr(app_web_handlers, "update_health_check_in_config", lambda payload: None)
+    started = asyncio.get_running_loop().create_future()
+    release = asyncio.Event()
+
+    async def send_request(envelope):
+        if envelope.method in (ReqMethod.AGENT_RELOAD_CONFIG.value, ReqMethod.AGENT_PREWARM_SYNC.value):
+            started.set_result((asyncio.current_task(), envelope))
+            await release.wait()
+        return SimpleNamespace(ok=True, payload={"project_id": "p1"})
+
+    channel = _bind(
+        agent_client=_ready_shared_client(AsyncMock(side_effect=send_request)),
+        heartbeat_service=FakeHeartbeatService(),
+        cron_controller=_CommitOnlyCronController(),
+        channel_manager=SimpleNamespace(enabled_channels=["web", "acp", "tui", "web", "a2a"]),
+    )
+    is_project = method.startswith("project.")
+    params = {"project_id": "p1"} if is_project else {"every": 30, "target": "web"}
+    async with asyncio.timeout(2):
+        await channel.methods[method](object(), "req-maintenance", params, "session")
+        task, request = await started
+        try:
+            assert channel.responses[-1]["ok"] is True
+            assert task in app_web_handlers._PENDING_BACKGROUND_TASKS
+            if is_project:
+                assert request.method == ReqMethod.AGENT_PREWARM_SYNC.value
+                assert request.params == {"enabled_channels": ["tui", "web"]}
+            else:
+                assert request.method == ReqMethod.AGENT_RELOAD_CONFIG.value
+        finally:
+            release.set()
+            await task
+        assert task not in app_web_handlers._PENDING_BACKGROUND_TASKS
+
+
+@pytest.mark.asyncio
 async def test_task_asr_rpc_returns_transcript(monkeypatch):
     from agent_gateway.routing import e2a_proxy
 
