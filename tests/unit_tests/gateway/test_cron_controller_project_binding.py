@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -926,6 +927,7 @@ def _owned_job(**overrides):
         "bot_id": "b",
         "session_id": None,
         "wake_offset_seconds": 30,
+        "delete_after_run": False,
         "mode": "agent",
     }
     fields.update(overrides)
@@ -1031,3 +1033,30 @@ async def test_preview_job_rejects_mismatched_owner() -> None:
         await cc.preview_job("job-1", user_id="bob", group_id="g", bot_id="b")
     preview = await cc.preview_job("job-1", count=1, user_id="alice", group_id="g", bot_id="b")
     assert preview and "push_at" in preview[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cron_expr", "delete_after_run", "expected_days"),
+    [
+        ("0 9 * * *", True, [14]),
+        ("0 9 * * *", False, [14, 15, 16]),
+        ("0 0 9 14 3 ? 2027", False, [14]),
+    ],
+)
+async def test_preview_job_respects_one_shot_schedule(
+    monkeypatch, cron_expr, delete_after_run, expected_days
+) -> None:
+    clock = SimpleNamespace(now=lambda tz: datetime(2027, 3, 14, 8, tzinfo=tz))
+    monkeypatch.setattr("agent_gateway.cron.controller.datetime", clock)
+    job = _owned_job(cron_expr=cron_expr, delete_after_run=delete_after_run)
+    cc = CronController(
+        store=SimpleNamespace(get_job=AsyncMock(return_value=job)),
+        scheduler=_FakeScheduler(),
+    )
+
+    preview = await cc.preview_job(job.id, count=3, user_id="alice", group_id="g", bot_id="b")
+
+    assert [item["push_at"] for item in preview] == [
+        f"2027-03-{day:02d}T09:00:00+08:00" for day in expected_days
+    ]
