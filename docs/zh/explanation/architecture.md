@@ -110,6 +110,11 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 
 ### 扩展升级与客户端选择
 
+启动时，[selection.py](../../../agent_gateway/southbound/selection.py) 校验配置与扩展注册，决定使用哪个客户端。
+[assembly.py](../../../agent_gateway/southbound/assembly.py) 提供 `assemble_client` 和 `start_client`。
+选中扩展时直接使用 `get_client()` 返回的实例，只有选择内置直连时才调用 `websocket_factory`。
+`agent_gateway.southbound.orchestration` 下的 `mode`、`assembly` 和 `client` 旧导入路径继续可用。
+
 `agent_gateway` 和 `agent_gateway.routing.agent_client` 已移除 `WebSocketAgentServerClient`。
 升级前请检查扩展、脚本和测试的导入、实例化与继承。
 
@@ -123,7 +128,7 @@ Gateway 命令行入口优先使用 `--agent-server-url`，其次使用 `AGENT_S
 主机取 `AGENT_SERVER_HOST`，默认为 `127.0.0.1`。端口依次取 `AGENT_SERVER_PORT`、`AGENT_PORT`，默认为 `18092`。
 
 ```python
-from agent_gateway.southbound.orchestration.assembly import resolve_envelope_preparer
+from agent_gateway.southbound.assembly import resolve_envelope_preparer
 from agent_gateway.southbound.orchestration.static.client import build_static_client
 
 client = build_static_client(uri, prepare_envelope=resolve_envelope_preparer())

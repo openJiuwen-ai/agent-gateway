@@ -4,7 +4,7 @@ import asyncio
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 
-from agent_gateway.southbound.orchestration.mode import AgentClientModeError
+from agent_gateway.southbound.selection import AgentClientModeError
 from agent_gateway.extensions.callback_compat import unregister_callback_sync
 from agent_gateway.extensions.sdk.crypto_utility import CryptoUtility
 from agent_gateway.extensions.types import ExtensionConfig

@@ -133,7 +133,7 @@ def select_container_file_backend_from_client(client: Any) -> Any:
 
 
 def select_web_handler_policies_from_client(client: Any) -> WebHandlerPolicies:
-    from agent_gateway.southbound.orchestration.mode import is_runtime_agent_client
+    from agent_gateway.southbound.selection import is_runtime_agent_client
 
     shared = _legacy_shared_directory_layout(client)
     return WebHandlerPolicies(

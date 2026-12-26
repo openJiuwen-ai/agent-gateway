@@ -4,6 +4,6 @@
 
 import sys
 
-from agent_gateway.southbound.orchestration import mode
+from agent_gateway.southbound import selection
 
-sys.modules[__name__] = mode
+sys.modules[__name__] = selection

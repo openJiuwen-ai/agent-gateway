@@ -116,6 +116,11 @@ the AgentServer process.
 
 ### Upgrading extensions and choosing a client
 
+At startup, [selection.py](../../../agent_gateway/southbound/selection.py) validates configuration and extension registration and selects the client.
+[assembly.py](../../../agent_gateway/southbound/assembly.py) provides `assemble_client` and `start_client`.
+Gateway reuses the selected extension's `get_client()` result and calls `websocket_factory` only for built-in direct connections.
+The legacy imports under `agent_gateway.southbound.orchestration` (`mode`, `assembly` and `client`) remain available.
+
 `WebSocketAgentServerClient` has been removed from `agent_gateway` and `agent_gateway.routing.agent_client`.
 Check imports, constructors and subclasses in extensions, scripts and tests before upgrading.
 
@@ -131,7 +136,7 @@ The host comes from `AGENT_SERVER_HOST` and defaults to `127.0.0.1`. The port co
 then `AGENT_PORT`, and defaults to `18092`.
 
 ```python
-from agent_gateway.southbound.orchestration.assembly import resolve_envelope_preparer
+from agent_gateway.southbound.assembly import resolve_envelope_preparer
 from agent_gateway.southbound.orchestration.static.client import build_static_client
 
 client = build_static_client(uri, prepare_envelope=resolve_envelope_preparer())

@@ -4,6 +4,6 @@
 
 import sys
 
-from agent_gateway.southbound.orchestration import assembly
+from agent_gateway.southbound import assembly
 
 sys.modules[__name__] = assembly

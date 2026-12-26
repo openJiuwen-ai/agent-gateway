@@ -201,7 +201,7 @@ async def _assemble_services(
     from agent_gateway.health_check import GatewayHealthCheckService, HealthCheckConfig
     from agent_gateway.heartbeat import HeartbeatControllerProxy
     from agent_gateway.message_handler.message_handler import MessageHandler
-    from agent_gateway.southbound.orchestration.assembly import assemble_client, start_client
+    from agent_gateway.southbound.assembly import assemble_client, start_client
 
     from agent_gateway.common.security.link_tls import ClientTLS
 

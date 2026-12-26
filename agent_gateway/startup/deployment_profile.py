@@ -49,7 +49,7 @@ class DeploymentProfile:
 
     @property
     def is_router_client(self) -> bool:
-        from agent_gateway.southbound.orchestration.mode import ROUTER_CLIENT_TYPES
+        from agent_gateway.southbound.selection import ROUTER_CLIENT_TYPES
 
         return self.agent_client_type in ROUTER_CLIENT_TYPES
 
@@ -59,7 +59,7 @@ class DeploymentProfile:
 
 
 def _build_static_profile(config: dict[str, Any]) -> DeploymentProfile:
-    from agent_gateway.southbound.orchestration.mode import read_agent_client_mode
+    from agent_gateway.southbound.selection import read_agent_client_mode
     from agent_gateway.common.agentos_runtime import RUNTIME_PROFILE_ENV
     from agent_gateway.enterprise.edition import is_enterprise
 
@@ -72,7 +72,7 @@ def _build_static_profile(config: dict[str, Any]) -> DeploymentProfile:
 
 
 def _validate_static_profile(profile: DeploymentProfile, config: dict[str, Any]) -> None:
-    from agent_gateway.southbound.orchestration.mode import validate_agent_client_configuration
+    from agent_gateway.southbound.selection import validate_agent_client_configuration
     from agent_gateway.common.cron_settings import load_cron_store_settings
     from agent_gateway.common.etcd.client import etcd_ssl_context
     from agent_gateway.enterprise.user_plane_auth.enabled import (
@@ -138,7 +138,7 @@ def finalize_deployment_profile(
     required_client_type: str | tuple[str, ...] | None = None,
 ) -> DeploymentProfile:
     """Freeze client capabilities from extension declarations after validation."""
-    from agent_gateway.southbound.orchestration.mode import _validate_agent_client_declaration
+    from agent_gateway.southbound.selection import _validate_agent_client_declaration
 
     client = extension.get_client() if extension is not None else None
     _validate_agent_client_declaration(
@@ -153,7 +153,7 @@ def finalize_deployment_profile(
 
 def log_deployment_profile_drift(profile: DeploymentProfile, client: Any) -> None:
     """Log migration drift between profile facts and legacy scenario reads."""
-    from agent_gateway.southbound.orchestration.mode import read_agent_client_mode
+    from agent_gateway.southbound.selection import read_agent_client_mode
     from agent_gateway.common.agentos_runtime import is_agentos_runtime
     from agent_gateway.enterprise.edition import is_enterprise
     from agent_gateway.routing.e2a_proxy import (
