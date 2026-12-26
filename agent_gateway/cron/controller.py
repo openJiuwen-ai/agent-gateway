@@ -1277,7 +1277,8 @@ class CronController:
             job, user_id=user_id, group_id=group_id, bot_id=bot_id
         ):
             raise KeyError("job not found")
-        count = max(1, min(int(count), 50))
+        max_count = 1 if job.delete_after_run else 50
+        count = max(1, min(int(count), max_count))
 
         tz = ZoneInfo(job.timezone)
         base = datetime.now(tz=tz)
