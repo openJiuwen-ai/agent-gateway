@@ -302,6 +302,7 @@ generated: true
 | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | D | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | Yukuan Jia | — |
 | [F_20261218_1455_ag-ui-shared-thread-store](features/F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 | [F_20261222_2333_enterprise-table-id-column](features/F_20261222_2333_enterprise-table-id-column.md) | F | 企业版表定义共用自增整数主键列 | mingo007 | 无独立 D：声明式列定义去重，表结构逐字段不变、无公开契约与数据形态变化，按 jw-coding-flow 评估无需独立设计。 |
+| [B_20261225_1743_team-quota-int32max](bugfix/enterprise/B_20261225_1743_team-quota-int32max.md) | B | 团队配额三参数上限 1000 且 X/Y 无不限制表达 | zmingh | 无独立 D：范围/归一/兼容方案与用户逐项确认后直接实施；manager 侧与用户面配套改动分别在 agent-runtime、jiuwenswarm 仓，见各仓 INDEX 备注。 |
 
 <a id="module-config-permissions"></a>
 
@@ -360,6 +361,7 @@ generated: true
 | [F_20261222_2216_quota-policy-tx-share](features/F_20261222_2216_quota-policy-tx-share.md) | F | 团队配额与 swarmflow 策略语句共用执行骨架 | mingo007 | 无独立 D：同包内两个服务的同构事务骨架去重，方法签名、SQL 与异常语义不变，按 jw-coding-flow 评估无需独立设计。 |
 | [F_20261224_1721_cron-layered-store-factory](features/F_20261224_1721_cron-layered-store-factory.md) | F | Cron 目录分层与统一存储工厂实施与决策归档 | d-0771 | 无独立 D：基于已确认的目录分层、工厂收敛与接口兼容方案实施，未在仓内另建独立设计提案。 |
 | [F_20261224_2158_user-plane-expert-http](features/F_20261224_2158_user-plane-expert-http.md) | F | 企业版用户面专家包路由与上传门禁 | whds5279 | 无独立 D：无独立 D：在既有统一 HTTP 面与专家包白名单契约上新增企业版用户面专家包写接口和上传门禁，不改管理面同步契约；当前契约见 S_02_user_plane_expert_http。 |
+| [B_20261225_1743_team-quota-int32max](bugfix/enterprise/B_20261225_1743_team-quota-int32max.md) | B | 团队配额三参数上限 1000 且 X/Y 无不限制表达 | zmingh | 无独立 D：范围/归一/兼容方案与用户逐项确认后直接实施；manager 侧与用户面配套改动分别在 agent-runtime、jiuwenswarm 仓，见各仓 INDEX 备注。 |
 | [S_01_user_plane_auth](specs/enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
 | [S_02_user_plane_expert_http](specs/enterprise/S_02_user_plane_expert_http.md) | S | 企业版用户面专家包 HTTP 路径规约 | whds5279 | — |
 
@@ -387,6 +389,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261225_1315_runtime-config-refresh-task-ownership](features/F_20261225_1315_runtime-config-refresh-task-ownership.md) | F | 运行时配置刷新任务所有权 | mingo007 | 无独立 D：单个企业通知模块的引用生命周期修复，不改变防抖、协议或 HTTP 调用，因此无需独立设计。 |
+| [B_20261225_1743_team-quota-int32max](bugfix/enterprise/B_20261225_1743_team-quota-int32max.md) | B | 团队配额三参数上限 1000 且 X/Y 无不限制表达 | zmingh | 无独立 D：范围/归一/兼容方案与用户逐项确认后直接实施；manager 侧与用户面配套改动分别在 agent-runtime、jiuwenswarm 仓，见各仓 INDEX 备注。 |
 
 <a id="module-enterprise-config-manager_config-core-quota"></a>
 

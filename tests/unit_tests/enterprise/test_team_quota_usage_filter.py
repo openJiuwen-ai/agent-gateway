@@ -7,6 +7,7 @@ from __future__ import annotations
 import pytest
 
 from agent_gateway.enterprise.config.manager_config.core.quota import team_quota
+from agent_gateway.enterprise.team_quota_selection import INT32_MAX
 
 
 class _Actor:
@@ -62,7 +63,8 @@ def test_usage_drops_lease_of_stopped_team(monkeypatch: pytest.MonkeyPatch) -> N
 
     assert usage["items"][0]["used"] == 2
     assert [t["team_id"] for t in usage["items"][0]["teams"]] == ["team-live"]
-    assert usage["orgs"] == [{"group_id": "g1", "used": 2, "limit": 0}]
+    # No org-scoped policy: the unlimited sentinel is the reported limit.
+    assert usage["orgs"] == [{"group_id": "g1", "used": 2, "limit": INT32_MAX}]
 
     # The status whitelist is the core of the fix; it must be in the query itself.
     sql, params = calls[0]
