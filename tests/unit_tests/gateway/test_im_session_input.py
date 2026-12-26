@@ -124,6 +124,34 @@ def test_busy_steer_skips_resume_answers_and_attachments() -> None:
     assert steer_busy_im_chat(team) is False
 
 
+def test_busy_steer_falls_back_to_content_when_query_is_blank() -> None:
+    whitespace = _message("feishu", "先把冒烟用例跑完")
+    whitespace.params["query"] = "   "
+    assert steer_busy_im_chat(whitespace) is True
+    assert whitespace.params["query"] == "先把冒烟用例跑完"
+    assert whitespace.params["input_mode"] == "steer"
+
+    empty = _message("slack", "更新一下部署进度")
+    empty.params["query"] = ""
+    assert steer_busy_im_chat(empty) is True
+    assert empty.params["query"] == "更新一下部署进度"
+
+    missing = _message("wecom", "继续部署")
+    missing.params.pop("query")
+    assert steer_busy_im_chat(missing) is True
+    assert missing.params["query"] == "继续部署"
+
+    plain = _message("dingtalk", "正式的指令")
+    assert steer_busy_im_chat(plain) is True
+    assert plain.params["query"] == "正式的指令"
+
+    both_blank = _message("telegram", "占位")
+    both_blank.params["query"] = " "
+    both_blank.params["content"] = "  "
+    assert steer_busy_im_chat(both_blank) is False
+    assert "input_mode" not in both_blank.params
+
+
 def test_non_im_channel_is_not_rewritten_here() -> None:
     msg = _message("web", runtime_mode="steer")
     assert prepare_im_session_input(msg) is False
