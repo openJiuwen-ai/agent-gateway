@@ -37,6 +37,54 @@ def traced_client(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('mode,targets', [('agent', 'tui'), ('agent', 'web'), ('team', 'web')])
+async def test_cron_traces_only_the_executed_chat(tmp_path, monkeypatch, traced_client, mode, targets):
+    from tests.unit_tests.gateway.test_cron_scheduler import (
+        CronJobStore, FakeAgentClient, FakeMessageHandler, _create_one_job, _make_scheduler,
+    )
+
+    client, exporter = traced_client
+    store = CronJobStore(path=tmp_path / 'jobs.json')
+    job = await _create_one_job(store, targets=targets, mode=mode)
+    handler = FakeMessageHandler()
+
+    async def publish_without_subscribers(msg):
+        queued = telemetry.queue_response_trace(msg)
+        telemetry.release_response_trace(queued, reason='client_route_miss')
+
+    monkeypatch.setattr(handler, 'publish_robot_messages', publish_without_subscribers)
+    scheduler = _make_scheduler(store, agent_client=client, handler=handler)
+    run_id = f'{job.id}:1234'
+    rid = f'cron-{run_id}'
+    sent = {}
+
+    async def send(payload):
+        sent.update(payload)
+        frames = [
+            {'event_type': 'workflow.updated', 'workflow': {'id': 'wf', 'status': 'completed'}},
+            {'event_type': 'chat.final', 'content': 'done'},
+        ]
+        for i, body in enumerate(frames):
+            chunk = AgentResponseChunk(request_id=rid, channel_id=payload['channel'], payload=body,
+                                       is_complete=mode == 'agent' and i == 1)
+            client._message_queues[rid].put_nowait(encode_agent_chunk_for_wire(chunk, response_id=rid, sequence=i))
+
+    monkeypatch.setattr(client, 'send_request', FakeAgentClient().send_request)
+    monkeypatch.setattr(client, '_send_wire_payload', send)
+    await scheduler.check_store_changed()
+    with telemetry.trace_operation('unrelated', root=True):
+        await scheduler.on_wake(job, run_id)
+        await asyncio.wait_for(scheduler.run_tasks[run_id], 5)
+        await scheduler.on_wake(job, run_id)  # Duplicate wake must stay silent.
+        call, run = exporter.get_finished_spans()
+    assert run.name == 'gw.cron.run' and run.parent is None
+    assert run.attributes['gateway.outcome'] == 'success'
+    assert call.name == 'gw.e2a.request' and call.parent == run.context
+    assert call.attributes['request_id'] == rid
+    assert sent['traceparent'].split('-')[2] == f'{call.context.span_id:016x}'
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('error', [
     None, 'chat.error', 'runtime.error', 'execution.error', 'team.error', 'error', 'legacy',
 ])
