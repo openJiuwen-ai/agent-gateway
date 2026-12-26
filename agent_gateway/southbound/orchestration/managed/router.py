@@ -26,11 +26,6 @@ from e2a.message import ReqMethod
 
 from agent_gateway.channel_manager.base import ChannelType
 from agent_gateway.common.retry import jittered_delay
-from agent_gateway.channel_manager.channel_manager import ChannelManager
-from agent_gateway.channel_manager.web.channel_sync import (
-    merge_channel_snapshots,
-    select_channel_snapshot,
-)
 from agent_gateway.southbound.client import SouthboundAgentClient
 from agent_gateway.southbound.orchestration.managed.agent_manager import (
     BUILTIN_AGENT_TYPE,
@@ -828,19 +823,20 @@ class ManagedRouter(SouthboundAgentClient):
         # 每次全局配置保存自增；在途 fanout 只有仍属于最新一代时才能更新
         # 快照/已同步标记，避免旧 fanout 晚到后覆盖新配置。
         self._channel_sync_generation: int = 0
+        self._select_channel_snapshot: Callable[[Any], dict[str, Any]] | None = None
+        self._merge_channel_snapshots: Callable[..., dict[str, Any]] | None = None
 
-    def set_channel_manager(self, channel_manager: ChannelManager, *, authenticate_http=None) -> None:
-        """Attach handshake IAM for Web/TUI and subscribe channel disconnect events."""
-        web_channel = channel_manager.get_channel(ChannelType.WEB)
-        tui_channel = channel_manager.get_channel(ChannelType.CLI)
-
-        authenticate = authenticate_http or self.authenticate_http
-        if web_channel:
-            web_channel.set_handshake_auth(authenticate)
-        if tui_channel:
-            tui_channel.set_handshake_auth(authenticate)
-
-        channel_manager.subscribe_channel_events(self._on_channel_event)
+    def bind_channel_runtime(
+        self,
+        *,
+        subscribe_events: Callable[[Callable[[Any], Awaitable[None]]], None],
+        select_snapshot: Callable[[Any], dict[str, Any]],
+        merge_snapshot: Callable[..., dict[str, Any]],
+    ) -> None:
+        """Attach generic channel events and injected snapshot rules."""
+        subscribe_events(self._on_channel_event)
+        self._select_channel_snapshot = select_snapshot
+        self._merge_channel_snapshots = merge_snapshot
 
     @staticmethod
     def _runtime_log_fields(runtime: AgentRuntime) -> dict[str, Any]:
@@ -2278,12 +2274,15 @@ class ManagedRouter(SouthboundAgentClient):
         """Send the current channel snapshot once to a newly used builtin AS."""
         if runtime.info.agent_type != BUILTIN_AGENT_TYPE:
             return
+        merge_snapshot = self._merge_channel_snapshots
+        if merge_snapshot is None:
+            return
         sandbox_id = str(runtime.info.sandbox_id or "").strip()
         if not sandbox_id or sandbox_id in self._channel_synced_sandboxes:
             return
         if self._channel_sync_failures.get(sandbox_id, 0) >= _CHANNEL_SYNC_FAILURE_LIMIT:
             return
-        channels = merge_channel_snapshots(
+        channels = merge_snapshot(
             self._server_config.get("channels"),
             self._last_channel_snapshot,
         )
@@ -2341,10 +2340,14 @@ class ManagedRouter(SouthboundAgentClient):
         """Push one global channel snapshot to every ready builtin AS."""
         if not isinstance(channels, Mapping) or not channels:
             return False
-        changes = select_channel_snapshot(channels)
+        select_snapshot = self._select_channel_snapshot
+        merge_snapshot = self._merge_channel_snapshots
+        if select_snapshot is None or merge_snapshot is None:
+            return False
+        changes = select_snapshot(channels)
         if not changes:
             return False
-        snapshot = merge_channel_snapshots(
+        snapshot = merge_snapshot(
             self._server_config.get("channels"),
             self._last_channel_snapshot,
             changes,

@@ -8,12 +8,11 @@ import logging
 from collections.abc import Callable, Mapping
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 from e2a.agent_models import AgentResponse
 from e2a.models import E2AEnvelope
 
-from agent_gateway.channel_manager.base import ChannelType
-from agent_gateway.channel_manager.channel_manager import ChannelManager
 from agent_gateway.common.agentos_runtime import is_agentos_runtime
 from agent_gateway.common.security.link_tls import ClientTLS
 from agent_gateway.extensions.adx.config import AdxRouterConfig
@@ -163,11 +162,8 @@ class AdxRouterClient(AdxFileMixin, ManagedRouter):
             # The ADX control client also owns resources before the first connect.
             await self._control.close()
 
-    def set_channel_manager(self, channel_manager: ChannelManager, *, authenticate_http=None) -> None:
-        super().set_channel_manager(channel_manager, authenticate_http=authenticate_http)
-        channel = channel_manager.get_channel(ChannelType.WEB)
-        if channel is not None:
-            channel.container_file_client = self
+    def attach_web_channel(self, channel: Any) -> None:
+        channel.container_file_client = self
 
     async def authenticate_http(self, *, path: str, headers: Mapping[str, str], remote: str = '',
                                 channel: str = 'file-api', allow_query_token: bool = True) -> AuthResult:

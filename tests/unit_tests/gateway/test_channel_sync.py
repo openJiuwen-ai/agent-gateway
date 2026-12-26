@@ -166,7 +166,36 @@ def _router() -> AgentOSRouterClient:
     router._channel_synced_sandboxes = set()
     router._channel_sync_failures = {}
     router._channel_sync_generation = 0
+    router._select_channel_snapshot = select_channel_snapshot
+    router._merge_channel_snapshots = merge_channel_snapshots
     return router
+
+
+def test_bind_channel_runtime_registers_event_sink_and_snapshot_rules() -> None:
+    router = _router()
+    callbacks = []
+    router._select_channel_snapshot = None
+    router._merge_channel_snapshots = None
+
+    router.bind_channel_runtime(
+        subscribe_events=callbacks.append,
+        select_snapshot=select_channel_snapshot,
+        merge_snapshot=merge_channel_snapshots,
+    )
+
+    assert callbacks == [router._on_channel_event]
+    assert router._select_channel_snapshot is select_channel_snapshot
+    assert router._merge_channel_snapshots is merge_channel_snapshots
+
+
+@pytest.mark.asyncio
+async def test_unbound_managed_router_does_not_sync_channel_snapshot() -> None:
+    router = _router()
+    router._select_channel_snapshot = None
+    router._merge_channel_snapshots = None
+    router._agent_manager = _Manager([_Runtime()])
+
+    assert await router.sync_channel_config({"feishu": {"apps": []}}) is False
 
 
 @pytest.mark.asyncio

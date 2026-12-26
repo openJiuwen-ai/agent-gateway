@@ -11,6 +11,7 @@ from typing import Any
 
 from agent_gateway.application.channel_runtime import ChannelRuntime, ChannelSpec
 from agent_gateway.application.connection import _stop_web_runtime
+from agent_gateway.channel_manager.base import ChannelType
 from agent_gateway.channel_manager.catalog import (
     InboundMode,
     ListenOwnership,
@@ -18,11 +19,44 @@ from agent_gateway.channel_manager.catalog import (
     StartupStage,
     iter_descriptors,
 )
+from agent_gateway.channel_manager.web.channel_sync import (
+    merge_channel_snapshots,
+    select_channel_snapshot,
+)
 from agent_gateway.routing.keys import ChannelKey
+
+_HANDSHAKE_AUTH_CHANNELS = (ChannelType.WEB, ChannelType.CLI)
 
 
 async def _leave_shared_listener(rt: ChannelRuntime) -> None:
     """共享协议运行时的入站注册由协议停机阶段回收，实例卸载不重复 stop。"""
+
+
+def bind_channel_runtime(client: Any, channel_manager: Any) -> None:
+    """把北向渠道能力绑定到南向客户端，优先新入口并保留旧扩展客户端回退。"""
+    bind = getattr(client, "bind_channel_runtime", None)
+    if callable(bind):
+        authenticate = getattr(client, "authenticate_http", None)
+        if callable(authenticate):
+            for kind in _HANDSHAKE_AUTH_CHANNELS:
+                channel = channel_manager.get_channel(kind)
+                if channel is not None:
+                    channel.set_handshake_auth(authenticate)
+        bind(
+            subscribe_events=channel_manager.subscribe_channel_events,
+            select_snapshot=select_channel_snapshot,
+            merge_snapshot=merge_channel_snapshots,
+        )
+        attach_web_channel = getattr(client, "attach_web_channel", None)
+        if callable(attach_web_channel):
+            web_channel = channel_manager.get_channel(ChannelType.WEB)
+            if web_channel is not None:
+                attach_web_channel(web_channel)
+        return
+
+    legacy = getattr(client, "set_channel_manager", None)
+    if callable(legacy):
+        legacy(channel_manager)
 
 
 class ChannelMountPlan:
@@ -105,9 +139,10 @@ class ChannelMountPlan:
                 continue
             if precondition is MountPrecondition.CLIENT_SUBSCRIBED:
                 # Web/TUI 已注册后再订阅连接钩子，否则 get_channel 拿不到实例。
-                subscribe = getattr(self._services.client, "set_channel_manager", None)
-                if callable(subscribe):
-                    subscribe(self._services.channel_manager)
+                bind_channel_runtime(
+                    self._services.client,
+                    self._services.channel_manager,
+                )
                 gate.set()
                 continue
             raise RuntimeError(f"channel mount precondition not met: {precondition.value}")
