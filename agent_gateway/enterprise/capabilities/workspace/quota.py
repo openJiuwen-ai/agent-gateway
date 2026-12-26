@@ -16,17 +16,79 @@ from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_FALLBACK_LIMIT_BYTES = 10 * 1024**4
+FALLBACK_POLICY_ID = "local_default"
+FALLBACK_LIMIT_ENV = "AGENT_WORKSPACE_QUOTA_DEFAULT_LIMIT_BYTES"
+UNLIMITED_LIMIT_BYTES = -1
+USAGE_CACHE_TTL_ENV = "GATEWAY_WORKSPACE_USAGE_CACHE_TTL_SECONDS"
+# 与 Agent 校准周期对齐：过期后先回旧值，再后台向 Agent 刷新。
+DEFAULT_USAGE_CACHE_TTL_SECONDS = 300.0
+
 
 def _utc_now() -> datetime:
     """本地 UTC now，避免顶层 import manager_config 触发循环依赖。"""
     return datetime.now(timezone.utc)
 
-DEFAULT_FALLBACK_LIMIT_BYTES = 10 * 1024**4
-FALLBACK_POLICY_ID = "local_default"
-FALLBACK_LIMIT_ENV = "AGENT_WORKSPACE_QUOTA_DEFAULT_LIMIT_BYTES"
-UNLIMITED_LIMIT_BYTES = -1
+
+def usage_cache_ttl_seconds() -> float:
+    raw = os.environ.get(USAGE_CACHE_TTL_ENV)
+    if raw is None or not str(raw).strip():
+        return DEFAULT_USAGE_CACHE_TTL_SECONDS
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_USAGE_CACHE_TTL_SECONDS
+    if value <= 0:
+        return DEFAULT_USAGE_CACHE_TTL_SECONDS
+    return value
+
+
+def _parse_reported_at(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def usage_cache_is_stale(
+    reported_at: datetime | None,
+    *,
+    now: datetime | None = None,
+    ttl_seconds: float | None = None,
+) -> bool:
+    """判断用量缓存是否超过 TTL。
+
+    ``reported_at`` 缺失或无法解析时返回 False：用量仍回缓存，不调度后台刷新。
+    表字段 ``workspace_quota_usage.reported_at`` 为非空；现行 ``upsert_usage_cache``
+    与 Agent 用量上报都会写入该时间戳。有时间戳且 ``age > TTL`` 才算过期；
+    ``age == TTL`` 仍视为未过期。
+    """
+    if reported_at is None:
+        return False
+    current = now or _utc_now()
+    ttl = usage_cache_ttl_seconds() if ttl_seconds is None else float(ttl_seconds)
+    age = (current - reported_at).total_seconds()
+    return age > ttl
 
 QuotaStatus = Literal["ok", "warn", "block"]
+
+
+@dataclass(frozen=True)
+class CachedUsage:
+    used_bytes: int
+    reported_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -278,12 +340,12 @@ async def resolve_quota_snapshot(
     )
 
 
-async def get_cached_used_bytes(
+async def get_cached_usage(
     *,
     user_id: str,
     group_id: str,
     bot_id: str,
-) -> int | None:
+) -> CachedUsage | None:
     """读 Gateway ``workspace_quota_usage`` 缓存；无行 / 未装配 / 非法值返回 ``None``。
 
     供企业版 ``workspace.usage`` 轮询走缓存，避免每次 forward 到 AS 触发
@@ -315,7 +377,23 @@ async def get_cached_used_bytes(
     raw = existing.get("used_bytes")
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
         return None
-    return raw
+    return CachedUsage(
+        used_bytes=raw,
+        reported_at=_parse_reported_at(existing.get("reported_at")),
+    )
+
+
+async def get_cached_used_bytes(
+    *,
+    user_id: str,
+    group_id: str,
+    bot_id: str,
+) -> int | None:
+    """读 Gateway 用量缓存字节数；无行时返回 ``None``。"""
+    cached = await get_cached_usage(user_id=user_id, group_id=group_id, bot_id=bot_id)
+    if cached is None:
+        return None
+    return cached.used_bytes
 
 
 async def upsert_usage_cache(
