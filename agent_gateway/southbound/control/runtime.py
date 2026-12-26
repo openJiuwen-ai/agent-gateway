@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -36,6 +38,7 @@ class RouteResult:
     mtls_deployment_id: str = ""
     mtls_binding_id: str = ""
     mtls_binding_epoch: int = 0
+    allocation_token: str = ""
 
 
 class RouteError(Exception):
@@ -75,30 +78,93 @@ class RuntimeTargetControl:
 
     def __init__(self, client: DelegatedControl[RouteResult]) -> None:
         self._client = client
+        self._allocations: dict[str, str] = {}
+        self._session_locks: dict[str, asyncio.Lock] = {}
+        self._lock_refs: dict[str, int] = {}
+
+    def _retain_session_lock(self, session_id: str) -> asyncio.Lock:
+        lock = self._session_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_locks[session_id] = lock
+        self._lock_refs[session_id] = self._lock_refs.get(session_id, 0) + 1
+        return lock
+
+    def _release_session_lock(self, session_id: str, *, release: bool) -> None:
+        lock = self._session_locks.get(session_id)
+        if lock is not None and release and lock.locked():
+            lock.release()
+        refs = self._lock_refs.get(session_id, 1) - 1
+        if refs <= 0:
+            self._lock_refs.pop(session_id, None)
+            if lock is not None and self._session_locks.get(session_id) is lock:
+                self._session_locks.pop(session_id, None)
+        else:
+            self._lock_refs[session_id] = refs
 
     async def resolve_target(self, request: TargetRequest) -> ResolvedTarget:
-        result = await self._client.route(
-            session_id=request.session_id,
-            group_id=request.group_id,
-            bot_id=request.bot_id,
-            request_id=request.request_id,
-            user_id=request.user_id,
-        )
-        parsed = urlsplit((result.pod_sse_url or "").strip())
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise FatalRouteError("invalid pod_sse_url", code="VALIDATION")
-        binding = None
-        if result.mtls_deployment_id and result.mtls_binding_id and result.mtls_binding_epoch > 0:
-            from openjiuwen_runtime.foundation.security.link_mtls_config import MTLSDeploymentIdentity
-
-            binding = MTLSDeploymentIdentity(
-                result.mtls_deployment_id, result.mtls_binding_id, result.mtls_binding_epoch,
+        # Serialize allocation, commit and release for one session so a later
+        # allocation cannot overwrite the credential of an in-flight route.
+        lock = self._retain_session_lock(request.session_id)
+        try:
+            await lock.acquire()
+        except BaseException:
+            self._release_session_lock(request.session_id, release=False)
+            raise
+        try:
+            result = await self._client.route(
+                session_id=request.session_id,
+                group_id=request.group_id,
+                bot_id=request.bot_id,
+                request_id=request.request_id,
+                user_id=request.user_id,
             )
-        target = ConnectionTarget(
-            TransportKind.HTTP_SSE, f"{parsed.scheme}://{parsed.netloc}",
-            instance_id=result.pod_id, binding=binding,
-        )
-        return ResolvedTarget(target, result.request_id)
+            parsed = urlsplit((result.pod_sse_url or "").strip())
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                raise FatalRouteError("invalid pod_sse_url", code="VALIDATION")
+            binding = None
+            if result.mtls_deployment_id and result.mtls_binding_id and result.mtls_binding_epoch > 0:
+                from openjiuwen_runtime.foundation.security.link_mtls_config import MTLSDeploymentIdentity
+
+                binding = MTLSDeploymentIdentity(
+                    result.mtls_deployment_id, result.mtls_binding_id, result.mtls_binding_epoch,
+                )
+            target = ConnectionTarget(
+                TransportKind.HTTP_SSE, f"{parsed.scheme}://{parsed.netloc}",
+                instance_id=result.pod_id, binding=binding,
+            )
+            token = result.allocation_token or None
+        except BaseException:
+            self._release_session_lock(request.session_id, release=True)
+            raise
+        if token is None:
+            self._release_session_lock(request.session_id, release=True)
+        else:
+            self._allocations[request.session_id] = token
+        return ResolvedTarget(target, result.request_id, allocation_token=token)
+
+    async def commit_target(self, request: TargetRequest, allocation_token: str | None = None) -> None:
+        """Forget the allocation credential once the route is committed."""
+        if not allocation_token or self._allocations.get(request.session_id) != allocation_token:
+            return
+        self._allocations.pop(request.session_id, None)
+        self._release_session_lock(request.session_id, release=True)
+
+    async def release_target(
+        self, request: TargetRequest, allocation_token: str | None = None,
+    ) -> None:
+        """Best-effort compensation for an allocation that was not committed."""
+        if not allocation_token or self._allocations.get(request.session_id) != allocation_token:
+            return
+        self._allocations.pop(request.session_id, None)
+        try:
+            await self._client.rebind(
+                from_session_id=request.session_id,
+                to_session_id=None,
+                request_id=uuid.uuid4().hex,
+            )
+        finally:
+            self._release_session_lock(request.session_id, release=True)
 
 
 class RuntimeSessionRouteClient:
@@ -216,6 +282,7 @@ class RuntimeSessionRouteClient:
             mtls_deployment_id=str(rawdata.get("mtls_deployment_id") or "").strip(),
             mtls_binding_id=str(rawdata.get("mtls_binding_id") or "").strip(),
             mtls_binding_epoch=_positive_int(rawdata.get("mtls_binding_epoch")),
+            allocation_token=str(rawdata.get("allocation_token") or "").strip(),
         )
         self._validate_route_binding(result)
         return result
