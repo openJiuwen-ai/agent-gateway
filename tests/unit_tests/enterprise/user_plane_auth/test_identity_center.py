@@ -182,6 +182,18 @@ class TestPlatformCredential:
         ]})
         assert platform_credential(headers) == "Bearer from-second"
 
+    def test_neighbor_cookie_value_with_spaces_does_not_drop_the_token(self):
+        headers = Headers({"cookie": "cluster_id=abc; ui_state=dark theme v2; openjiuwen_user_access_token=tok"})
+        assert platform_credential(headers) == "Bearer tok"
+
+    def test_token_before_a_polluted_neighbor_is_still_found(self):
+        headers = Headers({"cookie": "openjiuwen_user_access_token=tok; ui_state=dark theme"})
+        assert platform_credential(headers) == "Bearer tok"
+
+    def test_quoted_token_value_is_unwrapped_and_decoded(self):
+        headers = Headers({"cookie": 'openjiuwen_user_access_token="tok%2Fen"'})
+        assert platform_credential(headers) == "Bearer tok/en"
+
     @pytest.mark.parametrize(
         "headers",
         [
