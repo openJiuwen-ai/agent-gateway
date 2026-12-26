@@ -834,17 +834,8 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
         identity = {key: p[key] for key in ("user_id", "group_id", "bot_id")}
 
         async def native(value: ControlInput):
-            # Defense in depth: business_runtime already pins the trusted context.
-            if value.context != context:
-                return Rejected("FORBIDDEN", "trusted context cannot be replaced")
-            if value.operation != ReqMethod.WORKSPACE_ENTRIES_DELETE.value or value.target is not None:
-                return Rejected("NOT_SUPPORTED", "unsupported workspace control operation or target")
-            if not isinstance(value.args, Mapping):
-                return Rejected("INVALID_ARGUMENT", "invalid workspace control arguments")
             current = dict(value.args)
             for key, trusted in identity.items():
-                if key in current and current[key] != trusted:
-                    return Rejected("IDENTITY_CONFLICT", "trusted workspace identity cannot be replaced")
                 current[key] = trusted
             paths = current.get("relative_paths")
             if not isinstance(paths, list) or not paths:
@@ -871,10 +862,16 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
                         })
                     used = _parse_used_bytes(payload.get("used_bytes"))
                     data = {k: v for k, v in payload.items() if k != "used_bytes"}
+                    if used is not None:
+                        await upsert_usage_cache(
+                            user_id=uid,
+                            group_id=gid,
+                            bot_id=bid,
+                            used_bytes=used,
+                        )
                 else:
                     path_list = [str(x) for x in paths]
                     data, used = await asyncio.to_thread(_local_delete_and_usage, current, path_list)
-                if used is not None:
                     await upsert_usage_cache(
                         user_id=uid,
                         group_id=gid,
@@ -898,25 +895,17 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
             logger.exception("[workspace.entries.delete] control boundary failed: %s", exc)
             result = Rejected("INTERNAL_ERROR", str(exc))
         if isinstance(result, ControlApplied):
-            state = result.state
-            if (
-                not isinstance(state, Mapping)
-                or not isinstance(state.get("ok"), bool)
-                or not isinstance(state.get("code"), (str, type(None)))
-                or not isinstance(state.get("error"), (str, type(None)))
-            ):
-                result = Rejected("INVALID_ARGUMENT", "invalid workspace control result")
-            else:
-                applied = state["ok"]
-                await channel.send_response(
-                    ws, req_id,
-                    ok=applied,
-                    payload=state.get("payload") if applied else None,
-                    code=state.get("code"),
-                    error=state.get("error"),
-                )
-                return
-        elif isinstance(result, ControlValue):
+            state = result.state if isinstance(result.state, Mapping) else {}
+            applied = bool(state.get("ok"))
+            await channel.send_response(
+                ws, req_id,
+                ok=applied,
+                payload=state.get("payload") if applied else None,
+                code=state.get("code"),
+                error=state.get("error"),
+            )
+            return
+        if isinstance(result, ControlValue):
             await channel.send_response(ws, req_id, ok=True, payload=result.value)
             return
         rejection = result if isinstance(result, Rejected) else Rejected("INTERNAL_ERROR", "invalid workspace control result")
