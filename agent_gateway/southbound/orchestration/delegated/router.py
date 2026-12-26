@@ -10,8 +10,9 @@ import os
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -21,6 +22,15 @@ from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 
 from agent_gateway.common.request_identity import web_routing_identity
+from agent_gateway.extensions_v2.business_models import (
+    AlreadyTerminal,
+    BusinessContext,
+    CancelInput,
+    Cancelled,
+    CancelNotFound,
+    Rejected,
+)
+from agent_gateway.extensions_v2.business_runtime import invoke_business
 from agent_gateway.southbound.control.interfaces import TargetControl, TargetRequest
 from agent_gateway.southbound.control.runtime import (
     FatalRouteError,
@@ -133,6 +143,101 @@ def _is_interrupt_envelope(envelope: E2AEnvelope) -> bool:
     """用户停止 / cancel：需打到真正跑任务的 AgentServer，必要时多播。"""
     method = str(envelope.method or "").strip().lower()
     return method in _INTERRUPT_METHODS
+
+
+def _is_cancel_intent(envelope: E2AEnvelope) -> bool:
+    """Only a plain cancel request may enter ``gateway.southbound_cancel``.
+
+    Pause, resume, supplement and organization stop reuse the same
+    chat.interrupt protocol and keep their own operation params.
+    """
+    params = envelope.params if isinstance(envelope.params, Mapping) else {}
+    if params.get("organization_owner_stop") is True or params.get("organization_stop") is True:
+        return False
+    intent = params.get("intent")
+    if intent is None:
+        return True
+    return isinstance(intent, str) and intent.strip().lower() == "cancel"
+
+
+# Operation params a cancel handler needs to tell requests apart and locate
+# targets; ``CancelInput`` cannot carry them, so the trusted context keeps them.
+_CANCEL_OPERATION_PARAM_KEYS = (
+    "intent",
+    "mode",
+    "work_mode",
+    "target_request_id",
+    "target_team_id",
+    "wait_for_stop",
+    "expected_execution_id",
+    "project_id",
+    "project_dir",
+    "cron_job_id",
+    "cron_run_id",
+    "request_id",
+)
+
+
+def _cancel_operation_text(params: Mapping[str, Any], key: str) -> str | None:
+    value = params.get(key)
+    return value if isinstance(value, str) else None
+
+
+@dataclass(frozen=True, slots=True)
+class _CancelOperationContext:
+    """Typed read-only cancel operation params pinned by the host."""
+
+    intent: str | None = None
+    mode: str | None = None
+    work_mode: str | None = None
+    target_request_id: str | None = None
+    target_team_id: str | None = None
+    wait_for_stop: bool | None = None
+    expected_execution_id: str | None = None
+    project_id: str | None = None
+    project_dir: str | None = None
+    cron_job_id: str | None = None
+    cron_run_id: str | None = None
+    request_id: str | None = None
+
+    @classmethod
+    def from_params(cls, params: Mapping[str, Any]) -> _CancelOperationContext:
+        cron = params.get("cron")
+        cron_job_id = None
+        cron_run_id = None
+        if isinstance(cron, Mapping):
+            cron_job_id = _cancel_operation_text(cron, "job_id")
+            cron_run_id = _cancel_operation_text(cron, "run_id")
+        wait_for_stop = params.get("wait_for_stop")
+        return cls(
+            intent=_cancel_operation_text(params, "intent"),
+            mode=_cancel_operation_text(params, "mode"),
+            work_mode=_cancel_operation_text(params, "work_mode"),
+            target_request_id=_cancel_operation_text(params, "target_request_id"),
+            target_team_id=_cancel_operation_text(params, "target_team_id"),
+            wait_for_stop=wait_for_stop if isinstance(wait_for_stop, bool) else None,
+            expected_execution_id=_cancel_operation_text(params, "expected_execution_id"),
+            project_id=_cancel_operation_text(params, "project_id"),
+            project_dir=_cancel_operation_text(params, "project_dir"),
+            cron_job_id=cron_job_id,
+            cron_run_id=cron_run_id,
+            request_id=_cancel_operation_text(params, "request_id"),
+        )
+
+    def as_attributes(self) -> dict[str, Any]:
+        """Expose both the typed view and flat values for existing handlers."""
+        attributes: dict[str, Any] = {
+            key: getattr(self, key)
+            for key in _CANCEL_OPERATION_PARAM_KEYS
+            if getattr(self, key) is not None
+        }
+        attributes["cancel_operation"] = self
+        return attributes
+
+
+def _consume_task_exception(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled():
+        task.exception()
 
 
 def _rebind_timeout() -> float:
@@ -1056,6 +1161,152 @@ class DelegatedRouter(SouthboundAgentClient):
         return ordered
 
     async def _send_interrupt_fanout(
+        self,
+        envelope: E2AEnvelope,
+        *,
+        session_id: str,
+        group_id: str,
+        bot_id: str,
+        request_id: str,
+        user_id: str | None,
+        timeout: float | None = None,
+    ) -> AgentResponse:
+        response: AgentResponse | None = None
+        native_result: Cancelled | AlreadyTerminal | CancelNotFound | Rejected | None = None
+        native_exception: Exception | None = None
+        native_task: asyncio.Task[Cancelled | AlreadyTerminal | CancelNotFound | Rejected] | None = None
+        source_params = dict(envelope.params) if isinstance(envelope.params, Mapping) else {}
+        initial_run_id = source_params.get("run_id")
+        if not _is_cancel_intent(envelope):
+            # Pause, resume, supplement and organization stop keep their plain
+            # native fan-out and never become a cancel business event.
+            return await self._send_interrupt_fanout_native(
+                envelope, session_id=session_id, group_id=group_id, bot_id=bot_id,
+                request_id=request_id, user_id=user_id, timeout=timeout,
+            )
+        if initial_run_id is not None and not isinstance(initial_run_id, str):
+            return AgentResponse(
+                request_id=str(envelope.request_id or request_id),
+                channel_id=str(envelope.channel or "web"), ok=False,
+                payload={"code": "INVALID_ARGUMENT", "error": "cancel run_id must be text"},
+            )
+        initial_reason_raw = source_params.get("reason")
+        if initial_reason_raw is not None and not isinstance(initial_reason_raw, str):
+            return AgentResponse(
+                request_id=str(envelope.request_id or request_id),
+                channel_id=str(envelope.channel or "web"), ok=False,
+                payload={"code": "INVALID_ARGUMENT", "error": "cancel reason must be text"},
+            )
+        initial_reason = initial_reason_raw or ""
+
+        async def execute_native(
+            value: CancelInput,
+        ) -> Cancelled | AlreadyTerminal | CancelNotFound | Rejected:
+            nonlocal response, native_exception
+            run_id = value.run_id
+            reason = value.reason
+            if run_id is not None and not isinstance(run_id, str):
+                return Rejected("INVALID_ARGUMENT", "cancel run_id must be text")
+            if not isinstance(reason, str):
+                return Rejected("INVALID_ARGUMENT", "cancel reason must be text")
+            if initial_run_id is not None and run_id is None:
+                return Rejected("FORBIDDEN", "a targeted cancel cannot widen to the whole session")
+            current = envelope
+            try:
+                if run_id != initial_run_id or reason != initial_reason:
+                    params = deepcopy(source_params)
+                    if run_id != initial_run_id:
+                        if run_id is not None:
+                            params["run_id"] = run_id
+                        else:
+                            params.pop("run_id", None)
+                    if reason != initial_reason:
+                        params["reason"] = reason
+                    current = replace(envelope, params=params)
+                response = await self._send_interrupt_fanout_native(
+                    current, session_id=session_id,
+                    group_id=group_id, bot_id=bot_id, request_id=request_id,
+                    user_id=user_id, timeout=timeout,
+                )
+                native_exception = None
+            except Exception as exc:
+                native_exception = exc
+                logger.warning(
+                    "[RuntimeRouted] interrupt failed: session=%s err=%s",
+                    current.session_id or session_id,
+                    exc,
+                )
+                code = str(getattr(exc, "code", None) or "CANCEL_FAILED")
+                return Rejected(code, str(exc))
+            payload = response.payload if isinstance(response.payload, dict) else {}
+            if not response.ok or payload.get("success") is False:
+                return Rejected(str(payload.get("code") or "CANCEL_REJECTED"), str(payload.get("error") or "cancel rejected"))
+            if payload.get("already_terminal"):
+                return AlreadyTerminal(run_id)
+            if payload.get("not_found"):
+                return CancelNotFound(run_id)
+            return Cancelled(({"session_id": session_id, "run_id": run_id},))
+
+        async def native(
+            value: CancelInput,
+        ) -> Cancelled | AlreadyTerminal | CancelNotFound | Rejected:
+            nonlocal native_result, native_task
+            if native_task is None:
+                # ``ops.gateway.cancel`` bypasses the runtime result cache, so
+                # every re-entrant caller shares the first cancel fan-out.
+                native_task = asyncio.ensure_future(execute_native(value))
+                native_task.add_done_callback(_consume_task_exception)
+            native_result = await asyncio.shield(native_task)
+            return native_result
+
+        principal = str(user_id or "").strip() or None
+        operation_context = _CancelOperationContext.from_params(source_params)
+        context = BusinessContext(
+            protocol=str(envelope.channel or "e2a"), phase="southbound_cancel",
+            principal_id=principal, tenant_id=group_id or None, session_id=session_id,
+            provenance="transport" if principal else "anonymous",
+            attributes=operation_context.as_attributes(),
+        )
+        result = await invoke_business(
+            "gateway.southbound_cancel",
+            CancelInput(context, source="delegated_router", run_id=initial_run_id,
+                        request_id=str(envelope.request_id or request_id), reason=initial_reason),
+            native,
+        )
+        if response is not None and result is native_result:
+            return response
+        if not isinstance(result, (Cancelled, AlreadyTerminal, CancelNotFound, Rejected)):
+            result = Rejected("INVALID_ARGUMENT", "unsupported cancel result")
+        if isinstance(result, Rejected):
+            if native_exception is not None and result is native_result:
+                raise native_exception
+            return AgentResponse(request_id=str(envelope.request_id or request_id), channel_id=str(envelope.channel or "web"),
+                                 ok=False, payload={"code": result.code, "error": result.message})
+        payload = {"event_type": "chat.interrupt_result", "success": True, "session_id": session_id}
+        if isinstance(result, AlreadyTerminal):
+            payload["already_terminal"] = True
+        elif isinstance(result, CancelNotFound):
+            payload["not_found"] = True
+        else:
+            targets = result.targets
+            if not isinstance(targets, (list, tuple)) or not all(
+                isinstance(target, Mapping) for target in targets
+            ):
+                return AgentResponse(
+                    request_id=str(envelope.request_id or request_id),
+                    channel_id=str(envelope.channel or "web"), ok=False,
+                    payload={"code": "INVALID_ARGUMENT", "error": "invalid cancel targets"},
+                )
+            payload["cancelled_runs"] = [dict(target) for target in targets]
+        verdict = response.payload if response is not None and isinstance(response.payload, Mapping) else {}
+        for key in ("intent", "target_request_id", "stop_confirmed", "work_stopped", "outcome",
+                    "message", "has_active_task", "resumable", "cancelled_tools"):
+            if key in verdict:
+                payload[key] = verdict[key]
+        return AgentResponse(request_id=str(envelope.request_id or request_id), channel_id=str(envelope.channel or "web"),
+                             ok=True, payload=payload)
+
+    async def _send_interrupt_fanout_native(
         self,
         envelope: E2AEnvelope,
         *,
