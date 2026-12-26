@@ -92,6 +92,19 @@ def test_replay_ttl_starts_at_last_unsubscribe_and_expires_seen_frames(monkeypat
     assert viewer.get_nowait() == frame
 
 
+def test_slow_subscriber_drops_oldest_without_stalling_fast_one() -> None:
+    bus = CronLiveBus(queue_size=2)
+    fast = bus.subscribe("run", replay=False)
+    slow = bus.subscribe("run", replay=False)
+    received = []
+    for index in range(5):
+        bus.publish("run", {"event": "chat.delta", "payload": {"i": index}})
+        received.append(fast.get_nowait()["payload"]["i"])
+    assert received == [0, 1, 2, 3, 4]
+    assert [slow.get_nowait()["payload"]["i"] for _ in range(slow.qsize())] == [3, 4]
+    assert slow.empty()
+
+
 def test_clear_and_reuse_session_does_not_inherit_old_deadline(monkeypatch) -> None:
     bus, clock = _local_replay(monkeypatch)
     bus.publish("run", {"event": "chat.delta"})
