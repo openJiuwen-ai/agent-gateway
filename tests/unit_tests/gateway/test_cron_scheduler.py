@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -18,6 +18,7 @@ import pytest
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.message import EventType, ReqMethod
 from agent_gateway.cron.domain.models import CronJob, CronRunState
+from agent_gateway.cron.planning import keep_due, scheduled_times
 from agent_gateway.cron.scheduler import (
     CRON_INTERRUPT_RESULT_TEXT,
     CronSchedulerService,
@@ -144,6 +145,24 @@ class _TestableScheduler(CronSchedulerService):
     def events(self):
         """Expose the queued event heap for test assertions."""
         return self._events
+
+    @property
+    def pending_wakes(self):
+        return self._pending_wakes
+
+    @property
+    def background_tasks(self):
+        return self._background_tasks
+
+    @property
+    def crash_skipped_runs(self):
+        return self._crash_recovery_skipped_runs
+
+    def enqueue_event(self, ev):
+        return self._enqueue_event(ev)
+
+    async def next_run_from_db(self, job):
+        return await self._next_run_from_db(job)
 
     @property
     def local_job_ids(self):
@@ -5499,3 +5518,267 @@ class TestWorkspaceOwnershipFiltering:
             assert scheduler.local_job_ids == {job.id}
         finally:
             await scheduler.stop()
+
+
+@pytest.mark.asyncio
+async def test_reload_db_missing_time_backfill_write_outcomes(tmp_path, monkeypatch):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    job = await store.create_job(
+        name="db-job",
+        cron_expr="*/5 * * * *",
+        timezone="Asia/Shanghai",
+        description="db",
+        targets="web",
+        wake_offset_seconds=60,
+    )
+    gate_calls: list[str] = []
+    flag = Mock(side_effect=lambda: gate_calls.append("flag") or True)
+    monkeypatch.setattr("agent_gateway.cron.storage.db_schedule.should_use_db_schedule", flag)
+    original_list = store.list_jobs
+    list_calls = []
+
+    async def counted_list(*args, **kwargs):
+        list_calls.append(1)
+        return await original_list(*args, **kwargs)
+
+    monkeypatch.setattr(store, "list_jobs", counted_list)
+
+    for write_ok in (True, False):
+        writes: list[tuple[str, datetime]] = []
+
+        async def fake_update(job_id: str, push_dt: datetime) -> bool:
+            writes.append((job_id, push_dt))
+            return write_ok
+
+        monkeypatch.setattr(
+            "agent_gateway.cron.storage.db_schedule._update_next_run_at_only", fake_update
+        )
+        gate_calls.clear()
+        list_calls.clear()
+        svc = _make_scheduler(store)
+        await svc.reload()
+        assert len(writes) == 1 and writes[0][0] == job.id
+        push_dt = writes[0][1]
+        run_id = f"{job.id}:{int(push_dt.timestamp())}"
+        events = {
+            ev.kind: (at_ts, ev)
+            for at_ts, _, ev in svc.events
+            if ev.run_id == run_id
+        }
+        assert set(events) == {"wake", "push"}
+        assert events["wake"][0] == events["push"][0] - 60
+        assert gate_calls == ["flag"] and list_calls == [1]
+        stored_job = svc.jobs[job.id]
+        if write_ok:
+            assert stored_job.next_run_at == push_dt.timestamp()
+        else:
+            assert stored_job.next_run_at is None
+
+    # 已有可用时间时不触发 ensure，直接按现有 next_run_at 排期
+    existing_job = svc.jobs[job.id]
+    future_ts = time.time() + 600
+    existing_job.next_run_at = future_ts
+    ensure_spy = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        "agent_gateway.cron.storage.db_schedule.ensure_job_next_run_at", ensure_spy
+    )
+    push, wake, run_id = await svc.next_run_from_db(existing_job)
+    assert abs(push.timestamp() - future_ts) < 1e-3
+    assert abs(wake.timestamp() - (future_ts - 60)) < 1e-3
+    assert run_id == f"{job.id}:{int(future_ts)}" and ensure_spy.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_reload_db_empty_plan_keeps_due_event_without_expiry_write(tmp_path, monkeypatch):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    job = await store.create_job(
+        name="db-empty",
+        cron_expr="*/5 * * * *",
+        timezone="Asia/Shanghai",
+        description="db",
+        targets="web",
+    )
+    monkeypatch.setattr(
+        "agent_gateway.cron.storage.db_schedule.should_use_db_schedule", lambda: True
+    )
+    ensure_spy = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        "agent_gateway.cron.storage.db_schedule.ensure_job_next_run_at", ensure_spy
+    )
+    update_spy = AsyncMock(wraps=store.update_job)
+    monkeypatch.setattr(store, "update_job", update_spy)
+
+    svc = _make_scheduler(store)
+    loaded = (await store.list_jobs())[0]
+    assert await svc.next_run_from_db(loaded) == (None, None, "")
+
+    due = _Event(time.time() - 20, 5, "wake", job.id, f"{job.id}:due")
+    svc.enqueue_event(due)
+    await svc.reload()
+
+    assert ensure_spy.call_count == 2
+    assert len(svc.events) == 1 and svc.events[0][2] is due
+    assert svc.pending_wakes[due.run_id] is due
+    assert svc.jobs[job.id].enabled and not svc.jobs[job.id].expired
+    update_spy.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reload_maintains_wake_index_and_event_identity_across_reloads(tmp_path):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    job = await _create_one_job(store, name="keep", targets="web")
+    svc = _make_scheduler(store)
+    now_ts = time.time()
+    due_wake = _Event(now_ts - 60, 11, "wake", job.id, "keep-due-wake")
+    old_future = _Event(now_ts + 3600, 12, "wake", job.id, "old-future-wake")
+    keep_pu = _Event(now_ts + 30, 13, "push_update", job.id, "keep-pu")
+    ghost_wake = _Event(now_ts - 30, 14, "wake", "deleted-job", "ghost-wake")
+    ghost_pu = _Event(now_ts - 10, 15, "push_update", "deleted-job", "ghost-pu")
+    for ev in (due_wake, old_future, keep_pu, ghost_wake, ghost_pu):
+        svc.enqueue_event(ev)
+    svc._seq = 13
+    ghost_rid = "ghost-run-no-task"
+    svc.runs[ghost_rid] = CronRunState(
+        run_id=ghost_rid, job_id="deleted-job", wake_at_iso="", push_at_iso="", status="running"
+    )
+
+    for _ in range(2):
+        await svc.reload()
+        new_seqs = [seq for _, seq, ev in svc.events if ev not in (due_wake, keep_pu)]
+        assert new_seqs and min(new_seqs) > 13
+        wakes = [(at_ts, seq, ev) for at_ts, seq, ev in svc.events if ev.kind == "wake"]
+        wake_ids = [ev.run_id for _, _, ev in wakes]
+        assert set(svc.pending_wakes) == set(wake_ids)
+        assert len(wake_ids) == len(set(wake_ids))
+        for _, _, ev in wakes:
+            assert svc.pending_wakes[ev.run_id] is ev
+        remaining = {ev.run_id: (seq, ev) for _, seq, ev in svc.events}
+        assert remaining["keep-due-wake"][0] == 11
+        assert remaining["keep-due-wake"][1] is due_wake
+        assert remaining["keep-pu"][0] == 13
+        assert remaining["keep-pu"][1] is keep_pu
+        assert "old-future-wake" not in remaining
+        assert "ghost-wake" not in remaining and "ghost-pu" not in remaining
+        assert ghost_rid not in svc.runs
+
+
+@pytest.mark.asyncio
+async def test_reload_ghost_remote_cancel_tracked_without_blocking_reload(tmp_path, monkeypatch):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    await _create_one_job(store, name="alive", targets="web")
+    svc = _make_scheduler(store)
+    ghost_rid = "ghost-blocked-run"
+    ghost_state = CronRunState(
+        run_id=ghost_rid, job_id="deleted-job", wake_at_iso="", push_at_iso="", status="running"
+    )
+    svc.runs[ghost_rid] = ghost_state
+    run_task = asyncio.create_task(asyncio.sleep(30))
+    svc.run_tasks[ghost_rid] = run_task
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def blocked_cancel(_state):
+        started.set()
+        await gate.wait()
+
+    monkeypatch.setattr(svc, "_cancel_agent_session", blocked_cancel)
+    try:
+        await asyncio.wait_for(svc.reload(), timeout=2.0)
+        assert started.is_set() and not gate.is_set()
+        assert run_task.cancelling() > 0
+        assert ghost_rid not in svc.runs and ghost_rid not in svc.run_tasks
+        owned = list(svc.background_tasks)
+        assert len(owned) == 1 and owned[0].get_name() == "cron-ghost-cancel-deleted-job"
+        task = owned[0]
+        gate.set()
+        await asyncio.wait_for(task, timeout=2.0)
+        await asyncio.sleep(0)
+        assert task not in svc.background_tasks
+    finally:
+        gate.set()
+        if not run_task.done():
+            run_task.cancel()
+        for bg in list(svc.background_tasks):
+            if not bg.done():
+                bg.cancel()
+        await asyncio.gather(run_task, *svc.background_tasks, return_exceptions=True)
+
+
+def test_planning_pure_helpers_preserve_offset_and_due_filter():
+    base = datetime(2026, 12, 26, 12, 0, tzinfo=ZoneInfo("UTC"))
+    normal = SimpleNamespace(id="j1", mode=None, wake_offset_seconds=90)
+    tick = SimpleNamespace(id="j1", mode="proactive.tick", wake_offset_seconds=90)
+    negative = SimpleNamespace(id="j1", mode="work", wake_offset_seconds=-5)
+    assert scheduled_times(normal, base) == (
+        base, base - timedelta(seconds=90), f"j1:{int(base.timestamp())}"
+    )
+    assert scheduled_times(tick, base) == (base, base, f"j1:{int(base.timestamp())}")
+    assert scheduled_times(negative, base)[1] == base
+    ids = {"j1"}
+    now_ts = base.timestamp()
+    assert keep_due("wake", "j1", now_ts, ids, now_ts)
+    assert not keep_due("push_update", "j1", now_ts - 1, ids, now_ts)
+    assert not keep_due("push", "gone", now_ts - 1, ids, now_ts)
+    assert not keep_due("push", "j1", now_ts + 1, ids, now_ts)
+
+
+@pytest.mark.asyncio
+async def test_reload_shares_second_plan_time_and_keeps_moved_job_suppression(tmp_path, monkeypatch):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    jobs = [
+        await store.create_job(
+            name=f"job-{i}",
+            cron_expr="*/5 * * * *",
+            timezone="Asia/Shanghai",
+            description="t",
+            targets="web",
+            wake_offset_seconds=60,
+        )
+        for i in range(3)
+    ]
+    j1, j2, moved = jobs
+    t0 = time.time()
+    t1 = t0 + 0.5
+    scripted = [t0, t1]
+
+    def fake_now() -> float:
+        return scripted.pop(0) if scripted else t1
+
+    svc = _make_scheduler(store)
+    monkeypatch.setattr(svc, "_now_fn", fake_now)
+    monkeypatch.setattr(
+        svc, "_resolve_local_job_ids", AsyncMock(return_value={j1.id, j2.id})
+    )
+    flag_spy = Mock(return_value=False)
+    monkeypatch.setattr(
+        "agent_gateway.cron.storage.db_schedule.should_use_db_schedule", flag_spy
+    )
+    original_compute = svc._compute_next_run
+    planned_now_ts: list[float] = []
+    computed_jobs: list[str] = []
+
+    def wrapped_compute(job, *, now_ts):
+        computed_jobs.append(job.id)
+        planned_now_ts.append(now_ts)
+        return original_compute(job, now_ts=now_ts)
+
+    monkeypatch.setattr(svc, "_compute_next_run", wrapped_compute)
+    monkeypatch.setattr(
+        svc,
+        "_crash_recovery_skipped_runs",
+        {f"{moved.id}:old-run": moved.id, "deleted-run:1": "deleted-job"},
+    )
+    due = _Event(t0 - 10, 1, "wake", j1.id, "due-before-reload")
+    svc.enqueue_event(due)
+
+    with patch("agent_gateway.cron.scheduler.keep_due", wraps=keep_due) as keep_due_spy:
+        await svc.reload()
+
+    assert keep_due_spy.called
+    assert all(call.args[4] == t0 for call in keep_due_spy.call_args_list)
+    assert set(computed_jobs) == {j1.id, j2.id} and len(computed_jobs) == 2
+    assert len(planned_now_ts) == 2 and set(planned_now_ts) == {t1}
+    assert flag_spy.call_count == 1
+    assert f"{moved.id}:old-run" in svc.crash_skipped_runs
+    assert "deleted-run:1" not in svc.crash_skipped_runs
+    assert svc.pending_wakes[due.run_id] is due
