@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from agent_gateway.channel_manager.base import RobotMessageRouter
+from agent_gateway.channel_manager.im_platforms.dingtalk import dingtalk_connect
 from agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect import (
     DingTalkChannel,
     DingTalkConfig,
@@ -386,6 +387,109 @@ async def test_claimed_route_rejects_whitelist_and_robot_identity_mismatch():
     channel.enqueue_persistent_event(_callback(robotCode="other-robot"))
     assert not channel._background_tasks
     callback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stop_drains_owned_background_tasks_before_closing_http():
+    channel = _channel()
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    http_closed_after_cancel = []
+
+    async def callback(_event):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    async def close_http():
+        http_closed_after_cancel.append(cancelled.is_set())
+
+    channel.set_persistent_inbound_callback(callback)
+    channel._http.aclose.side_effect = close_http
+    channel.enqueue_persistent_event(_callback())
+    task = next(iter(channel._background_tasks))
+    await started.wait()
+
+    await channel.stop()
+
+    assert task.done()
+    assert http_closed_after_cancel == [True]
+    assert not channel._background_tasks
+
+
+@pytest.mark.asyncio
+async def test_stop_gives_up_on_a_callback_that_ignores_cancellation(monkeypatch):
+    monkeypatch.setattr(dingtalk_connect, "_STOP_CANCEL_TIMEOUT_SECONDS", 0.05, raising=False)
+    channel = _channel()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    http_closed = []
+
+    async def callback(_event):
+        started.set()
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                pass
+
+    async def close_http():
+        http_closed.append(True)
+
+    channel.set_persistent_inbound_callback(callback)
+    channel._http.aclose.side_effect = close_http
+    channel.enqueue_persistent_event(_callback())
+    task = next(iter(channel._background_tasks))
+    await started.wait()
+
+    stop_task = asyncio.create_task(channel.stop())
+    try:
+        await asyncio.wait({stop_task}, timeout=2.0)
+
+        assert stop_task.done()
+        assert http_closed == [True]
+        assert not channel._background_tasks
+        assert not task.done()
+    finally:
+        release.set()
+        await stop_task
+
+
+@pytest.mark.asyncio
+async def test_stop_cancels_a_callback_scheduled_while_draining():
+    channel = _channel()
+    started = asyncio.Event()
+    late_tasks = []
+    http_closed_after_late_cancel = []
+
+    async def callback(event):
+        if event.message_id == "late":
+            await asyncio.Event().wait()
+            return
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            owned = set(channel._background_tasks)
+            channel.enqueue_persistent_event(_callback(msgId="late"))
+            late_tasks.extend(set(channel._background_tasks) - owned)
+
+    async def close_http():
+        http_closed_after_late_cancel.append(bool(late_tasks) and late_tasks[0].done())
+
+    channel.set_persistent_inbound_callback(callback)
+    channel._http.aclose.side_effect = close_http
+    channel.enqueue_persistent_event(_callback())
+    await started.wait()
+
+    await channel.stop()
+
+    assert len(late_tasks) == 1
+    assert late_tasks[0].cancelled()
+    assert http_closed_after_late_cancel == [True]
+    assert not channel._background_tasks
 
 
 def test_routing_keys_keep_the_default_app_on_the_legacy_key():
