@@ -118,7 +118,7 @@ openjiuwen-runtime-foundation = { git = "https://gitcode.com/openJiuwen/agent-ru
 # openjiuwen 0.1.21 still declares filelock<4. Gateway applies a tested
 # compatibility shim at startup and pins the security-fixed version used by CI.
 override-dependencies = ["filelock==4.3.0"]
-constraint-dependencies = ["pillow>=13.0.0,<14", "caio<1.0.0"]
+constraint-dependencies = ["pillow>=13.0.0,<14", "caio<1.0.0", "pyasn1>=0.6.5,<0.7", "transformers>=5.25.0,<6"]  # 后两项为 2026-12-24 CVE 整改（CVE-2026-119194 等 2 项 / CVE-2026-145808 等 6 项）
 
 [tool.setuptools]
 py-modules = []
