@@ -13,6 +13,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -28,7 +29,11 @@ from agent_gateway.southbound.control.runtime import (
     RuntimeTargetControl,
 )
 from agent_gateway.southbound.data.http_sse import HttpSseConnection
-from agent_gateway.southbound.client import SouthboundAgentClient
+from agent_gateway.southbound.client import (
+    AgentBroadcastResult,
+    SouthboundAgentClient,
+    clone_envelope,
+)
 from agent_gateway.southbound.data.push_hub import EndpointPushPool
 
 if TYPE_CHECKING:
@@ -182,6 +187,16 @@ def _routeless_base_or_raise(method: str) -> str:
     if base is None:
         raise RoutelessTargetMissing(method)
     return base
+
+
+def _origin_http_base(raw: Any) -> str | None:
+    text = str(raw or "").strip().rstrip("/")
+    if not text:
+        return None
+    parsed = urlsplit(text)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return None
+    return f"{parsed.scheme}://{parsed.netloc}"
 
 
 def identity_from_envelope(
@@ -1172,3 +1187,65 @@ class DelegatedRouter(SouthboundAgentClient):
                 exc_info=True,
             )
             return None
+
+    async def list_broadcast_targets(self) -> list[str]:
+        """本 Gateway 当前能打到的 Agent HTTP 根地址。"""
+        bases: set[str] = set()
+
+        def _add(raw: Any) -> None:
+            origin = _origin_http_base(raw)
+            if origin:
+                bases.add(origin)
+
+        try:
+            _add(_default_http_base())
+        except Exception:  # noqa: BLE001
+            logger.debug("[RuntimeRouted] default http base unavailable", exc_info=True)
+        for endpoint in await self._push_pool.endpoints():
+            _add(endpoint)
+        for streams in self._session_stream_bases.values():
+            if isinstance(streams, dict):
+                for value in streams.values():
+                    _add(value)
+            else:
+                _add(streams)
+        self._prune_rpc_origins(time.monotonic())
+        for origin in self._rpc_origins.values():
+            _add(getattr(origin, "base_url", origin))
+        return sorted(bases)
+
+    async def broadcast_request(
+        self,
+        envelope: E2AEnvelope,
+        *,
+        timeout: float | None = None,
+    ) -> list[AgentBroadcastResult]:
+        """向所有已知 Runtime Pod 发送同一管理请求，不走 session route。"""
+        targets = await self.list_broadcast_targets()
+        if not targets:
+            return []
+
+        async def _send_one(target: str) -> AgentBroadcastResult:
+            cloned = clone_envelope(envelope)
+            try:
+                prepare = getattr(self, "_prepare_envelope", None)
+                if callable(prepare):
+                    prepare(cloned)
+                response = await self._http.send_request(
+                    cloned, base_url=target, timeout=timeout,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[RuntimeRouted] broadcast to %s failed method=%s error=%s",
+                    target,
+                    envelope.method,
+                    exc,
+                )
+                return AgentBroadcastResult(target=target, ok=False, error=str(exc))
+            return AgentBroadcastResult(
+                target=target,
+                ok=bool(getattr(response, "ok", False)),
+                response=response,
+            )
+
+        return list(await asyncio.gather(*[_send_one(target) for target in targets]))
