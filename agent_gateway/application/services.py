@@ -315,6 +315,17 @@ async def assemble_services(
     cron_controller = CronController.get_instance(store=cron_store, scheduler=cron_scheduler)
     cron_controller.bind_agent_client(client)
     message_handler.set_cron_controller(cron_controller)
+    from agent_gateway.routing.e2a_proxy import is_agentos_routing_client
+
+    from agent_gateway.runtime.cron.etcd_store import EtcdCronJobStore
+
+    agentos_client = is_agentos_routing_client(client)
+    cron_config = gateway_config.get("cron")
+    if (
+        agentos_client and isinstance(cron_store, EtcdCronJobStore) and isinstance(cron_config, dict)
+        and cron_config.get("reconcile_owner_on_login", True) is True
+    ):
+        client.set_cron_owner_reconciler(cron_controller.reconcile_owner)
     # gateway 自有的 cron 工厂注册进注入点：common 的 model_resource 处理
     # 器经 provider("cron_store_factory") 创建 gateway 侧 cron store
     from agent_gateway.common.external_providers import register as _register_provider
@@ -350,8 +361,7 @@ async def assemble_services(
     # cron must not start this service. Only agent_sandbox.idle_timeout is
     # managed, so no user reload/fanout is needed.
     config_updater = None
-    from agent_gateway.routing.e2a_proxy import is_agentos_routing_client
-    if is_agentos_routing_client(client) and callable(getattr(client, "apply_remote_overrides", None)):
+    if agentos_client and callable(getattr(client, "apply_remote_overrides", None)):
         from agent_gateway.extensions.agentos.config_updater.service import (
             ConfigUpdaterService,
         )

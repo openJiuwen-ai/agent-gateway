@@ -37,7 +37,7 @@ class FakeEtcdJsonClient:
             return [key] if key in self.kvs else []
         return [item for item in self.kvs if key <= item < range_end]
 
-    async def range(self, key: bytes, *, range_end: bytes | None = None) -> EtcdRangeResult:
+    async def range(self, key: bytes, *, range_end: bytes | None = None, strict=False) -> EtcdRangeResult:
         found: list[EtcdKv] = []
         for item in self._matches(key, range_end):
             value, mod_rev = self.kvs[item]
@@ -63,6 +63,18 @@ class FakeEtcdJsonClient:
             raise EtcdCasError(f"cas failed key={key!r} mod_revision={mod_revision}")
         return await self.put(key, value)
 
+    async def put_and_delete_if_unchanged(
+        self, key, value, *, mod_revision, snapshot_prefix, snapshot_revision, delete_keys,
+    ):
+        if any(
+            rev > snapshot_revision for k, (_, rev) in self.kvs.items() if k.startswith(snapshot_prefix)
+        ):
+            raise EtcdCasError("changed snapshot")
+        revision = await self.put_if_mod_revision(key, value, mod_revision=mod_revision)
+        for target in delete_keys:
+            self.kvs.pop(target, None)
+        return revision
+
     async def watch_prefix(
         self,
         prefix: bytes,
@@ -85,6 +97,179 @@ def _store(client: FakeEtcdJsonClient | None = None) -> tuple[EtcdCronJobStore, 
         client=fake,  # type: ignore[arg-type]
     )
     return store, fake
+
+
+@pytest.mark.asyncio
+async def test_owner_normalizes_legacy_ids_and_retired_history():
+    store, fake = _store()
+    owner = b"/jiuwenswarm/cron/jobs-owners/alice"
+    await fake.put(owner, b'{"iam_id":"Aa-Bb","retired":["C-D"]}')
+    job = store._job_key("legacy")
+    await fake.put(job, b'{"user_id":"alice"}')
+    assert await store.reconcile_owner(" alice ", " AA-bb ") is False
+    with pytest.raises(PermissionError):
+        await store.reconcile_owner("alice", "c-d")
+    assert job in fake.kvs
+    assert await store.reconcile_owner("alice", "E-F") is True
+    with pytest.raises(PermissionError):
+        await store.reconcile_owner("alice", "aA-BB")
+
+
+@pytest.mark.asyncio
+async def test_owner_switch_batches_resume_after_interruption():
+    store, fake = _store()
+    await store.reconcile_owner("alice", "old")
+    for i in range(255):
+        await fake.put(store._job_key(str(i)), b'{"user_id":"alice"}')
+    other = store._job_key("other")
+    await fake.put(other, b'{"user_id":"bob"}')
+    txn = fake.put_and_delete_if_unchanged
+    batches = []
+
+    async def interrupt(*args, **kwargs):
+        batches.append(len(kwargs["delete_keys"]))
+        if len(batches) == 2:
+            raise EtcdError("interrupted")
+        return await txn(*args, **kwargs)
+
+    fake.put_and_delete_if_unchanged = interrupt
+    with pytest.raises(EtcdError, match="interrupted"):
+        await store.reconcile_owner("alice", "new")
+    restarted, _ = _store(fake)
+    for identity in ("old", "unrelated"):
+        with pytest.raises(PermissionError):
+            await restarted.reconcile_owner("alice", identity)
+    assert await restarted.reconcile_owner("alice", "NEW") is True
+    assert batches == [127, 127, 127, 1]
+    assert fake._matches(store._prefix_bytes(), prefix_range_end(store._prefix_bytes())) == [other]
+    assert await store.reconcile_owner("alice", "new") is False
+
+
+@pytest.mark.asyncio
+async def test_owner_switch_persists_history_and_only_deletes_matching_raw_keys():
+    store, fake = _store()
+    assert await store.reconcile_owner("alice", "a") is False
+    await fake.put(store._job_key("one"), b'{"id":"other","user_id":"alice"}')
+    await fake.put(store._job_key("two"), b'{"user_id":" alice "}')
+    other = store._job_key("other")
+    await fake.put(other, b'{"user_id":"bob"}')
+    revision = fake.revision
+    restarted, _ = _store(fake)
+    assert await restarted.reconcile_owner("alice", "a") is False
+    assert fake.revision == revision
+    assert await restarted.reconcile_owner("alice", "b") is True
+    assert fake._matches(store._prefix_bytes(), prefix_range_end(store._prefix_bytes())) == [other]
+    assert await store.reconcile_owner("alice", "c") is True
+    for old in ("a", "b"):
+        with pytest.raises(PermissionError, match="retired"):
+            await restarted.reconcile_owner("alice", old)
+    assert await store.reconcile_owner("bob", "b") is False
+    assert other in fake.kvs
+    assert await store.reconcile_owner("carol", "d") is False
+    assert [job["user_id"] for job in await store._read_jobs_raw(strict=True)] == ["bob"]
+
+
+@pytest.mark.asyncio
+async def test_work_mode_migration_does_not_resurrect_retired_jobs():
+    store, fake = _store()
+    peer, _ = _store(fake)
+    await store.reconcile_owner("alice", "a")
+    key = store._job_key("one")
+    await fake.put(key, b'{"id":"one","user_id":"alice"}')
+    cas = fake.put_if_mod_revision
+
+    async def race(*args, **kwargs):
+        fake.put_if_mod_revision = cas
+        assert await peer.reconcile_owner("alice", "b") is True
+        return await cas(*args, **kwargs)
+
+    fake.put_if_mod_revision = race
+    await store._read_jobs_raw(strict=True)
+    assert key not in fake.kvs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("contender", ["a", "b"])
+async def test_first_login_preserves_legacy_jobs_during_concurrent_binding(contender):
+    store, fake = _store()
+    peer, _ = _store(fake)
+    key = store._job_key("legacy")
+    await fake.put(key, b'{"user_id":"alice","enabled":false}')
+    original = fake.kvs[key]
+    put = fake.put_if_mod_revision
+
+    async def race(*args, **kwargs):
+        fake.put_if_mod_revision = put
+        assert await peer.reconcile_owner("alice", "a") is False
+        return await put(*args, **kwargs)
+
+    fake.put_if_mod_revision = race
+    if contender == "a":
+        assert await store.reconcile_owner("alice", contender) is False
+    else:
+        with pytest.raises(EtcdCasError):
+            await store.reconcile_owner("alice", contender)
+    assert await store.reconcile_owner("alice", "a") is False
+    assert fake.kvs[key] == original
+
+
+@pytest.mark.asyncio
+async def test_owner_switch_rechecks_concurrent_inserts_and_replacements():
+    store, fake = _store()
+    await store.reconcile_owner("alice", "a")
+    await fake.put(store._job_key("one"), b'{"user_id":"alice"}')
+    txn = fake.put_and_delete_if_unchanged
+
+    async def race(*args, **kwargs):
+        fake.put_and_delete_if_unchanged = txn
+        await fake.put(store._job_key("one"), b'{"user_id":"bob"}')
+        await fake.put(store._job_key("two"), b'{"user_id":"alice"}')
+        return await txn(*args, **kwargs)
+
+    fake.put_and_delete_if_unchanged = race
+    assert await store.reconcile_owner("alice", "b") is True
+    assert store._job_key("two") not in fake.kvs
+    assert store._job_key("one") in fake.kvs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("contender", ["b", "c"])
+async def test_owner_race_does_not_retire_winning_login(contender):
+    store, fake = _store()
+    peer, _ = _store(fake)
+    await store.reconcile_owner("alice", "a")
+    txn = fake.put_and_delete_if_unchanged
+
+    async def race(*args, **kwargs):
+        fake.put_and_delete_if_unchanged = txn
+        assert await peer.reconcile_owner("alice", "b") is True
+        return await txn(*args, **kwargs)
+
+    fake.put_and_delete_if_unchanged = race
+    if contender == "b":
+        assert await store.reconcile_owner("alice", contender) is False
+    else:
+        with pytest.raises(EtcdCasError):
+            await store.reconcile_owner("alice", contender)
+    assert await store.reconcile_owner("alice", "b") is False
+
+
+@pytest.mark.asyncio
+async def test_owner_failures_leave_owner_and_jobs_unchanged():
+    store, fake = _store()
+    await store.reconcile_owner("alice", "a")
+    await fake.put(store._job_key("one"), b'{"user_id":"alice"}')
+    before = fake.kvs.copy()
+    fake.put_and_delete_if_unchanged = AsyncMock(side_effect=EtcdCasError("busy"))
+    with pytest.raises(EtcdCasError):
+        await store.reconcile_owner("alice", "b")
+    assert fake.put_and_delete_if_unchanged.await_count == 4
+    assert fake.kvs == before
+    await fake.put(b"/jiuwenswarm/cron/jobs-owners/alice", b'{"iam_id":"a"}')
+    with pytest.raises(ValueError):
+        await store.reconcile_owner("alice", "b")
+    with pytest.raises(ValueError):
+        await store.reconcile_owner("alice", " ")
 
 
 @pytest.mark.asyncio
@@ -445,3 +630,36 @@ async def test_read_failure_safe_tolerates_single_corrupt_entry():
     jobs = await store.list_jobs_read_failure_safe()
 
     assert [j.id for j in jobs] == [job.id]
+
+
+@pytest.mark.asyncio
+async def test_controller_owner_change_clears_schedule_and_preserves_new_jobs():
+    from agent_gateway.cron.controller import CronController
+    from agent_gateway.cron.scheduler import CronSchedulerService
+
+    store, _ = _store()
+    scheduler = CronSchedulerService(store=store, agent_client=AsyncMock(), message_handler=AsyncMock())
+    controller = CronController(store=store, scheduler=scheduler)
+
+    async def create(username):
+        return await store.create_job(
+            name="daily", cron_expr="0 0 9 * * ? *", timezone="UTC",
+            description="reminder", targets="web", user_id=username,
+        )
+
+    old = await create("alice")
+    other = await create("bob")
+    await scheduler.reload()
+    scheduler._schedule_event(datetime.now(timezone.utc), "push_update", old.id, "pending")
+    await controller.reconcile_owner("alice", "old")
+    assert await store.get_job(old.id) is not None
+    assert any(event.job_id == old.id for _, _, event in scheduler._events)
+    await controller.reconcile_owner("alice", "new")
+    assert await store.get_job(old.id) is None
+    assert set(scheduler._jobs) == {other.id}
+    assert all(event.job_id != old.id for _, _, event in scheduler._events)
+    new = await create("alice")
+    await controller.reconcile_owner("alice", "new")
+    with pytest.raises(PermissionError):
+        await controller.reconcile_owner("alice", "old")
+    assert {job.id for job in await store.list_jobs()} == {other.id, new.id}
