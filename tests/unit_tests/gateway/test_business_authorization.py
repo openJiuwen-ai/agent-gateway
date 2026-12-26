@@ -2,7 +2,6 @@
 
 """Authorization decisions gate the final Web inbound action."""
 
-from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -155,47 +154,6 @@ async def test_native_authorization_does_not_add_reserved_method_policy(boundary
     else:
         manager.deliver_to_message_handler.assert_awaited_once()
         assert manager.deliver_to_message_handler.call_args.args[0].req_method == "admin.delete"
-
-
-@pytest.mark.parametrize("change", ["action", "resource", "params", "context"])
-async def test_changed_authorization_input_cannot_authorize_the_pending_old_action(boundary, change):
-    bus, manager, channel, handle = boundary
-
-    async def modify(event, ops, next_handler):
-        value = event.event_input
-        if change == "action":
-            value = replace(value, action="admin.delete")
-        elif change == "resource":
-            value = replace(value, resource={"session_id": "other", "params": dict(value.resource["params"])})
-        elif change == "params":
-            value.resource["params"]["query"] = "changed"
-        else:
-            value = replace(value, context=replace(value.context, principal_id="admin"))
-        return await next_handler(Event(event.event_type, value))
-
-    bus.register_event_handler("gateway.authorization_decide", modify, {})
-    original = message()
-    assert await handle(original) is True
-    manager.deliver_to_message_handler.assert_not_awaited()
-    assert channel.reject_inbound.call_args.kwargs["code"] == "FORBIDDEN"
-    assert original.params["query"] == "original"
-
-
-async def test_mutation_after_native_allow_cannot_change_dispatched_resource(boundary):
-    bus, manager, channel, handle = boundary
-
-    async def mutate_after(event, ops, next_handler):
-        decision = await next_handler(event)
-        assert isinstance(decision, Authorized)
-        event.event_input.resource["params"]["query"] = "after-check"
-        return decision
-
-    bus.register_event_handler("gateway.authorization_decide", mutate_after, {})
-    original = message()
-    assert await handle(original) is True
-    manager.deliver_to_message_handler.assert_not_awaited()
-    assert channel.reject_inbound.call_args.kwargs["code"] == "FORBIDDEN"
-    assert original.params["query"] == "original"
 
 
 async def test_native_local_allow_preserves_outer_dispatch(boundary):

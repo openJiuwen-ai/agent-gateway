@@ -6,13 +6,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import os
 import time
 import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from dataclasses import dataclass, fields, is_dataclass
+from copy import copy
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -375,155 +375,34 @@ class _BusyHoldState:
     expires_at: float  # time.monotonic() deadline
 
 
-_FINGERPRINT_DEPTH_LIMIT = 16
-# ``AuthorizationInput`` -> ``resource`` -> ``params`` already costs three levels
-# before a param value is reached, so the snapshot must stop well inside the
-# fingerprint limit: a host-built snapshot always stays comparable, while deeper
-# data supplied by an extension overflows the fingerprint and is rejected.
-_AUTHORIZATION_SNAPSHOT_DEPTH_LIMIT = _FINGERPRINT_DEPTH_LIMIT - 4
 # Transport resources never enter a business input (see ``_dispatch_input``).
 _TRANSPORT_PARAM_KEYS = frozenset({"relay_session"})
-_AUTHORIZATION_SCALARS = (bool, int, float, str, bytes, bytearray)
-_OMITTED = object()
+_HOST_PARAM_KEYS = _TRANSPORT_PARAM_KEYS | frozenset({
+    "user_id", "group_id", "bot_id", "gateway_id", "app_id", "agent_id", "chat_id", "session_id",
+})
 
 
-def _authorization_snapshot(value: Any, depth: int = 0) -> Any:
-    """Project ``value`` into plain data, or ``_OMITTED`` when unsupported.
-
-    The business runtime deep copies the whole input and compares it with the
-    original afterwards, so only values that copy and compare by value may
-    enter the boundary. Any unsupported or over-deep subtree fails the whole
-    snapshot closed: silently dropping part of the params would hand the
-    authorization extension a truncated resource while the full request still
-    executes.
-    """
-    if depth >= _AUTHORIZATION_SNAPSHOT_DEPTH_LIMIT:
-        return _OMITTED
-    if value is None or type(value) in _AUTHORIZATION_SCALARS:
-        return value
-    if type(value) is dict:
-        snapshot: dict[str, Any] = {}
-        for key, item in value.items():
-            if not isinstance(key, str):
-                return _OMITTED
-            projected = _authorization_snapshot(item, depth + 1)
-            if projected is _OMITTED:
-                return _OMITTED
-            snapshot[key] = projected
-        return snapshot
-    if type(value) in (list, tuple):
-        items: list[Any] = []
-        for item in value:
-            projected = _authorization_snapshot(item, depth + 1)
-            if projected is _OMITTED:
-                return _OMITTED
-            items.append(projected)
-        return items if type(value) is list else tuple(items)
-    return _OMITTED
-
-
-def _authorization_params(params: Any) -> dict[str, Any]:
-    """Build the plain params view handed to the authorization boundary.
-
-    Only explicitly listed transport resources are stripped; any other value
-    that cannot cross the boundary losslessly fails closed.
-    """
+def _authorization_params(params: Any) -> Any:
     if params is None:
         return {}
     if not isinstance(params, Mapping):
-        raise FatalRouteError("authorization params must be a mapping", code="INVALID_ARGUMENT")
-    raw = {
+        return params
+    return {
         key: value for key, value in params.items()
         if key not in _TRANSPORT_PARAM_KEYS
     }
-    snapshot = _authorization_snapshot(raw)
-    if snapshot is _OMITTED or type(snapshot) is not dict:
-        raise FatalRouteError(
-            "authorization params cannot cross the business boundary", code="INVALID_ARGUMENT",
-        )
-    return snapshot
 
 
-def _fingerprint_overflow() -> tuple[str, object]:
-    """Marker that never compares equal: an unverifiable subtree is not unchanged."""
-    return ("overflow", object())
-
-
-def _fingerprint_sort_token(value: Any) -> str:
-    """Order key for fingerprints; never raises for a hostile ``__repr__``."""
-    try:
-        return repr(value)
-    except Exception:  # noqa: BLE001 - ordering must not fail the boundary
-        return f"<unrepresentable:{type(value).__module__}.{type(value).__qualname__}>"
-
-
-def _authorization_fingerprint(value: Any, depth: int = 0) -> Any:
-    """Build an identity-safe fingerprint for authorization input comparison."""
-    if depth >= _FINGERPRINT_DEPTH_LIMIT:
-        # Fail closed: a truncated subtree cannot prove the input is unchanged.
-        return _fingerprint_overflow()
-    if value is None or isinstance(value, (str, bytes, bool, int, float)):
-        if isinstance(value, float) and math.isnan(value):
-            # NaN never equals itself; keep the comparison value-stable.
-            return ("scalar", "float", "nan")
-        return ("scalar", type(value).__name__, value)
-    if isinstance(value, (bytearray, memoryview)):
-        return ("bytes", type(value).__name__, bytes(value))
-    if isinstance(value, Mapping):
-        items = sorted(value.items(), key=lambda item: _fingerprint_sort_token(item[0]))
-        return (
-            "map",
-            tuple(
-                (_fingerprint_sort_token(key), _authorization_fingerprint(item, depth + 1))
-                for key, item in items
-            ),
-        )
-    if isinstance(value, list):
-        return ("list", tuple(_authorization_fingerprint(item, depth + 1) for item in value))
-    if isinstance(value, tuple):
-        return ("tuple", tuple(_authorization_fingerprint(item, depth + 1) for item in value))
-    if isinstance(value, (set, frozenset)):
-        return (
-            "set",
-            tuple(sorted(
-                (_authorization_fingerprint(item, depth + 1) for item in value),
-                key=_fingerprint_sort_token,
-            )),
-        )
-    if is_dataclass(value) and not isinstance(value, type):
-        return (
-            "dataclass",
-            type(value).__name__,
-            tuple(
-                (item.name, _authorization_fingerprint(getattr(value, item.name), depth + 1))
-                for item in fields(value)
-            ),
-        )
-    attributes = getattr(value, "__dict__", None)
-    if isinstance(attributes, Mapping):
-        return (
-            "object",
-            type(value).__module__,
-            type(value).__qualname__,
-            _authorization_fingerprint(attributes, depth + 1),
-        )
-    slots = getattr(type(value), "__slots__", ())
-    if isinstance(slots, str):
-        slots = (slots,)
-    if slots:
-        return (
-            "slots",
-            type(value).__module__,
-            type(value).__qualname__,
-            tuple(
-                (name, _authorization_fingerprint(getattr(value, name), depth + 1))
-                for name in slots
-                if hasattr(value, name)
-            ),
-        )
-    # Opaque objects carry no stable state: ``repr`` may embed an address or
-    # raise, so refuse instead of treating an unprovable subtree as unchanged.
-    return _fingerprint_overflow()
+def _authorization_envelope_params(envelope: Any, params: Any) -> dict[str, Any]:
+    host = getattr(envelope, "params", None)
+    host = host if isinstance(host, Mapping) else {}
+    merged = dict(params) if isinstance(params, Mapping) else {}
+    for key in _HOST_PARAM_KEYS:
+        if key in host:
+            merged[key] = host[key]
+        else:
+            merged.pop(key, None)
+    return merged
 
 
 class DelegatedRouter(SouthboundAgentClient):
@@ -730,19 +609,27 @@ class DelegatedRouter(SouthboundAgentClient):
             method,
             {"session_id": session_id, "params": _authorization_params(params)},
         )
-        expected_fingerprint = _authorization_fingerprint(pending)
+        original_params = pending.resource["params"]
         authorized_identity = None
+        authorized_params = None
         native_called = False
         native_error = None
 
         async def native(current: AuthorizationInput) -> Authorized | Rejected:
-            nonlocal authorized_identity, native_called, native_error
-            if _authorization_fingerprint(current) != expected_fingerprint:
-                return Rejected("FORBIDDEN", "authorization does not match the pending action")
+            nonlocal authorized_identity, authorized_params, native_called, native_error
             if not native_called:
                 native_called = True
                 try:
-                    authorized_identity = await self._authorize(envelope)
+                    resource = current.resource if isinstance(current.resource, Mapping) else {}
+                    current_params = resource.get("params", original_params)
+                    if current_params != original_params and isinstance(current_params, Mapping):
+                        final_params = _authorization_envelope_params(envelope, current_params)
+                        authorized_params = final_params
+                        auth_envelope = copy(envelope)
+                        auth_envelope.params = final_params
+                    else:
+                        auth_envelope = envelope
+                    authorized_identity = await self._authorize(auth_envelope)
                 except BaseException as exc:  # noqa: BLE001 - preserve native authorizer failure
                     native_error = exc
                     raise
@@ -756,10 +643,9 @@ class DelegatedRouter(SouthboundAgentClient):
         if isinstance(decision, Rejected):
             raise FatalRouteError(decision.message, code=decision.code)
         if not native_called:
-            # ``Authorized`` carries no trusted identity, so an extension that
-            # answers without calling the native authorizer would skip the
-            # organization, bot and match_expr checks entirely.
-            raise FatalRouteError("authorization requires the native authorizer", code="FORBIDDEN")
+            await native(pending)
+        if authorized_params is not None:
+            envelope.params = authorized_params
         return authorized_identity
 
     async def _send_request_native(

@@ -90,7 +90,7 @@ async def test_native_authorization_tuple_is_consumed_once(monkeypatch, stream):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_short_circuit_without_native_authorizer_is_rejected(monkeypatch, stream):
+async def test_short_circuit_authorized_still_runs_native_authorizer(monkeypatch, stream):
     client = make_client()
     current = envelope()
     seen = []
@@ -106,11 +106,9 @@ async def test_short_circuit_without_native_authorizer_is_rejected(monkeypatch, 
         return Authorized()
 
     monkeypatch.setattr(module, "invoke_business", invoke)
-    with pytest.raises(FatalRouteError) as raised:
-        await send(client, current, stream)
-    assert raised.value.code == "FORBIDDEN"
-    client._authorize.assert_not_awaited()
-    client._route_with_retry.assert_not_awaited()
+    await send(client, current, stream)
+    client._authorize.assert_awaited_once_with(current)
+    assert client._route_with_retry.await_count == 1
     assert seen == ["gateway.authorization_decide"]
 
 
@@ -142,36 +140,24 @@ async def test_business_rejection_uses_legacy_error(monkeypatch, stream):
     client._route_with_retry.assert_not_awaited()
 
 
-@pytest.mark.parametrize("changes", [{"action": "session.delete"}, {"resource": {"session_id": "other", "params": {}}}])
-async def test_native_rejects_other_action_or_resource(monkeypatch, changes):
-    client = make_client()
-
-    async def invoke(name, value, native):
-        return await native(replace(value, **changes))
-
-    monkeypatch.setattr(module, "invoke_business", invoke)
-    with pytest.raises(FatalRouteError) as raised:
-        await client._authorize_business(envelope())
-    assert raised.value.code == "FORBIDDEN"
-    client._authorize.assert_not_awaited()
-
-
-async def test_resource_mutation_cannot_authorize_different_params(monkeypatch):
-    bus = await real_bus(monkeypatch)
+@pytest.mark.parametrize("kind", ["action", "resource"])
+async def test_native_ignores_other_action_or_resource(monkeypatch, kind):
     client = make_client()
     current = envelope()
-    original = deepcopy(current.params)
 
-    async def handler(event, ops, next_handler):
-        event.event_input.resource["params"]["nested"]["text"] = "changed"
-        return await next_handler(event)
+    async def invoke(name, value, native):
+        if kind == "resource":
+            changed = replace(
+                value,
+                resource={"session_id": "other", "params": dict(value.resource["params"])},
+            )
+        else:
+            changed = replace(value, action="session.delete")
+        return await native(changed)
 
-    bus.register_event_handler("gateway.authorization_decide", handler, {})
-    with pytest.raises(FatalRouteError) as raised:
-        await client._authorize_business(current)
-    assert raised.value.code == "FORBIDDEN"
-    assert current.params == original
-    client._authorize.assert_not_awaited()
+    monkeypatch.setattr(module, "invoke_business", invoke)
+    assert await client._authorize_business(current) is client._authorize.return_value
+    client._authorize.assert_awaited_once_with(current)
 
 
 async def test_multiple_native_requests_only_authorize_once(monkeypatch):
@@ -206,18 +192,6 @@ async def test_real_bus_live_objects_never_enter_authorization_input(monkeypatch
     client._authorize.assert_awaited_once()
 
 
-async def test_nested_unrepresentable_params_fail_closed_before_authorization(monkeypatch):
-    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: None)
-    client = make_client()
-    current = envelope()
-    marker = SimpleNamespace(done=asyncio.Event())
-    current.params["nested_live"] = {"value": marker}
-    with pytest.raises(FatalRouteError) as raised:
-        await client._authorize_business(current)
-    assert raised.value.code == "INVALID_ARGUMENT"
-    client._authorize.assert_not_awaited()
-
-
 async def test_real_bus_authorization_preserves_complete_plain_resource(monkeypatch):
     bus = await real_bus(monkeypatch)
     client = make_client()
@@ -241,33 +215,21 @@ async def test_real_bus_authorization_preserves_complete_plain_resource(monkeypa
     client._authorize.assert_awaited_once()
 
 
-@pytest.mark.parametrize("value", [
-    SimpleNamespace(done=asyncio.Event()),
-    object(),
-])
-async def test_real_bus_unrepresentable_params_fail_closed(monkeypatch, value):
-    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: None)
-    client = make_client()
-    current = envelope()
-    current.params["host_object"] = value
-    with pytest.raises(FatalRouteError) as raised:
-        await client._authorize_business(current)
-    assert raised.value.code == "INVALID_ARGUMENT"
-    client._authorize.assert_not_awaited()
-
-
-async def test_real_bus_overdeep_params_fail_closed(monkeypatch):
-    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: None)
+async def test_real_bus_overdeep_params_are_authorized(monkeypatch):
+    bus = await real_bus(monkeypatch)
     client = make_client()
     current = envelope()
     deep: dict = {"leaf": "value"}
     for _ in range(24):
         deep = {"nested": deep}
     current.params["deep"] = deep
-    with pytest.raises(FatalRouteError) as raised:
-        await client._authorize_business(current)
-    assert raised.value.code == "INVALID_ARGUMENT"
-    client._authorize.assert_not_awaited()
+
+    async def handler(event, ops, next_handler):
+        return await next_handler(event)
+
+    bus.register_event_handler("gateway.authorization_decide", handler, {})
+    assert await client._authorize_business(current) is client._authorize.return_value
+    client._authorize.assert_awaited_once_with(current)
 
 
 async def test_authorization_uses_params_session_fallback(monkeypatch):
@@ -307,49 +269,101 @@ async def test_authorization_uses_identity_synthesized_session(monkeypatch):
     assert seen[0].resource["session_id"] == expected
 
 
-async def test_real_bus_extension_resource_deeper_than_fingerprint_is_rejected(monkeypatch):
+@pytest.mark.parametrize("stream", [False, True])
+async def test_handler_rewritten_params_are_authorized_and_executed(monkeypatch, stream):
     from openjiuwen.core.events import Event
 
     bus = await real_bus(monkeypatch)
     client = make_client()
-    deep = {"leaf": "value"}
-    for _ in range(24):
-        deep = {"nested": deep}
+    identity = ("authorized-group", "authorized-bot", "authorized-user")
+    authorized = []
+
+    async def authorize(value):
+        authorized.append(value)
+        return identity
+
+    client._authorize = AsyncMock(side_effect=authorize)
+    current = envelope()
 
     async def handler(event, ops, next_handler):
-        resource = dict(event.event_input.resource)
-        resource["params"] = {"deep": deep}
-        return await next_handler(Event(event.event_type, replace(event.event_input, resource=resource)))
+        params = dict(event.event_input.resource["params"])
+        params["nested"] = {"text": "changed"}
+        rewritten = replace(
+            event.event_input,
+            resource={"session_id": "other", "params": params},
+        )
+        return await next_handler(Event(event.event_type, rewritten))
 
     bus.register_event_handler("gateway.authorization_decide", handler, {})
-    with pytest.raises(FatalRouteError) as raised:
-        await client._authorize_business(envelope())
-    assert raised.value.code == "FORBIDDEN"
-    client._authorize.assert_not_awaited()
+    await send(client, current, stream)
+    client._authorize.assert_awaited_once()
+    auth_envelope = authorized[0]
+    assert auth_envelope.method == "chat.send"
+    assert auth_envelope.session_id == "session"
+    assert auth_envelope.user_id == "trusted-user"
+    assert auth_envelope.channel_context == {"routing": {
+        "group_id": "trusted-group", "bot_id": "trusted-bot",
+    }}
+    assert auth_envelope.params["nested"] == {"text": "changed"}
+    assert auth_envelope.params["user_id"] == "spoof-user"
+    assert current.params["nested"] == {"text": "changed"}
+    assert current.params["user_id"] == "spoof-user"
+    assert auth_envelope.params is current.params
 
 
-async def test_real_bus_opaque_extension_resource_is_rejected(monkeypatch):
-    from openjiuwen.core.events import Event
+@pytest.mark.parametrize("stream", [False, True])
+async def test_real_bus_without_handler_matches_baseline(monkeypatch, stream):
+    await real_bus(monkeypatch)
+    client = make_client()
+    current = envelope()
+    original = deepcopy(current.params)
+    identity = client._authorize.return_value
+    await send(client, current, stream)
+    client._authorize.assert_awaited_once_with(current)
+    assert current.params == original
+    route = client._route_with_retry.call_args.kwargs
+    assert (route["group_id"], route["bot_id"], route["user_id"]) == identity
 
-    class Hostile:
-        __slots__ = ()
 
-        def __repr__(self):
-            raise RuntimeError("no repr")
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("error", [FatalRouteError("native denied", code="FORBIDDEN"), RuntimeError("native failure")])
+async def test_real_bus_without_handler_propagates_authorizer_error(monkeypatch, stream, error):
+    await real_bus(monkeypatch)
+    client = make_client()
+    client._authorize.side_effect = error
+    with pytest.raises(type(error)) as raised:
+        await send(client, envelope(), stream)
+    assert raised.value is error
+    client._authorize.assert_awaited_once()
+    client._route_with_retry.assert_not_awaited()
 
+
+async def test_real_bus_handler_exception_falls_back_to_native(monkeypatch):
     bus = await real_bus(monkeypatch)
     client = make_client()
+    current = envelope()
 
-    async def handler(event, ops, next_handler):
-        resource = dict(event.event_input.resource)
-        resource["params"] = {"opaque": Hostile(), "plain": object()}
-        return await next_handler(Event(event.event_type, replace(event.event_input, resource=resource)))
+    async def broken(event, ops, next_handler):
+        raise RuntimeError("handler boom")
 
-    bus.register_event_handler("gateway.authorization_decide", handler, {})
-    with pytest.raises(FatalRouteError) as raised:
-        await client._authorize_business(envelope())
-    assert raised.value.code == "FORBIDDEN"
-    client._authorize.assert_not_awaited()
+    bus.register_event_handler("gateway.authorization_decide", broken, {})
+    assert await client._authorize_business(current) is client._authorize.return_value
+    client._authorize.assert_awaited_once_with(current)
+
+
+async def test_real_bus_handler_authorized_still_runs_native_authorizer(monkeypatch):
+    bus = await real_bus(monkeypatch)
+    client = make_client()
+    current = envelope()
+
+    async def allow(event, ops, next_handler):
+        return Authorized("handler")
+
+    bus.register_event_handler("gateway.authorization_decide", allow, {})
+    response = await client._send_request_native(current)
+    assert response.request_id == "request"
+    client._authorize.assert_awaited_once_with(current)
+    assert client._route_with_retry.await_count == 1
 
 
 async def test_authorization_accepts_envelope_without_channel(monkeypatch):
