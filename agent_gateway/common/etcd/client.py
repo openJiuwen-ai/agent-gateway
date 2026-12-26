@@ -209,19 +209,31 @@ class EtcdJsonClient:
         key: bytes,
         *,
         range_end: bytes | None = None,
+        strict: bool = False,
     ) -> EtcdRangeResult:
         body: dict[str, Any] = {"key": _b64(key)}
         if range_end is not None:
             body["range_end"] = _b64(range_end)
         payload = await self._post_json("/v3/kv/range", body)
         kvs: list[EtcdKv] = []
-        raw_kvs = payload.get("kvs") or []
+        revision = self._header_revision(payload)
+        raw_kvs = payload.get("kvs", [])
+        if strict and (
+            revision <= 0 or not isinstance(raw_kvs, list) or payload.get("more")
+            or str(payload.get("count", len(raw_kvs))) != str(len(raw_kvs))
+        ):
+            raise EtcdError("invalid or incomplete etcd range response")
         if isinstance(raw_kvs, list):
             for item in raw_kvs:
-                parsed = _parse_kv(item) if isinstance(item, dict) else None
+                parsed = _parse_kv(item)
+                if strict and (
+                    parsed is None or not 0 < parsed.mod_revision <= revision
+                    or not (key <= parsed.key < range_end if range_end else parsed.key == key)
+                ):
+                    raise EtcdError("invalid etcd range entry")
                 if parsed is not None:
                     kvs.append(parsed)
-        return EtcdRangeResult(kvs=kvs, revision=self._header_revision(payload))
+        return EtcdRangeResult(kvs=kvs, revision=revision)
 
     async def put(self, key: bytes, value: bytes) -> int:
         payload = await self._post_json(
@@ -248,24 +260,49 @@ class EtcdJsonClient:
 
         ``mod_revision=0`` means the key must not exist.
         """
-        body = {
-            "compare": [
-                {
-                    "result": "EQUAL",
-                    "target": "MOD",
-                    "key": _b64(key),
-                    "mod_revision": str(int(mod_revision)),
-                }
-            ],
-            "success": [
-                {"request_put": {"key": _b64(key), "value": _b64(value)}},
-            ],
-            "failure": [],
-        }
-        payload = await self._post_json("/v3/kv/txn", body)
-        if not bool(payload.get("succeeded")):
-            raise EtcdCasError(f"cas failed key={key!r} mod_revision={mod_revision}")
-        return self._header_revision(payload)
+        return await self.put_and_delete_if_unchanged(key, value, mod_revision=mod_revision)
+
+    async def put_and_delete_if_unchanged(
+        self,
+        key: bytes,
+        value: bytes,
+        *,
+        mod_revision: int,
+        snapshot_prefix: bytes | None = None,
+        snapshot_revision: int = 0,
+        delete_keys: Iterable[bytes] = (),
+    ) -> int:
+        """CAS a key and delete selected keys from a scanned prefix atomically.
+
+        The range comparison guards against inserts and replacements since the
+        scan. Concurrent removals need no guard: deletes are idempotent.
+        """
+        compare = [{
+            "result": "EQUAL", "target": "MOD", "key": _b64(key),
+            "mod_revision": str(int(mod_revision)),
+        }]
+        if snapshot_prefix is not None:
+            if not snapshot_prefix or snapshot_revision <= 0:
+                raise ValueError("invalid etcd snapshot")
+            compare.append({
+                "result": "LESS", "target": "MOD", "key": _b64(snapshot_prefix),
+                "range_end": _b64(prefix_range_end(snapshot_prefix)),
+                "mod_revision": str(snapshot_revision + 1),
+            })
+        success = [{"request_put": {"key": _b64(key), "value": _b64(value)}}]
+        for target in delete_keys:
+            if snapshot_prefix is None or not target.startswith(snapshot_prefix):
+                raise ValueError("delete outside etcd snapshot")
+            success.append({"request_delete_range": {"key": _b64(target)}})
+        payload = await self._post_json(
+            "/v3/kv/txn", {"compare": compare, "success": success, "failure": []},
+        )
+        if payload.get("succeeded") is not True:
+            raise EtcdCasError("etcd revision comparison failed")
+        revision = self._header_revision(payload)
+        if revision <= 0:
+            raise EtcdError("missing etcd transaction revision")
+        return revision
 
     async def watch_prefix(
         self,

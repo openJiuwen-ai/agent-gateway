@@ -363,6 +363,15 @@ async def _assemble_services(
     cron_controller = CronController.get_instance(store=cron_store, scheduler=cron_scheduler)
     cron_controller.set_credential_access(credential_access)
     cron_controller.bind_agent_client(client)
+    from agent_gateway.cron.storage.etcd_store import EtcdCronJobStore
+    from agent_gateway.routing.e2a_proxy import is_agentos_routing_client
+
+    cron_config = ((full_cfg or {}).get("gateway") or {}).get("cron") or {}
+    if (
+        isinstance(cron_store, EtcdCronJobStore) and is_agentos_routing_client(client)
+        and cron_config.get("reconcile_owner_on_login", True) is True
+    ):
+        client.set_cron_owner_reconciler(cron_controller.reconcile_owner)
     from agent_gateway.application.cron_startup import CronStartup
     from agent_gateway.extensions.agentos.auth_revocation import assemble_revocation
 

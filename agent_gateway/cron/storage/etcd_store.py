@@ -7,6 +7,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
+from urllib.parse import quote
 
 from agent_gateway.common.etcd.client import (
     EtcdCasError,
@@ -25,12 +26,14 @@ from agent_gateway.cron.domain.cron_job_mutations import (
     migrate_work_mode_on_item,
     parse_cron_jobs,
 )
-from agent_gateway.cron.domain.models import CronJob
+from agent_gateway.cron.domain.models import CronJob, normalize_tenant_id
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_PREFIX = "/jiuwenswarm/cron/jobs/"
 _CONNECT_INITIAL_DELAY = 1.0
+# Reserve one of etcd’s default 128 transaction operations for the owner record.
+_OWNER_DELETE_BATCH = 127
 _CONNECT_MAX_DELAY = 30.0
 
 
@@ -80,6 +83,101 @@ class EtcdCronJobStore:
 
     async def get_revision(self) -> int:
         return int(self._revision or 0)
+
+    async def _read_owner(self, key: bytes) -> tuple[str, list[str], int, str]:
+        result = await self._client.range(key, strict=True)
+        if not result.kvs:
+            return "", [], 0, ""
+        kv = result.kvs[0]
+        record = json.loads(kv.value)
+        if not isinstance(record, dict) or kv.mod_revision <= 0:
+            raise ValueError("invalid cron owner record")
+        current = normalize_tenant_id(record.get("iam_id")).lower()
+        history = record.get("retired")
+        if not current or not isinstance(history, list):
+            raise ValueError("invalid cron owner history")
+        retired = [normalize_tenant_id(value).lower() for value in history]
+        pending = normalize_tenant_id(record.get("pending")).lower()
+        if "" in retired or current in retired or (
+            "pending" in record and (not pending or pending == current or pending in retired)
+        ):
+            raise ValueError("invalid cron owner history")
+        return current, retired, kv.mod_revision, pending
+
+    async def owner_matches(self, username: str, iam_id: str) -> bool:
+        """A delayed deletion record must not purge a replacement account's jobs."""
+        current, _, _, _ = await self._read_owner(self._owner_key(username))
+        return not current or current == normalize_tenant_id(iam_id).lower()
+
+    def _owner_key(self, username: str) -> bytes:
+        username = normalize_tenant_id(username)
+        if not username:
+            raise ValueError("username is required")
+        return f"{self._prefix[:-1]}-owners/{quote(username, safe='')}".encode()
+
+    async def reconcile_owner(self, username: str, iam_id: str) -> bool:
+        """Preserve legacy jobs on first login; retire jobs only on a known owner change."""
+        username = normalize_tenant_id(username)
+        iam_id = normalize_tenant_id(iam_id).lower()
+        if not username or not iam_id:
+            raise ValueError("username and iam_id are required")
+        key = self._owner_key(username)
+        prefix = self._prefix_bytes()
+        async with self._lock:
+            current, retired, mod_rev, pending = await self._read_owner(key)
+            if pending and pending != iam_id:
+                raise PermissionError("cron owner switch in progress")
+            if current == iam_id:
+                return False
+            if iam_id in retired:
+                raise PermissionError("retired cron owner cannot be restored")
+            if not current:
+                # Establish the baseline without scanning or changing existing jobs.
+                value = json.dumps({"iam_id": iam_id, "retired": []}).encode()
+                try:
+                    await self._client.put_if_mod_revision(key, value, mod_revision=0)
+                except EtcdCasError:
+                    winner, _, _, pending = await self._read_owner(key)
+                    if pending or winner != iam_id:
+                        raise
+                return False
+            # Keep the old binding fenced until the last batch commits. A retry
+            # after a crash resumes from the remaining keys, never a stale offset.
+            switching = json.dumps({"iam_id": current, "retired": retired, "pending": iam_id}).encode()
+            completed = json.dumps({"iam_id": iam_id, "retired": [*retired, current]}).encode()
+            retries = 3
+            while True:
+                # Scan raw values without migration writes. Delete by actual key,
+                # never by the possibly stale or mismatched id inside a value.
+                snapshot = await self._client.range(prefix, range_end=prefix_range_end(prefix), strict=True)
+                keys = []
+                for kv in snapshot.kvs:
+                    item = json.loads(kv.value)
+                    if not isinstance(item, dict):
+                        raise ValueError("cron job must be an object")
+                    if normalize_tenant_id(item.get("user_id")) == username:
+                        keys.append(kv.key)
+                final = len(keys) <= _OWNER_DELETE_BATCH
+                try:
+                    self._revision = await self._client.put_and_delete_if_unchanged(
+                        key, completed if final else switching, mod_revision=mod_rev, snapshot_prefix=prefix,
+                        snapshot_revision=snapshot.revision, delete_keys=keys[:_OWNER_DELETE_BATCH],
+                    )
+                    if final:
+                        return True
+                    mod_rev = self._revision
+                except EtcdCasError:
+                    # Retry a changed job snapshot, not a competing identity:
+                    # the loser must not retire the winner on a fresh read.
+                    winner, _, revision, pending = await self._read_owner(key)
+                    if winner == iam_id and not pending:
+                        return False
+                    if pending == iam_id and winner == current and revision != mod_rev:
+                        mod_rev = revision
+                        continue
+                    if revision != mod_rev or not retries:
+                        raise
+                    retries -= 1
 
     async def _read_jobs_raw(self, *, strict: bool) -> list[Any]:
         """Range the prefix and return the raw job dicts.

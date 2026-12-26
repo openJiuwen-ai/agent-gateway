@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from agent_gateway.channel_manager.base import ChannelType
@@ -68,6 +68,7 @@ class IamTokenAuthenticator:
     ) -> None:
         self._verifier = verifier
         self._logger = logger
+        self.reconcile_cron_owner: Callable[[str, str], Awaitable[None]] | None = None
 
     @property
     def enabled(self) -> bool:
@@ -105,7 +106,20 @@ class IamTokenAuthenticator:
                 channel=request.channel,
                 remote=request.remote,
             )
-            return self._bind_declared_user(request, result)
+            decision = self._bind_declared_user(request, result)
+            reconcile = self.reconcile_cron_owner
+            if not decision.allowed or request.channel not in _DECLARED_IDENTITY_CHANNELS or reconcile is None:
+                return decision
+            username = str((result.extensions or {}).get("username") or "").strip()
+            iam_id = str(result.user_id or "").strip()
+            if not username or not iam_id:
+                return GateDecision.deny("authenticated user identity is missing")
+            try:
+                await reconcile(username, iam_id)
+            except Exception:
+                self._logger.exception("Cron owner reconciliation failed during %s handshake", request.channel)
+                return GateDecision.deny("Cron owner reconciliation failed", "CRON_OWNER_RECONCILIATION_FAILED")
+            return decision
         error_code = ""
         if isinstance(result.extensions, dict):
             error_code = str(result.extensions.get("error_code") or "")

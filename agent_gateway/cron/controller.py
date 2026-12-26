@@ -179,6 +179,22 @@ class CronController:
         if waiter is not None:
             await waiter()
 
+    @_serialize_mutation
+    async def reconcile_owner(self, username: str, iam_id: str) -> None:
+        """Finish the AgentOS account switch before admitting Web/TUI requests."""
+        from agent_gateway.cron.storage.etcd_store import EtcdCronJobStore
+
+        if not isinstance(self._store, EtcdCronJobStore):
+            raise RuntimeError("Cron owner reconciliation requires the shared etcd store")
+        if await self._store.reconcile_owner(username, iam_id):
+            # reload also discards queued pushes and cancels runs of deleted jobs.
+            # Other replicas receive the same deletes via the existing etcd watch.
+            await self._scheduler.reload()
+
+    async def owner_matches(self, username: str, iam_id: str) -> bool:
+        check = getattr(self._store, "owner_matches", None)
+        return await check(username, iam_id) if callable(check) else True
+
     async def _gate_allowed(
         self,
         project_id: str | None,
