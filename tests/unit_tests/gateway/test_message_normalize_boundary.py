@@ -71,6 +71,16 @@ async def test_dispatched_normalization_defers_request_trace_completion(gateway,
     async def normalize(event, value, native):
         return NormalizedMessages(tuple(BusinessMessage(str(i)) for i in range(count)))
 
+    completed = asyncio.Queue()
+    execute = client.execute
+
+    async def observe_child(env):
+        # Stream tracking is removed before the task releases its trace continuation.
+        # Observe completion after the handler's callbacks, independently of the counter.
+        asyncio.current_task().add_done_callback(lambda _: completed.put_nowait(env.request_id))
+        return await execute(env)
+
+    monkeypatch.setattr(client, "execute", observe_child)
     monkeypatch.setattr(module, "invoke_business", normalize)
     original = message("trace", stream=stream)
     try:
@@ -81,10 +91,8 @@ async def test_dispatched_normalization_defers_request_trace_completion(gateway,
         held = None
         finals = set()
         async with asyncio.timeout(5):
-            while len(finals) < count or handler._stream_tasks or handler._non_stream_chat_tasks:
-                reply = await handler.consume_robot_messages(timeout=0.01)
-                if reply is None:
-                    continue
+            while len(finals) < count:
+                reply = await handler.consume_robot_messages()
                 if (reply.payload or {}).get("event_type") == "chat.final":
                     assert telemetry.get_message_trace(reply) is operation
                     finals.add(reply.id)
@@ -92,6 +100,7 @@ async def test_dispatched_normalization_defers_request_trace_completion(gateway,
                         held = reply
                         continue
                 telemetry.release_response_trace(reply)
+            assert {await completed.get() for _ in range(count)} == finals
         while (reply := await handler.consume_robot_messages(timeout=0)) is not None:
             telemetry.release_response_trace(reply)
         assert operation.producer_done and not operation.finished
