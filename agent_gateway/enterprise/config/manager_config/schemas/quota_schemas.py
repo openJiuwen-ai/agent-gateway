@@ -8,6 +8,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from agent_gateway.enterprise.team.quota_policy import INT32_MAX
+
 
 class PolicyUpsertRequest(BaseModel):
     """工作区配额策略按 policy_id 全量 upsert。未传的可选字段使用缺省。
@@ -69,11 +71,17 @@ class TeamQuotaPolicyUpsertRequest(BaseModel):
     policy_desc: str | None = Field(default=None, max_length=512)
     match_expr: Any = None
     priority: int = 0
-    max_teams_per_user: int = Field(default=5, ge=1, le=1000)
-    max_teammates_per_team: int = Field(default=5, ge=1, le=1000)
-    max_teams_per_org: int = Field(default=0, ge=0, le=1000)
+    max_teams_per_user: int = Field(default=INT32_MAX, ge=1, le=INT32_MAX)
+    max_teammates_per_team: int = Field(default=INT32_MAX, ge=1, le=INT32_MAX)
+    max_teams_per_org: int = Field(default=INT32_MAX, ge=0, le=INT32_MAX)
     source: str = Field(default="manual", max_length=32)
     enabled: bool = True
+
+    @model_validator(mode="after")
+    def _normalize_org_limit(self) -> "TeamQuotaPolicyUpsertRequest":
+        if self.max_teams_per_org == 0:
+            self.max_teams_per_org = INT32_MAX
+        return self
 
 
 class UsageListQuery(BaseModel):
