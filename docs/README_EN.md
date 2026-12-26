@@ -38,7 +38,7 @@ This documentation covers installation, usage, reference, and design for Agent G
 
 | Document | Description |
 | --- | --- |
-| [architecture](en/explanation/architecture.md) | Gateway role, data flow, modules, startup sequence, and key design decisions |
+| [architecture](en/explanation/architecture.md) | Gateway role, data flow, three southbound request paths, modules, and startup sequence |
 | [authentication](en/explanation/authentication.md) | Authentication and authorization: login sessions, the model-credential chain, channel access auth, and security boundaries |
 
 ## Chinese documentation

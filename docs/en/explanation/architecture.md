@@ -15,16 +15,15 @@ The gateway is stateless with respect to agent execution: everything that touche
 
 ```text
  Web UI / TUI / ACP / IM channels
-              │  WebSocket (E2A frames)
+              │  WebSocket frames, IM events, etc.
               ▼
      Agent Gateway
        ├─ MessageHandler + ChannelManager
        ├─ WebChannel (uvicorn) / TUI route
        ├─ Cron scheduler · heartbeat · health check
-       └─ routing / session binding
-              │  AgentServer WebSocket (E2A)
-              ▼
-      jiuwenswarm-agentserver
+       └─ southbound
+           ├─ WebSocket → AgentServer at a fixed address or in an ADX sandbox
+           └─ HTTP/SSE  → AgentServer Pod selected by Runtime
 ```
 
 A typical request path:
@@ -32,10 +31,49 @@ A typical request path:
 1. A channel receives the raw message (WebSocket frame, IM platform event, and so on).
 2. The gateway normalizes it into unified E2A request fields (`user_id`, `message_id`, `params`, session info, and so on).
 3. `MessageHandler` parses commands and routing information; `ChannelManager` keeps channel and session bindings.
-4. The `routing` layer sends the request over the single AgentServer WebSocket and demultiplexes responses and stream chunks by request id.
+4. `MessageHandler` passes the request to the southbound client selected at startup. The client resolves the target and uses the corresponding connection to exchange messages.
 5. The gateway projects the response back to the originating channel (WebSocket events, IM messages, ACP/A2A responses, and so on).
 
 See the [E2A protocol reference](../reference/e2a-protocol.md) for field definitions.
+
+## Trace a streaming chat request
+
+For `chat.send`, start in `southbound/orchestration/` to see **which instance handles the request**.
+The client calls `control/` as needed to read an address, manage a sandbox, or ask Runtime for a route.
+To check **whether Gateway sent the message**, follow the connection in `southbound/data/`.
+
+**Client selection at startup.** [application/services.py](../../../agent_gateway/application/services.py) calls
+[assemble_client](../../../agent_gateway/southbound/orchestration/assembly.py) and passes the resulting client to `MessageHandler`.
+[mode.py](../../../agent_gateway/southbound/orchestration/mode.py) decides whether to use an extension client or build a fixed client.
+With `GATEWAY_AGENT_CLIENT_MODE=runtime`, startup fails if no valid Runtime client is available.
+
+**Dispatch.** Start at `self.agent_client.send_request_stream(env)` in
+[MessageHandler._process_stream_impl](../../../agent_gateway/message_handler/message_handler.py).
+If your editor takes you to the abstract method on `AgentServerClient`, look for
+[SouthboundAgentClient.send_request_stream](../../../agent_gateway/southbound/client.py) in the same file.
+All three paths go through `gateway.southbound_dispatch`. An extension can return a result or reject the request
+without invoking the default send. On the default streaming path, `_execute_dispatch_native` calls
+`_send_request_stream_native` on the selected client.
+
+| Deployment | Where to follow the request | Target and transport |
+| --- | --- | --- |
+| Personal or direct enterprise | `StaticAgentClient` in [static/client.py](../../../agent_gateway/southbound/orchestration/static/client.py) | `StaticRouter` resolves the fixed address. `StaticWebSocketTransport` reuses its WebSocket. |
+| ADX appliance | `AdxRouterClient` inherits the send methods from `ManagedRouter` in [managed/router.py](../../../agent_gateway/southbound/orchestration/managed/router.py) | `_resolve_agent` acquires an instance. `_get_ws_client` gets a connection by sandbox ID. The client syncs channel settings if needed before sending the chat request. |
+| Enterprise with Runtime routing | `RuntimeRoutedAgentClient` inherits the send methods from `DelegatedRouter` in [delegated/router.py](../../../agent_gateway/southbound/orchestration/delegated/router.py) | `_route_with_retry` gets a Pod address from Runtime. `_stream_with_touch` keeps the binding alive while Gateway sends HTTP directly to the Pod and reads SSE. |
+
+**Network I/O.** For WebSocket, check `ws.send` in `WebSocketConnection._send_wire_payload` in
+[websocket.py](../../../agent_gateway/southbound/data/websocket.py). ADX may send channel settings first.
+Check `method` and `request_id` to distinguish the two writes. For Runtime, check `http.stream` in
+`HttpSseConnection.send_request_stream` in [http_sse.py](../../../agent_gateway/southbound/data/http_sse.py).
+After reaching the write call, check for exceptions and inspect the response to confirm success.
+
+**Completion and cancellation.** The shared dispatch method calls
+[ManagedStream._finish()](../../../agent_gateway/extensions_v2/business_streams.py) in `finally` to close the source stream.
+Closing a local stream and sending `chat.interrupt` to AgentServer are separate operations.
+
+- For fixed and ADX targets, `WebSocketConnection._request_exchange` removes the request's response queue. The connection can serve other requests.
+- For ADX, `ManagedRouter` also releases the active reference in `finally` using `expected_agent_id`. The sandbox can serve other requests.
+- For Runtime, `_stream_with_touch` removes the stream record and releases its keepalive reference. Background Team tasks can still hold session affinity.
 
 ## Modules
 
@@ -55,7 +93,7 @@ See the [E2A protocol reference](../reference/e2a-protocol.md) for field definit
 1. Parse `--dotenv` and environment variables and prepare the workspace and default config as needed.
 2. Read `config-gateway.yaml` and parse `channels` and `health_check`.
 3. Acquire the workspace lock. In managed HarmonyOS deployments the launcher enforces single-instance execution and Gateway only records process metadata.
-4. Connect to the AgentServer over WebSocket (retry according to `AGENT_CONNECT_RETRY`).
+4. Assemble and start the southbound client. Fixed clients connect over WebSocket and retry according to `AGENT_CONNECT_RETRY`. ADX and Runtime clients can start before connecting to any user's sandbox or Pod.
 5. Start the cron scheduler, heartbeat and health checks, WebChannel, and the TUI route.
 6. Lazily load IM channels and their dependencies for entries present under `channels`.
 
@@ -160,7 +198,7 @@ instance ID, agent type and status. The query never creates or wakes an instance
 
 - **Team rounds and workflows finish separately**: a round can run several SwarmFlow workflows in parallel. The Gateway and AgentServer track each run by `workflow.id`. A leader's `chat.final` cannot end the round while a workflow is running, a team task is open, a member is busy, or a leader tool call is pending. Once that work settles, a new leader summary can end the round. Explicit `team.completed` events still take precedence.
 - **Partial results in scheduled runs**: the round tracks an independent task even when `team.task.started` or `team.task.claimed` arrives without a creation event in that round. If the stream times out or ends while work is still in progress, the scheduler marks the run as failed. If all work has finished and only the leader's summary is missing, the scheduler can still use a valid result from a completed workflow.
-- **One downstream connection + request-id multiplexing**: all clients share one AgentServer WebSocket instead of opening a downstream connection per client; responses and stream chunks are demultiplexed by request id.
+- **Connection reuse by target.** Direct clients reuse a WebSocket at a fixed address. ADX reuses a WebSocket per sandbox. Each connection matches responses to requests by `request_id`. With Runtime routing, Gateway reads chunks from the HTTP response stream for each request.
 - **Lazy channel loading**: only channels present under `channels` are initialized; unconfigured channels pull in no dependencies and hold no connections.
 - **Routing state lives in the gateway**: on reconnect or channel switch, the gateway preserves session, project, work mode, and channel bindings.
 - **One Gateway per workspace** prevents duplicate cron scheduling. By default the OS releases the file lock when the process exits. A HarmonyOS launcher that sets `JIUWEN_HARMONY_RUNTIME=1` must wait for the old process to exit before starting its replacement.
