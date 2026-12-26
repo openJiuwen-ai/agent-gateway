@@ -83,6 +83,7 @@ generated: true
 |---|---|---|---|---|
 | [D-20261210-1341-agentos-auth-revocation](designs/active/D-20261210-1341-agentos-auth-revocation/design.md) | D | AgentOS 账户吊销订阅设计方案 | yechenzhen | — |
 | [D-20261225-1045-managed-router-channel-boundary](designs/active/D-20261225-1045-managed-router-channel-boundary/design.md) | D | 解除托管路由对北向渠道实现的依赖 | mingo007 | — |
+| [D-20261225-1152-cron-store-migration-capability](designs/active/D-20261225-1152-cron-store-migration-capability/design.md) | D | 由 cron 存储声明启动迁移能力 | mingo007 | — |
 | [F_20261208_1020_remove_message_forward_wrapper](features/F_20261208_1020_remove_message_forward_wrapper.md) | F | 移除冗余消息转发包装器 | Yoggaboomin | 无独立 D：本次仅移除生产路径未使用的私有包装器，无行为或契约变化。 |
 | [F_20261210_1525_unify_inbound_model_auth_preprocessing](features/F_20261210_1525_unify_inbound_model_auth_preprocessing.md) | F | 收敛入站消息 E2A_MODEL_AUTH_PARAM_KEY 剥离与预处理器成员结构 | mingo007 | 无独立 D：局部重构入站归一化与 MessagePreprocessor 成员结构，保持外部协议与 CredentialAccess 注入契约不变。 |
 | [F_20261218_2012_web_plaintext_compat](features/F_20261218_2012_web_plaintext_compat.md) | F | WebChannel 在同一端口兼容旧客户端 | zhuyutong | 无独立 D：沿用 #276 的 TLS 配置，移植 release/0.1.1 的双监听实现。 |
@@ -91,6 +92,8 @@ generated: true
 | [F_20261224_1424_application-prewarm-lifecycle](features/F_20261224_1424_application-prewarm-lifecycle.md) | F | 单进程宿主的渠道预热同步任务归属 | mingo007 | 无独立 D：仅收拢 application 内已有的预热任务和请求构造，保留回调、启停阶段和南向契约。 |
 | [F_20261224_1721_cron-layered-store-factory](features/F_20261224_1721_cron-layered-store-factory.md) | F | Cron 目录分层与统一存储工厂实施与决策归档 | d-0771 | 无独立 D：基于已确认的目录分层、工厂收敛与接口兼容方案实施，未在仓内另建独立设计提案。 |
 | [F_20261225_1045_managed-router-channel-boundary](features/F_20261225_1045_managed-router-channel-boundary.md) | F | 应用层桥接渠道能力并解除托管路由反向依赖 | mingo007 | [D-20261225-1045-managed-router-channel-boundary](designs/active/D-20261225-1045-managed-router-channel-boundary/design.md) |
+| [F_20261225_1155_cron-store-migration-capability](features/F_20261225_1155_cron-store-migration-capability.md) | F | Cron 启动迁移改由存储能力驱动 | mingo007 | [D-20261225-1152-cron-store-migration-capability](designs/active/D-20261225-1152-cron-store-migration-capability/design.md) |
+| [S_01_cron-store-capabilities](specs/runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移判定 | mingo007 | — |
 
 <a id="module-auth"></a>
 
@@ -137,6 +140,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [F_20261225_1328_dingtalk-stop-task-drain](features/F_20261225_1328_dingtalk-stop-task-drain.md) | F | 钉钉停机等待后台任务结束 | mingo007 | 无独立 D：单个 channel 调整既有后台任务集合的停机等待顺序，不改变任务契约或跨模块设计，因此无需独立设计。 |
 | [B_20261219_1541_dingtalk-file-delivery](bugfix/channel_manager/B_20261219_1541_dingtalk-file-delivery.md) | B | 钉钉兜底文件复用原消息的投递上下文 | mingo007 | 无独立 D：在钉钉渠道内部恢复已有的兜底发送流程，沿用原有文件消息协议和上传开关。 |
 
 <a id="module-channel_manager-im_platforms-feishu"></a>
@@ -336,6 +340,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [D-20261225-1152-cron-store-migration-capability](designs/active/D-20261225-1152-cron-store-migration-capability/design.md) | D | 由 cron 存储声明启动迁移能力 | mingo007 | — |
 | [F_20261204_0931_agentos_workspace_affinity](features/F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
 | [F_20261219_1709_cron-replay-expiry](features/F_20261219_1709_cron-replay-expiry.md) | F | 定时任务直播按到期顺序回收空闲回放 | mingo007 | 无独立 D：仅调整进程内回放缓存的过期索引，订阅、TTL 与 Redis 契约不变。 |
 | [F_20261221_1007_cron-claim-expiry](features/F_20261221_1007_cron-claim-expiry.md) | F | 定时任务按补发截止时间回收认领记录 | mingo007 | 无独立 D：仅调整调度器进程内的到期索引；生产认领、推送和补发规则不变，非法私有输入显式失败。 |
@@ -343,6 +348,7 @@ generated: true
 | [F_20261223_1347_cron-event-run-state](features/F_20261223_1347_cron-event-run-state.md) | F | 定时任务唤醒和推送共用运行记录初始化 | mingo007 | 无独立 D：只复用调度器内部的运行记录查找和构造，不改事件、持久化或认领规则。 |
 | [F_20261224_1721_cron-layered-store-factory](features/F_20261224_1721_cron-layered-store-factory.md) | F | Cron 目录分层与统一存储工厂实施与决策归档 | d-0771 | 无独立 D：基于已确认的目录分层、工厂收敛与接口兼容方案实施，未在仓内另建独立设计提案。 |
 | [F_20261224_1936_cron-session-activity](features/F_20261224_1936_cron-session-activity.md) | F | Cron 会话忙态和取消清理共用活动任务筛选规则 | mingo007 | 无独立 D：仅统一调度器内已有的用户、会话和任务存活判断，不改公开接口、取消流程或数据形态。 |
+| [F_20261225_1155_cron-store-migration-capability](features/F_20261225_1155_cron-store-migration-capability.md) | F | Cron 启动迁移改由存储能力驱动 | mingo007 | [D-20261225-1152-cron-store-migration-capability](designs/active/D-20261225-1152-cron-store-migration-capability/design.md) |
 | [F_20261225_1234_cron-scheduler-background-task-ownership](features/F_20261225_1234_cron-scheduler-background-task-ownership.md) | F | CronScheduler 统一持有并收尾辅助任务 | mingo007 | 无独立 D：仅统一 CronScheduler 内既有辅助异步任务的所有权和停机收尾，不改变调度、执行或持久化契约，无需独立设计。 |
 | [F_20261225_1618_cron-controller-input-preparation](features/F_20261225_1618_cron-controller-input-preparation.md) | F | Cron 控制器创建与更新输入准备拆分实施记录 | d-0771 | 无独立 D：按已确认的定时任务控制器输入准备与写后出口拆分方案实施，未在仓内另建独立设计提案。 |
 | [B_20261204_1115_etcd_watch_reload_retry](bugfix/cron/B_20261204_1115_etcd_watch_reload_retry.md) | B | 恢复 etcd 定时任务监听的重载重试 | Yoggaboomin | 无独立 D：恢复此前的监听重试行为，沿用 etcd 存储已有的退避机制。 |
@@ -350,6 +356,7 @@ generated: true
 | [B_20261215_1553_parallel-swarmflow-round](bugfix/cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
 | [B_20261219_1749_cron-redis-publisher](bugfix/cron/B_20261219_1749_cron-redis-publisher.md) | B | 定时任务直播的 Redis 发布任务在排空后退出 | mingo007 | 无独立 D：仅调整进程内串行发布任务的生命周期，不改变订阅接口和 Redis 协议。 |
 | [B_20261221_2130_cron-default-project-update](bugfix/cron/B_20261221_2130_cron-default-project-update.md) | B | 默认项目下的定时任务编辑后无法保存 | zhuyutong | 无独立 D：修复默认项目回传时的校验错误，沿用既有接口和存储格式。 |
+| [S_01_cron-store-capabilities](specs/runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移判定 | mingo007 | — |
 | [S_01_workspace_placement](specs/agentos/S_01_workspace_placement.md) | S | 一体机 workspace 归属规约 | Yoggaboomin | — |
 
 <a id="module-enterprise"></a>
@@ -576,9 +583,12 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [D-20261225-1152-cron-store-migration-capability](designs/active/D-20261225-1152-cron-store-migration-capability/design.md) | D | 由 cron 存储声明启动迁移能力 | mingo007 | — |
 | [F_20261219_1738_cron-etcd-migration-delta](features/F_20261219_1738_cron-etcd-migration-delta.md) | F | 定时任务只回写需要迁移且版本未变的 etcd 记录 | mingo007 | 无独立 D：沿用现有模式推断和版本条件写接口，不改变任务格式或公开契约。 |
 | [F_20261223_1744_cron-job-builder](features/F_20261223_1744_cron-job-builder.md) | F | Cron 统一使用 build_cron_job 构建任务 | mingo007 | 无独立 D：移除文件后端的 build_job 浅封装，共享构建函数更名为 build_cron_job；参数契约和存储格式不变。 |
 | [F_20261224_1721_cron-layered-store-factory](features/F_20261224_1721_cron-layered-store-factory.md) | F | Cron 目录分层与统一存储工厂实施与决策归档 | d-0771 | 无独立 D：基于已确认的目录分层、工厂收敛与接口兼容方案实施，未在仓内另建独立设计提案。 |
+| [F_20261225_1155_cron-store-migration-capability](features/F_20261225_1155_cron-store-migration-capability.md) | F | Cron 启动迁移改由存储能力驱动 | mingo007 | [D-20261225-1152-cron-store-migration-capability](designs/active/D-20261225-1152-cron-store-migration-capability/design.md) |
+| [S_01_cron-store-capabilities](specs/runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移判定 | mingo007 | — |
 
 <a id="module-scripts-gateway_perf"></a>
 
