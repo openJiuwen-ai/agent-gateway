@@ -1085,6 +1085,9 @@ class ProtocolRuntime(BaseWebChannel):
         for task in self._session_bind_tasks:
             task.cancel()
         await asyncio.gather(*self._session_bind_tasks, return_exceptions=True)
+        stop_lifecycle_watches = getattr(self, "stop_lifecycle_watches", None)
+        if callable(stop_lifecycle_watches):
+            await stop_lifecycle_watches()
         if self._listener is not None:
             await self._listener.stop()
         # Connection handlers finish their teardown while the server closes.
