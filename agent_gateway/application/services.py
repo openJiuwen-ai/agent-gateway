@@ -321,8 +321,8 @@ async def assemble_services(
     agentos_client = is_agentos_routing_client(client)
     cron_config = gateway_config.get("cron")
     if (
-        agentos_client and cron_backend == "etcd" and isinstance(cron_config, dict)
-        and cron_config.get("reconcile_owner_on_login") is True
+        agentos_client and not is_enterprise() and cron_backend == "etcd" and isinstance(cron_config, dict)
+        and cron_config.get("reconcile_owner_on_login", True) is True
     ):
         client.set_cron_owner_reconciler(cron_controller.reconcile_owner)
     # gateway 自有的 cron 工厂注册进注入点：common 的 model_resource 处理

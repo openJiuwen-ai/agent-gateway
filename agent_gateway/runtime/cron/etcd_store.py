@@ -100,12 +100,7 @@ class EtcdCronJobStore:
         return current, retired, kv.mod_revision
 
     async def reconcile_owner(self, username: str, iam_id: str) -> bool:
-        """Bind an empty account or atomically retire its previous identity and jobs.
-
-        Owner records live outside the watched job prefix. For legacy accounts,
-        provision the verified original owner before enabling reconciliation;
-        never infer ownership from a login with the same username.
-        """
+        """Preserve legacy jobs on first login; retire jobs only on a known owner change."""
         username = normalize_tenant_id(username)
         iam_id = normalize_tenant_id(iam_id)
         if not username or not iam_id:
@@ -118,8 +113,17 @@ class EtcdCronJobStore:
                 return False
             if iam_id in retired:
                 raise PermissionError("retired cron owner cannot be restored")
-            if current:
-                retired.append(current)
+            if not current:
+                # Establish the baseline without scanning or changing existing jobs.
+                value = json.dumps({"iam_id": iam_id, "retired": []}).encode()
+                try:
+                    await self._client.put_if_mod_revision(key, value, mod_revision=0)
+                except EtcdCasError:
+                    winner, _, _ = await self._read_owner(key)
+                    if winner != iam_id:
+                        raise
+                return False
+            retired.append(current)
             value = json.dumps({"iam_id": iam_id, "retired": retired}).encode()
             retries = 3
             while True:
@@ -133,14 +137,12 @@ class EtcdCronJobStore:
                         raise ValueError("cron job must be an object")
                     if normalize_tenant_id(item.get("user_id")) == username:
                         keys.append(kv.key)
-                if not current and keys:
-                    raise PermissionError("unbound cron jobs require verified owner migration")
                 try:
                     self._revision = await self._client.put_and_delete_if_unchanged(
                         key, value, mod_revision=mod_rev, snapshot_prefix=prefix,
                         snapshot_revision=snapshot.revision, delete_keys=keys,
                     )
-                    return bool(current)
+                    return True
                 except EtcdCasError:
                     # Retry a changed job snapshot, not a competing identity:
                     # the loser must not retire the winner on a fresh read.

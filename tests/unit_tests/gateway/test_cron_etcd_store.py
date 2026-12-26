@@ -117,8 +117,7 @@ async def test_owner_switch_persists_history_and_only_deletes_matching_raw_keys(
     for old in ("a", "b"):
         with pytest.raises(PermissionError, match="retired"):
             await restarted.reconcile_owner("alice", old)
-    with pytest.raises(PermissionError, match="unbound"):
-        await store.reconcile_owner("bob", "b")
+    assert await store.reconcile_owner("bob", "b") is False
     assert other in fake.kvs
     assert await store.reconcile_owner("carol", "d") is False
     assert [job["user_id"] for job in await store._read_jobs_raw(strict=True)] == ["bob"]
@@ -144,12 +143,35 @@ async def test_work_mode_migration_does_not_resurrect_retired_jobs():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("initial", [True, False])
-async def test_owner_switch_rechecks_concurrent_inserts_and_replacements(initial):
+@pytest.mark.parametrize("contender", ["a", "b"])
+async def test_first_login_preserves_legacy_jobs_during_concurrent_binding(contender):
     store, fake = _store()
-    if not initial:
-        await store.reconcile_owner("alice", "a")
-        await fake.put(store._job_key("one"), b'{"user_id":"alice"}')
+    peer, _ = _store(fake)
+    key = store._job_key("legacy")
+    await fake.put(key, b'{"user_id":"alice","enabled":false}')
+    original = fake.kvs[key]
+    put = fake.put_if_mod_revision
+
+    async def race(*args, **kwargs):
+        fake.put_if_mod_revision = put
+        assert await peer.reconcile_owner("alice", "a") is False
+        return await put(*args, **kwargs)
+
+    fake.put_if_mod_revision = race
+    if contender == "a":
+        assert await store.reconcile_owner("alice", contender) is False
+    else:
+        with pytest.raises(EtcdCasError):
+            await store.reconcile_owner("alice", contender)
+    assert await store.reconcile_owner("alice", "a") is False
+    assert fake.kvs[key] == original
+
+
+@pytest.mark.asyncio
+async def test_owner_switch_rechecks_concurrent_inserts_and_replacements():
+    store, fake = _store()
+    await store.reconcile_owner("alice", "a")
+    await fake.put(store._job_key("one"), b'{"user_id":"alice"}')
     txn = fake.put_and_delete_if_unchanged
 
     async def race(*args, **kwargs):
@@ -159,13 +181,8 @@ async def test_owner_switch_rechecks_concurrent_inserts_and_replacements(initial
         return await txn(*args, **kwargs)
 
     fake.put_and_delete_if_unchanged = race
-    if initial:
-        with pytest.raises(PermissionError, match="unbound"):
-            await store.reconcile_owner("alice", "b")
-        assert len(fake.kvs) == 2
-    else:
-        assert await store.reconcile_owner("alice", "b") is True
-        assert store._job_key("two") not in fake.kvs
+    assert await store.reconcile_owner("alice", "b") is True
+    assert store._job_key("two") not in fake.kvs
     assert store._job_key("one") in fake.kvs
 
 
@@ -584,13 +601,13 @@ async def test_controller_owner_change_clears_schedule_and_preserves_new_jobs():
             description="reminder", targets="web", user_id=username,
         )
 
-    await controller.reconcile_owner("alice", "old")
     old = await create("alice")
     other = await create("bob")
     await scheduler.reload()
     scheduler._schedule_event(datetime.now(timezone.utc), "push_update", old.id, "pending")
     await controller.reconcile_owner("alice", "old")
     assert await store.get_job(old.id) is not None
+    assert any(event.job_id == old.id for _, _, event in scheduler._events)
     await controller.reconcile_owner("alice", "new")
     assert await store.get_job(old.id) is None
     assert set(scheduler._jobs) == {other.id}

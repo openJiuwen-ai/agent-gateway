@@ -341,7 +341,7 @@ def test_runtime_config_loading_does_not_call_removed_message_handler_api(
 @pytest.mark.parametrize('enterprise', [False, True])
 @pytest.mark.parametrize('extension_client, backend, reconcile', [
     (False, 'file', None), (True, 'file', None), (True, 'etcd', None),
-    (True, 'file', True), (False, 'etcd', True), (True, 'etcd', True),
+    (True, 'file', True), (False, 'etcd', True), (True, 'etcd', True), (True, 'etcd', False),
 ])
 async def test_service_assembly_preserves_selection_storage_order_and_single_instances(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
@@ -453,7 +453,7 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
         handler.set_outbound_pipeline.assert_called_once_with(outbound)
         handler.set_cron_controller.assert_called_once_with(controller)
         controller.bind_agent_client.assert_called_once_with(value.client)
-        if extension_client and backend == 'etcd' and reconcile:
+        if extension_client and not enterprise and backend == 'etcd' and reconcile is not False:
             value.client.set_cron_owner_reconciler.assert_called_once_with(value.cron_controller.reconcile_owner)
         else:
             value.client.set_cron_owner_reconciler.assert_not_called()
