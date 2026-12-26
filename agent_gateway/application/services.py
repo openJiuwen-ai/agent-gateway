@@ -364,7 +364,6 @@ async def _assemble_services(
     cron_controller.set_credential_access(credential_access)
     cron_controller.bind_agent_client(client)
     from agent_gateway.application.cron_startup import CronStartup
-    from agent_gateway.cron import FileCronJobStore
     from agent_gateway.extensions.agentos.auth_revocation import assemble_revocation
 
     # 账户吊销：订阅 etcd 里的删除记录，并接上关闭连接、清理定时任务、停止实例。
@@ -375,10 +374,7 @@ async def _assemble_services(
     if revocation is not None:
         cleanups["revocation"] = revocation.stop
 
-    cron_startup = CronStartup(
-        cron_store, cron_scheduler, cron_controller, client,
-        migrate_legacy_model_selection=isinstance(cron_store, FileCronJobStore),
-    )
+    cron_startup = CronStartup(cron_store, cron_scheduler, cron_controller, client)
     cleanups["cron_startup"] = cron_startup.stop
     cron_controller.bind_startup_waiter(cron_startup.wait_ready)
     message_handler.set_cron_controller(cron_controller)

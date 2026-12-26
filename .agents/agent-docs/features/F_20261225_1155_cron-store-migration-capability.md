@@ -53,7 +53,7 @@ MR !1312 检视意见要求直接判断 store 类型，不新增 `migrate_legacy
   `migrate_legacy_model_selection`；`assemble_services()` 改为
   `isinstance(cron_store, FileCronJobStore)`，`FileCronJobStore` 从 `agent_gateway.cron` 导入。
 - 当前有效范围：文件存储执行启动迁移；etcd、企业数据库及其他 store 不迁移。`CronStartup` 的
-  `migrate_legacy_model_selection` 参数与启动屏障行为不变。
+  `migrate_legacy_model_selection` 参数与启动屏障行为在该轮不变（第二轮检视已移除该参数，见下）。
 - 与设计的关系：设计 `D-20261225-1152-cron-store-migration-capability` 第 3 节选择协议能力声明并
   明确排除 `isinstance`；本次按检视意见改为类型判断，设计正文未改写，需回 `jw-design` 更新或替代。
 - 拒绝的方案：保留协议能力成员——检视意见要求移除，三类 store 的取值也是同一事实，成员只扩大协议面；
@@ -61,14 +61,30 @@ MR !1312 检视意见要求直接判断 store 类型，不新增 `migrate_legacy
 - 测试：装配用例改用真实 `FileCronJobStore` / `GatewayDbCronJobStore` 实例并保留传入值断言；
   工厂与数据库 store 用例移除能力属性断言。
 
-## 检视修订（2026-12-26）
+## 检视修订（2026-12-26 第一轮：换行收敛）
 
 MR !1312 第二条检视意见要求"非必要不换行"。
 
 - 变更：`CronStartup.__init__` 签名与 `_run` 的 `range(...)` 恢复单行；本次改动引入的测试调用与断言去掉可合并的折行，
   只保留单行会明显过长的调用。
-- 当前有效范围：纯格式收敛，参数、迁移判定、启动屏障与可观察行为均不变。
+- 当前有效范围：纯格式收敛，该轮的参数、迁移判定与启动屏障行为不变。
 - 拒绝的方案：把全部调用压成单行——个别调用单行超过 150 字符，属于必要折行，保留原有续行形态。
+
+## 检视修订（2026-12-26 第二轮：迁移判定下沉）
+
+MR !1312 第三条检视意见要求不新增 `migrate_legacy_model_selection` 成员变量，判断时直接使用
+`isinstance(store, FileCronJobStore)`。
+
+- 变更：`CronStartup` 去掉 `migrate_legacy_model_selection` 构造参数与实例成员，`_run` 改为
+  `isinstance(self.store, FileCronJobStore)`；`assemble_services()` 不再传迁移开关，也不再导入
+  `FileCronJobStore`。
+- 当前有效范围：文件存储执行启动迁移；etcd、企业数据库及其他 store 不迁移；装配层不再解释迁移语义，
+  判定只发生在启动屏障内。
+- 测试：需要迁移的用例改用 `FileCronJobStore` 子类替身（保留 `isinstance` 判定，方法由用例注入）；
+  不迁移用例改用非文件替身，并更名为 `test_non_file_store_starts_without_reading_store`；
+  装配用例断言不再传入迁移开关。
+- 与设计的关系：设计第 3 节选择协议能力声明并排除 `isinstance`，第一轮已按意见改为类型判断，
+  本轮把判断下沉到 `CronStartup`；设计正文仍未改写，契约以 `S_01_cron-store-capabilities` 为准。
 
 ## 实际执行与证据
 
@@ -81,6 +97,8 @@ MR !1312 第二条检视意见要求"非必要不换行"。
 | 2026-12-25；R-03 | 检视修订候选；Windows、Python 3.14 | 直接构造三类 store 校验 `isinstance(cron_store, FileCronJobStore)` 与属性移除 | file=True、etcd=False、db=False；三类 store 均无 `migrate_legacy_model_selection` 属性 | 装配用例端到端断言仍被基线语法问题阻断，需 CI 验证 |
 | 2026-12-26；R-04 | 换行收敛候选；Windows、Python 3.14 | 与 V-01～V-03 相同的 `-k` 定向命令 | 20 passed，44 deselected；与 R-01 一致 | 未执行真实文件/etcd/数据库进程级迁移 |
 | 2026-12-26；R-05 | 换行收敛候选与 PR head `9a4bf244a`；Windows、Python 3.14 | 同一组四个文件全量 `--no-cov -q` | 候选与 PR head 同为 29 failed、35 passed，失败集合一致，无新增失败 | 29 项为本地缺少 `openjiuwen.core.extension.conflicts` 的既有失败 |
+| 2026-12-26；R-06 | 第二轮检视候选；Windows、Python 3.14 | 与 V-01～V-03 相同的 `-k` 定向命令（`disabled_legacy` 改为 `non_file_store`） | 20 passed，44 deselected；迁移路径改由 `FileCronJobStore` 子类替身触发 | 未执行真实文件/etcd/数据库进程级迁移 |
+| 2026-12-26；R-07 | 第二轮检视候选与 PR head `1acae8f8f`；Windows、Python 3.14 | 同一组四个文件全量 `--no-cov -q` | 候选与 PR head 同为 29 failed、35 passed，失败集合一致，无新增失败 | 29 项为本地缺少 `openjiuwen.core.extension.conflicts` 的既有失败 |
 
 ### 可见行为、副作用与证据有效范围
 
