@@ -210,6 +210,50 @@ def _capture_ack(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode,expected", [
+    ("ptc.work.normal", "agent.work.normal"),
+    ("ptc.work.plan", "agent.work.plan"),
+    ("ptc.code.normal", "agent.code.normal"),
+    ("ptc.code.plan", "agent.code.plan"),
+])
+async def test_cron_push_creates_agent_job_from_ptc(monkeypatch, tmp_path, mode, expected) -> None:
+    from agent_gateway.runtime.cron.store import FileCronJobStore
+
+    monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: False)
+    monkeypatch.setattr("agent_gateway.cron.controller.is_enterprise", lambda: False)
+    captured = _capture_ack(monkeypatch)
+    handler = _bare_handler()
+    handler._stream_modes["req-1"] = mode
+    store = FileCronJobStore(tmp_path / "cron_jobs.json")
+    scheduler = SimpleNamespace(reload=AsyncMock(), project_execution_allowed=AsyncMock(return_value=True))
+    handler._cron_controller = CronController(store=store, scheduler=scheduler)
+
+    await handler._handle_cron_push_payload(
+        payload={
+            "action": "create",
+            "command_id": "cmd-1",
+            "data": {
+                "name": "reminder",
+                "cron_expr": "0 9 * * *",
+                "description": "test",
+                "targets": "web",
+                "mode": "agent.work.normal",
+            },
+        },
+        request_id="req-1",
+        channel_id="",
+        session_id="sess-1",
+        metadata=None,
+        user_id="alice",
+    )
+
+    jobs = await store.list_jobs()
+    assert len(jobs) == 1
+    assert jobs[0].mode == expected
+    assert captured["env"].method == "cron.command.ack"
+
+
+@pytest.mark.asyncio
 async def test_cron_command_ack_envelope_carries_session_and_routing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
