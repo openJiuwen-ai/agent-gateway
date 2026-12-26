@@ -292,6 +292,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261218_1131_channel-config-retries](features/F_20261218_1131_channel-config-retries.md) | F | 渠道配置写入共用版本冲突重试流程 | mingo007 | 无独立 D：单模块重构，保持渠道配置接口、存储格式和版本冲突规则。 |
+| [B_20261218_1735_non-finite-channel-revision](bugfix/storage/B_20261218_1735_non-finite-channel-revision.md) | B | 渠道记录含非有限浮点 revision 时读取失败 | haidiniao | 无独立 D：仅补齐异常捕获范围，沿用 revision_of 对无法转换的 revision 返回 None 的既有契约。 |
 
 <a id="module-config-enterprise-tables"></a>
 
@@ -679,6 +680,7 @@ generated: true
 |---|---|---|---|---|
 | [F_20261218_1202_section-write-snapshot](features/F_20261218_1202_section-write-snapshot.md) | F | 配置段写入复用同一次读取的正文、主键和版本 | mingo007 | 无独立 D：配置仓储内部读写路径优化，并为无主键 YAML 替换补充存储层快照条件删除；无独立设计。 |
 | [F_20261225_1311_storage-scheduled-awaitable-ownership](features/F_20261225_1311_storage-scheduled-awaitable-ownership.md) | F | 存储桥接调度任务所有权 | mingo007 | 无独立 D：单个共享桥接入口的引用生命周期修复，不改变线程模型、调用接口或持久化格式，因此无需独立设计。 |
+| [B_20261218_1735_non-finite-channel-revision](bugfix/storage/B_20261218_1735_non-finite-channel-revision.md) | B | 渠道记录含非有限浮点 revision 时读取失败 | haidiniao | 无独立 D：仅补齐异常捕获范围，沿用 revision_of 对无法转换的 revision 返回 None 的既有契约。 |
 | [S_01_async-bridge](specs/storage/S_01_async-bridge.md) | S | 同步存储调用桥接规约 | mingo007 | — |
 
 <a id="module-storage-backends"></a>
