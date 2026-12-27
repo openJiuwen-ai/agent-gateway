@@ -6,10 +6,13 @@ from __future__ import annotations
 
 import secrets
 import time
+from contextlib import nullcontext
 from typing import Any
 
 from e2a.gateway_normalize import message_to_e2a_or_fallback
 from e2a.message import Message, ReqMethod
+
+from agent_gateway.telemetry import unsampled_background_trace
 
 
 class HeartbeatServiceUnavailableError(Exception):
@@ -44,9 +47,12 @@ class HeartbeatControllerProxy:
             is_stream=False,
             user_id=user_id or None,
         )
-        response = await self._agent_client.send_request(
-            message_to_e2a_or_fallback(msg)
+        scope = (
+            unsampled_background_trace("gw.heartbeat.poll", channel=msg.channel_id)
+            if action in ("list", "meta") else nullcontext()
         )
+        with scope:
+            response = await self._agent_client.send_request(message_to_e2a_or_fallback(msg))
         payload = response.payload if isinstance(response.payload, dict) else {}
         if not response.ok:
             code = str(payload.get("code") or "INTERNAL_ERROR")

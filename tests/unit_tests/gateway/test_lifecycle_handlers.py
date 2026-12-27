@@ -6,6 +6,7 @@ import asyncio
 
 import pytest
 
+from agent_gateway import telemetry
 from agent_gateway.channel_manager.web import lifecycle_handlers
 
 
@@ -359,11 +360,13 @@ async def test_lifecycle_completion_poll_clears_busy_flags(monkeypatch, already_
     channel = _FakeChannel()
     channel.clients.append(object())
     polls = 0
+    poll_traces = []
     original_sleep = asyncio.sleep
 
     async def fake_call(*args, **kwargs):
         nonlocal polls
         polls += 1
+        poll_traces.append(telemetry.current_request_trace())
         completed = already_completed or polls > 1
         return True, {"events": [{
             "event": "session.lifecycle",
@@ -388,6 +391,9 @@ async def test_lifecycle_completion_poll_clears_busy_flags(monkeypatch, already_
     await asyncio.wait_for(watcher, 1)
 
     assert channel.cleared == ["s1"]
+    for trace in poll_traces:
+        assert trace.channel == channel.channel_id
+        assert not trace.span.get_span_context().trace_flags.sampled
 
 
 @pytest.mark.asyncio

@@ -16,6 +16,7 @@ from e2a.gateway_normalize import e2a_from_agent_fields
 from e2a.message import EventType, Message, ReqMethod
 
 from agent_gateway.common.request_identity import apply_routing_metadata, web_routing_identity
+from agent_gateway.telemetry import unsampled_background_trace
 
 if TYPE_CHECKING:
     from e2a.models import E2AEnvelope
@@ -140,7 +141,8 @@ class WebStatusRecovery:
                 return
             try:
                 async with asyncio.timeout(_QUERY_TIMEOUT):
-                    snapshot = await self.read_status(handler.agent_client, state.session_id, route)
+                    with unsampled_background_trace("gw.web.status.recovery", channel="web"):
+                        snapshot = await self.read_status(handler.agent_client, state.session_id, route)
                     if not state.busy or self.active.get(rid) is not state:
                         return
                     if snapshot is None:
