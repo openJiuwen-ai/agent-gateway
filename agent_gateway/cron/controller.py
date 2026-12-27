@@ -42,6 +42,7 @@ from agent_gateway.cron.scheduler import CronSchedulerService, _cron_next_push_d
 from agent_gateway.cron.store_base import CronJobStoreBackend
 from agent_gateway.runtime.cron.cron_job_mutations import strip_sticky_identity_fields
 from agent_gateway.runtime.work_mode import resolve_request_work_mode
+from agent_gateway.telemetry import unsampled_background_trace
 
 logger = logging.getLogger(__name__)
 
@@ -518,9 +519,10 @@ class CronController:
         ))
         if not keys:
             return []
-        verdicts = await asyncio.gather(
-            *(self._gate_allowed(pid, uid, group_id, bot_id) for pid, uid, group_id, bot_id in keys)
-        )
+        with unsampled_background_trace("gw.cron.list", channel="__cron__"):
+            verdicts = await asyncio.gather(
+                *(self._gate_allowed(pid, uid, group_id, bot_id) for pid, uid, group_id, bot_id in keys)
+            )
         allowed = dict(zip(keys, verdicts))
         # 仅企业版：HTTP 无常驻 WS，list 挂 active_session_id 供前端订 live。
         # 个人版仍走 WebSocket 推送，不挂这个字段。

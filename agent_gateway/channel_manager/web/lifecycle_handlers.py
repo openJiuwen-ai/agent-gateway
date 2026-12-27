@@ -10,6 +10,7 @@ from e2a.message import ReqMethod
 from agent_gateway.routing.agent_client import DuplicateRequestIdError
 from agent_gateway.routing.e2a_proxy import fetch_agent_unary
 from agent_gateway.common.request_identity import apply_routing_metadata
+from agent_gateway.telemetry import unsampled_background_trace
 
 
 _SESSION_TARGET_METHODS = frozenset({"session.archive", "session.unarchive", "session.delete"})
@@ -100,9 +101,10 @@ def register_lifecycle_handlers(
             live = {id(ws) for ws in clients}
             delivered = {key: value for key, value in delivered.items() if key[0] in live}
             try:
-                ok, response = await call(
-                    "project.lifecycle", {"events": True}, None, user_id, clients[0]
-                )
+                with unsampled_background_trace("gw.project.lifecycle.poll", channel=channel.channel_id):
+                    ok, response = await call(
+                        "project.lifecycle", {"events": True}, None, user_id, clients[0]
+                    )
                 if ok:
                     # A connection may join or disconnect while the poll is in flight.
                     clients = scoped_clients(user_id, scope)
