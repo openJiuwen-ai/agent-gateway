@@ -27,6 +27,7 @@ from agent_gateway.extensions.auth.identity import (
 from agent_gateway.extensions.registry import ExtensionRegistry
 from agent_gateway.extensions.sdk.application_plugin import (
     ApplicationPluginExtension,
+    FrontendContribution,
     PluginRpcError,
 )
 from agent_gateway.extensions.sdk.base import ExtensionMetadata
@@ -279,3 +280,103 @@ def test_plugin_asset_route_emits_same_origin_framing_csp_and_blocks_traversal(
 
     traversal = client.get("/api/application-plugins/demo-rpc/assets/%2e%2e/secret.txt")
     assert traversal.status_code == 404
+
+
+def test_manifest_exposes_rpc_url_and_structured_outlets_with_traversal_guard(
+    tmp_path: Path,
+) -> None:
+    assets = tmp_path / "dist"
+    (assets / "outlets").mkdir(parents=True)
+    (assets / "index.html").write_text("<html></html>", encoding="utf-8")
+    (assets / "outlets" / "index.js").write_text("export default {};", encoding="utf-8")
+    (assets / "outlets" / "style.css").write_text(".x{}", encoding="utf-8")
+    (tmp_path / "escape.js").write_text("alert(1)", encoding="utf-8")
+
+    class _OutletPlugin(_RpcPlugin):
+        def frontend_contributions(self) -> tuple[FrontendContribution, ...]:
+            return (
+                FrontendContribution(
+                    id="demo:main",
+                    nav_key="app:demo",
+                    title="Demo",
+                    entrypoint="index.html",
+                ),
+                FrontendContribution(
+                    id="demo:bad-outlet",
+                    nav_key="app:demo-bad",
+                    title="Bad",
+                    entrypoint="index.html",
+                    outlets_entrypoint="../escape.js",
+                    outlets_stylesheet="../escape.js",
+                ),
+            )
+
+    client = _build_client(_OutletPlugin(asset_root=assets))
+    manifest = client.get("/api/application-plugins").json()
+    by_id = {entry["id"]: entry for entry in manifest["plugins"]}
+
+    main = by_id["demo:main"]
+    assert main["rpc_url"] == "/api/application-plugins/demo-rpc/rpc"
+    assert main["outlets_url"] == "/api/application-plugins/demo-rpc/assets/outlets/index.js"
+    assert main["outlets_css_url"] == "/api/application-plugins/demo-rpc/assets/outlets/style.css"
+    assert main["outlets"] == {
+        "script_url": "/api/application-plugins/demo-rpc/assets/outlets/index.js",
+        "style_url": "/api/application-plugins/demo-rpc/assets/outlets/style.css",
+    }
+
+    bad = by_id["demo:bad-outlet"]
+    assert "outlets_url" not in bad
+    assert "outlets_css_url" not in bad
+    assert "outlets" not in bad
+
+
+def test_enterprise_identity_center_fallback_when_user_plane_gate_inactive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_gateway.enterprise import edition
+    from agent_gateway.enterprise.user_plane_auth import identity_center
+
+    monkeypatch.setattr(application_host, "user_plane_enabled", lambda: False)
+    monkeypatch.setattr(edition, "is_enterprise", lambda: True)
+    monkeypatch.setenv("GATEWAY_IDENTITY_CENTER_URL", "http://identity-center:8000")
+
+    plugin = _RpcPlugin()
+    client = _build_client(plugin)
+
+    assert client.post("/api/application-plugins/demo-rpc/rpc", json={"method": "echo"}).status_code == 401
+
+    class _FakeIC:
+        def __init__(self, base_url: str) -> None:
+            self.base_url = base_url
+
+        async def user_session(self, authorization: str):
+            assert authorization == "Bearer valid-tok"
+            return identity_center.IdentityCenterUser(
+                user_id="alice",
+                groups={"grp-1": "Team One"},
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr(identity_center, "IdentityCenterClient", _FakeIC)
+
+    denied = client.post(
+        "/api/application-plugins/demo-rpc/rpc",
+        json={"method": "echo"},
+        headers={"Authorization": "Bearer valid-tok", "X-Jiuwen-Group-Id": "grp-other"},
+    )
+    assert denied.status_code == 403
+
+    allowed = client.post(
+        "/api/application-plugins/demo-rpc/rpc",
+        json={"method": "echo", "params": {"ok": True}},
+        headers={"Authorization": "Bearer valid-tok", "X-Jiuwen-Group-Id": "grp-1"},
+    )
+    assert allowed.status_code == 200
+    assert allowed.json()["payload"]["identity"] == {
+        "user_id": "alice",
+        "group_id": "grp-1",
+        "org_id": "grp-1",
+        "tenant_id": "grp-1",
+    }

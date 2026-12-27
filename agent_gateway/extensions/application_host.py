@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+from pathlib import Path
 from typing import Any, Iterable
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from agent_gateway.channel_manager.web.web_http_proxy import validate_http_origin
+from agent_gateway.common.security.ws_origin import get_header_value
 from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled
 from agent_gateway.extensions.registry import ExtensionRegistry
 from agent_gateway.extensions.sdk.application_plugin import (
@@ -34,14 +37,59 @@ def _plugins(registry: ExtensionRegistry | None) -> tuple[ApplicationPluginExten
     return registry.get_application_plugins()
 
 
+def _resolve_outlet_assets(
+    plugin: ApplicationPluginExtension,
+    plugin_id: str,
+    *,
+    explicit_entry: str = "",
+    explicit_css: str = "",
+) -> dict[str, str]:
+    root = plugin.frontend_asset_root()
+    if root is None:
+        return {}
+    resolved_root = root.resolve()
+    result: dict[str, str] = {}
+    entry_rel = explicit_entry.lstrip("/") if explicit_entry else "outlets/index.js"
+    entry_path = (resolved_root / entry_rel).resolve()
+    try:
+        entry_path.relative_to(resolved_root)
+    except ValueError:
+        entry_path = Path()
+    if entry_path.is_file():
+        result["outlets_url"] = f"{APPLICATION_PLUGIN_API_PREFIX}/{plugin_id}/assets/{entry_rel}"
+    css_rel = explicit_css.lstrip("/") if explicit_css else "outlets/style.css"
+    css_path = (resolved_root / css_rel).resolve()
+    try:
+        css_path.relative_to(resolved_root)
+    except ValueError:
+        css_path = Path()
+    if css_path.is_file():
+        result["outlets_css_url"] = f"{APPLICATION_PLUGIN_API_PREFIX}/{plugin_id}/assets/{css_rel}"
+    return result
+
+
+def _attach_outlet_metadata(item: dict[str, Any], outlet_assets: dict[str, str]) -> None:
+    item.update(outlet_assets)
+    if outlet_assets.get("outlets_url"):
+        outlets_obj: dict[str, Any] = {"script_url": outlet_assets["outlets_url"]}
+        if outlet_assets.get("outlets_css_url"):
+            outlets_obj["style_url"] = outlet_assets["outlets_css_url"]
+        item["outlets"] = outlets_obj
+
+
 def application_plugin_manifest(registry: ExtensionRegistry | None) -> dict[str, Any]:
     entries: list[dict[str, Any]] = []
     for plugin in _plugins(registry):
         metadata = plugin.metadata
         plugin_id = plugin.plugin_id or metadata.id
         contributions = plugin.frontend_contributions()
+        rpc_url = (
+            f"{APPLICATION_PLUGIN_API_PREFIX}/{plugin_id}/rpc"
+            if plugin.supports_http_rpc()
+            else ""
+        )
         if not contributions:
-            entries.append({
+            item: dict[str, Any] = {
                 "plugin_id": plugin_id,
                 "plugin_version": metadata.version,
                 "description": metadata.description,
@@ -54,7 +102,11 @@ def application_plugin_manifest(registry: ExtensionRegistry | None) -> dict[str,
                 "render_mode": "none",
                 "component": "",
                 "position": 1000,
-            })
+            }
+            if rpc_url:
+                item["rpc_url"] = rpc_url
+            _attach_outlet_metadata(item, _resolve_outlet_assets(plugin, plugin_id))
+            entries.append(item)
         for contribution in contributions:
             item = {
                 "plugin_id": plugin_id,
@@ -75,6 +127,15 @@ def application_plugin_manifest(registry: ExtensionRegistry | None) -> dict[str,
                     f"{APPLICATION_PLUGIN_API_PREFIX}/{plugin_id}/assets/"
                     f"{contribution.entrypoint.lstrip('/')}"
                 )
+            if rpc_url:
+                item["rpc_url"] = rpc_url
+            outlet_assets = _resolve_outlet_assets(
+                plugin,
+                plugin_id,
+                explicit_entry=getattr(contribution, "outlets_entrypoint", ""),
+                explicit_css=getattr(contribution, "outlets_stylesheet", ""),
+            )
+            _attach_outlet_metadata(item, outlet_assets)
             entries.append(item)
     entries.sort(key=lambda item: (int(item["position"]), str(item["nav_key"])))
     return {"api_version": 1, "plugins": entries}
@@ -102,40 +163,94 @@ async def _decide_plugin_http_identity(
     request: Request,
 ) -> tuple[JSONResponse | None, dict[str, Any] | None]:
     """Authenticate an enterprise user-plane HTTP RPC request fail-closed."""
-    if not user_plane_enabled():
+    if user_plane_enabled():
+        from agent_gateway.enterprise.user_plane_auth.user_plane_gate import (
+            RequestFacts,
+            UserPlaneUnavailable,
+            UserPlaneVerdict,
+            get_user_plane_gate,
+        )
+
+        try:
+            verdict = await get_user_plane_gate().decide(
+                RequestFacts(
+                    path=request.url.path,
+                    headers=request.headers,
+                    query=request.query_params,
+                ),
+                websocket=False,
+            )
+        except UserPlaneUnavailable as exc:
+            logger.warning(
+                "application plugin HTTP RPC denied path=%s reason=user_plane_unavailable detail=%s",
+                request.url.path,
+                exc,
+            )
+            verdict = UserPlaneVerdict.unavailable()
+        if verdict.allowed and verdict.identity is not None:
+            return None, dict(verdict.identity.scope, user_id=verdict.identity.user_id)
+        logger.warning(
+            "application plugin HTTP RPC denied path=%s status=%s code=%s",
+            request.url.path,
+            verdict.status,
+            verdict.code,
+        )
+        return JSONResponse({"detail": verdict.message}, status_code=verdict.status), None
+
+    from agent_gateway.enterprise.edition import is_enterprise
+
+    if not is_enterprise():
         return None, None
-    from agent_gateway.enterprise.user_plane_auth.user_plane_gate import (
-        RequestFacts,
-        UserPlaneUnavailable,
-        UserPlaneVerdict,
-        get_user_plane_gate,
+
+    from agent_gateway.enterprise.user_plane_auth.identity_center import (
+        IdentityCenterClient,
+        IdentityCenterDenied,
+        IdentityCenterUnavailable,
+        platform_credential,
     )
 
+    authorization = platform_credential(request.headers) or ""
+    if not authorization:
+        return JSONResponse({"detail": "caller identity required"}, status_code=401), None
+
+    ic_base = (
+        os.getenv("GATEWAY_IDENTITY_CENTER_URL")
+        or os.getenv("IDENTITY_CENTER_URL")
+        or os.getenv("SWARM_TRUST_STS_URL")
+        or ""
+    ).strip().rstrip("/")
+    if not ic_base:
+        return JSONResponse({"detail": "identity center URL not configured"}, status_code=503), None
+
+    ic = IdentityCenterClient(ic_base)
     try:
-        verdict = await get_user_plane_gate().decide(
-            RequestFacts(
-                path=request.url.path,
-                headers=request.headers,
-                query=request.query_params,
-            ),
-            websocket=False,
-        )
-    except UserPlaneUnavailable as exc:
-        logger.warning(
-            "application plugin HTTP RPC denied path=%s reason=user_plane_unavailable detail=%s",
-            request.url.path,
-            exc,
-        )
-        verdict = UserPlaneVerdict.unavailable()
-    if verdict.allowed and verdict.identity is not None:
-        return None, dict(verdict.identity.scope, user_id=verdict.identity.user_id)
-    logger.warning(
-        "application plugin HTTP RPC denied path=%s status=%s code=%s",
-        request.url.path,
-        verdict.status,
-        verdict.code,
+        verified_user = await ic.user_session(authorization)
+    except IdentityCenterDenied as exc:
+        return JSONResponse({"detail": "user session denied"}, status_code=int(exc.status or 401)), None
+    except IdentityCenterUnavailable:
+        return JSONResponse({"detail": "identity service unavailable"}, status_code=503), None
+    finally:
+        await ic.aclose()
+
+    requested_group = (
+        str(get_header_value(request.headers, "X-Jiuwen-Group-Id") or "").strip()
+        or str(request.query_params.get("group_id") or "").strip()
     )
-    return JSONResponse({"detail": verdict.message}, status_code=verdict.status), None
+    if requested_group:
+        if requested_group not in verified_user.groups:
+            return JSONResponse({"detail": "organization not admitted"}, status_code=403), None
+        group_id = requested_group
+    elif verified_user.groups:
+        group_id = next(iter(verified_user.groups))
+    else:
+        group_id = ""
+
+    return None, {
+        "user_id": verified_user.user_id,
+        "group_id": group_id,
+        "org_id": group_id,
+        "tenant_id": group_id,
+    }
 
 
 async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:

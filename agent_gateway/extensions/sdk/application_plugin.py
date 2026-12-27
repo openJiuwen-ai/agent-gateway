@@ -78,6 +78,8 @@ class FrontendContribution:
     render_mode: str = "iframe"
     component: str = ""
     entrypoint: str = ""
+    outlets_entrypoint: str = ""
+    outlets_stylesheet: str = ""
     position: int = 100
 
 
