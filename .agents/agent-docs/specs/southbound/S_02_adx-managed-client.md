@@ -11,6 +11,7 @@ files:
   - agent_gateway/extensions/agentos/agentos_router/router_client.py
   - agent_gateway/southbound/orchestration/managed/client.py
   - agent_gateway/extensions_v2/handler_ops/gateway_ops.py
+  - agent_gateway/southbound/orchestration/managed/channel_sync.py
 ---
 
 # 一体机 ADX 托管客户端规约
@@ -32,6 +33,13 @@ files:
 - `ManagedAgentClient.bind_channel_runtime()` 只接收事件订阅函数和渠道快照的选择/合并函数，不引入额外策略类型或模块。快照选择与合并规则仍由渠道模块维护，托管客户端只负责按注入函数发送、失败计数、配置代次和 sandbox 标记。
 - ADX 通过独立的 `attach_web_channel()` 挂载容器文件能力，不再覆盖渠道管理器 setter。
 - 只实现旧 `set_channel_manager()` 的扩展客户端继续由应用装配层回退调用；同时实现新旧能力的客户端只走新入口，避免重复订阅。
+
+## 托管实例的渠道同步
+
+- 每个客户端持有一个 `ManagedChannelSync`。客户端保留配置副本、事件订阅、信封预处理和连接获取，组件使用应用层传入的筛选与合并函数。未绑定规则时跳过首次下发，配置广播返回 `False`。
+- 单次和流式业务发送前，`ensure_current` 复用当前连接向未同步的内置沙箱发送完整快照。同步请求本身跳过此步。首次同步连续失败三次后暂停尝试，普通同步失败不拦截业务请求，取消继续向上传递。
+- `sync_channel_config` 仅向就绪的内置实例并发发送筛选后的变更。所有目标成功或无目标时保存合并后的完整快照。部分失败时保留上一份快照并撤销失败目标的同步标记。同步成功清除该沙箱的失败次数。
+- 每次保存非空全局配置时递增代次，重置快照、同步标记和失败次数。在途旧代结果不能写回新代状态。沙箱退役时只清理对应实例的标记和计数。
 
 ## 请求与资源边界
 
