@@ -1351,6 +1351,8 @@ async def test_business_delivery_cannot_hide_host_failure(tmp_path, business_bus
     host.stream = stream
 
     async def delivery(event, ops, next_handler):
+        if event.event_input.payload.get("state") == "accepted":
+            return await next_handler(event)
         return Dropped()
 
     business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
@@ -1392,6 +1394,29 @@ async def test_business_projection_cannot_hide_host_failure(tmp_path, business_b
     assert events[-1]["code"] == "INVALID_PROJECTION"
     assert not any(event["type"] == "RUN_FINISHED" for event in events)
     assert host.cancelled
+
+
+async def test_business_projection_dropped_invalid_payload_fails_closed(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import Dropped
+
+    app, host, _ = make_app(tmp_path)
+
+    async def stream(principal, sid, request_id, params):
+        yield {"event_type": "execution.status", "request_id": request_id, "state": "accepted"}
+        yield {"event_type": "chat.delta", "content": 123}
+
+    host.stream = stream
+
+    async def projection(event, ops, next_handler):
+        if event.event_input.payload.get("state") == "accepted":
+            return await next_handler(event)
+        return Dropped()
+
+    business_bus.register_event_handler("gateway.event_project", projection, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert events[-1]["type"] == "RUN_ERROR"
+    assert events[-1]["code"] == "HOST_PROTOCOL_ERROR"
 
 
 async def test_business_delivery_dropping_intermediate_delta_fails_closed(tmp_path, business_bus):

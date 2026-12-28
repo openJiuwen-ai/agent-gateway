@@ -577,6 +577,7 @@ def attach_ag_ui_routes(
                     raise AGUIError("terminal execution frame cannot be dropped", "INVALID_PROJECTION", 502)
                 if is_undroppable_payload(payload):
                     raise AGUIError("host fact cannot be dropped", "INVALID_PROJECTION", 502)
+                mapper.preview(deepcopy(payload))
                 return []
             if not isinstance(result, ProjectedFrames):
                 raise AGUIError("invalid AG-UI projection result", "INVALID_PROJECTION", 502)
