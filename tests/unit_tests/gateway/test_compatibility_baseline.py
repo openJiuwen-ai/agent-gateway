@@ -294,6 +294,8 @@ def _legacy_binding(client: GatewayWsClient, request_id: str) -> dict[str, Any]:
     return response["payload"]
 
 
+@pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.skipif(
     sys.platform == "win32",
     reason="SIGTERM graceful shutdown is not a Windows process contract",
@@ -324,6 +326,8 @@ def test_minimal_gateway_start_listeners_channels_and_sigterm(
             gateway.stop()
 
 
+@pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.skipif(
     sys.platform == "win32",
     reason="SIGTERM graceful shutdown is not a Windows process contract",

@@ -7396,12 +7396,26 @@ async def test_pending_register_is_retried_and_cleared() -> None:
 
 
 @pytest.mark.asyncio
-async def test_pending_register_survives_registry_outage() -> None:
+async def test_pending_register_survives_registry_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """注册中心持续不可用时保留标记，恢复后补登成功。
 
     不能因一次重试失败就放弃：补登的代价是一次 HTTP 请求，而放弃意味着
     该沙箱在 Gateway 重启后永久无人清理。
     """
+    backoff_globals = AgentOSRouterClient._call_registry_with_backoff.__globals__
+    delays: list[float] = []
+    real_asyncio = backoff_globals["asyncio"]
+
+    class _AsyncioWithoutRealSleep:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_asyncio, name)
+
+        async def sleep(self, delay: float) -> None:
+            delays.append(delay)
+
+    monkeypatch.setitem(backoff_globals, "asyncio", _AsyncioWithoutRealSleep())
     registry = FakeRegistryClient()
     client = _router_client(FakeAdxControlClient(), registry, AgentManager())
     info = AgentInfo(user_id="u1", agent_type="jiuwenswarm", sandbox_id="sbx-1")
@@ -7419,6 +7433,7 @@ async def test_pending_register_survives_registry_outage() -> None:
         await client.shutdown()
 
     assert first == 0 and kept, (first, kept)
+    assert delays == [1, 2, 4, 8, 16], delays
     assert second == 1 and cleared, (second, cleared)
 
 
