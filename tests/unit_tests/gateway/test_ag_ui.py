@@ -1361,6 +1361,39 @@ async def test_business_delivery_cannot_hide_host_failure(tmp_path, business_bus
     assert not any(event["type"] == "RUN_FINISHED" for event in events)
 
 
+@pytest.mark.parametrize("payload", [
+    {"event_type": "chat.error", "error": "late execution failure"},
+    {"event_type": "runtime.error", "error": "runtime failed"},
+    {"error": "failure without event type"},
+    {"event_type": "chat.ask_user_question"},
+    {"event_type": "execution.status", "state": "failed"},
+])
+async def test_business_projection_cannot_hide_host_failure(tmp_path, business_bus, payload):
+    from agent_gateway.extensions_v2.business_models import Dropped
+
+    app, host, _ = make_app(tmp_path)
+
+    async def stream(principal, sid, request_id, params):
+        host.inputs.append((principal, sid, request_id, params))
+        yield {"event_type": "execution.status", "request_id": request_id, "state": "accepted"}
+        yield {"request_id": request_id, **payload}
+
+    host.stream = stream
+
+    async def projection(event, ops, next_handler):
+        if event.event_input.payload.get("state") == "accepted":
+            return await next_handler(event)
+        return Dropped()
+
+    business_bus.register_event_handler("gateway.event_project", projection, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert events[-1]["type"] == "RUN_ERROR"
+    assert events[-1]["code"] == "INVALID_PROJECTION"
+    assert not any(event["type"] == "RUN_FINISHED" for event in events)
+    assert host.cancelled
+
+
 async def test_business_delivery_dropping_intermediate_delta_fails_closed(tmp_path, business_bus):
     from agent_gateway.extensions_v2.business_models import Dropped
 
@@ -1399,6 +1432,8 @@ async def test_business_delivery_dropped_late_delta_after_terminal_fails_closed(
 
     async def stream(principal, sid, request_id, params):
         yield {"event_type": "execution.status", "request_id": request_id, "state": "accepted"}
+        yield {"event_type": "chat.delta", "content": "hi"}
+        yield {"event_type": "chat.final", "content": "hi"}
         yield {"event_type": "execution.status", "request_id": request_id,
                "state": "completed", "pending_client_tools": []}
         yield {"event_type": "chat.delta", "content": "late"}
@@ -1406,7 +1441,7 @@ async def test_business_delivery_dropped_late_delta_after_terminal_fails_closed(
     host.stream = stream
 
     async def delivery(event, ops, next_handler):
-        if event.event_input.event == "chat.delta":
+        if event.event_input.event == "chat.delta" and event.event_input.payload.get("content") == "late":
             return Dropped()
         return await next_handler(event)
 
@@ -1695,7 +1730,7 @@ async def test_direct_response_frame_rejection_sends_no_frame(tmp_path, business
 
 
 async def test_no_handler_delivery_matches_baseline_stream(tmp_path, business_bus):
-    app, host, store = make_app(tmp_path)
+    app, _, store = make_app(tmp_path)
     async with client(app) as http:
         events = decode(await http.post(RUN_PATH, json=body()))
     assert events[0]["type"] == "RUN_STARTED"
