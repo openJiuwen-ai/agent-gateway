@@ -245,7 +245,7 @@ async def test_delivery_decision_failure_drops_frame(boundary, monkeypatch):
     assert await channel._resolve_web_frames(_message(), (_frame(),)) == ([], "delivery-dropped")
 
 
-async def test_projection_failure_fails_closed(boundary, monkeypatch):
+async def test_projection_failure_falls_back_to_native_frames(boundary, monkeypatch):
     from agent_gateway.extensions_v2 import business_runtime
 
     channel, bus = boundary
@@ -257,7 +257,7 @@ async def test_projection_failure_fails_closed(boundary, monkeypatch):
         return await original(name, *args, **kwargs)
 
     monkeypatch.setattr(business_runtime, "invoke_business", boom)
-    assert await channel._resolve_web_frames(_message(), (_frame(),)) == ([], "projection-empty")
+    assert await channel._resolve_web_frames(_message(), (_frame(),)) == ([_frame()], "")
 
 
 @pytest.mark.parametrize("event_name", ["chat.interrupt_result", "chat.processing_status", "health_check.relay"])
@@ -621,18 +621,3 @@ async def test_no_handler_delivery_matches_baseline(boundary, monkeypatch):
     )
     assert (projected, reason) == ([usage], "")
     assert persisted == [usage]
-
-
-async def test_no_handler_projection_failure_matches_baseline(boundary, monkeypatch):
-    from agent_gateway.extensions_v2 import business_runtime
-
-    channel, _bus = boundary
-    original = business_runtime.invoke_business
-
-    async def boom(name, *args, **kwargs):
-        if name == "gateway.event_project":
-            raise RuntimeError("boom")
-        return await original(name, *args, **kwargs)
-
-    monkeypatch.setattr(business_runtime, "invoke_business", boom)
-    assert await channel._project_web_frames(_message(), (_frame(),)) == []

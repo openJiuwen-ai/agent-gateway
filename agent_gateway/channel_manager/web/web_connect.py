@@ -2424,9 +2424,10 @@ class WebChannel(BaseWsChannel):
             result = await invoke_business("gateway.event_project", source, project)
         except Exception:  # noqa: BLE001
             logger.exception(
-                "[WebChannel] event projection failed, dropping frame: event=%s", source.event,
+                "[WebChannel] event projection failed, falling back to native frames: event=%s",
+                source.event,
             )
-            return [], allowed_groups, "projection-empty"
+            return list(frames), allowed_groups, ""
         if isinstance(result, Rejected):
             logger.warning(
                 "[WebChannel] event projection rejected: event=%s code=%s message=%s",
