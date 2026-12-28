@@ -1,0 +1,78 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+from unittest.mock import AsyncMock
+
+import pytest
+
+from agent_gateway.extensions.runtime_management_extension import runtime_routed_client as runtime
+from agent_gateway.southbound.adx import AdxIngress
+from agent_gateway.southbound.control.interfaces import TargetRequest
+from agent_gateway.southbound.control.runtime import FatalRouteError, RouteResult, RuntimeTargetControl
+from agent_gateway.southbound.data import http_sse
+
+
+@pytest.fixture
+def policy(monkeypatch):
+    monkeypatch.setenv("GATEWAY_RUNTIME_ADX_ENABLED", "true")
+    monkeypatch.setenv("GATEWAY_RUNTIME_ADX_INGRESS_URL", "https://ingress")
+    monkeypatch.setenv("GATEWAY_RUNTIME_ADX_AGENT_PORT", "8766")
+    monkeypatch.setenv("GATEWAY_RUNTIME_ADX_INGRESS_KEY", "test-only")
+    return AdxIngress.from_env()
+
+
+@pytest.mark.parametrize("base", [
+    "http://ingress/a/8766", "https://ingress.evil/a/8766", "https://u@ingress/a/8766",
+    "https://ingress/b/8766", "https://ingress/a/65501", "https://ingress/a%2fb/8766",
+    "https://ingress/a/8766?token=secret", "https://ingress/a/8766#fragment",
+])
+@pytest.mark.asyncio
+async def test_invalid_route(policy, base):
+    route = AsyncMock()
+    route.route.return_value = RouteResult(base + "/api/v1/events/stream", "a", "r")
+    with pytest.raises(FatalRouteError, match="invalid ADX route"):
+        await RuntimeTargetControl(route, policy).resolve_target(TargetRequest())
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("ENABLED", "maybe"), ("INGRESS_URL", "http://ingress"), ("INGRESS_URL", "https://host/path"),
+    ("INGRESS_KEY", ""), ("INGRESS_KEY", "test\nkey"), ("AGENT_PORT", "65536"),
+])
+def test_invalid_config(monkeypatch, policy, name, value):
+    monkeypatch.setenv("GATEWAY_RUNTIME_ADX_" + name, value)
+    with pytest.raises(ValueError):
+        AdxIngress.from_env()
+
+
+def test_runtime_only_and_rpc_token(policy, monkeypatch):
+    monkeypatch.setenv("JIUWENSWARM_AGENT_RPC_TOKEN", "ab" * 32)
+    extra = {"x-agent-rpc-token": "spoof"}
+    direct = http_sse.HttpSseConnection(extra_headers=extra)
+    assert direct._request_headers() == {"X-Agent-RPC-Token": "ab" * 32}
+    routed = http_sse.HttpSseConnection(adx=policy, extra_headers=extra)
+    root = "https://ingress/a/8766/api/v1"
+    assert routed._request_headers({}, root, root + "/health") == {
+        "X-Agent-RPC-Token": "ab" * 32, "X-Auth": "test-only",
+    }
+
+
+def test_guard(policy):
+    root = "https://ingress/a/8766/api/v1"
+    assert "test-only" not in repr(policy)
+    for header in ("aUtHoRization", "x-AUTH", "Host", "X-ADX-Auth"):
+        with pytest.raises(ValueError):
+            policy.authorize(root, root + "/health", {header: "conflict"})
+    for url in ("https://evil/", root.replace("/a/", "/b/") + "/health", root + "/%2e%2e/other"):
+        with pytest.raises(ValueError):
+            policy.authorize(root, url, {})
+    with pytest.raises(ValueError):
+        runtime.RuntimeRoutedAgentClient(http_client=AsyncMock())
+
+
+@pytest.mark.asyncio
+async def test_adx_rejects_route_binding(policy):
+    route = AsyncMock()
+    route.route.return_value = RouteResult(
+        "https://ingress/a/8766/api/v1/events/stream", "a", "r", mtls_binding_id="other",
+    )
+    with pytest.raises(FatalRouteError, match="mTLS"):
+        await RuntimeTargetControl(route, policy).resolve_target(TargetRequest())

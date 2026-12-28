@@ -20,6 +20,7 @@ from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 
 from agent_gateway.common.request_identity import web_routing_identity
+from agent_gateway.southbound.adx import AdxIngress
 from agent_gateway.southbound.control.interfaces import TargetControl, TargetRequest
 from agent_gateway.southbound.control.runtime import (
     FatalRouteError,
@@ -358,6 +359,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
     def __init__(
         self,
         *,
+        adx: AdxIngress | None = None,
         route_client: RuntimeSessionRouteClient | None = None,
         link_profile: LinkProfile | None = None,
         authorize: Callable[[E2AEnvelope], Awaitable[tuple[str, str, str] | None]],
@@ -367,18 +369,23 @@ class DelegatedAgentClient(SouthboundAgentClient):
         touch_interval_seconds: float = _TOUCH_INTERVAL_SECONDS,
         route_attempts: int = _ROUTE_ATTEMPTS,
     ) -> None:
+        if adx and (link_profile is not None or http_client is not None):
+            raise ValueError("ADX requires dedicated HTTPS clients without link mTLS")
+        self._adx = adx
+        options = {"adx": adx} if adx else {}
         self._route = route_client or RuntimeSessionRouteClient(link_profile=link_profile)
-        self._target_control: TargetControl = RuntimeTargetControl(self._route)
+        self._target_control: TargetControl = RuntimeTargetControl(self._route, adx)
         self._owns_route = route_client is None
         self._authorize = authorize
         self._prepare_envelope = prepare_envelope
-        self._http = http_client if http_client is not None else http_factory()
+        self._http = http_client if http_client is not None else http_factory(**options)
+        self._routeless_http = http_factory() if adx else self._http
         self._owns_http = http_client is None
         self._touch_interval_seconds = max(0.0, float(touch_interval_seconds))
         self._route_attempts = max(1, int(route_attempts))
         self._connected = False
         self._on_server_push: Callable[[dict[str, Any]], Awaitable[None]] | None = None
-        self._push_pool = EndpointPushPool(lambda: http_factory(retry_push_connect=False))
+        self._push_pool = EndpointPushPool(lambda: http_factory(retry_push_connect=False, **options))
         self._pod_clients = self._push_pool.clients  # compatibility with readiness observers
         self._rpc_origins = RpcOriginTable(logger)
         self._last_rebind_warn = 0.0   # rebind 降级告警节流（滚动期旧 runtime 404 防刷屏）
@@ -479,10 +486,12 @@ class DelegatedAgentClient(SouthboundAgentClient):
         await self._push_pool.close()
         self._rpc_origins.clear()
         if self._owns_http:
-            try:
-                await self._http.disconnect()
-            except Exception as exc:
-                logger.warning("Failed to disconnect HTTP client: %s", exc)
+            clients = (self._http, self._routeless_http) if self._adx else (self._http,)
+            for client in clients:
+                try:
+                    await client.disconnect()
+                except Exception as exc:
+                    logger.warning("Failed to disconnect HTTP client: %s", exc)
         if self._owns_route:
             try:
                 await self._route.aclose()
@@ -523,7 +532,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
         if _is_routeless_envelope(envelope):
             base_url = _routeless_base_or_raise(envelope.method)
             try:
-                return await self._http.send_request(
+                return await self._routeless_http.send_request(
                     envelope, base_url=base_url, timeout=timeout,
                 )
             except Exception as exc:  # noqa: BLE001
@@ -691,7 +700,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
         self._prepare_envelope(envelope)
         if _is_routeless_envelope(envelope):
             base_url = _routeless_base_or_raise(str(envelope.method or ""))
-            async for chunk in self._http.send_request_stream(
+            async for chunk in self._routeless_http.send_request_stream(
                 envelope, base_url=base_url
             ):
                 yield chunk
@@ -1000,6 +1009,8 @@ class DelegatedAgentClient(SouthboundAgentClient):
             text = (candidate or "").strip()
             if text and text not in ordered:
                 ordered.append(text)
+        if self._adx:
+            return ordered
         pooled = await self._push_pool.endpoints()
         for base in pooled:
             if base and base not in ordered:
@@ -1158,12 +1169,17 @@ class DelegatedAgentClient(SouthboundAgentClient):
         bases: set[str] = set()
 
         def _add(raw: Any) -> None:
+            if self._adx:
+                self._adx.validate_base(raw)
+                bases.add(raw)
+                return
             origin = _origin_http_base(raw)
             if origin:
                 bases.add(origin)
 
         try:
-            _add(_default_http_base())
+            if not self._adx:
+                _add(_default_http_base())
         except Exception:  # noqa: BLE001
             logger.debug("[RuntimeRouted] default http base unavailable", exc_info=True)
         for endpoint in await self._push_pool.endpoints():

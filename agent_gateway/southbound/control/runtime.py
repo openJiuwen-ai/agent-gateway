@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from agent_gateway.enterprise.plane import require_gateway_link_profile
+from agent_gateway.southbound.adx import AdxIngress
 from agent_gateway.southbound.contracts import ConnectionTarget, TransportKind
 from agent_gateway.southbound.control.interfaces import DelegatedControl, ResolvedTarget, TargetRequest
 
@@ -73,8 +74,9 @@ class AgentAdmissionError(FatalRouteError):
 class RuntimeTargetControl:
     """Adapt the Runtime session API to the shared target contract."""
 
-    def __init__(self, client: DelegatedControl[RouteResult]) -> None:
+    def __init__(self, client: DelegatedControl[RouteResult], adx: AdxIngress | None = None) -> None:
         self._client = client
+        self._adx = adx
 
     async def resolve_target(self, request: TargetRequest) -> ResolvedTarget:
         result = await self._client.route(
@@ -84,6 +86,15 @@ class RuntimeTargetControl:
             request_id=request.request_id,
             user_id=request.user_id,
         )
+        if self._adx:
+            if result.mtls_deployment_id or result.mtls_binding_id or result.mtls_binding_epoch:
+                raise FatalRouteError("ADX cannot use link mTLS binding", code="VALIDATION")
+            try:
+                endpoint = self._adx.endpoint(result.pod_id, result.pod_sse_url)
+            except ValueError:
+                raise FatalRouteError("invalid ADX route", code="VALIDATION") from None
+            target = ConnectionTarget(TransportKind.HTTP_SSE, endpoint, instance_id=result.pod_id)
+            return ResolvedTarget(target, result.request_id)
         parsed = urlsplit((result.pod_sse_url or "").strip())
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise FatalRouteError("invalid pod_sse_url", code="VALIDATION")
@@ -203,10 +214,8 @@ class RuntimeSessionRouteClient:
                 code="VALIDATION",
             )
         logger.debug(
-            "[SessionRoute] routed: session=%s pod=%s url=%s request_id=%s",
+            "[SessionRoute] routed: session=%s request_id=%s",
             session_id,
-            pod_id,
-            pod_sse_url,
             request_id,
         )
         result = RouteResult(

@@ -28,6 +28,7 @@ from e2a.wire_codec import (
 )
 
 from agent_gateway.enterprise.plane import require_gateway_link_profile
+from agent_gateway.southbound.adx import AdxIngress
 from agent_gateway.southbound.data.rest_map import (
     AssembledRestRequest,
     HttpMethodNotHandled,
@@ -243,8 +244,12 @@ class HttpSseConnection:
         link_profile: LinkProfile | None = None,
         retry_push_connect: bool = True,
         extra_headers: dict[str, str] | None = None,
+        adx: AdxIngress | None = None,
     ) -> None:
         require_gateway_link_profile(link_profile)
+        if adx and (link_profile is not None or http_client is not None):
+            raise ValueError("ADX requires a dedicated HTTPS client")
+        self._adx = adx
         self._timeout_s = float(timeout_s)
         self._http = http_client
         self._owns_http = http_client is None
@@ -275,7 +280,9 @@ class HttpSseConnection:
     async def _assemble_request(self, envelope: E2AEnvelope, api_root: str):
         return assemble_rest_request(envelope, base_url=api_root)
 
-    def _request_headers(self, headers: dict[str, str] | None = None) -> dict[str, str]:
+    def _request_headers(
+        self, headers: dict[str, str] | None = None, root: str = "", url: str = "",
+    ) -> dict[str, str]:
         merged = dict(self._extra_headers)
         merged.update(headers or {})
         if self._link_profile is not None:
@@ -286,7 +293,13 @@ class HttpSseConnection:
             token = agent_rpc_token()
             if token:
                 merged["X-Agent-RPC-Token"] = token
+        if self._adx:
+            self._adx.authorize(root, url, merged)
         return merged
+
+    def _rest_headers(self, request: AssembledRestRequest, base_url: str | None) -> dict[str, str]:
+        root = self._resolve_api_root(base_url) if self._adx else ""
+        return self._request_headers(request.headers, root, request.url)
 
     def set_or_update_server_config(
         self,
@@ -352,6 +365,8 @@ class HttpSseConnection:
 
     def _resolve_api_root(self, base_url: str | None) -> str:
         if base_url:
+            if self._adx:
+                self._adx.validate_base(base_url)
             # 企业路由可能直接给某个 Pod 的地址，不先走 connect。
             # 强制模式时这里同样改地址，避免用明文 HTTP 绕过。
             if self._link_profile is not None:
@@ -362,6 +377,8 @@ class HttpSseConnection:
         return self._api_root
 
     async def connect(self, uri: str) -> None:
+        if self._adx:
+            self._adx.validate_base(uri)
         if self._link_profile is not None:
             uri = self._link_profile.endpoint(uri, role="agentserver")
         if self._running:
@@ -379,7 +396,7 @@ class HttpSseConnection:
         logger.info("[HttpSseAgentServerClient] 正在连接: %s", health_url)
         response = await self._http.get(
             health_url,
-            headers=self._request_headers({"Accept": "application/json"}),
+            headers=self._request_headers({"Accept": "application/json"}, self._api_root, health_url),
         )
         payload: dict[str, Any] = {}
         try:
@@ -507,7 +524,7 @@ class HttpSseConnection:
             response = await http.request(
                 assembled.verb,
                 assembled.url,
-                headers=self._request_headers(assembled.headers),
+                headers=self._rest_headers(assembled, base_url),
                 json=assembled.json_body,
                 params=assembled.query,
                 **(
@@ -609,7 +626,7 @@ class HttpSseConnection:
             async with http.stream(
                 assembled.verb,
                 assembled.url,
-                headers=self._request_headers(assembled.headers),
+                headers=self._rest_headers(assembled, base_url),
                 json=assembled.json_body,
                 params=assembled.query,
                 timeout=timeout,
@@ -750,7 +767,7 @@ class HttpSseConnection:
                     "GET",
                     url,
                     headers=self._request_headers(
-                        {"X-Jiuwen-Push-Consumer": "gateway"}
+                        {"X-Jiuwen-Push-Consumer": "gateway"}, api_root, url
                     ),
                     timeout=timeout,
                 ) as response:

@@ -159,3 +159,18 @@ System directories and existing logs remain in place; logs are neither moved nor
 - [Documentation home](../../README.md)
 - [Quick Start](../tutorial/01-quick-start.md)
 - [Multiple instances](../how-to/run-multiple-instances.md)
+
+## Native ADX ingress in Runtime mode
+
+Set these variables with `GATEWAY_AGENT_CLIENT_MODE=runtime` and restart Gateway. Each process uses one tenant and one AgentServer port.
+
+| Variable | Meaning |
+|---|---|
+| `GATEWAY_RUNTIME_ADX_ENABLED` | Defaults to false. Set true to enable. |
+| `GATEWAY_RUNTIME_ADX_INGRESS_URL` | Required when enabled. Trusted HTTPS origin such as `https://ingress.example.org`, optionally with an ingress port. |
+| `GATEWAY_RUNTIME_ADX_AGENT_PORT` | AgentServer HTTP port inside the sandbox. Defaults to 8766. |
+| `GATEWAY_RUNTIME_ADX_INGRESS_KEY` | Required when enabled. Inject the tenant ingress key through a secret manager. |
+
+Runtime must return `{origin}/{pod_id}/{agent_port}/api/v1/events/stream`. Gateway sends X-Auth only to validated instances. Runtime control requests and routeless operations omit the key. The HTTP client must trust the ingress certificate. Enforced link mTLS is incompatible with this mode.
+
+These settings apply only to delegated Runtime routing. Static HTTP and the managed `adx_router` client ignore them. Explicit management broadcasts use full instance addresses and exclude the default routeless address. If you set `JIUWENSWARM_AGENT_RPC_TOKEN`, configure matching service credentials on Gateway and the target AgentServer.

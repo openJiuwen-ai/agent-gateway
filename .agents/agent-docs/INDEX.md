@@ -637,6 +637,8 @@ generated: true
 | [D-20261210-0927-gateway-forwarding-perf](designs/active/D-20261210-0927-gateway-forwarding-perf/design.md) | D | Gateway 转发性能基线设计 | Yoggaboomin | — |
 | [F_20261224_1535_retire-websocket-client](features/F_20261224_1535_retire-websocket-client.md) | F | 退役 WebSocket 兼容客户端并明确南向发送契约 | zhuyutong | 无独立 D：沿用 GitCode 议题 477 已确认的第三阶段，未另建独立设计。 |
 | [F_20261225_1631_southbound-readability](features/F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
+| [F_20261228_1645_runtime-adx](features/F_20261228_1645_runtime-adx.md) | F | Runtime 委托路由接入 ADX | neatline | 无独立 D：按 AIDC 首轮已确认的单租户接口任务实施，沿用 HTTP/SSE 协议。 |
+| [S_05_runtime-adx](specs/southbound/S_05_runtime-adx.md) | S | Runtime 原生 ADX 数据面 | neatline | — |
 
 <a id="module-southbound-control"></a>
 

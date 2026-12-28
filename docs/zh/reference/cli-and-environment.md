@@ -139,3 +139,18 @@ health_check:
 - [返回文档首页](../../README.md)
 - [快速开始](../tutorial/01-quick-start.md)
 - [单机多实例](../how-to/run-multiple-instances.md)
+
+## Runtime 模式使用 ADX 原生入口
+
+在 `GATEWAY_AGENT_CLIENT_MODE=runtime` 下设置以下环境变量，修改后重启 Gateway。单个进程使用一个租户和一个业务端口。
+
+| 变量 | 说明 |
+|---|---|
+| `GATEWAY_RUNTIME_ADX_ENABLED` | 默认 false，设置 true 启用 |
+| `GATEWAY_RUNTIME_ADX_INGRESS_URL` | 启用时必填，受信 HTTPS 来源，如 `https://ingress.example.org`，可指定入口端口 |
+| `GATEWAY_RUNTIME_ADX_AGENT_PORT` | 沙箱内 AgentServer HTTP 端口，默认 8766 |
+| `GATEWAY_RUNTIME_ADX_INGRESS_KEY` | 启用时必填，通过密钥管理服务注入租户入口密钥 |
+
+Runtime 返回的 SSE 地址须为 `{来源}/{pod_id}/{业务端口}/api/v1/events/stream`。Gateway 仅向校验通过的实例发送 X-Auth。路由管理和无路由操作不携带该密钥。证书必须受 HTTP 客户端信任。启用强制链路 mTLS 时无法同时启用此入口。
+
+该配置仅适用于 Runtime 委托路由。静态 HTTP 和一体机 `adx_router` 不读取此配置。显式管理广播按完整实例地址发送，排除默认无路由地址。若已配置 `JIUWENSWARM_AGENT_RPC_TOKEN`，请保证目标 AgentServer 的服务凭据与 Gateway 一致。

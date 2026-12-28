@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
 from types import SimpleNamespace
 
@@ -207,8 +206,6 @@ async def test_session_delete_results_missing_ok_default_success(monkeypatch):
 
 
 def _http_client(assembled):
-    client = HttpSseConnection.__new__(HttpSseConnection)
-
     async def prepare(envelope, base_url, is_stream):
         return assembled
 
@@ -219,12 +216,8 @@ def _http_client(assembled):
         def stream(self, *args, **kwargs):
             return _OpenStream()
 
+    client = HttpSseConnection(http_client=_Http())
     client._prepare_rest_call = prepare
-    client._ensure_http = lambda: _Http()
-    client._request_headers = lambda headers: headers
-    client._cancelled_request_ids = set()
-    client._cleanup_tasks = set()
-    client._stream_lock = asyncio.Lock()
     return client
 
 
