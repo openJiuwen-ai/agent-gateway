@@ -503,6 +503,7 @@ generated: true
 | [F_20261224_2005_managed-ws-attempt](F_20261224_2005_managed-ws-attempt.md) | F | 托管 WebSocket 建连结果与追踪归属一同登记和清理 | mingo007 | 无独立 D：只合并连接池内部同一次建连的两份登记，不改变南向接口、重试、复用或关闭规则。 |
 | [F_20261225_1252_websocket-disconnect-callback-ownership](F_20261225_1252_websocket-disconnect-callback-ownership.md) | F | 南向 WebSocket 断连回调任务所有权 | mingo007 | 无独立 D：单组件内的生命周期归属修复，沿用现有断连通知契约，不涉及独立方案选择或跨模块装配，因此无需独立设计。 |
 | [F_20261225_1631_southbound-readability](F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
+| [F_20261228_2050_websocket-cancel-expiry](F_20261228_2050_websocket-cancel-expiry.md) | F | WebSocket 按请求 ID 持有取消标记的到期动作 | mingo007 | 无独立 D：仅整理南向数据面内部到期动作的归属，不调整协议、业务重试、超时或队列分发契约。 |
 
 <a id="module-southbound-orchestration"></a>
 
