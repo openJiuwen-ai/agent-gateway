@@ -1217,6 +1217,94 @@ async def test_unified_runtime_state_transitions(monkeypatch):
         await _close(owner)
 
 
+@pytest.mark.parametrize('outcome', ['raise', 'exit', 'keep_running'])
+async def test_start_task_publishes_state_before_completion_callbacks(outcome):
+    from agent_gateway.application.channel_runtime import ChannelSpec, LifecycleState, constant_factory
+
+    owner, _ = _owner()
+    failed = Mock()
+    owner._start_failed_hooks['ssh'] = failed
+    key = ChannelKey('ssh', 'default')
+    finishing = asyncio.Event()
+    callbacks_done = asyncio.Event()
+    error = RuntimeError('start failed')
+
+    async def start():
+        # Wake the observer before the task queues its done callbacks.
+        finishing.set()
+        if outcome == 'raise':
+            raise error
+
+    channel = SimpleNamespace(
+        channel_id='ssh', on_message=Mock(), start=start, stop=AsyncMock(),
+        _running=outcome == 'keep_running',
+    )
+    try:
+        rt = await owner.mount_runtime(ChannelSpec(key, {}, constant_factory(channel)))
+        rt.start_task.add_done_callback(lambda _: callbacks_done.set())
+        async with asyncio.timeout(2):
+            await finishing.wait()
+        assert rt.start_task.done()
+        assert not callbacks_done.is_set()
+        failed.assert_not_called()
+        if outcome == 'keep_running':
+            assert rt.state is LifecycleState.RUNNING and rt.last_error is None
+        else:
+            assert rt.state is LifecycleState.FAILED
+            assert rt.last_error
+        if outcome == 'raise':
+            assert rt.last_error == str(error)
+            assert rt.start_task.exception() is error
+        async with asyncio.timeout(2):
+            await callbacks_done.wait()
+        if outcome == 'raise':
+            failed.assert_called_once_with(error)
+        else:
+            failed.assert_not_called()
+    finally:
+        await _close(owner)
+
+
+@pytest.mark.parametrize('outcome', ['raise', 'exit', 'keep_running'])
+async def test_background_start_completion_cannot_overwrite_stopped_runtime(outcome):
+    from agent_gateway.application.channel_runtime import ChannelSpec, LifecycleState, constant_factory
+
+    owner, manager = _owner()
+    key = ChannelKey('dingtalk', 'default')
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def start():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await release.wait()
+            if outcome == 'raise':
+                raise RuntimeError('late failure') from None
+
+    channel = SimpleNamespace(
+        channel_id='dingtalk', app_id='default', on_message=Mock(), start=start,
+        stop=AsyncMock(), _running=outcome == 'keep_running',
+    )
+    try:
+        rt = await owner.mount_runtime(ChannelSpec(key, {}, constant_factory(channel)))
+        async with asyncio.timeout(2):
+            await started.wait()
+        await owner.unmount_runtime(key, background_wait=True)
+        assert not rt.start_task.done()
+        assert rt.state is LifecycleState.STOPPED
+        assert manager.get_by_key(key) is None
+    finally:
+        release.set()
+        await _close(owner)
+
+    assert rt.start_task.done()
+    assert rt.state is LifecycleState.STOPPED
+    assert rt.last_error is None
+    channel.stop.assert_awaited_once()
+
+
 async def test_duplicate_instance_key_skips_duplicate_app(monkeypatch):
     module = importlib.import_module('agent_gateway.channel_manager.im_platforms.xiaoyi.xiaoyi_connect')
     instances = []

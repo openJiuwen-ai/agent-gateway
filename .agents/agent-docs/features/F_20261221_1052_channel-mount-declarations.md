@@ -74,3 +74,10 @@ design_note: "方案二（统一启动期通道挂载模型）实施记录；前
 
 - 方案二之外的运行时配置 reconcile 业务语义、消息入站/出站管道与 A2A 数据面保持不动。
 - 当前环境 `openjiuwen` 版本需同步到上游源码对应版本后复跑原版 ST（`st_test/testcases_gateway/test_gateway_optional_channels_lifecycle.py`）与全量启动黑盒测试。
+
+## 2026-12-26 自监听渠道的启动状态归属
+
+`OptionalChannels._run_channel` 在任务完成前写入运行结果，开始卸载后由停止流程维护状态。
+完成回调只消费任务异常并通知原失败钩子。本次在 `0aca99c8d` 和候选上复跑原版可选渠道
+进程级 ST 均通过；没有重验全量启动黑盒测试。复现、取舍与验证见
+[启动任务与卸载的状态竞争](../bugfix/application/B_20261226_1845_channel-start-state.md)。
