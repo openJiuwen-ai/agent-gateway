@@ -80,6 +80,13 @@ class PushFramesWebSocket:
     async def close(self) -> None:
         pass
 
+    def enqueue_push(self, index: int) -> None:
+        self.frames.put_nowait(json.dumps({
+            "index": index, "request_id": f"request-{index}",
+            "body": {"turn_request_id": "shared-turn"},
+            "metadata": {E2A_WIRE_SERVER_PUSH_KEY: True},
+        }))
+
 
 class AgentClientHarness(WebSocketConnection):
     def set_ws_for_test(self, ws) -> None:
@@ -315,6 +322,91 @@ async def test_server_push_frames_keep_wire_order_when_first_handler_waits(
         receiver.cancel()
         await receiver
         await client.disconnect()
+
+
+@pytest.fixture
+async def push_receiver():
+    client = AgentClientHarness()
+    ws = PushFramesWebSocket()
+    client.set_ws_for_test(ws)
+    client.set_running_for_test(True)
+    receiver = asyncio.create_task(client.run_message_receiver_loop_for_test())
+    try:
+        yield client, ws
+    finally:
+        receiver.cancel()
+        await asyncio.gather(receiver, return_exceptions=True)
+        await client.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["stop_push", "disconnect"])
+async def test_stopping_push_drains_previous_frame_before_tail_starts(push_receiver, stop):
+    client, ws = push_receiver
+    first = asyncio.get_running_loop().create_future()
+    release = asyncio.Event()
+    handled = []
+
+    async def slow_handler(frame):
+        handled.append(frame["index"])
+        if frame["index"] == 1:
+            first.set_result(asyncio.current_task())
+            await release.wait()
+
+    client.set_server_push_handler(slow_handler)
+    ws.enqueue_push(1)
+    ws.enqueue_push(2)
+    try:
+        async with asyncio.timeout(_OUTER_WAIT_TIMEOUT):
+            # recv() wakes us before the second delivery task starts waiting on the first.
+            await ws.read_both.wait()
+            running = await first
+            await getattr(client, stop)()
+            assert running.cancelled()
+            assert handled == [1]
+            if stop == "stop_push":
+                resumed = asyncio.Queue()
+                client.set_server_push_handler(resumed.put)
+                ws.enqueue_push(3)
+                assert (await resumed.get())["index"] == 3
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_new_push_does_not_wait_on_already_cancelled_handler(push_receiver):
+    client, ws = push_receiver
+    handled = asyncio.Queue()
+
+    async def on_push(frame):
+        if frame["index"] == 1:
+            # The receiver wakes before the cancelled task's done callbacks.
+            ws.enqueue_push(2)
+            raise asyncio.CancelledError
+        handled.put_nowait(frame["index"])
+
+    client.set_server_push_handler(on_push)
+    ws.enqueue_push(1)
+    assert await asyncio.wait_for(handled.get(), _OUTER_WAIT_TIMEOUT) == 2
+
+
+@pytest.mark.asyncio
+async def test_push_handler_can_unsubscribe_with_a_successor_waiting(push_receiver):
+    client, ws = push_receiver
+    stopped = asyncio.Event()
+    handled = []
+
+    async def unsubscribe(frame):
+        handled.append(frame["index"])
+        await asyncio.sleep(0)  # Let the next frame wait on this handler.
+        await client.stop_push()
+        stopped.set()
+
+    client.set_server_push_handler(unsubscribe)
+    ws.enqueue_push(1)
+    ws.enqueue_push(2)
+    await asyncio.wait_for(stopped.wait(), _OUTER_WAIT_TIMEOUT)
+    assert handled == [1]
 
 
 @pytest.mark.asyncio

@@ -661,6 +661,8 @@ generated: true
 | [F_20261225_1631_southbound-readability](features/F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 | [B_20261209_1436_enterprise_export_download](bugfix/channel_manager/B_20261209_1436_enterprise_export_download.md) | B | 企业版资产导出下载 400/502，且 HTTP 北向仅企业版挂载 | whds5279 | 无独立 D：企业平面 download 按 token/url 分流，缺路由三元组改为 400，资产 HTTP 北向只在企业版挂载。 |
 | [B_20261221_1122_team-catalog-quota-deleted-session](bugfix/southbound/B_20261221_1122_team-catalog-quota-deleted-session.md) | B | 企业版团队目录态 team.list 被网关亲和号带入会话分支 | zmingh | 无独立 D：无独立 D，跨两仓定点修复；Worker 侧分发与生命周期守卫见 jiuwenswarm B_20261221_1122_team-catalog-quota-deleted-session。 |
+| [B_20261226_1931_websocket-push-task-owner](bugfix/southbound/B_20261226_1931_websocket-push-task-owner.md) | B | WebSocket 退订时遗漏同轮推送任务 | mingo007 | 无独立 D：按现有 WebSocket 连接规约修复推送任务收尾，不改变接口、线协议或排序键。 |
+| [B_20261226_1941_http-sse-cancellation-owner](bugfix/southbound/B_20261226_1941_http-sse-cancellation-owner.md) | B | HTTP 流重试后旧清理任务提前解除迟到帧过滤 | mingo007 | 无独立 D：仅修正 HTTP 连接内取消标记与到期清理的归属，沿用原有重试条件、两秒窗口和帧格式。 |
 | [S_04_websocket-connection](specs/southbound/S_04_websocket-connection.md) | S | 南向 WebSocket 连接规约 | mingo007 | — |
 
 <a id="module-southbound-orchestration"></a>

@@ -11,6 +11,9 @@
 也不复制母仓 jiuwenswarm 的产品逻辑；代码层面禁止反向 import jiuwenswarm（守卫脚本 `scripts/check_no_jiuwenswarm_import.py`）。
 上游 `openjiuwen`（agent-core）与 `openjiuwen-e2a`（agent-protocol）在 `[tool.uv.sources]` 以 git+rev 钉住。
 
+上述渠道列表描述现有架构，不代表所有渠道都需要同步新增能力。跨渠道一致性检视以
+根 [AGENTS.md 的维护范围](../../../../AGENTS.md#maintenance-scope) 为准。
+
 ## 模块与依据导航
 
 表中路径均为当前真实存在的入口。先读变更所在模块，再向下读取实际影响的子目录。

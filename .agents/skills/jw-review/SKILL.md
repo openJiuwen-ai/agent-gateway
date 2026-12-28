@@ -17,6 +17,9 @@ agent-core（openjiuwen）与 agent-protocol 是以 git+rev 钉住的上游依�
 本仓禁止反向 import jiuwenswarm。检视时区分网关通用契约与渠道/企业版策略，
 不把某一个渠道的实现习惯直接提升为网关约束。
 
+检视新增能力时，按根 [AGENTS.md 的维护范围](../../../AGENTS.md#maintenance-scope) 判断哪些渠道需要适配，
+不将停止维护渠道未同步新增能力视为遗漏。
+
 模块定位、真实入口与专属关注点按 [仓库技术参考](references/technical-route.md) 选择读取。
 该参考注明来源版本，作为导航；具体 API、字段与状态必须对照待审版本核实。
 范围固定、证据核对、问题输出和复查按 [检视流程补充](references/review-workflow.md) 执行。
