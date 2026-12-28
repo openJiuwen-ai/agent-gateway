@@ -406,7 +406,7 @@ def test_new_resource_write_method_does_not_bypass_expiry(enterprise_env):
 
 
 def test_personal_edition_rejects_runtime(monkeypatch):
-    from agent_gateway.agent_client_mode import (
+    from agent_gateway.southbound.clients.mode import (
         AgentClientModeError,
         validate_agent_client_configuration,
     )
@@ -418,14 +418,14 @@ def test_personal_edition_rejects_runtime(monkeypatch):
 
 
 def test_enterprise_edition_allows_runtime(monkeypatch):
-    from agent_gateway.agent_client_mode import validate_agent_client_configuration
+    from agent_gateway.southbound.clients.mode import validate_agent_client_configuration
 
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
     validate_agent_client_configuration({}, mode="runtime")
 
 
 def test_personal_edition_allows_websocket(monkeypatch):
-    from agent_gateway.agent_client_mode import validate_agent_client_configuration
+    from agent_gateway.southbound.clients.mode import validate_agent_client_configuration
 
     monkeypatch.delenv("JIUWENSWARM_EDITION", raising=False)
     validate_agent_client_configuration({}, mode="")

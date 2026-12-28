@@ -33,7 +33,7 @@ from agent_gateway.routing.e2a_proxy import (
     proxy_unary_request,
 )
 from agent_gateway.southbound.data.websocket import DuplicateRequestIdError, WebSocketConnection
-from agent_gateway.southbound.orchestration.static.client import build_static_client
+from agent_gateway.southbound.clients.static.client import build_static_client
 
 
 class FakeChannel:

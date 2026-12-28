@@ -4,8 +4,8 @@ title: AgentOS 实例创建准入规约
 type: S
 author: ruiqiang2
 author_email: renruiqiang@huawei.com
-modules: [southbound/orchestration]
-files: [agent_gateway/southbound/orchestration/agent_manager.py, agent_gateway/southbound/orchestration/managed_router.py]
+modules: [southbound/clients/managed]
+files: [agent_gateway/southbound/clients/managed/agent_manager.py, agent_gateway/southbound/clients/managed/router.py]
 ---
 
 # AgentOS 实例创建准入规约

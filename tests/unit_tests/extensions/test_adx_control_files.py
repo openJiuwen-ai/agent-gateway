@@ -100,7 +100,7 @@ async def test_managed_adx_client_mounts_file_routes(monkeypatch):
     from fastapi import FastAPI
     from agent_gateway.channel_manager.web.container_file_http import attach_container_file_routes
     from agent_gateway.extensions.agentos.agentos_router.router_client import AgentOSRouterClient
-    from agent_gateway.southbound.orchestration.managed.router import ManagedRouter
+    from agent_gateway.southbound.clients.managed.router import ManagedRouter
 
     router, control = _files(monkeypatch, auth_client=_business_authenticator())
     assert not isinstance(router, AgentOSRouterClient)
@@ -123,7 +123,7 @@ async def test_managed_adx_client_mounts_file_routes(monkeypatch):
 
 @pytest.mark.parametrize('connected', [True, False])
 async def test_gateway_health_check_is_mocked_without_activation(monkeypatch, connected):
-    from agent_gateway.southbound import client as southbound
+    from agent_gateway.southbound.clients import base as southbound
     from agent_gateway.health_check import (
         HEALTH_CHECK_OK,
         GatewayHealthCheckService,

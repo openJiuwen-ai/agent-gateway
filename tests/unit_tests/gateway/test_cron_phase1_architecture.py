@@ -268,7 +268,7 @@ async def test_default_config_is_read_once_and_failure_falls_back(
 async def test_tls_precheck_stays_only_in_deployment_profile(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_gateway.common.etcd import client as etcd_client
     from agent_gateway.enterprise.user_plane_auth import enabled as user_plane_enabled
-    from agent_gateway.southbound.orchestration import mode as client_mode
+    from agent_gateway.southbound.clients import mode as client_mode
     from agent_gateway.startup import deployment_profile
 
     precheck = Mock()

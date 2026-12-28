@@ -642,8 +642,8 @@ async def test_sandbox_probe_reclaims_terminal_environment(monkeypatch, status):
 async def test_loader_registers_one_canonical_router_for_adx_backend(monkeypatch):
     from agent_gateway.extensions.agentos.agentos_router import extension
     from agent_gateway.extensions.loader import ExtensionLoader
-    from agent_gateway.southbound.client import SouthboundAgentClient
-    from agent_gateway.southbound.orchestration.managed.router import ManagedRouter
+    from agent_gateway.southbound.clients.base import SouthboundAgentClient
+    from agent_gateway.southbound.clients.managed.router import ManagedRouter
 
     monkeypatch.setenv('ROUTER_BACKEND_TEST_TOKEN', 'test-only-token')
     settings = {'gateway': {'agent_client': {'type': 'agentos_router'}, 'adx': {

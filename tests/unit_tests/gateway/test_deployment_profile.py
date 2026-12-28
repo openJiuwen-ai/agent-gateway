@@ -60,7 +60,7 @@ def test_deployment_profile_is_frozen_and_exposes_derived_facts() -> None:
 def test_resolve_deployment_profile_rejects_personal_runtime_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_gateway.agent_client_mode import AgentClientModeError
+    from agent_gateway.southbound.clients.mode import AgentClientModeError
     from agent_gateway.startup.deployment_profile import resolve_deployment_profile
 
     monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
@@ -72,7 +72,7 @@ def test_resolve_deployment_profile_rejects_personal_runtime_client(
 def test_resolve_deployment_profile_rejects_runtime_router_conflict(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_gateway.agent_client_mode import AgentClientModeError
+    from agent_gateway.southbound.clients.mode import AgentClientModeError
     from agent_gateway.startup.deployment_profile import resolve_deployment_profile
 
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
@@ -236,7 +236,7 @@ def test_finalize_deployment_profile_reads_extension_client_capabilities(
 def test_finalize_deployment_profile_preserves_static_extension_layout(
     monkeypatch: pytest.MonkeyPatch, edition: str, shared_directory_layout: bool,
 ) -> None:
-    from agent_gateway.southbound.orchestration.static.client import build_static_client
+    from agent_gateway.southbound.clients.static.client import build_static_client
     from agent_gateway.startup.deployment_profile import (
         finalize_deployment_profile,
         resolve_deployment_profile,

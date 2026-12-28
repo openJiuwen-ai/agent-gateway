@@ -18,7 +18,7 @@ from agent_gateway.extensions.runtime_management_extension.invoke_ids import app
 from agent_gateway.message_handler import MessageHandler
 from agent_gateway.routing import session_metadata_remote
 from agent_gateway.southbound.data.rest_map import assemble_rest_request
-from agent_gateway.southbound.orchestration.delegated.router import identity_from_envelope
+from agent_gateway.southbound.clients.delegated.router import identity_from_envelope
 
 ROUTING = {"group_id": "group", "bot_id": "bot"}
 GROUPS = {"group": "Operations", "other": "Sales"}

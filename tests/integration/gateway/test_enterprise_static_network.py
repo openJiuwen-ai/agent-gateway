@@ -11,9 +11,9 @@ from e2a.models import E2AEnvelope
 from websockets.legacy.server import serve
 
 from agent_gateway.common.expert_packages import METADATA_KEY
-from agent_gateway.southbound import client as client_module
+from agent_gateway.southbound.clients import base as client_module
 from agent_gateway.southbound.data.websocket import mock_agent_server_handler
-from agent_gateway.southbound.orchestration.assembly import assemble_client
+from agent_gateway.southbound.clients.assembly import assemble_client
 from agent_gateway.startup.deployment_profile import DeploymentProfile
 
 

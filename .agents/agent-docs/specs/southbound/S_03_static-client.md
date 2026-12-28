@@ -4,23 +4,24 @@ title: 固定目标 WebSocket 客户端规约
 type: S
 author: zhuyutong
 author_email: zhuyutong8@huawei.com
-modules: [southbound/orchestration, southbound/orchestration/static]
-files: [agent_gateway/southbound/orchestration/mode.py, agent_gateway/southbound/orchestration/assembly.py, agent_gateway/southbound/orchestration/static/client.py]
+modules: [southbound/clients, southbound/clients/static]
+files: [agent_gateway/southbound/clients/base.py, agent_gateway/southbound/clients/mode.py, agent_gateway/southbound/clients/assembly.py, agent_gateway/southbound/clients/static/client.py]
 ---
 
 # 固定目标 WebSocket 客户端规约
 
 ## 选择与装配
 
-- `mode.py` 读取模式并校验配置和扩展注册。旧路径显式导入 `resolve_agent_server_client` 时按需转发到 `assembly.py`，单独读取模式不加载装配模块。
-- `assembly.py` 的 `assemble_client` 调用同文件的 `resolve_agent_server_client` 选择客户端。显式 Runtime 缺少合法扩展时启动失败。内置 WebSocket 工厂仅在选择固定目标时执行，两个版本都使用 `StaticAgentClient`。
+- 扩展从 `agent_gateway` 导入 `AgentServerClient`，与 `southbound.clients.base` 中的类保持同一身份。流式失败判定从 `agent_gateway.runtime.events` 导入。
+- `clients/mode.py` 读取模式并校验配置和扩展注册。单独读取模式不加载装配模块或公共分发实现。
+- `clients/assembly.py` 的 `assemble_client` 调用同文件的 `resolve_agent_server_client` 选择客户端。显式 Runtime 缺少合法扩展时启动失败。内置 WebSocket 工厂仅在选择固定目标时执行，两个版本都使用 `StaticAgentClient`。
 - 固定客户端按启动时的 `DeploymentProfile` 选择共享目录、进程恢复和预处理。个人版共享目录，有回调时可恢复本地进程，不查企业绑定。企业版不共享目录，不安装本地重启回调。
 - 两个版本保留首连、TLS、心跳、就绪状态、按需重连、服务端推送和取消清理。扩展返回的客户端保留原对象和声明的能力。部署画像读取客户端声明的 `shared_directory_layout`，缺省为不共享。装配不按客户端类型覆盖该属性。
 
 ## 连接与编排
 
 - `WebSocketConnection` 只承担传输职责，不继承客户端契约，不提供业务预处理钩子。排队写入前和取得写锁后均校验连接状态，避免在新连接上发送上一代尚未发出的请求。
-- `StaticAgentClient` 与 Managed、Delegated 一样继承 `SouthboundAgentClient`，必须提供单次和流式两个原生发送方法。直接实现 `AgentServerClient` 的扩展不受该约束。
+- `StaticAgentClient` 与 Managed、Delegated 一样继承 `clients/base.py` 中的 `SouthboundAgentClient`，必须提供单次和流式两个原生发送方法。直接实现 `AgentServerClient` 的扩展不受该约束。
 
 ## 发送
 

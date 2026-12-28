@@ -21,7 +21,7 @@ from agent_gateway.extensions.agentos.agentos_router.ssh_relay import (
     SshSettings,
     load_ssh_settings,
 )
-from agent_gateway.southbound.orchestration.managed.agent_manager import (
+from agent_gateway.southbound.clients.managed.agent_manager import (
     DEFAULT_AGENT_KEY_FIELDS,
     normalize_agent_key_fields,
 )

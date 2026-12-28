@@ -2,7 +2,7 @@
 """AgentServerClient 扩展入口契约。
 
 归属：接口 ABC 不进 ``e2a``（协议仓只含纯数据），由 gateway
-实现侧持有；``AgentServerClient`` 的真源在 ``gateway.southbound.client``。
+实现侧持有；``AgentServerClient`` 的真源在 ``agent_gateway.southbound.clients.base``。
 
 实现方各自持有具体 client，跨仓实例经组装期注入传递。
 """
@@ -13,7 +13,7 @@ from abc import abstractmethod
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from agent_gateway.southbound.client import AgentServerClient
+from agent_gateway.southbound.clients.base import AgentServerClient
 from agent_gateway.extensions.sdk.base import BaseExtension
 
 

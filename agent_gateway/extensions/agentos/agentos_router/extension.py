@@ -6,7 +6,7 @@ import ssl
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from agent_gateway.southbound.client import AgentServerClient
+from agent_gateway.southbound.clients.base import AgentServerClient
 from agent_gateway.common.client.third_agent import ThirdAgent
 
 from agent_gateway.extensions.sdk.agent_server_client import AgentServerClientExtension

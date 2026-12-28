@@ -26,12 +26,12 @@ from e2a.message import ReqMethod
 
 from agent_gateway.channel_manager.base import ChannelType
 from agent_gateway.common.retry import jittered_delay
-from agent_gateway.southbound.client import (
+from agent_gateway.southbound.clients.base import (
     AgentBroadcastResult,
     SouthboundAgentClient,
     clone_envelope,
 )
-from agent_gateway.southbound.orchestration.managed.agent_manager import (
+from agent_gateway.southbound.clients.managed.agent_manager import (
     BUILTIN_AGENT_TYPE,
     AgentCreateInterrupted,
     AgentCreateFailed,
@@ -5863,7 +5863,7 @@ class AgentOSRouterClient(ManagedRouter):
     def __init__(self, backend: AdxControlClient, registry: RegistryClient,
                  agent_manager: AgentManager, *args, **kwargs) -> None:
         from agent_gateway.extensions.adx.control_adapter import AdxControl
-        from agent_gateway.southbound.orchestration.assembly import resolve_envelope_preparer
+        from agent_gateway.southbound.clients.assembly import resolve_envelope_preparer
 
         if "prepare_envelope" not in kwargs:
             kwargs["prepare_envelope"] = resolve_envelope_preparer()

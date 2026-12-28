@@ -116,10 +116,30 @@ the AgentServer process.
 
 ### Upgrading extensions and choosing a client
 
-[mode.py](../../../agent_gateway/southbound/orchestration/mode.py) reads the client mode and validates configuration and extension registration.
-To trace client selection, start at `assemble_client` in [assembly.py](../../../agent_gateway/southbound/orchestration/assembly.py).
+[clients/mode.py](../../../agent_gateway/southbound/clients/mode.py) reads the client mode and validates configuration and extension registration.
+To trace client selection, start at `assemble_client` in [clients/assembly.py](../../../agent_gateway/southbound/clients/assembly.py).
 It calls `resolve_agent_server_client` in the same module to prefer the registered extension's client and invoke `websocket_factory` only for built-in direct connections.
 Explicit `runtime` mode fails startup if no valid Runtime client is available.
+
+To trace a request, start at `SouthboundAgentClient` in [clients/base.py](../../../agent_gateway/southbound/clients/base.py).
+Both `send_request` and `send_request_stream` invoke `gateway.southbound_dispatch` once. If an extension handles or rejects the request, Gateway skips the default send.
+The default path calls the client's `_send_request_native` or `_send_request_stream_native`. Follow the selected client to its implementation.
+
+| Scenario | Default send implementation |
+| --- | --- |
+| Personal and enterprise direct connections | `StaticAgentClient` in [static/client.py](../../../agent_gateway/southbound/clients/static/client.py) |
+| Gateway-managed instances | `AdxRouterClient` inherits the send methods of `ManagedRouter` in [managed/router.py](../../../agent_gateway/southbound/clients/managed/router.py). |
+| Enterprise Runtime | `RuntimeRoutedAgentClient` inherits the send methods of `DelegatedRouter` in [delegated/router.py](../../../agent_gateway/southbound/clients/delegated/router.py). |
+
+**Migrating old imports**  Update imports and patch targets in extensions, scripts and tests before upgrading. Paths omit the `agent_gateway.` prefix.
+The `southbound.orchestration` package has been removed. All three subpackages moved with file and class names unchanged.
+
+| Former modules or packages | New entry points |
+| --- | --- |
+| `static`, `managed` and `delegated` under `southbound.orchestration` | Use the corresponding subpackages under `southbound.clients`. The AgentOS, ADX and Runtime extension entry points remain available. |
+| `southbound.client`, `common.client.agent_client` | Extensions use `from agent_gateway import AgentServerClient`. Shared dispatch lives in `southbound.clients.base` and stream failure detection in `runtime.events`. |
+| `agent_client_mode`, `southbound.orchestration.mode` | Use `southbound.clients.mode` for modes and validation, and `southbound.clients.assembly` for `resolve_agent_server_client`. |
+| `southbound.orchestration.client`, `southbound.orchestration.assembly` | Use `southbound.clients.assembly` for assembly and startup, and `southbound.clients.base` for `SouthboundAgentClient`. |
 
 `WebSocketAgentServerClient` has been removed from `agent_gateway` and `agent_gateway.routing.agent_client`.
 Check imports, constructors and subclasses in extensions, scripts and tests before upgrading.
@@ -136,8 +156,8 @@ The host comes from `AGENT_SERVER_HOST` and defaults to `127.0.0.1`. The port co
 then `AGENT_PORT`, and defaults to `18092`.
 
 ```python
-from agent_gateway.southbound.orchestration.assembly import resolve_envelope_preparer
-from agent_gateway.southbound.orchestration.static.client import build_static_client
+from agent_gateway.southbound.clients.assembly import resolve_envelope_preparer
+from agent_gateway.southbound.clients.static.client import build_static_client
 
 client = build_static_client(uri, prepare_envelope=resolve_envelope_preparer())
 ```

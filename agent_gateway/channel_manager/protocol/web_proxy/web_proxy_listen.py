@@ -70,7 +70,7 @@ from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_trace import (
     record_proxy_status,
     start_proxy_trace,
 )
-from agent_gateway.southbound.orchestration.managed.agent_manager import (
+from agent_gateway.southbound.clients.managed.agent_manager import (
     AgentCreateFailed,
     AgentRuntime,
     AgentSandboxCleanupExhausted,

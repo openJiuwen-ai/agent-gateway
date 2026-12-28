@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from agent_gateway.agent_client_mode import _validate_agent_client_registration
+from agent_gateway.southbound.clients.mode import _validate_agent_client_registration
 
 
 def extension(kind, client=object()):
@@ -56,7 +56,7 @@ async def test_standalone_startup_rejects_websocket_fallback_when_router_is_requ
     from agent_gateway import app_gateway, enterprise
     from agent_gateway.common import config
     from agent_gateway.extensions import manager, registry
-    from agent_gateway.southbound.orchestration.static import client as static_client
+    from agent_gateway.southbound.clients.static import client as static_client
 
     monkeypatch.delenv("GATEWAY_AGENT_CLIENT_MODE", raising=False)
     monkeypatch.setattr(config, "get_config", lambda: {})

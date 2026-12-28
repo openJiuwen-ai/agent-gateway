@@ -21,8 +21,8 @@ from agent_gateway.channel_manager.tui.tui_connect import (
 from agent_gateway.common.config_panel import tui_models_handlers
 from agent_gateway.heartbeat import HeartbeatServiceUnavailableError
 from agent_gateway.routing.protocol_runtime import ProtocolRuntime, ProtocolRuntimeConfig
-from agent_gateway.southbound.client import SouthboundAgentClient
-from agent_gateway.southbound.orchestration.static.client import build_static_client
+from agent_gateway.southbound.clients.base import SouthboundAgentClient
+from agent_gateway.southbound.clients.static.client import build_static_client
 
 
 class FakeGatewayServer:

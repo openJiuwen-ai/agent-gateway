@@ -7,9 +7,9 @@ from __future__ import annotations
 import ssl
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
-from agent_gateway.southbound.client import AgentServerClient, SouthboundAgentClient as SouthboundAgentClient
+from agent_gateway.southbound.clients.base import AgentServerClient
 from agent_gateway.southbound.control.local import RestartAgentServer
-from agent_gateway.southbound.orchestration.mode import AgentClientModeError, is_runtime_agent_client
+from agent_gateway.southbound.clients.mode import AgentClientModeError, is_runtime_agent_client
 
 if TYPE_CHECKING:
     from e2a.models import E2AEnvelope
@@ -38,7 +38,7 @@ def assemble_client(
     """Keep extension clients intact and build a fixed client only for direct connections."""
 
     def websocket_factory() -> AgentServerClient:
-        from agent_gateway.southbound.orchestration.static.client import build_static_client
+        from agent_gateway.southbound.clients.static.client import build_static_client
         from agent_gateway.startup.deployment_profile import fixed_client_shared_directory_layout
 
         return build_static_client(

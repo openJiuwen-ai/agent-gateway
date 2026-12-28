@@ -101,12 +101,3 @@ def _validate_agent_client_registration(
         required_type=required_type,
         get_client=lambda: extension.get_client() if extension is not None else None,
     )
-
-
-def __getattr__(name: str) -> Any:
-    """兼容旧的选择函数导入，读取模式时无需加载客户端装配依赖。"""
-    if name == "resolve_agent_server_client":
-        from agent_gateway.southbound.orchestration.assembly import resolve_agent_server_client
-
-        return resolve_agent_server_client
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

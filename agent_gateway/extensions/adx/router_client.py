@@ -26,8 +26,8 @@ from agent_gateway.extensions.agentos.agentos_router.registry_client import Regi
 from agent_gateway.extensions.auth.credential_authenticator import AuthResult
 from agent_gateway.health_check import HEALTH_CHECK_CHANNEL_ID, HEALTH_CHECK_OK
 from agent_gateway.southbound.data.websocket import WebSocketConnection
-from agent_gateway.southbound.orchestration.assembly import resolve_envelope_preparer
-from agent_gateway.southbound.orchestration.managed.agent_manager import (
+from agent_gateway.southbound.clients.assembly import resolve_envelope_preparer
+from agent_gateway.southbound.clients.managed.agent_manager import (
     AgentCreateFailed,
     AgentFailure,
     AgentManager,
@@ -37,7 +37,7 @@ from agent_gateway.southbound.orchestration.managed.agent_manager import (
     classify_failure,
     format_failure,
 )
-from agent_gateway.southbound.orchestration.managed.router import ManagedRouter, resolve_agent_workspace, sandbox_name
+from agent_gateway.southbound.clients.managed.router import ManagedRouter, resolve_agent_workspace, sandbox_name
 from agent_gateway.trace_context import outbound_trace_headers
 
 
