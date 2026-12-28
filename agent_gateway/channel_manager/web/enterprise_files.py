@@ -470,7 +470,11 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             if _file_options_error(value.options, _READ_OPTION_KEYS) is not None:
                 return Rejected("INVALID_ARGUMENT")
             range_header = value.options.get("range", "")
-            if not isinstance(range_header, str) or not range_header.isascii():
+            if not isinstance(range_header, str):
+                return Rejected("INVALID_ARGUMENT")
+            try:
+                range_header.encode("latin-1")
+            except UnicodeEncodeError:
                 return Rejected("INVALID_ARGUMENT")
 
             async def read_chunk(offset: int, limit: int):
@@ -540,7 +544,12 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
         )
         if isinstance(result, Rejected):
             if not result.code:
-                return JSONResponse({"error": result.message or "upload read failed"}, status_code=502)
+                error = (
+                    "invalid_upload_response"
+                    if result.message == "invalid_upload_response"
+                    else "upload read failed"
+                )
+                return JSONResponse({"error": error}, status_code=502)
             return _error_json(
                 error="upload read failed", code=result.code,
                 status_code=503 if result.code == "SERVICE_UNAVAILABLE" else None,

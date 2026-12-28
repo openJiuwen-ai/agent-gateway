@@ -131,6 +131,43 @@ async def test_enterprise_raw_rejected_codes_follow_baseline_mapping(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_enterprise_raw_rejected_without_code_does_not_echo_extension_message(monkeypatch):
+    from agent_gateway.extensions_v2.business_models import Rejected
+
+    async def handler(event, ops, next_handler):
+        return Rejected("", "OBS_SECRET_KEY=must-not-leak")
+
+    await _file_runtime(monkeypatch, handler)
+    response = await _read_request()
+    assert response.status_code == 502
+    assert response.json() == {"error": "upload read failed"}
+    assert "must-not-leak" not in response.text
+
+    async def native_shape(event, ops, next_handler):
+        return Rejected("", "invalid_upload_response")
+
+    await _file_runtime(monkeypatch, native_shape)
+    response = await _read_request()
+    assert response.status_code == 502
+    assert response.json() == {"error": "invalid_upload_response"}
+
+
+@pytest.mark.asyncio
+async def test_enterprise_raw_range_accepts_latin1_header_value(monkeypatch):
+    rpc = _read_rpc(monkeypatch)
+
+    async def handler(event, ops, next_handler):
+        return await next_handler(replace(
+            event, event_input=replace(event.event_input, options={"range": "bytes=0-1\u00e9"}),
+        ))
+
+    await _file_runtime(monkeypatch, handler)
+    response = await _read_request()
+    assert response.status_code == 416
+    assert rpc.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_enterprise_raw_unsatisfiable_range_keeps_416(monkeypatch):
     rpc = _read_rpc(monkeypatch)
 
