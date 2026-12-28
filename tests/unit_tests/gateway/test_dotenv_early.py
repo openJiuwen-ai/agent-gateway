@@ -176,3 +176,22 @@ def test_desktop_ports_survive_override_and_url_is_dropped(
     assert os.environ["WEB_PORT"] == "20000"
     assert os.environ["GATEWAY_PORT"] == "20001"
     assert "AGENT_SERVER_URL" not in os.environ
+
+
+def test_agentos_service_web_settings_survive_both_dotenv_loads(tmp_path: Path, monkeypatch) -> None:
+    service = {
+        "JIUWENSWARM_RUNTIME_PROFILE": "agentos",
+        "WEB_HOST": "127.0.0.1",
+        "WEB_PORT": "19080",
+        "AGENT_GATEWAY_WEB_TLS_CERT_FILE": "server.crt",
+        "AGENT_GATEWAY_WEB_TLS_KEY_FILE": "server.key",
+        "AGENT_GATEWAY_WEB_TLS_CA_FILE": "",
+        "AGENT_GATEWAY_WEB_TLS_CLIENT_AUTH": "",
+    }
+    for key, value in service.items():
+        monkeypatch.setenv(key, value)
+    for name in ("bootstrap.env", ".env"):
+        path = tmp_path / name
+        path.write_text("".join(f"{key}=stale\n" for key in service), encoding="utf-8")
+        load_dotenv_runtime(path, override=True)
+        assert {key: os.environ[key] for key in service} == service
