@@ -74,3 +74,21 @@ design_note: 从既有 13 事件边界候选中抽取单个事件纵切，未单
 | A2A/Web 多消息结果消费 | 范围外，协议相关方实现 | 这两个入口暂按单消息路径工作；不会伪造 typed 成功 | 对应协议改造时补充行为测试 |
 | `credential_network` 组合运行握手超时 | 已知环境抖动 | 单独重跑通过，不影响本次改动 | 出现时单独复跑确认 |
 | 全量套件 24 项失败 | 单独复跑通过或基线可复现 | 与本事件无关；已按 flaky、顺序污染、环境三类归因 | 由对应模块维护者处理 |
+
+## 2026-12-26 规范化子请求追踪测试
+
+`test_dispatched_normalization_defers_request_trace_completion` 在流式任务退出活动表时就检查计数，
+但子请求持有的追踪引用要等任务完成回调才释放。在 `0aca99c8d` 记录 `TraceOperation` 的增减，
+单条和两条流式消息均在响应队列清空后仍持有慢写回复和最后一个子请求，回调执行后由 2 降至 1。
+未发现生产泄漏。
+
+测试通过客户端替身在各子任务上登记完成通知，核对通知与 `chat.final` 的请求 ID 集合一致，
+再排空剩余响应并验证慢写回复释放前后的计数。无需轮询处理器私有任务表，也不靠固定延时或
+等待计数达到预期来决定何时断言。仅修改测试，不改变事件、派发或生产追踪时序。
+
+Windows Python 3.14，`PYTHONUTF8=1`，`pytest --no-cov -q -o log_cli=false`：
+`tests/unit_tests/gateway/` 的 `test_message_normalize_boundary.py`、`test_message_trace_pipeline.py`、
+`test_session_input_forwarding.py`、`test_gateway_telemetry.py` 和 `test_web_trace.py`，基线
+186 通过、2 个流式参数失败，候选 188 通过。`tests/integration/gateway/test_gateway_message_trace.py`
+在候选 72 通过。单条与两条、流式与非流式各重复 10 次通过；在进程内分别禁用派生引用释放、
+响应追踪持有，8 组负向对照均触发断言。若客户端执行移到独立任务，需重新核对通知归属。
