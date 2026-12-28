@@ -34,11 +34,12 @@ AG-UI is enabled by default on WebChannel and accepts any origin by default. Set
 
 With origin checks off and no authentication configured, any webpage that can reach Gateway can invoke the agent anonymously and read its SSE responses. Configure authentication in production. Use the shared origin check or a reverse proxy to restrict browser origins as needed. Require valid credentials when exposing the endpoint to public or untrusted networks.
 
+WebChannel binds to `--host` or `WEB_HOST`. Dynamic ports use `channels.web_proxy.listen_host`. When Web TLS is enabled, Gateway opens no additional plaintext listener. AgentOS deployment scripts set both addresses to `127.0.0.1` for HTTPS/WSS access through Nginx. Deployments without certificates keep their existing HTTP/WS settings.
+
 | Variable | Default | Description |
 | --- | --- | --- |
 | `WEB_HOST` | `127.0.0.1` | WebChannel bind host |
 | `WEB_PORT` | `19000` | WebChannel port |
-| `AGENT_GATEWAY_WEB_PLAINTEXT_HOST` | unset | With TLS on the primary listener, also serve plaintext HTTP/WS on another specific IP at the same port. Leave empty or set to `off` to disable. Incompatible with enforced enterprise link mTLS. |
 | `WEB_PATH` | `/ws` | WebChannel WebSocket path |
 | `WEB_WS_PERMESSAGE_DEFLATE` | Off | Enable permessage-deflate frame compression on the gateway WebSocket. Compression zlib-compresses every frame; on loopback / LAN deployments the CPU cost outweighs the bandwidth saving, so it is off by default. Public-network deployments can set it to `1` to enable |
 | `GATEWAY_HOST` | `127.0.0.1` | TUI route bind host |

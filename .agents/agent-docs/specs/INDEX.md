@@ -14,6 +14,7 @@ generated: true
 
 | 模块 |
 |---|
+| [agentos](#module-agentos) |
 | [application](#module-application) |
 | [channel_manager](#module-channel_manager) |
 | [channel_manager/im_platforms/wecom](#module-channel_manager-im_platforms-wecom) |
@@ -36,6 +37,14 @@ generated: true
 | [startup](#module-startup) |
 | [storage](#module-storage) |
 
+<a id="module-agentos"></a>
+
+## agentos
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_03_web_tls_listeners](agentos/S_03_web_tls_listeners.md) | S | AgentOS Web TLS 监听规约 | gcw_3GcDk5mt | — |
+
 <a id="module-application"></a>
 
 ## application
@@ -51,6 +60,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_processing-status-dedup](message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
+| [S_03_web_tls_listeners](agentos/S_03_web_tls_listeners.md) | S | AgentOS Web TLS 监听规约 | gcw_3GcDk5mt | — |
 
 <a id="module-channel_manager-im_platforms-wecom"></a>
 

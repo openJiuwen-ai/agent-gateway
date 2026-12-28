@@ -323,9 +323,6 @@ class WebChannelConfig:
     web_proxy_listener_ssl_context: ssl.SSLContext | None = field(
         default=None, repr=False, compare=False,
     )
-    # Optional additional HTTP/WS bind on the same port, without TLS.
-    plaintext_host: str = ""
-    web_proxy_loopback_only: bool = False
 
 
 class WebChannel(BaseWsChannel):
@@ -1934,8 +1931,6 @@ class WebChannel(BaseWsChannel):
         app.state.ag_ui_store = ag_ui_store
         ssl_context = getattr(app.state, "web_listener_ssl_context", self.config.ssl_context)
         ws_enabled = getattr(app.state, "web_listener_ws_enabled", True)
-        if self.config.plaintext_host and not ws_enabled:
-            raise ValueError("AGENT_GATEWAY_WEB_PLAINTEXT_HOST is incompatible with the HTTP-only mTLS listener")
         scheme = ("wss" if ws_enabled else "https") if ssl_context is not None else "ws"
         listener = UvicornListener(
             app,
@@ -1945,7 +1940,6 @@ class WebChannel(BaseWsChannel):
             ssl_context=ssl_context,
             http_protocol=getattr(app.state, "web_listener_http_protocol", None),
             ws_enabled=ws_enabled,
-            plaintext_host=self.config.plaintext_host,
         )
         self._listener = listener
         self._listener_available.set()
