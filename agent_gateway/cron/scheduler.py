@@ -2233,6 +2233,49 @@ class CronSchedulerService:
                 logger.warning("[Cron] scheduler loop error: %s", exc, exc_info=True)
                 await asyncio.sleep(0.5)
 
+    async def _event_admitted(
+        self, job: CronJob | None, state: CronRunState | None, ev: _Event
+    ) -> bool:
+        """核对归属、补发重试、投递目标与项目，只决定是否继续处理事件。"""
+        owner = ""
+        if ev.kind == "push_update" and state is not None:
+            owner = str(state.exec_user_id or "").strip()
+        if not owner and job is not None:
+            owner = self._job_owner(job)
+        ownership = await self._workspace_owner_allowed(owner)
+        if ownership is None:
+            if ev.kind == "push_update":
+                pending = self._runs.get(ev.run_id)
+                if pending is not None and pending.result_text and not pending.pushed_final:
+                    retry_at = datetime.fromtimestamp(
+                        self._now_fn() + self._workspace_ownership_refresh_interval, tz=ZoneInfo("UTC"),
+                    )
+                    self._schedule_event(retry_at, ev.kind, ev.job_id, ev.run_id)
+            return False
+        if not ownership:
+            logger.info(
+                "[Cron] %s skipped: job=%s is not owned by this workspace",
+                ev.kind,
+                ev.job_id,
+            )
+            return False
+        if job is not None and not is_scheduled_task_supported(job.targets):
+            logger.info(
+                "[Cron] dropping unsupported target event job=%s target=%s",
+                job.id,
+                job.targets,
+            )
+            return False
+        if (
+            job is not None
+            and not self._use_db_schedule()
+            and not await self.project_execution_allowed(
+                job.project_id, job.user_id, job.group_id, job.bot_id
+            )
+        ):
+            return False
+        return True
+
     async def _handle_event(self, ev: _Event) -> None:
         job = self._jobs.get(ev.job_id)
         # 多副本 / 新建后立刻 run_now：事件堆里已有 wake，但本机 _jobs 还没
@@ -2249,42 +2292,7 @@ class CronSchedulerService:
                     ev.run_id,
                 )
         state = self._runs.get(ev.run_id)
-        owner = ""
-        if ev.kind == "push_update" and state is not None:
-            owner = str(state.exec_user_id or "").strip()
-        if not owner and job is not None:
-            owner = self._job_owner(job)
-        ownership = await self._workspace_owner_allowed(owner)
-        if ownership is None:
-            if ev.kind == "push_update":
-                pending = self._runs.get(ev.run_id)
-                if pending is not None and pending.result_text and not pending.pushed_final:
-                    retry_at = datetime.fromtimestamp(
-                        self._now_fn() + self._workspace_ownership_refresh_interval, tz=ZoneInfo("UTC"),
-                    )
-                    self._schedule_event(retry_at, ev.kind, ev.job_id, ev.run_id)
-            return
-        if not ownership:
-            logger.info(
-                "[Cron] %s skipped: job=%s is not owned by this workspace",
-                ev.kind,
-                ev.job_id,
-            )
-            return
-        if job is not None and not is_scheduled_task_supported(job.targets):
-            logger.info(
-                "[Cron] dropping unsupported target event job=%s target=%s",
-                job.id,
-                job.targets,
-            )
-            return
-        if (
-            job is not None
-            and not self._use_db_schedule()
-            and not await self.project_execution_allowed(
-                job.project_id, job.user_id, job.group_id, job.bot_id
-            )
-        ):
+        if not await self._event_admitted(job, state, ev):
             return
 
         # Handle proactive.tick mode: send WebSocket request to AgentServer
