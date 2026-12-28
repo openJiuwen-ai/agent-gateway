@@ -643,7 +643,7 @@ async def test_loader_registers_one_canonical_router_for_adx_backend(monkeypatch
     from agent_gateway.extensions.agentos.agentos_router import extension
     from agent_gateway.extensions.loader import ExtensionLoader
     from agent_gateway.southbound.client import SouthboundAgentClient
-    from agent_gateway.southbound.orchestration.managed.router import ManagedRouter
+    from agent_gateway.southbound.orchestration.managed.client import ManagedAgentClient
 
     monkeypatch.setenv('ROUTER_BACKEND_TEST_TOKEN', 'test-only-token')
     settings = {'gateway': {'agent_client': {'type': 'agentos_router'}, 'adx': {
@@ -664,9 +664,9 @@ async def test_loader_registers_one_canonical_router_for_adx_backend(monkeypatch
         assert loaded[0].metadata.id == 'agentos_router'
         client = loaded[0].get_client()
         assert isinstance(client, AdxRouterClient)
-        assert isinstance(client, ManagedRouter)
-        assert SouthboundAgentClient in ManagedRouter.__bases__
-        assert ManagedRouter in AdxRouterClient.__bases__
+        assert isinstance(client, ManagedAgentClient)
+        assert SouthboundAgentClient in ManagedAgentClient.__bases__
+        assert ManagedAgentClient in AdxRouterClient.__bases__
         assert SouthboundAgentClient not in AdxRouterClient.__bases__
         missing = object()
         assert inspect.getattr_static(client, '_router', missing) is missing

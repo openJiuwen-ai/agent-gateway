@@ -4,11 +4,12 @@ title: 一体机 ADX 托管客户端规约
 type: S
 author: zhuyutong
 author_email: zhuyutong8@huawei.com
-modules: [extensions/adx, southbound/orchestration/managed, extensions_v2/handler_ops]
+modules: [extensions/adx, extensions/agentos, southbound/orchestration/managed, extensions_v2/handler_ops]
 files:
   - agent_gateway/application/channel_mount.py
   - agent_gateway/extensions/adx/router_client.py
-  - agent_gateway/southbound/orchestration/managed/router.py
+  - agent_gateway/extensions/agentos/agentos_router/router_client.py
+  - agent_gateway/southbound/orchestration/managed/client.py
   - agent_gateway/extensions_v2/handler_ops/gateway_ops.py
 ---
 
@@ -18,23 +19,24 @@ files:
 
 ## 装配与职责
 
-- `AgentOSRouter.get_client()` 返回的 `AdxRouterClient` 本身就是 `ManagedRouter`，模式标识为 `adx_router`。由 `ManagedRouter` 直接继承 `SouthboundAgentClient`。每个客户端只有一份实例管理器、连接池和生命周期状态。
-- `ManagedRouter` 管理实例、连接与请求编排。`AdxControl` 将托管控制操作适配到 `AdxControlClient`。ADX 客户端负责工作区校验、沙箱命名、内置实例网络更新和入口 TLS，`AdxFileMixin` 提供文件操作。
+- `AgentOSRouter.get_client()` 返回 `AdxRouterClient`，模式标识为 `adx_router`。它继承 `AdxFileMixin` 和 `ManagedAgentClient`。后者在 `orchestration/managed/client.py` 中直接继承 `SouthboundAgentClient`。每个客户端只有一份实例管理器、连接池和生命周期状态。
+- `extensions.agentos.agentos_router.router_client` 与 `southbound.orchestration.managed.client` 指向同一模块，保留包级 `AgentOSRouterClient` 的按需导出及构造适配。内部旧模块 `managed.router` 不提供客户端别名。
+- `ManagedAgentClient` 管理实例、连接与请求编排。`AdxControl` 将托管控制操作适配到 `AdxControlClient`。ADX 客户端负责工作区校验、沙箱命名、内置实例网络更新和入口 TLS，`AdxFileMixin` 提供文件操作。
 - `ManagedWebSocketPool` 按沙箱复用 `WebSocketConnection`。默认连接只承担数据面职责，不继承 `SouthboundAgentClient`。ADX 创建连接时提供入口 TLS 上下文和握手追踪函数。
-- 装配时选择可选的出站预处理函数。`ManagedRouter` 在单次、流式、初次渠道配置同步和配置广播时按信封调用。企业版按当前机器人的绑定覆盖专家包，无绑定时写空列表。连接预热和本地健康检查不触发预处理。
+- 装配时选择可选的出站预处理函数。`ManagedAgentClient` 在单次、流式、初次渠道配置同步和配置广播时按信封调用。企业版按当前机器人的绑定覆盖专家包，无绑定时写空列表。连接预热和本地健康检查不触发预处理。
 
 ## 渠道运行时绑定
 
 - Web/TUI 注册完成后，应用装配层通过 `application/channel_mount.py` 中的 `bind_channel_runtime()` 为客户端安装交互通道握手认证，并绑定渠道订阅与快照函数。
-- `ManagedRouter` 仅从 `channel_manager` 导入 `base.ChannelType`，沿用 Web/TUI 连接预热规则，不直接导入渠道管理器或 Web 快照函数。
-- `ManagedRouter.bind_channel_runtime()` 只接收事件订阅函数和渠道快照的选择/合并函数，不引入额外策略类型或模块。快照选择与合并规则仍由渠道模块维护，托管路由只负责按注入函数发送、失败计数、配置代次和 sandbox 标记。
+- `ManagedAgentClient` 仅从 `channel_manager` 导入 `base.ChannelType`，沿用 Web/TUI 连接预热规则，不直接导入渠道管理器或 Web 快照函数。
+- `ManagedAgentClient.bind_channel_runtime()` 只接收事件订阅函数和渠道快照的选择/合并函数，不引入额外策略类型或模块。快照选择与合并规则仍由渠道模块维护，托管客户端只负责按注入函数发送、失败计数、配置代次和 sandbox 标记。
 - ADX 通过独立的 `attach_web_channel()` 挂载容器文件能力，不再覆盖渠道管理器 setter。
 - 只实现旧 `set_channel_manager()` 的扩展客户端继续由应用装配层回退调用；同时实现新旧能力的客户端只走新入口，避免重复订阅。
 
 ## 请求与资源边界
 
 - 普通单次和流式请求各进入一次 `gateway.southbound_dispatch`。ADX 单次健康检查在客户端本地响应，关闭状态返回 `ADX_ROUTER_CLOSED` 错误。健康检查不进入业务分发，不激活用户实例。
-- `ManagedRouter._resolve_agent` 取得新建或复用的实例后，先恢复 WebSocket 就绪上下文，再调用 `_prepare_runtime`。默认不做额外准备。ADX 仅在内置实例配置了 `network` 时检查网络。中断、仅清理等只查询已有实例的路径不进入准备流程。
+- `ManagedAgentClient._resolve_agent` 取得新建或复用的实例后，先恢复 WebSocket 就绪上下文，再调用 `_prepare_runtime`。默认不做额外准备。ADX 仅在内置实例配置了 `network` 时检查网络。中断、仅清理等只查询已有实例的路径不进入准备流程。
 - 取实例阶段，ADX 仅将透出的 `AdxControlError` 转为 `AgentCreateFailed`。网络准备阶段的 `AdxControlError` 由 ADX 映射为 `NETWORK_UPDATE_FAILED`，阶段为 `network_update`。两者均保留原始异常链，其他错误和取消原样传递。
 - 准备失败或被取消时，仅 `acquire=True` 的本次引用由父类按 `runtime.key` 和 `expected_agent_id` 受保护地释放一次。成功后由调用方在请求或会话结束时释放。SSH 中继透传 `trace_id`，中继期间持有引用。关闭未连接过的客户端也要释放 ADX 控制端 HTTP 资源。
 - V2 的 `ops.targets()` 按当前已验证用户读取本进程中已有且带实例 ID 的记录，逐条核对归属。仅声明身份或匿名访问被拒绝。每条结果仅暴露 `instance_id`、`agent_type`、`status`，跨用户筛选返回空页。查询不创建实例、不触发连接。

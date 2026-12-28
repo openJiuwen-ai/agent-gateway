@@ -1,4 +1,4 @@
-"""Managed-router capabilities used by AgentOS instance cleanup."""
+"""Managed client capabilities used by AgentOS instance cleanup."""
 
 from __future__ import annotations
 

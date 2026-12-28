@@ -8,7 +8,7 @@ from agent_gateway.common.client.third_agent import ThirdAgent
 from agent_gateway.southbound.orchestration.managed.agent_manager import AgentRuntime
 
 if TYPE_CHECKING:
-    from agent_gateway.southbound.orchestration.managed.router import (
+    from agent_gateway.southbound.orchestration.managed.client import (
         AgentOSRouterClient,
     )
 
