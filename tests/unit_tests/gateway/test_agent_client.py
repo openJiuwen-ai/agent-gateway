@@ -973,6 +973,70 @@ async def test_send_request_timeout_keeps_cancel_guard_for_reused_request_id(cap
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_repeated_timeout_cannot_expire_a_later_window_for_the_same_id(monkeypatch, disconnect):
+    client = AgentClientHarness()
+    ws = ManualResponseWebSocket()
+    client.set_ws_for_test(ws)
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    monkeypatch.setattr(loop, "time", lambda: now)
+
+    async def advance(seconds):
+        nonlocal now
+        await asyncio.sleep(0)
+        now += seconds
+        reached = asyncio.Event()
+        loop.call_at(now, reached.set)
+        await reached.wait()
+
+    def request(timeout):
+        envelope = e2a_from_agent_fields(
+            request_id="shared", channel_id="acp", session_id="s", params={"message": "hello"},
+        )
+        return client.send_request(envelope, timeout=timeout)
+
+    with pytest.raises(AgentServerUnaryTimeout):
+        await request(0)
+    await advance(1)
+    with pytest.raises(AgentServerUnaryTimeout):
+        await request(0)
+    if disconnect:
+        await client.disconnect()
+        assert client._diagnostic_state()["cancelled_requests"] == 0
+        ws = ManualResponseWebSocket()
+        client.set_ws_for_test(ws)
+        # Reuse before the disconnected socket's original deadline at t=2.
+        await advance(0.25)
+    else:
+        # The repeated timeout must not extend the first window beyond t=2.
+        await advance(1.25)
+        assert client._diagnostic_state()["cancelled_requests"] == 0
+    with pytest.raises(AgentServerUnaryTimeout):
+        await request(0)
+    # Cross the old deadline while the new window still has one second left.
+    await advance(1)
+    client.set_running_for_test(True)
+    receiver = asyncio.create_task(client.run_message_receiver_loop_for_test())
+    pending = asyncio.create_task(request(5))
+    try:
+        await asyncio.sleep(0)
+        assert client.has_message_queue_for_test("shared")
+        ws.respond_unary("shared", {"echo": "late"})
+        await advance(1.25)
+        ws.respond_unary("shared", {"echo": "fresh"})
+        # Let the receiver dispatch before advancing past the request deadline.
+        await advance(0)
+        await advance(5)
+        assert (await pending).payload == {"echo": "fresh"}
+    finally:
+        receiver.cancel()
+        pending.cancel()
+        await asyncio.gather(receiver, pending, return_exceptions=True)
+        await client.disconnect()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 async def test_duplicate_request_id_rejected_before_wire_send(stream):
     client = AgentClientHarness()
