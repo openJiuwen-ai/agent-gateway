@@ -157,6 +157,12 @@ async def sync_members(manager: Any, store: ExtensionInstallState, trigger: Trig
                 await _release_runtime(manager, store, package_id, loaded.version)
             for instance in by_package.get(package_id, ()):
                 if instance.kind == "bundle":
+                    if policy.prepared:
+                        if instance.active or instance.status in {"pending", "active"}:
+                            await asyncio.to_thread(
+                                store.clear_stale_member_claim, instance.bundle_id, instance.bundle_version, package_id,
+                            )
+                        continue
                     await asyncio.to_thread(
                         store.mark_bundle_member, instance.bundle_id, instance.bundle_version,
                         package_id, active=False,

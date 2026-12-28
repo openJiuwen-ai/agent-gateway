@@ -5,6 +5,7 @@
 AP-01：`application.presentation` 是 Gateway 所有、按可信 Web 连接隔离的应用级列表槽位。
 只接受 S_17（jiuwenswarm 仓 `jiuwenswarm/extensions_v2/docs/specs/S_17_webui-component-props.md`） 定义的 `ApplicationSurface` 根。
 插件须声明 `package.domain: gateway` 及该槽位。Server 不接受该槽位。
+浏览器首次挂载或重连后重发的 `ui.ready` 未指定包时，Gateway 仍执行请求策略与参数校验。没有提供者时在本地返回 `accepted=false`、`status=unhandled`，不向 AgentServer 转发。
 插件的静态页面必须使用同包、当前激活代次的 `/extension-assets/` URL。
 
 AP-02：每个已发布的 `ApplicationSurface` 实例登记一个形态候选，身份由包与 instance_key 决定。
