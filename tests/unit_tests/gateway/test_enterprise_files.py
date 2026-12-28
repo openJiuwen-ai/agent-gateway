@@ -1,4 +1,5 @@
 import base64
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -604,3 +605,102 @@ async def test_enterprise_read_content_416_body_and_close_failure():
         _read_result_request("HEAD"), FileRead(wrap_stream(FailingCloseSource())),
     )
     assert head.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_enterprise_read_content_head_stream_length_semantics():
+    from agent_gateway.channel_manager.web.enterprise_files import _enterprise_read_content
+    from agent_gateway.extensions_v2.business_models import FileRead
+    from agent_gateway.extensions_v2.business_streams import wrap_stream
+
+    async def source():
+        yield b"owned"
+
+    head = await _enterprise_read_content(
+        _read_result_request("HEAD"),
+        FileRead(wrap_stream(source()), {"headers": {"Content-Length": "5"}}),
+        trusted_stream_length="5",
+    )
+    assert head.status_code == 200
+    assert head.headers["content-length"] == "5"
+    assert head.body == b""
+
+    untrusted_stream = wrap_stream(source())
+    untrusted = await _enterprise_read_content(
+        _read_result_request("HEAD"),
+        FileRead(untrusted_stream, {"headers": {"Content-Length": "5"}}),
+    )
+    assert untrusted.status_code == 200
+    assert "content-length" not in untrusted.headers
+    assert untrusted_stream._closed is True
+
+    mismatch_stream = wrap_stream(source())
+    mismatch = await _enterprise_read_content(
+        _read_result_request("HEAD"),
+        FileRead(mismatch_stream, {"headers": {"Content-Length": "5"}}),
+        trusted_stream_length="6",
+    )
+    assert mismatch.status_code == 502
+    assert mismatch_stream._closed is True
+
+    bad_bytes = await _enterprise_read_content(
+        _read_result_request("HEAD"),
+        FileRead(b"owned", {"headers": {"Content-Length": "6"}}),
+    )
+    assert bad_bytes.status_code == 502
+
+    empty_with_length = await _enterprise_read_content(
+        _read_result_request("HEAD"),
+        FileRead(b"", {"headers": {"Content-Length": "5"}}),
+    )
+    assert empty_with_length.status_code == 200
+    assert empty_with_length.headers["content-length"] == "5"
+
+
+@pytest.mark.asyncio
+async def test_enterprise_file_response_call_closes_stream_and_swallows_close_error():
+    from agent_gateway.channel_manager.web.enterprise_files import _EnterpriseFileResponse
+
+    class FailingCloseIterator:
+        def __init__(self):
+            self._done = False
+            self.closed = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self._done:
+                raise StopAsyncIteration
+            self._done = True
+            return b"owned"
+
+        async def aclose(self):
+            self.closed = True
+            raise RuntimeError("close failed")
+
+    stream = FailingCloseIterator()
+    response = _EnterpriseFileResponse(stream)
+    disconnected = asyncio.Event()
+    messages = []
+    scope = {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1", "method": "GET", "scheme": "http", "path": "/",
+        "raw_path": b"/", "root_path": "", "query_string": b"", "headers": [],
+        "server": ("test", 80), "client": ("test", 1234),
+    }
+
+    async def receive():
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        messages.append(message)
+        if message["type"] == "http.response.body" and not message.get("more_body", False):
+            disconnected.set()
+
+    await response(scope, receive, send)
+    assert b"".join(
+        message.get("body", b"") for message in messages if message["type"] == "http.response.body"
+    ) == b"owned"
+    assert stream.closed is True
