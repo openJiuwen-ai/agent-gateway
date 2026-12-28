@@ -105,10 +105,12 @@ generated: true
 | [F_20261225_1045_managed-router-channel-boundary](features/F_20261225_1045_managed-router-channel-boundary.md) | F | 应用层桥接渠道能力并解除托管路由反向依赖 | mingo007 | [D-20261225-1045-managed-router-channel-boundary](designs/active/D-20261225-1045-managed-router-channel-boundary/design.md) |
 | [F_20261225_1155_cron-store-migration-capability](features/F_20261225_1155_cron-store-migration-capability.md) | F | Cron 启动迁移改由存储能力驱动 | mingo007 | [D-20261225-1152-cron-store-migration-capability](designs/active/D-20261225-1152-cron-store-migration-capability/design.md) |
 | [F_20261228_2033_startup-tcp-probe](features/F_20261228_2033_startup-tcp-probe.md) | F | 将启动时的同步 TCP 探测移出事件循环 | mingo007 | 无独立 D：仅调整 application 内部探测的执行位置，保留首连契约。 |
+| [F_20261228_2156_assembly-rollback-cancellation](features/F_20261228_2156_assembly-rollback-cancellation.md) | F | 服务装配回滚隔离清理项的取消 | mingo007 | 无独立 D：补齐应用装配内部已有的逐项回滚语义，不改变公开接口与正常停机顺序。 |
 | [F_20261229_0957_assembly-edition-isolation](features/F_20261229_0957_assembly-edition-isolation.md) | F | 统一应用装配测试的版本输入 | mingo007 | 无独立 D：单个参数化测试的输入隔离，沿用真实版本闸门和已有行为断言。 |
 | [B_20261226_1845_channel-start-state](bugfix/application/B_20261226_1845_channel-start-state.md) | B | 可选渠道启动任务完成时运行记录仍显示运行中，或迟到回调覆盖停止状态 | mingo007 | 无独立 D：修正 application 内自监听渠道启动任务的状态写入时点，沿用现有生命周期状态、停机流程和异常通知。 |
 | [B_20261228_1651_agentos_web_tls](bugfix/channel_manager/B_20261228_1651_agentos_web_tls.md) | B | AgentOS Web TLS 仍对外提供明文入口 | gcw_3GcDk5mt | [D-20261228-1631-agentos-northbound-tls](designs/active/D-20261228-1631-agentos-northbound-tls/design.md) |
 | [B_20261228_2033_startup-tcp-probe](bugfix/application/B_20261228_2033_startup-tcp-probe.md) | B | 首连探测占用事件循环使启动取消晚于握手 | mingo007 | 无独立 D：落实已有异步 I/O 规则，不改变首连策略。 |
+| [B_20261228_2156_assembly-rollback-cancellation](bugfix/application/B_20261228_2156_assembly-rollback-cancellation.md) | B | 扩展清理被取消截断服务装配回滚 | mingo007 | 无独立 D：恢复已有装配失败清理约束，未变更扩展协议。 |
 | [B_20261229_0957_assembly-edition-isolation](bugfix/application/B_20261229_0957_assembly-edition-isolation.md) | B | 应用装配测试把版本替身留在惰性导入的 Cron 工厂 | mingo007 | 无独立 D：只隔离一个测试的进程级输入，不改变版本判定、选库或对外行为。 |
 | [S_01_cron-store-capabilities](specs/runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移判定 | mingo007 | — |
 
