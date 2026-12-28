@@ -18,6 +18,8 @@ from typing import TYPE_CHECKING, Callable
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
+from e2a.message import TEAM_ATTACH_ONLY_PARAM
+
 from agent_gateway.common.log_context import log_message_scope
 from agent_gateway.common.log_masking.infra_utils import masked_with_fp
 from agent_gateway.common.mode_matrix import deprecate_mode, is_single_agent_mode
@@ -102,7 +104,23 @@ CONTROL_PLANE_TRACE_METHODS = frozenset({
     "plugin_packages.list",
     "agent_templates.list",
     "agent_groups.list",
+    "team.history.get",
+    "personal_context.fetch.list_services",
+    "personal_context.runtime.status",
+    "personal_context.fetch.get_run_status",
+    "jiuwenmate.conversation.list",
+    "jiuwenmate.schedule.list",
+    "group.get",
+    "group.history.get",
+    "group.execution.list",
 })
+
+
+def _is_control_plane_request(attrs: dict) -> bool:
+    method = str(attrs.get("method") or "")
+    if method == "command.goal":
+        return attrs.get("goal.action") not in _GOAL_EXECUTION_ACTIONS
+    return method in CONTROL_PLANE_TRACE_METHODS or attrs.get("gateway.control_plane") is True
 
 
 def create_request_id_generator() -> object:
@@ -204,13 +222,7 @@ def _create_request_sampler() -> object:
                 owner = current_request_trace()
                 return (owner is not None and not owner.finished
                         and not owner.span.get_span_context().trace_flags.sampled)
-            if name != _REQUEST_SPAN_NAME:
-                return False
-            attrs = attributes or {}
-            method = str(attrs.get("method") or "")
-            if method == "command.goal":
-                return attrs.get("goal.action") not in _GOAL_EXECUTION_ACTIONS
-            return method in CONTROL_PLANE_TRACE_METHODS or attrs.get("gateway.control_plane") is True
+            return name == _REQUEST_SPAN_NAME and _is_control_plane_request(attributes or {})
 
         def get_description(self) -> str:
             return "PlaneSampler{%s}" % getattr(self._delegate, "get_description", lambda: "")()
@@ -323,6 +335,7 @@ class TraceOperation:
     parent_operation: TraceOperation | None = None
     log_summaries: bool = True
     is_agent_request: bool = False
+    is_control_plane: bool = False
     single_agent_chat: bool = False
     final_attempted: bool = False
     final_written: bool = False
@@ -746,6 +759,11 @@ def is_control_plane_action(method: str, params: object) -> bool:
     """Classify mixed RPCs before head sampling without recording their payloads."""
     if not isinstance(params, dict):
         return False
+    if method == "chat.send":
+        # Keep real input sampled even when a client also sets the subscription flag.
+        return params.get(TEAM_ATTACH_ONLY_PARAM) is True and not any(
+            params.get(key) for key in ("query", "content", "files", "media_items")
+        )
     if method == "command.mcp":
         return params.get("action") == "show"
     # Slot mount/replay is automatic. Explicit previews are user actions.
@@ -809,6 +827,7 @@ def start_request_trace(
         operation = TraceOperation(
             request_id, method, channel, connection_id, span, ctx,
             time.monotonic(), safe_user_id=safe_user_id,
+            is_control_plane=_is_control_plane_request(attrs),
         )
         operation.event("received")
         return operation
@@ -970,10 +989,11 @@ def trace_operation(
 
 
 @contextmanager
-def unsampled_background_trace(name: str, *, trace_id: str | None = None):
+def unsampled_background_trace(name: str, *, trace_id: str | None = None, channel: str = ""):
     """Give maintenance work a local, non-recording parent.
 
     Polls can retain the caller's trace ID for logs. Detached work gets a new ID.
+    Pass the originating channel so E2A dispatch can inherit the sampling decision.
     ParentBased children inherit the decision. Even with Gateway export off,
     propagate it on the wire so ADX does not start a sampled trace of its own.
     """
@@ -987,8 +1007,8 @@ def unsampled_background_trace(name: str, *, trace_id: str | None = None):
             is_remote=False, trace_flags=trace.TraceFlags(0),
         ))
         operation = TraceOperation(
-            "", name, "", "", span, trace.set_span_in_context(span, context.Context()),
-            time.monotonic(), log_summaries=False,
+            "", name, channel, "", span, trace.set_span_in_context(span, context.Context()),
+            time.monotonic(), log_summaries=False, is_control_plane=True,
         )
     except Exception:
         logger.debug("Unable to create background trace context", exc_info=True)
@@ -1201,7 +1221,7 @@ def queue_request_trace(message: object) -> TraceOperation | None:
                 return None
             metadata = getattr(message, "metadata", None) or {}
             params = None
-            if method in ("command.goal", "command.mcp", "webui.dispatch"):
+            if method in ("chat.send", "command.goal", "command.mcp", "webui.dispatch"):
                 params = getattr(message, "params", None)
             return start_request_trace(
                 str(getattr(message, "id", "") or ""), method,
