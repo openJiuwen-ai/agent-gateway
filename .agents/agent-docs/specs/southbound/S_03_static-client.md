@@ -5,7 +5,11 @@ type: S
 author: zhuyutong
 author_email: zhuyutong8@huawei.com
 modules: [southbound/orchestration, southbound/orchestration/static]
-files: [agent_gateway/southbound/orchestration/mode.py, agent_gateway/southbound/orchestration/assembly.py, agent_gateway/southbound/orchestration/static/client.py]
+files:
+  - agent_gateway/southbound/orchestration/mode.py
+  - agent_gateway/southbound/orchestration/assembly.py
+  - agent_gateway/southbound/orchestration/static/client.py
+  - agent_gateway/southbound/orchestration/static/recovery.py
 ---
 
 # 固定目标 WebSocket 客户端规约
@@ -21,6 +25,12 @@ files: [agent_gateway/southbound/orchestration/mode.py, agent_gateway/southbound
 
 - `WebSocketConnection` 只承担传输职责，不继承客户端契约，不提供业务预处理钩子。排队写入前和取得写锁后均校验连接状态，避免在新连接上发送上一代尚未发出的请求。
 - `StaticAgentClient` 与 Managed、Delegated 一样继承 `SouthboundAgentClient`，必须提供单次和流式两个原生发送方法。直接实现 `AgentServerClient` 的扩展不受该约束。
+
+## 个人版进程恢复
+
+- 启用恢复时，`static/recovery.py` 中的 `_PersonalRecovery` 观察实例状态。仅收到 `runtime_state=failed` 不触发重启。收到 `instance_state=terminal_failed` 时立即暂停新请求，每轮恢复最多调用一次重启回调。
+- 重启回调失败后仍在后台尝试重连，不重复发起重启。已知旧实例 ID 时，须等不同 ID 的实例就绪才放行。恢复期间拒绝的请求不自动重放。
+- `StaticAgentClient.disconnect` 先取消并等待恢复任务结束，再关闭传输。未安装回调时，`lifecycle_status()` 返回 `None`，仍支持普通断线重连。
 
 ## 发送
 

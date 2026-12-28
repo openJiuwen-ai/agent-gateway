@@ -120,6 +120,10 @@ Gateway 向 Runtime 查询目标 Pod，通过 HTTP/SSE 转发请求并维护租�
 企业版在实际发送前按当前机器人绑定覆盖专家包，无绑定时写入空列表。接管或拒绝的请求不会触发默认查询和发送。
 企业直连支持断线重连，不共享本地目录，也不触发个人版的进程重启。
 
+排查直连请求，从 [static/client.py](../../../agent_gateway/southbound/orchestration/static/client.py) 查看地址选择和发送流程。
+个人版配置了 `restart_agentserver` 回调时，由 [static/recovery.py](../../../agent_gateway/southbound/orchestration/static/recovery.py) 处理实例故障。
+每轮恢复最多请求重启一次。等待替换实例就绪期间，客户端拒绝新请求，恢复后不会自动重放这些请求。
+
 ### 扩展升级与客户端选择
 
 [mode.py](../../../agent_gateway/southbound/orchestration/mode.py) 读取客户端模式，校验配置与扩展注册。
