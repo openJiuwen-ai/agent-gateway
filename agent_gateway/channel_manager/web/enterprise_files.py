@@ -329,11 +329,18 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
             return Rejected("INVALID_ARGUMENT")
         current_url, current_key = url, key
         if value.path != key:
+            if not isinstance(value.path, str) or not value.path:
+                return Rejected("FORBIDDEN")
             try:
-                current_key = store.download_key(value.path, tenant)
-                current_url = value.path
+                if "://" in value.path:
+                    candidate_key = store.download_key(value.path, tenant)
+                    candidate_url = store.presign_download(candidate_key)
+                else:
+                    candidate_url = store.presign_download(value.path)
+                    candidate_key = store.download_key(candidate_url, tenant)
             except (ValueError, TypeError, KeyError):
                 return Rejected("FORBIDDEN")
+            current_key, current_url = candidate_key, candidate_url
         range_header = value.options.get("range", "")
         if not isinstance(range_header, str):
             return Rejected("INVALID_ARGUMENT")

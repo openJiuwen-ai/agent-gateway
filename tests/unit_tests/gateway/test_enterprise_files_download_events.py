@@ -49,6 +49,8 @@ async def _read_request(route="download", method="GET", headers=None, params=Non
 
 
 def _obs_download(monkeypatch, status=206):
+    from urllib.parse import urlsplit
+
     from agent_gateway.channel_manager.web import enterprise_files
 
     upstream = Mock(
@@ -63,12 +65,28 @@ def _obs_download(monkeypatch, status=206):
     transport = Mock()
     transport.request.return_value = upstream
     monkeypatch.setattr(enterprise_files, "_obs_http_client", lambda: transport)
-    key = "downloads/scope/file.txt"
-    verify = Mock(
-        side_effect=lambda url, tenant: key if url.startswith("http://obs/allowed")
-        else (_ for _ in ()).throw(ValueError())
-    )
-    monkeypatch.setattr(AttachmentStore, "from_env", lambda: SimpleNamespace(download_key=verify))
+    valid_keys = {"downloads/scope/file.txt", "downloads/scope/changed.txt"}
+
+    def download_key(url, tenant):
+        if not url.startswith("http://obs/allowed"):
+            raise ValueError("URL must use the configured object store")
+        path = urlsplit(url).path.lstrip("/")
+        if path in ("", "allowed", "allowed/original"):
+            return "downloads/scope/file.txt"
+        if path == "allowed/changed":
+            return "downloads/scope/changed.txt"
+        if path.startswith("allowed/"):
+            key = path.removeprefix("allowed/")
+            if key in valid_keys:
+                return key
+        raise ValueError("download does not belong to the current tenant")
+
+    def presign_download(obj_key):
+        return f"http://obs/allowed/{obj_key}"
+
+    verify = Mock(side_effect=download_key)
+    store = SimpleNamespace(download_key=verify, presign_download=presign_download)
+    monkeypatch.setattr(AttachmentStore, "from_env", lambda: store)
     return upstream, transport, verify
 
 
@@ -130,10 +148,14 @@ async def test_enterprise_obs_range_head_and_close(monkeypatch, method):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("allowed", [True, False])
-async def test_enterprise_obs_changed_path_is_revalidated_not_options(monkeypatch, allowed):
+@pytest.mark.parametrize(("changed", "allowed"), [
+    ("http://obs/allowed/changed", True),
+    ("downloads/scope/changed.txt", True),
+    ("http://evil/foreign", False),
+    ("downloads/other/file.txt", False),
+])
+async def test_enterprise_obs_changed_path_is_revalidated_not_options(monkeypatch, changed, allowed):
     upstream, transport, verify = _obs_download(monkeypatch)
-    changed = "http://obs/allowed/changed" if allowed else "http://evil/foreign"
 
     async def handler(event, ops, next_handler):
         return await next_handler(replace(event, event_input=replace(
@@ -146,7 +168,7 @@ async def test_enterprise_obs_changed_path_is_revalidated_not_options(monkeypatc
     assert verify.call_count == 2
     assert verify.call_args_list[0].args[1] == verify.call_args_list[1].args[1]
     if allowed:
-        assert transport.request.call_args.args[1] == changed
+        assert transport.request.call_args.args[1] == "http://obs/allowed/downloads/scope/changed.txt"
         upstream.close.assert_called_once()
     else:
         transport.request.assert_not_called()
