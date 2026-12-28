@@ -5933,3 +5933,174 @@ async def test_push_update_rebuilds_route_without_recheck_and_respects_push_gate
             assert rebuilt_job.name == "state-name"
         else:
             on_push_update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_local_following_expiry_fields_and_write_failure_no_requeue(tmp_path, monkeypatch, caplog):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    target_ts = 1_700_000_000.0
+
+    for ev_kind, is_tick in (("push", False), ("wake", True)):
+        job = await _create_one_job(
+            store, name=f"exp-{ev_kind}", mode="proactive.tick" if is_tick else None, targets="web"
+        )
+        stage = ["compute"]
+        compute_now_args = []
+
+        def now_fn():
+            return target_ts - 1 if stage[0] == "compute" else target_ts
+
+        def fake_compute(j, *, now_ts):
+            compute_now_args.append(now_ts)
+            stage[0] = "compare"
+            return (
+                datetime.fromtimestamp(target_ts, tz=ZoneInfo("UTC")),
+                datetime.fromtimestamp(target_ts - 60, tz=ZoneInfo("UTC")),
+                f"{j.id}:{int(target_ts)}",
+            )
+
+        svc = _make_scheduler(store, now_fn=now_fn)
+        svc.jobs[job.id] = job
+        update_job = AsyncMock(side_effect=RuntimeError("expire write boom"))
+        monkeypatch.setattr(svc, "_compute_next_run", fake_compute)
+        monkeypatch.setattr(svc._store, "update_job", update_job)
+        monkeypatch.setattr(svc, "_on_push", AsyncMock())
+        monkeypatch.setattr(svc, "_claim_wake", AsyncMock(return_value=True))
+        monkeypatch.setattr(svc, "_push_allowed", Mock(return_value=True))
+        caplog.clear()
+
+        run_id = f"{job.id}:{int(target_ts)}"
+        await svc.handle_event(_Event(target_ts, 1, ev_kind, job.id, run_id))
+
+        assert compute_now_args == [target_ts - 1]
+        assert svc.events == []
+        if is_tick:
+            update_job.assert_awaited_once_with(job.id, {"expired": True})
+            assert job.expired is True and job.enabled is True
+            assert any("proactive.tick" in r.getMessage() for r in caplog.records)
+        else:
+            update_job.assert_awaited_once_with(job.id, {"enabled": False, "expired": True})
+            assert job.expired is True and job.enabled is False
+            assert any("after push" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_db_following_reload_exception_propagates(tmp_path, monkeypatch):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+
+    for kind in ("push", "wake"):
+        job = await _create_one_job(
+            store, name=f"db-{kind}", mode="proactive.tick" if kind == "wake" else None, targets="web"
+        )
+        svc = _make_scheduler(store)
+        svc.jobs[job.id] = job
+        boom = RuntimeError("db reload failed")
+        reload_mock = AsyncMock(side_effect=boom)
+        monkeypatch.setattr(svc, "_use_db_schedule", lambda: True)
+        monkeypatch.setattr(svc, "reload", reload_mock)
+        monkeypatch.setattr(svc, "_on_push", AsyncMock())
+        monkeypatch.setattr(svc, "_claim_wake", AsyncMock(return_value=True))
+        monkeypatch.setattr(svc, "_push_allowed", Mock(return_value=True))
+
+        run_id = f"{job.id}:1700000000"
+        with pytest.raises(RuntimeError, match="db reload failed") as exc_info:
+            await svc.handle_event(_Event(1700000000, 1, kind, job.id, run_id))
+
+        assert exc_info.value is boom
+        assert reload_mock.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_schedule_following_future_enqueues_wake_then_push_with_two_reads(tmp_path, monkeypatch):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    job = await _create_one_job(store, targets="web")
+    vals = []
+    now_reads = []
+    enqueue_read_counts = []
+    enqueued_kinds = []
+    compute_now_args = []
+    push_dt = datetime.fromtimestamp(1005.0, tz=ZoneInfo("UTC"))
+    wake_dt = datetime.fromtimestamp(945.0, tz=ZoneInfo("UTC"))
+
+    def now_fn():
+        value = vals.pop(0) if vals else 1004.0
+        now_reads.append(value)
+        return value
+
+    def fake_compute(j, *, now_ts):
+        compute_now_args.append(now_ts)
+        return push_dt, wake_dt, f"{j.id}:1005"
+
+    svc = _make_scheduler(store, now_fn=now_fn)
+    real_schedule = svc._schedule_event
+
+    def tracking_schedule(at_dt, kind, job_id, run_id):
+        enqueue_read_counts.append(len(now_reads))
+        enqueued_kinds.append(kind)
+        return real_schedule(at_dt, kind, job_id, run_id)
+
+    monkeypatch.setattr(svc, "_use_db_schedule", lambda: False)
+    monkeypatch.setattr(svc, "_compute_next_run", fake_compute)
+    monkeypatch.setattr(svc, "_schedule_event", tracking_schedule)
+
+    now_reads.clear()
+    vals.extend([1000.0, 1004.0])
+    await svc._schedule_following(job)
+
+    assert compute_now_args == [1000.0]
+    assert now_reads[:2] == [1000.0, 1004.0]
+    assert enqueued_kinds == ["wake", "push"]
+    assert min(enqueue_read_counts) >= 2
+
+
+@pytest.mark.asyncio
+async def test_following_helper_called_once_only_at_expected_triggers(tmp_path, monkeypatch):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    cases = [
+        ("push", None, True, False, 1),
+        ("push", "manual", True, False, 1),
+        ("push", None, False, False, 0),
+        ("push", None, True, True, 0),
+        ("wake", "proactive.tick", True, False, 1),
+        ("push", "proactive.tick", True, False, 0),
+        ("push_update", None, True, False, 0),
+    ]
+
+    for ev_kind, mode, gate_ok, del_after, expected in cases:
+        job = await _create_one_job(
+            store, name=f"c-{ev_kind}-{mode}-{del_after}", mode=None if mode == "manual" else mode, targets="web"
+        )
+        job.delete_after_run = del_after
+        svc = _make_scheduler(store)
+        svc.jobs[job.id] = job
+        run_id = f"{job.id}:1700000000"
+        if mode == "manual":
+            svc.runs[run_id] = CronRunState(
+                run_id=run_id, job_id=job.id, wake_at_iso="", push_at_iso="", manually_triggered=True
+            )
+        follow_mock = AsyncMock()
+        monkeypatch.setattr(svc, "_schedule_following", follow_mock)
+        monkeypatch.setattr(svc, "_use_db_schedule", lambda: False)
+        monkeypatch.setattr(svc, "_on_push", AsyncMock())
+        monkeypatch.setattr(svc, "_on_push_update", AsyncMock())
+        monkeypatch.setattr(svc, "_claim_wake", AsyncMock(return_value=True))
+        monkeypatch.setattr(svc, "_push_allowed", Mock(return_value=gate_ok))
+
+        await svc.handle_event(_Event(1700000000, 1, ev_kind, job.id, run_id))
+
+        assert follow_mock.await_count == expected, (ev_kind, mode, gate_ok, del_after)
+        if del_after:
+            assert job.expired is True and job.enabled is False
+
+    job = await _create_one_job(store, name="db-normal", targets="web")
+    svc = _make_scheduler(store)
+    svc.jobs[job.id] = job
+    reload_mock = AsyncMock()
+    monkeypatch.setattr(svc, "_use_db_schedule", lambda: True)
+    monkeypatch.setattr(svc, "reload", reload_mock)
+    monkeypatch.setattr(svc, "_on_push", AsyncMock())
+    monkeypatch.setattr(svc, "_push_allowed", Mock(return_value=True))
+
+    await svc.handle_event(_Event(1700000000, 1, "push", job.id, f"{job.id}:1700000000"))
+
+    assert reload_mock.await_count == 1
