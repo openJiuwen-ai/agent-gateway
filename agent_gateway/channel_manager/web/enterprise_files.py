@@ -508,6 +508,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
                 store = AttachmentStore.from_env()
                 uploaded = await asyncio.to_thread(store.upload, value.content, final_name, prefix)
             except Exception:
+                logger.exception("Enterprise file upload failed in object store")
                 return Rejected("SERVICE_UNAVAILABLE", "object store unavailable")
             return FileWritten(final_name, uploaded)
 
@@ -544,14 +545,15 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
                 native,
             )
         except Exception:
+            logger.exception("Enterprise file upload business boundary failed")
             if not isinstance(native_result, FileWritten):
                 # Never return object-store credentials, signed URLs or upstream error details.
                 _audit_file_upload(
                     success=False, user_id=user_id, filename=filename,
-                    message="object_store_unavailable",
+                    message="upload_failed",
                 )
                 return JSONResponse(
-                    {"ok": False, "error": "object_store_unavailable"}, status_code=503
+                    {"ok": False, "error": "upload_failed"}, status_code=502
                 )
         if isinstance(native_result, FileWritten):
             # The upload already committed in the object store; a later handler

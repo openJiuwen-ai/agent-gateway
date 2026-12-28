@@ -221,6 +221,24 @@ async def test_file_upload_rejected_codes_do_not_mask_server_failures(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_file_upload_boundary_exception_maps_to_upload_failed(monkeypatch):
+    from agent_gateway.channel_manager.web import enterprise_files
+
+    factory = Mock()
+    monkeypatch.setattr(AttachmentStore, "from_env", factory)
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("OBS_SECRET_KEY=must-not-leak")
+
+    monkeypatch.setattr(enterprise_files, "invoke_business", boom)
+    response = await _file_request()
+    assert response.status_code == 502
+    assert response.json() == {"ok": False, "error": "upload_failed"}
+    assert "must-not-leak" not in response.text
+    factory.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_file_upload_handler_crash_is_not_reported_as_invalid_upload(monkeypatch):
     """A crashing extension handler yields INTERNAL_ERROR and must map to 502."""
     factory = Mock()
