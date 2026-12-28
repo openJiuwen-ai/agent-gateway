@@ -138,6 +138,32 @@ def make_native_admission(
     return native_admission
 
 
+def has_active_user_handler(event_type: str, *, runtime: Any = None) -> bool:
+    """True when a published USER handler may observe ``event_type``.
+
+    ``GatewayRuntime.active`` checks for USER handlers across all events;
+    ``has_user_handler`` narrows that check to this event. For older runtimes
+    or test doubles without the event check, an explicit ``active=False``
+    still skips the boundary. Otherwise, enabled and started runtimes without
+    that check fall back to the full business boundary.
+    """
+    if runtime is None:
+        from agent_gateway.extensions_v2.assembly import get_gateway_runtime
+
+        runtime = get_gateway_runtime()
+    if runtime is None:
+        return False
+    config = getattr(runtime, "config", None)
+    if not getattr(config, "enabled", True) or not getattr(runtime, "_started", True):
+        return False
+    if getattr(runtime, "active", None) is False:
+        return False
+    checker = getattr(runtime, "has_user_handler", None)
+    if callable(checker):
+        return bool(checker(event_type))
+    return True
+
+
 async def invoke_business(
     event_type: str,
     value: Any,

@@ -36,6 +36,7 @@ from agent_gateway.channel_manager.base import (
 from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
     new_web_proxy_client_session,
 )
+from agent_gateway.channel_manager.web import sensitive_mask
 from agent_gateway.channel_manager.web import trusted_header_authenticator as _trusted
 from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound, HttpSseOutbound
 from agent_gateway.channel_manager.web.trusted_header_authenticator import TrustedHeaderAuthenticator
@@ -668,10 +669,10 @@ class WebChannel(BaseWsChannel):
     def _apply_content_masking_frame(
         self, ws: Any, data: Any,
     ) -> tuple[list[dict[str, Any]], Any]:
-        """对网页出站事件帧做内容脱敏，返回（收尾补发帧, 脱敏后的帧副本）。
+        """返回（收尾补发帧列表, 待发送帧）。
 
-        帧由多个连接共享，不能就地改写；每个连接拿独立 payload 副本，
-        流式缓冲也按连接隔离，避免多端重复推送同一段文本。
+        事件不需要脱敏、脱敏关闭、无可用规则或脱敏失败时，返回共享原帧，
+        下游必须只读。仅执行脱敏时才按连接浅拷贝帧和 payload，并隔离流式缓冲。
         """
         if not isinstance(data, dict) or data.get("type") != "event":
             return [], data
@@ -679,22 +680,26 @@ class WebChannel(BaseWsChannel):
         if not isinstance(payload, dict):
             return [], data
         event = str(data.get("event") or "")
-        request_id = str(payload.get("request_id") or "")
-        scope = self._mask_scope(ws)
-        masked_frame: dict[str, Any] = {**data, "payload": dict(payload)}
-        masked_payload = masked_frame["payload"]
+        if not sensitive_mask.is_web_mask_event(event):
+            return [], data
         try:
-            from agent_gateway.channel_manager.web.sensitive_mask import (
-                apply_web_event_mask,
-                pop_final_tail_frames,
-            )
-
+            patterns = sensitive_mask.active_web_mask_patterns()
+            if not patterns:
+                return [], data
+            request_id = str(payload.get("request_id") or "")
+            scope = self._mask_scope(ws)
+            masked_frame: dict[str, Any] = {**data, "payload": dict(payload)}
+            masked_payload = masked_frame["payload"]
             tails = (
-                pop_final_tail_frames(masked_payload, request_id, scope)
+                sensitive_mask.pop_final_tail_frames(
+                    masked_payload, request_id, scope, patterns=patterns,
+                )
                 if event == "chat.final"
                 else []
             )
-            apply_web_event_mask(event, masked_payload, request_id, scope)
+            sensitive_mask.apply_web_event_mask(
+                event, masked_payload, request_id, scope, patterns=patterns,
+            )
         except Exception:  # noqa: BLE001 - 脱敏失败不能阻断消息投递
             logger.warning(
                 "[WebChannel] content masking failed; sending original frame",
@@ -2324,13 +2329,6 @@ class WebChannel(BaseWsChannel):
         self, msg: Message, frames: tuple[dict[str, Any], ...],
     ) -> list[dict[str, Any]]:
         """Project Web output frames through the event_project boundary."""
-        from copy import deepcopy
-
-        from agent_gateway.extensions_v2.business_models import (
-            BusinessContext, Dropped, ProjectInput, ProjectedFrames, ProtocolFrame, RecipientSpec, Rejected,
-        )
-        from agent_gateway.extensions_v2.business_runtime import invoke_business
-
         if not frames:
             return []
         raw_event = self._resolve_event_name(msg) or str(msg.type)
@@ -2340,6 +2338,17 @@ class WebChannel(BaseWsChannel):
         for frame in frames:
             if frame.get("event") == "context.usage":
                 await self._persist_frontend_context_usage(frame)
+        from agent_gateway.extensions_v2.business_runtime import has_active_user_handler
+
+        if not has_active_user_handler("gateway.event_project"):
+            return list(frames)
+        from copy import deepcopy
+
+        from agent_gateway.extensions_v2.business_models import (
+            BusinessContext, Dropped, ProjectInput, ProjectedFrames, ProtocolFrame, RecipientSpec, Rejected,
+        )
+        from agent_gateway.extensions_v2.business_runtime import invoke_business
+
         recipient = RecipientSpec("web", msg.id or uuid.uuid4().hex, msg.session_id)
         context = BusinessContext(
             protocol="web", phase="event_project", session_id=msg.session_id, provenance="host",
