@@ -395,7 +395,7 @@ class XiaoyiChannel(BaseChannel):
         self._ws_flush_tasks: dict[str, asyncio.Task] = {}
         self._message_callback: Callable[[Message], Any] | None = None
         # Task timeout management
-        self._session_active: set[str] = set()  # Active sessions (concurrent request detection)
+        self._session_active: dict[str, str] = {}  # session_id -> current inbound task_id
         self._task_timeout_tasks: dict[str, asyncio.Task] = {}  # 1-hour task timeout tasks
         self._session_timeout_tasks: dict[str, asyncio.Task] = {}  # 60-second periodic timeout tasks
         self._sessions_waiting_for_push: dict[str, str] = {}  # {session: task} waiting for push
@@ -612,7 +612,7 @@ class XiaoyiChannel(BaseChannel):
                     sid, tid, _, ts = entry
                     # 仅对窗口内的 agent_id 保活（ws 大概率还开着）。
                     # 保活成功后刷新 last_seen，使 ws_active 持续为 True（防超窗后误走 push）。
-                    if (now - ts) >= self._team_ws_alive_window:
+                    if self._active_push_sessions.get(aid) is not entry or (now - ts) >= self._team_ws_alive_window:
                         continue
                     try:
                         for url_key, ws in self._ws_connections.items():
@@ -620,7 +620,9 @@ class XiaoyiChannel(BaseChannel):
                                 await self._send_status_update_with_state(
                                     tid, sid, "", "working", url_key,
                                 )
-                        # 保活发出即视为链路仍活，刷新 last_seen 维持 ws_active
+                        # 发送期间路由可能已结束或被替换，不能写回旧快照。
+                        if self._active_push_sessions.get(aid) is not entry:
+                            continue
                         self._active_push_sessions[aid] = (sid, tid, entry[2], time.time())
                         kept += 1
                     except Exception as e:
@@ -674,6 +676,9 @@ class XiaoyiChannel(BaseChannel):
         """非 team 模式原有单值投递路径（保留兼容）."""
         logger.info(f"XiaoyiChannel 发送消息: {msg}")
         session_id, task_id = self._extract_platform_receive_info(msg)
+        if not msg.id.startswith("cron-push") and self._task_superseded(session_id, task_id):
+            logger.debug("[XiaoyiChannel] ignored event for superseded task")
+            return
         metadata = msg.metadata if isinstance(msg.metadata, dict) else {}
         agent_id = str(metadata.get("im_sender_user_id") or "")
         active = self._active_push_sessions.get(agent_id) if agent_id else None
@@ -729,12 +734,24 @@ class XiaoyiChannel(BaseChannel):
             return
 
         if should_send_as_status_update(msg.event_type):
+            # is_complete 也用于处理中快照。成员结束不代表整轮结束。
+            terminal = self._is_round_terminal_status(msg) and not hold_team_task
+            if msg.event_type == EventType.CHAT_PROCESSING_STATUS:
+                if not terminal and not self._is_working_status(msg):
+                    return
+                # 同一会话可被下一轮复用，迟到的旧任务状态不能结束新任务。
+                if self._session_active.get(session_id) != task_id:
+                    logger.debug("[XiaoyiChannel] ignored processing status outside the active task")
+                    return
             status_text = get_status_text_for_event(msg.event_type, msg.payload)
             status_state = get_status_state_for_event(msg.event_type, msg.payload)
-            for url_key in list(self._ws_connections.keys()):
-                await self._send_status_update_with_state(
-                    task_id, session_id, status_text, status_state, url_key
-                )
+            for url_key, ws in list(self._ws_connections.items()):
+                if ws:
+                    await self._send_status_update_with_state(
+                        task_id, session_id, status_text, status_state, url_key, is_final=terminal
+                    )
+            if terminal and session_id and self._session_active.get(session_id) == task_id:
+                await self._finish_legacy_task(session_id, task_id)
             return
 
         # 处理错误消息：发送 failed 状态 + 错误文本 + 结束会话
@@ -769,12 +786,7 @@ class XiaoyiChannel(BaseChannel):
                         logger.warning(f"XiaoyiChannel 发送错误消息失败 ({url_key}): {e}")
 
             # 清理 session 状态
-            if session_id:
-                await self._stop_session_heartbeat(session_id)
-                self._clear_task_timeout(session_id)
-                self._clear_session_timeout(session_id)
-                self._mark_session_completed(session_id)
-                self._accumulated_texts.pop(session_id, None)
+            if session_id and await self._release_current_session(session_id, task_id):
                 hold_key = (session_id, task_id)
                 if hold_key in self._team_task_holds:
                     self._team_task_holds.discard(hold_key)
@@ -851,34 +863,45 @@ class XiaoyiChannel(BaseChannel):
                     logger.warning(f"XiaoyiChannel 发送消息失败 ({url_key}): {e}")
 
         if final and session_id:
-            await self._stop_session_heartbeat(session_id)
-            # Clean up tasks and mark session as completed
-            self._clear_task_timeout(session_id)
-            self._clear_session_timeout(session_id)
-            self._mark_session_completed(session_id)
+            await self._finish_legacy_task(session_id, task_id)
 
-            # Check if session was waiting for push and send notification
-            if self._is_session_waiting_for_push(session_id, task_id) and accumulated_text:
+    def _task_superseded(self, session_id: str, task_id: str) -> bool:
+        """兼容无入站记录的投递，但不能占用另一任务的会话。"""
+        current = self._session_active.get(session_id)
+        return current is not None and current != task_id
+
+    async def _release_current_session(self, session_id: str, task_id: str) -> bool:
+        if self._task_superseded(session_id, task_id):
+            return False
+        await self._stop_session_heartbeat(session_id)
+        if self._task_superseded(session_id, task_id):
+            return False
+        self._clear_task_timeout(session_id)
+        self._clear_session_timeout(session_id)
+        self._mark_session_completed(session_id)
+        self._accumulated_texts.pop(session_id, None)
+        return True
+
+    async def _finish_legacy_task(self, session_id: str, task_id: str) -> None:
+        accumulated_text = self._accumulated_texts.get(session_id, "")
+        if not await self._release_current_session(session_id, task_id):
+            return
+        self._team_task_holds.discard((session_id, task_id))
+        for aid, entry in list(self._active_push_sessions.items()):
+            if entry[:2] == (session_id, task_id):
+                self._active_push_sessions.pop(aid, None)
+
+        if self._is_session_waiting_for_push(session_id, task_id):
+            self._clear_session_waiting_for_push(session_id, task_id)
+            if accumulated_text:
                 summary = accumulated_text[:30] + "..." if len(accumulated_text) > 30 else accumulated_text
                 await self._send_push_notification(summary, "后台任务已完成：" + summary)
-                self._clear_session_waiting_for_push(session_id, task_id)
-
-            # Clear accumulated text
-            self._accumulated_texts.pop(session_id, None)
-            # V2: 清理活跃映射（按 sessionId 反查 agent_id）
-            _aid_to_clean = [
-                aid for aid, (sid, _, _, _) in self._active_push_sessions.items()
-                if sid == session_id
-            ]
-            for aid in _aid_to_clean:
-                self._active_push_sessions.pop(aid, None)
-            self._team_task_holds.discard((session_id, task_id))
 
     # ==================== V2 Stream Routing: team 双通道投递 ====================
 
     # team member 场景只投递结果类消息，丢弃中间过程（对齐飞书 team 卡片语义）。
     # 保留：TEAM_MESSAGE（团队消息）/ CHAT_FINAL（最终正文）/ CHAT_FILE（文件）/
-    #       CHAT_ERROR（错误）/ CHAT_TOOL_CALL/RESULT（status 透传）/ CHAT_PROCESSING_STATUS（终态信号）。
+    #       CHAT_ERROR（错误）/ CHAT_TOOL_CALL/RESULT（status 透传）/ CHAT_PROCESSING_STATUS（处理中或整轮结束）。
     # 丢弃：CHAT_REASONING / CHAT_DELTA / CHAT_ASK_USER_QUESTION / usage / todo / symphony_status 等。
     _TEAM_ALLOWED_EVENTS = frozenset({
         EventType.TEAM_MESSAGE,
@@ -914,26 +937,7 @@ class XiaoyiChannel(BaseChannel):
                 is_final=True,
             )
 
-        active = self._active_push_sessions.get(agent_id)
-        owns_active_route = bool(
-            active
-            and active[0] == session_id
-            and active[1] == task_id
-        )
-        if owns_active_route:
-            self._active_push_sessions.pop(agent_id, None)
-            await self._stop_session_heartbeat(session_id)
-            self._clear_task_timeout(session_id)
-            self._clear_session_timeout(session_id)
-            self._mark_session_completed(session_id)
-            self._clear_session_waiting_for_push(session_id, task_id)
-            self._accumulated_texts.pop(session_id, None)
-
-        flush_task = self._ws_flush_tasks.pop(task_id, None)
-        if flush_task and not flush_task.done():
-            flush_task.cancel()
-        self._ws_flush_buffers.pop(task_id, None)
-        self._team_task_holds.discard(hold_key)
+        await self._release_team_task(agent_id, session_id, task_id)
         logger.info(
             "[XiaoyiChannel] released held team task: sid=%s task_id=%s state=%s",
             (session_id or "")[:8],
@@ -941,9 +945,33 @@ class XiaoyiChannel(BaseChannel):
             status_state,
         )
 
+    async def _release_team_task(self, agent_id: str, session_id: str, task_id: str) -> None:
+        """Release only the completed route, without emitting another final frame."""
+        hold_key = (session_id, task_id)
+        active = self._active_push_sessions.get(agent_id)
+        owns_active_route = bool(
+            active
+            and active[0] == session_id
+            and active[1] == task_id
+        )
+        if owns_active_route and await self._release_current_session(session_id, task_id):
+            if self._active_push_sessions.get(agent_id, ())[:2] == hold_key:
+                self._active_push_sessions.pop(agent_id, None)
+            self._clear_session_waiting_for_push(session_id, task_id)
+
+        flush_task = self._ws_flush_tasks.pop(task_id, None)
+        if flush_task and not flush_task.done():
+            flush_task.cancel()
+        self._ws_flush_buffers.pop(task_id, None)
+        self._team_task_holds.discard(hold_key)
+
     @staticmethod
-    def _is_team_terminal_status(msg: Message) -> bool:
-        """Return whether a Team processing-status frame closes the round."""
+    def _is_working_status(msg: Message) -> bool:
+        return isinstance(msg.payload, dict) and msg.payload.get("is_processing") is True
+
+    @staticmethod
+    def _is_round_terminal_status(msg: Message) -> bool:
+        """Only an explicitly idle, complete processing status ends the round."""
         if msg.event_type != EventType.CHAT_PROCESSING_STATUS:
             return False
         payload = msg.payload
@@ -951,6 +979,7 @@ class XiaoyiChannel(BaseChannel):
             return False
         return bool(
             payload.get("is_processing") is False
+            and payload.get("awaiting_user_input") is not True
             and payload.get("is_complete") is True
         )
 
@@ -987,10 +1016,22 @@ class XiaoyiChannel(BaseChannel):
             ws_active, (f"{now - last_seen:.1f}s" if last_seen else "none"), bool(delivery.push_id),
         )
 
+        # Team 广播可能不带平台上下文，或携带另一位发送者的信息。
+        # 仅当平台标识属于当前收件人时，用它识别迟到的旧任务状态。
+        if ws_task and isinstance(msg.metadata, dict):
+            sender = msg.metadata.get("im_sender_user_id")
+            source_task = str(msg.metadata.get("xiaoyi_task_id") or "").strip()
+            source_session = str(msg.metadata.get("xiaoyi_session_id") or "").strip()
+            if (not sender or sender == agent_id) and (
+                (source_task and source_task != ws_task) or (source_session and source_session != ws_session)
+            ):
+                logger.debug("[XiaoyiChannel] ignored stale Team event")
+                return
+
         # A Team round terminal has no user-visible content of its own. Close a
         # held /join task here; members without a hold must not fall through
         # and emit an empty final frame.
-        if self._is_team_terminal_status(msg):
+        if self._is_round_terminal_status(msg):
             if (ws_session, ws_task) in self._team_task_holds:
                 await self._finalize_held_team_task(
                     agent_id,
@@ -999,6 +1040,11 @@ class XiaoyiChannel(BaseChannel):
                     status_text=get_status_text_for_event(msg.event_type, msg.payload),
                     status_state="completed",
                 )
+            elif ws_session and ws_task:
+                await self._release_team_task(agent_id, ws_session, ws_task)
+            return
+
+        if msg.event_type == EventType.CHAT_PROCESSING_STATUS and not self._is_working_status(msg):
             return
 
         # status_update / file 类事件透传（不参与 push 合并）
@@ -1028,7 +1074,9 @@ class XiaoyiChannel(BaseChannel):
             # ① 活跃会话 → ws 流式投递
             logger.info("[XiaoyiChannel] _send_team → ws: agent_id=%s sid=%s", (agent_id or "")[:8],
                         (ws_session or "")[:8])
-            await self._send_ws_to_user(ws_session, ws_task, msg, content)
+            if await self._send_ws_to_user(ws_session, ws_task, msg, content):
+                await self._release_team_task(agent_id, ws_session, ws_task)
+                return
         else:
             # ② 后台 → push webhook 全文 final（带 per-agent_id 合并窗口）
             # push_id 优先用 delivery 的，否则从活跃映射取（最后一次已知值）
@@ -1110,8 +1158,8 @@ class XiaoyiChannel(BaseChannel):
             task_id: str,
             msg: Message,
             content: str,
-    ) -> None:
-        """活跃会话 ws 流式投递（复用 _send_text_response）。
+    ) -> bool:
+        """活跃会话 ws 流式投递，返回是否按任务终态处理。
 
         流式合并：delta chunk 用 16ms（≈60fps）短窗口累积合并发送，
         缓解高频小 chunk 导致的客户端卡顿，同时保持人眼连续的流式实时性。
@@ -1163,7 +1211,7 @@ class XiaoyiChannel(BaseChannel):
                         )
                     except Exception as e:
                         logger.warning(f"XiaoyiChannel team ws 发送失败 ({url_key}): {e}")
-            return
+            return is_final
 
         # delta chunk：累积进缓冲。超过阈值（200 字符）立即同步冲刷，避免 ws.send
         # 阻塞时 buffer 持续积压导致延迟；否则调度 16ms 延迟 flush 合并高频小 chunk。
@@ -1182,11 +1230,12 @@ class XiaoyiChannel(BaseChannel):
                         )
                     except Exception as e:
                         logger.warning(f"XiaoyiChannel team ws 即时冲刷失败 ({url_key}): {e}")
-            return
+            return False
         if task_id not in self._ws_flush_tasks or self._ws_flush_tasks[task_id].done():
             self._ws_flush_tasks[task_id] = asyncio.create_task(
                 self._flush_ws_buffer(session_id, task_id, delay=0.016)
             )
+        return False
 
     async def _flush_ws_buffer(
             self, session_id: str, task_id: str, delay: float = 0.0
@@ -1495,14 +1544,15 @@ class XiaoyiChannel(BaseChannel):
         )
         # 兼容旧逻辑：inbound 的 session_id 取顶层（物理），逻辑会话独立存 metadata
         session_id = top_session_id or conversation_id
-        task_id = message.get("params", {}).get("id", "") or message.get("id", "") or ""
+        # 与出站 metadata 的回退规则一致，避免无请求 ID 时丢弃整轮终态。
+        task_id = str(message.get("params", {}).get("id") or message.get("id") or "").strip() or session_id
         agent_id = str(message.get("agentId") or "").strip() or self.config.agent_id
         device_id = message.get("deviceId", "") or ""
         user_message = message.get("params", {}).get("message", {})
         parts = user_message.get("parts", [])
 
         # Mark session as active
-        self._mark_session_active(session_id)
+        self._mark_session_active(session_id, task_id)
         self._remember_session_task(task_id, session_id)
 
         # ==================== PROCESS PARTS (TEXT & FILES) ====================
@@ -1756,7 +1806,8 @@ class XiaoyiChannel(BaseChannel):
                     await task
                 except asyncio.CancelledError:
                     pass
-            self._session_heartbeat_tasks.pop(session_id, None)
+            if self._session_heartbeat_tasks.get(session_id) is task:
+                self._session_heartbeat_tasks.pop(session_id, None)
             logger.info(f"XiaoyiChannel 会话心跳已停止: {session_id}")
 
     async def _send_status_update(self, task_id: str, session_id: str, message: str) -> None:
@@ -1831,13 +1882,13 @@ class XiaoyiChannel(BaseChannel):
         ]:
             self._session_task_map.pop(task_id, None)
 
-    def _mark_session_active(self, session_id: str) -> None:
+    def _mark_session_active(self, session_id: str, task_id: str) -> None:
         """标记会话为活跃状态."""
-        self._session_active.add(session_id)
+        self._session_active[session_id] = task_id
 
     def _mark_session_completed(self, session_id: str) -> None:
         """标记会话已完成."""
-        self._session_active.discard(session_id)
+        self._session_active.pop(session_id, None)
 
     def _is_session_waiting_for_push(self, session_id: str, task_id: str) -> bool:
         """检查会话是否正在等待推送."""
@@ -1906,11 +1957,10 @@ class XiaoyiChannel(BaseChannel):
     async def _handle_tasks_cancel(self, message: dict[str, Any]) -> None:
         """处理取消任务请求."""
         session_id = message.get("sessionId", "")
-        task_id = message.get("params", {}).get("id") or message.get("taskId", "")
+        requested = str(message.get("params", {}).get("id") or message.get("taskId") or "").strip()
+        # 仅携带会话的取消以收到请求时的任务为准，不能在异步应答后重新取值。
+        task_id = requested or self._session_active.get(session_id) or session_id
         logger.info(f"XiaoyiChannel 取消任务: {session_id} {task_id}")
-        if session_id:
-            await self._stop_session_heartbeat(session_id)
-
         response = {
             "jsonrpc": "2.0",
             "id": message.get("id", ""),
@@ -1920,13 +1970,9 @@ class XiaoyiChannel(BaseChannel):
         for url_key in list(self._ws_connections.keys()):
             await self._send_agent_response(session_id, task_id, response, url_key)
 
-        # 清理超时任务和推送状态
-        self._clear_task_timeout(session_id)
-        self._clear_session_timeout(session_id)
-        self._clear_session_waiting_for_push(session_id, task_id)
-        self._mark_session_completed(session_id)
-        # 取消的轮次不会再收到 final / error，累积缓冲必须在这里释放
-        self._reset_accumulated_text(session_id)
+        # 旧任务的取消仍需应答，但不能清理复用会话的新任务。
+        if await self._release_current_session(session_id, task_id):
+            self._clear_session_waiting_for_push(session_id, task_id)
 
     async def _send_text_response(
             self,
