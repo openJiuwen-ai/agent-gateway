@@ -175,6 +175,7 @@ async def test_enterprise_obs_source_replacement_closes_original(monkeypatch):
 @pytest.mark.asyncio
 async def test_enterprise_obs_asgi_cancel_closes_owned_stream(monkeypatch):
     upstream, transport, verify = _obs_download(monkeypatch)
+    _disable_file_runtime(monkeypatch)
     app = FastAPI()
     register_enterprise_file_routes(app, SimpleNamespace())
     scope = {
