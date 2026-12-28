@@ -33,10 +33,14 @@ from agent_gateway.common.obs_files import (
 from agent_gateway.common.tenant_key import build_tenant_key
 from agent_gateway.common.request_identity import normalize_routing_identity
 from agent_gateway.extensions_v2.business_models import (
+    BusinessContext,
+    FileInput,
+    FileOperation,
     FileRead,
     Rejected,
 )
-from agent_gateway.extensions_v2.business_streams import ManagedStream
+from agent_gateway.extensions_v2.business_runtime import invoke_business
+from agent_gateway.extensions_v2.business_streams import ManagedStream, wrap_stream
 
 _READ_OPTION_KEYS = frozenset({"range"})
 _ALLOWED_RESULT_HEADERS = frozenset({
@@ -412,31 +416,96 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
         if not all(identity.get(key) for key in ("group_id", "bot_id", "user_id")) or not session_id or not path:
             return JSONResponse({"error": "upload_identity_session_path_required"}, status_code=400)
 
-        async def read_chunk(offset: int, limit: int):
-            ok, result = await fetch_agent_unary(
-                agent_client=getattr(channel, "agent_client", None),
-                req_method=ReqMethod.FILE_READ_UPLOAD_CHUNK,
-                params={"path": path, "offset": offset, "limit": limit},
-                metadata=apply_routing_metadata(None, identity),
-                session_id=session_id, user_id=identity["user_id"],
-                channel_id=channel.channel_id, label="file.read_upload_chunk",
-            )
-            if not ok:
-                code = str(result.get("code") or "SERVICE_UNAVAILABLE")
-                return _error_json(
-                    error="upload read failed", code=code,
-                    status_code=503 if code == "SERVICE_UNAVAILABLE" else None,
-                )
-            decoded = _decode_verified_chunk(
-                result, expected_offset=offset, expected_limit=limit
-            )
-            if decoded is not None:
-                return decoded
-            return JSONResponse(
-                {"error": "invalid_upload_response"}, status_code=502
-            )
+        native_called = False
+        native_error: BaseException | None = None
+        native_result: FileRead | None = None
+        native_stream_length: str | None = None
 
-        return await serve_file_chunks(request, read_chunk, inline_media_by_default=True)
+        async def execute_native(value):
+            nonlocal native_result, native_stream_length
+            if value.operation not in {FileOperation.READ, FileOperation.DOWNLOAD} or value.target is not None or value.content is not None:
+                return Rejected("INVALID_ARGUMENT")
+            if not isinstance(value.path, str) or not value.path or "\x00" in value.path:
+                return Rejected("INVALID_ARGUMENT")
+            if _file_options_error(value.options, _READ_OPTION_KEYS) is not None:
+                return Rejected("INVALID_ARGUMENT")
+            range_header = value.options.get("range", "")
+            if not isinstance(range_header, str):
+                return Rejected("INVALID_ARGUMENT")
+
+            async def read_chunk(offset: int, limit: int):
+                ok, result = await fetch_agent_unary(
+                    agent_client=getattr(channel, "agent_client", None),
+                    req_method=ReqMethod.FILE_READ_UPLOAD_CHUNK,
+                    params={"path": value.path, "offset": offset, "limit": limit},
+                    metadata=apply_routing_metadata(None, identity),
+                    session_id=session_id, user_id=identity["user_id"],
+                    channel_id=channel.channel_id, label="file.read_upload_chunk",
+                )
+                if not ok:
+                    code = str(result.get("code") or "SERVICE_UNAVAILABLE")
+                    return _error_json(error="upload read failed", code=code,
+                                       status_code=503 if code == "SERVICE_UNAVAILABLE" else None)
+                decoded = _decode_verified_chunk(result, expected_offset=offset, expected_limit=limit)
+                if decoded is not None:
+                    return decoded
+                return JSONResponse({"error": "invalid_upload_response"}, status_code=502)
+
+            scope = dict(request.scope)
+            scope["headers"] = [(name, content) for name, content in request.scope["headers"] if name.lower() != b"range"]
+            if range_header:
+                scope["headers"].append((b"range", range_header.encode("latin-1")))
+            response = await serve_file_chunks(Request(scope), read_chunk, inline_media_by_default=True)
+            if isinstance(response, JSONResponse):
+                payload = json.loads(response.body)
+                code = payload.get("code")
+                return Rejected(str(code) if code else "", str(payload.get("error") or "upload read failed"))
+            content = wrap_stream(response.body_iterator) if isinstance(response, StreamingResponse) else response.body
+            response_headers = dict(response.headers)
+            native_result = FileRead(content, {"status_code": response.status_code, "headers": response_headers,
+                                               "media_type": response.media_type or "application/octet-stream"})
+            if isinstance(content, ManagedStream):
+                length = {str(name).lower(): value for name, value in response_headers.items()}.get("content-length")
+                native_stream_length = length if isinstance(length, str) else None
+            return native_result
+
+        async def native(value):
+            nonlocal native_called, native_error
+            if native_called:
+                # ``ops.gateway.file`` bypasses the runtime result cache, so a second
+                # native call would pull a second chunk stream from AgentServer and
+                # hand the same single-consumer stream to a second consumer.
+                if native_error is not None:
+                    raise native_error
+                return Rejected("FORBIDDEN", "file read already executed in this scope")
+            native_called = True
+            try:
+                result = await execute_native(value)
+            except BaseException as exc:
+                native_error = exc
+                raise
+            native_error = None
+            return result
+
+        result = await invoke_business(
+            "gateway.southbound_file",
+            FileInput(BusinessContext(protocol="http", phase="southbound_file", principal_id=identity["user_id"],
+                                      tenant_id=build_tenant_key(identity["group_id"], identity["bot_id"], identity["user_id"]),
+                                      session_id=session_id),
+                      FileOperation.READ, path, options={"range": request.headers.get("range", "")}),
+            native,
+        )
+        if isinstance(result, Rejected):
+            if not result.code:
+                return JSONResponse({"error": result.message or "upload read failed"}, status_code=502)
+            return _error_json(
+                error="upload read failed", code=result.code,
+                status_code=503 if result.code == "SERVICE_UNAVAILABLE" else None,
+            )
+        return await _enterprise_read_result(
+            request, result,
+            trusted_stream_length=native_stream_length if result is native_result else None,
+        )
 
     @router.post("/file-api/upload-obs")
     async def upload(request: Request) -> JSONResponse:
