@@ -54,6 +54,7 @@ from agent_gateway.southbound.orchestration.managed.agent_manager import (
     DELETE_REASON_NETWORK_FAILURE,
     is_third_party_agent_type,
 )
+from agent_gateway.southbound.orchestration.managed.channel_sync import ManagedChannelSync
 from agent_gateway.extensions.agentos.agentos_router.agentos_authenticator import (
     AgentOSAuthenticator,
 )
@@ -153,7 +154,6 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger("agent_gateway.extensions.agentos.agentos_router.router_client")
-_CHANNEL_SYNC_FAILURE_LIMIT = 3
 
 _ws_readiness_required: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "agentos_ws_readiness_required", default=False,
@@ -822,14 +822,7 @@ class ManagedAgentClient(SouthboundAgentClient):
         # 共享就绪结果，热了直接跳过（避免每请求一次 GET）；沙箱删除时移除。
         self._web_ready_sandboxes: set[tuple[str, str]] = set()
         self._server_config: dict[str, Any] = {}
-        self._last_channel_snapshot: dict[str, Any] = {}
-        self._channel_synced_sandboxes: set[str] = set()
-        self._channel_sync_failures: dict[str, int] = {}
-        # 每次全局配置保存自增；在途 fanout 只有仍属于最新一代时才能更新
-        # 快照/已同步标记，避免旧 fanout 晚到后覆盖新配置。
-        self._channel_sync_generation: int = 0
-        self._select_channel_snapshot: Callable[[Any], dict[str, Any]] | None = None
-        self._merge_channel_snapshots: Callable[..., dict[str, Any]] | None = None
+        self._channel_sync = ManagedChannelSync(self._send_channel_config)
 
     def bind_channel_runtime(
         self,
@@ -840,8 +833,7 @@ class ManagedAgentClient(SouthboundAgentClient):
     ) -> None:
         """Attach generic channel events and injected snapshot rules."""
         subscribe_events(self._on_channel_event)
-        self._select_channel_snapshot = select_snapshot
-        self._merge_channel_snapshots = merge_snapshot
+        self._channel_sync.bind(select_snapshot, merge_snapshot)
 
     @staticmethod
     def _runtime_log_fields(runtime: AgentRuntime) -> dict[str, Any]:
@@ -1610,14 +1602,28 @@ class ManagedAgentClient(SouthboundAgentClient):
     ) -> None:
         if config:
             import copy
-            self._channel_sync_generation += 1
             self._server_config = copy.deepcopy(config)
-            self._last_channel_snapshot = {}
-            # 全局配置变化后，已同步过的 sandbox 也必须重新收到 channel 快照。
-            # 只清 _last_channel_snapshot 会让老 sandbox 因 synced 标记被跳过。
-            self._channel_synced_sandboxes.clear()
-            self._channel_sync_failures.clear()
+            self._channel_sync.reset(self._server_config.get("channels"))
         self._managed_control.set_or_update_server_config(config=config, env=env)
+
+    async def update_channel_config(self, channels: dict[str, Any]) -> bool:
+        return await self.sync_channel_config(channels)
+
+    async def sync_channel_config(self, channels: Mapping[str, Any]) -> bool:
+        """Push one global channel snapshot to every ready builtin AS."""
+        return await self._channel_sync.broadcast(channels, list_agents=self._agent_manager.list_all_agents)
+
+    async def _send_channel_config(
+        self,
+        runtime: AgentRuntime,
+        envelope: E2AEnvelope,
+        ws_client: WebSocketConnection | None,
+    ) -> AgentResponse:
+        """Initial sync reuses the request connection. Broadcast resolves one per runtime."""
+        await self._prepare_outbound_envelope(envelope)
+        if ws_client is None:
+            ws_client = await self._get_ws_client(runtime)
+        return await ws_client.send_request(envelope, timeout=5.0)
 
     def set_server_push_handler(
         self,
@@ -2257,7 +2263,7 @@ class ManagedAgentClient(SouthboundAgentClient):
                 )
                 return self._routing_error_response(envelope, error)
             if envelope.method != ReqMethod.JIUWENMATE_CHANNEL_CONFIG_SYNC.value:
-                await self._sync_channel_config_for_runtime(runtime, ws_client)
+                await self._channel_sync.ensure_current(runtime, ws_client)
             self._log_route("route.unary", envelope, runtime)
             try:
                 return await ws_client.send_request(envelope, timeout=timeout)
@@ -2274,206 +2280,6 @@ class ManagedAgentClient(SouthboundAgentClient):
                 return self._routing_error_response(envelope, error)
         finally:
             await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
-
-    async def _sync_channel_config_for_runtime(
-        self,
-        runtime: AgentRuntime,
-        ws_client: WebSocketConnection,
-    ) -> None:
-        """Send the current channel snapshot once to a newly used builtin AS."""
-        if runtime.info.agent_type != BUILTIN_AGENT_TYPE:
-            return
-        merge_snapshot = self._merge_channel_snapshots
-        if merge_snapshot is None:
-            return
-        sandbox_id = str(runtime.info.sandbox_id or "").strip()
-        if not sandbox_id or sandbox_id in self._channel_synced_sandboxes:
-            return
-        if self._channel_sync_failures.get(sandbox_id, 0) >= _CHANNEL_SYNC_FAILURE_LIMIT:
-            return
-        channels = merge_snapshot(
-            self._server_config.get("channels"),
-            self._last_channel_snapshot,
-        )
-        if not channels:
-            return
-
-        generation = self._channel_sync_generation
-        envelope = E2AEnvelope(
-            request_id=uuid.uuid4().hex,
-            channel="web",
-            user_id=runtime.info.user_id,
-            method=ReqMethod.JIUWENMATE_CHANNEL_CONFIG_SYNC.value,
-            params={"channels": channels},
-        )
-        runtime.attach_to_envelope(envelope)
-        try:
-            await self._prepare_outbound_envelope(envelope)
-            response = await ws_client.send_request(envelope, timeout=5.0)
-        except Exception as exc:  # noqa: BLE001 - retry on the next request
-            if generation == self._channel_sync_generation:
-                self._record_channel_sync_failure(sandbox_id)
-            logger.warning(
-                "[ChannelSync] initial sync failed user=%s: %s",
-                runtime.info.user_id,
-                type(exc).__name__,
-            )
-            return
-        if not getattr(response, "ok", False):
-            if generation == self._channel_sync_generation:
-                self._record_channel_sync_failure(sandbox_id)
-            logger.warning(
-                "[ChannelSync] initial sync rejected user=%s",
-                runtime.info.user_id,
-            )
-            return
-        if generation != self._channel_sync_generation:
-            return
-        self._channel_sync_failures.pop(sandbox_id, None)
-        self._channel_synced_sandboxes.add(sandbox_id)
-
-    def _record_channel_sync_failure(self, sandbox_id: str) -> None:
-        failures = self._channel_sync_failures.get(sandbox_id, 0) + 1
-        self._channel_sync_failures[sandbox_id] = failures
-        if failures == _CHANNEL_SYNC_FAILURE_LIMIT:
-            logger.warning(
-                "[ChannelSync] initial sync disabled after %d failures sandbox=%s",
-                failures,
-                sandbox_id,
-            )
-
-    async def update_channel_config(self, channels: dict[str, Any]) -> bool:
-        return await self.sync_channel_config(channels)
-
-    async def sync_channel_config(self, channels: Mapping[str, Any]) -> bool:
-        """Push one global channel snapshot to every ready builtin AS."""
-        if not isinstance(channels, Mapping) or not channels:
-            return False
-        select_snapshot = self._select_channel_snapshot
-        merge_snapshot = self._merge_channel_snapshots
-        if select_snapshot is None or merge_snapshot is None:
-            return False
-        changes = select_snapshot(channels)
-        if not changes:
-            return False
-        snapshot = merge_snapshot(
-            self._server_config.get("channels"),
-            self._last_channel_snapshot,
-            changes,
-        )
-        if not snapshot:
-            return False
-        generation = self._channel_sync_generation
-        try:
-            runtimes = await self._agent_manager.list_all_agents()
-        except Exception:  # noqa: BLE001
-            logger.warning("[ChannelSync] cannot enumerate AgentOS runtimes", exc_info=True)
-            return False
-
-        targets = [
-            runtime for runtime in runtimes
-            if runtime.is_ready() and runtime.info.agent_type == BUILTIN_AGENT_TYPE
-        ]
-        if not targets:
-            if generation == self._channel_sync_generation:
-                self._last_channel_snapshot = snapshot
-                return True
-            return False
-
-        async def send_one(runtime: AgentRuntime) -> bool:
-            envelope = E2AEnvelope(
-                request_id=uuid.uuid4().hex,
-                channel="web",
-                user_id=runtime.info.user_id,
-                method=ReqMethod.JIUWENMATE_CHANNEL_CONFIG_SYNC.value,
-                params={"channels": changes},
-            )
-            runtime.attach_to_envelope(envelope)
-            await self._prepare_outbound_envelope(envelope)
-            ws_client = await self._get_ws_client(runtime)
-            response = await ws_client.send_request(envelope, timeout=5.0)
-            if not getattr(response, "ok", False):
-                logger.warning(
-                    "[ChannelSync] AgentOS AS rejected channel snapshot user=%s",
-                    runtime.info.user_id,
-                )
-                return False
-            if generation == self._channel_sync_generation:
-                sandbox_id = str(runtime.info.sandbox_id or "").strip()
-                if sandbox_id:
-                    self._channel_sync_failures.pop(sandbox_id, None)
-                    self._channel_synced_sandboxes.add(sandbox_id)
-            return True
-
-        results = await asyncio.gather(
-            *(send_one(runtime) for runtime in targets),
-            return_exceptions=True,
-        )
-        if generation != self._channel_sync_generation:
-            # 配置在 fanout 期间又被保存：让最新一代的 fanout 决定最终状态。
-            return False
-        failed = sum(result is not True for result in results)
-        if failed:
-            # 失败 target 不能继续保留“已同步”标记，否则后续请求不会重试。
-            for runtime, result in zip(targets, results):
-                if result is True:
-                    continue
-                sandbox_id = str(runtime.info.sandbox_id or "").strip()
-                if sandbox_id:
-                    self._channel_synced_sandboxes.discard(sandbox_id)
-            logger.warning(
-                "[ChannelSync] AgentOS fanout partial failure: %d/%d",
-                failed, len(targets),
-            )
-        else:
-            self._last_channel_snapshot = snapshot
-        return failed == 0
-
-    async def broadcast_request(
-        self,
-        envelope: E2AEnvelope,
-        *,
-        timeout: float | None = None,
-    ) -> list[AgentBroadcastResult]:
-        """向所有就绪的内置 AgentServer 发送同一管理请求，不冷启动沙箱。"""
-        if self._closed:
-            return []
-        try:
-            runtimes = await self._agent_manager.list_all_agents()
-        except Exception:  # noqa: BLE001
-            logger.warning("[AgentOS] cannot enumerate agents for broadcast", exc_info=True)
-            return []
-        targets = [
-            runtime for runtime in runtimes
-            if runtime.is_ready() and runtime.info.agent_type == BUILTIN_AGENT_TYPE
-        ]
-        if not targets:
-            return []
-
-        async def _send_one(runtime: AgentRuntime) -> AgentBroadcastResult:
-            sandbox_id = str(runtime.info.sandbox_id or "").strip()
-            target = sandbox_id or str(runtime.info.user_id or "unknown")
-            cloned = clone_envelope(envelope)
-            try:
-                runtime.attach_to_envelope(cloned)
-                await self._prepare_outbound_envelope(cloned)
-                ws_client = await self._get_ws_client(runtime)
-                response = await ws_client.send_request(cloned, timeout=timeout)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "[AgentOS] broadcast to %s failed method=%s error=%s",
-                    target,
-                    envelope.method,
-                    exc,
-                )
-                return AgentBroadcastResult(target=target, ok=False, error=str(exc))
-            return AgentBroadcastResult(
-                target=target,
-                ok=bool(getattr(response, "ok", False)),
-                response=response,
-            )
-
-        return list(await asyncio.gather(*[_send_one(runtime) for runtime in targets]))
 
     async def _send_request_stream_native(
         self, envelope: E2AEnvelope
@@ -2531,7 +2337,7 @@ class ManagedAgentClient(SouthboundAgentClient):
                 yield self._routing_error_chunk(envelope, error)
                 return
             if envelope.method != ReqMethod.JIUWENMATE_CHANNEL_CONFIG_SYNC.value:
-                await self._sync_channel_config_for_runtime(runtime, ws_client)
+                await self._channel_sync.ensure_current(runtime, ws_client)
             self._log_route("route.stream", envelope, runtime)
             try:
                 async for chunk in ws_client.send_request_stream(envelope):
@@ -2550,6 +2356,52 @@ class ManagedAgentClient(SouthboundAgentClient):
                 return
         finally:
             await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
+
+    async def broadcast_request(
+        self,
+        envelope: E2AEnvelope,
+        *,
+        timeout: float | None = None,
+    ) -> list[AgentBroadcastResult]:
+        """向所有就绪的内置 AgentServer 发送同一管理请求，不冷启动沙箱。"""
+        if self._closed:
+            return []
+        try:
+            runtimes = await self._agent_manager.list_all_agents()
+        except Exception:  # noqa: BLE001
+            logger.warning("[AgentOS] cannot enumerate agents for broadcast", exc_info=True)
+            return []
+        targets = [
+            runtime for runtime in runtimes
+            if runtime.is_ready() and runtime.info.agent_type == BUILTIN_AGENT_TYPE
+        ]
+        if not targets:
+            return []
+
+        async def _send_one(runtime: AgentRuntime) -> AgentBroadcastResult:
+            sandbox_id = str(runtime.info.sandbox_id or "").strip()
+            target = sandbox_id or str(runtime.info.user_id or "unknown")
+            cloned = clone_envelope(envelope)
+            try:
+                runtime.attach_to_envelope(cloned)
+                await self._prepare_outbound_envelope(cloned)
+                ws_client = await self._get_ws_client(runtime)
+                response = await ws_client.send_request(cloned, timeout=timeout)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[AgentOS] broadcast to %s failed method=%s error=%s",
+                    target,
+                    envelope.method,
+                    exc,
+                )
+                return AgentBroadcastResult(target=target, ok=False, error=str(exc))
+            return AgentBroadcastResult(
+                target=target,
+                ok=bool(getattr(response, "ok", False)),
+                response=response,
+            )
+
+        return list(await asyncio.gather(*[_send_one(runtime) for runtime in targets]))
 
     # ---------- external_cli_agents injection for team chat send ----------
 
@@ -5413,8 +5265,7 @@ class ManagedAgentClient(SouthboundAgentClient):
             key for key in self._web_ready_sandboxes if key[0] != instance_id
         }
         if instance_id:
-            self._channel_synced_sandboxes.discard(instance_id)
-            self._channel_sync_failures.pop(instance_id, None)
+            self._channel_sync.forget(instance_id)
         await self._close_ws_client(agent_info.sandbox_id)
         if instance_id:
             await self._request_sandbox_delete(lifecycle)
