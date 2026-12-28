@@ -100,7 +100,7 @@ class UserPreferenceService:
             return _LanguageRead(missing_from=store)
         lang = normalize_preferred_language(row.get("preferred_language"))
         if lang:
-            self._cache.put(user_id, lang, touch=True)
+            self._cache.fill_miss(user_id, lang)
         return _LanguageRead(language=lang)
 
     async def get_language(self, user_id: str | None) -> str:
@@ -147,7 +147,7 @@ class UserPreferenceService:
             )
             await self._read_stored_language(store, user_id)
         else:
-            self._cache.put(user_id, language, touch=True)
+            self._cache.fill_miss(user_id, language)
 
     async def upsert_user_language(
         self,
