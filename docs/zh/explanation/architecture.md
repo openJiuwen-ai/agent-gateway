@@ -99,6 +99,18 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 受限组合（如 AgentOS 下的 IM、个人/企业下的代理通道、企业下的普通 A2A）保持明确状态。
 完整矩阵见[北向通道支持矩阵](../reference/northbound-support-matrix.md)。
 
+### 企业版 Runtime 委托客户端
+
+设置 `GATEWAY_AGENT_CLIENT_MODE=runtime` 后，Runtime 扩展仍装配
+[`RuntimeRoutedAgentClient`](../../../agent_gateway/extensions/runtime_management_extension/runtime_routed_client.py)，
+由它注入鉴权、信封准备、HTTP 客户端工厂和链路配置。
+要跟踪单次或流式发送，请看它的父类
+[`DelegatedAgentClient`](../../../agent_gateway/southbound/orchestration/delegated/client.py)。
+Gateway 向 Runtime 查询目标 Pod，通过 HTTP/SSE 转发请求并维护租约。Pod 的创建和回收由 Runtime 负责。
+
+直接引用内部类 `delegated.router.DelegatedRouter` 的代码请改用 `delegated.client.DelegatedAgentClient`。
+旧入口不保留别名。按模块名筛选日志时，请将末尾的 `delegated.router` 改为 `delegated.client`。
+
 ### 固定地址 WebSocket 直连
 
 未选择 Runtime 且没有扩展提供南向客户端时，个人版和企业版都由 `StaticAgentClient` 连接配置的 AgentServer。

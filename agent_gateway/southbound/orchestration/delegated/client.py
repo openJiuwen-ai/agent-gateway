@@ -357,7 +357,7 @@ class _BusyHoldState:
     expires_at: float  # time.monotonic() deadline
 
 
-class DelegatedRouter(SouthboundAgentClient):
+class DelegatedAgentClient(SouthboundAgentClient):
     """查 Runtime Manager 路由，再用 HTTP 客户端把信封发到对应 Pod。"""
 
     agent_client_mode = "runtime"

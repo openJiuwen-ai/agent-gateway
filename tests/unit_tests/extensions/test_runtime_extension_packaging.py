@@ -45,7 +45,7 @@ def _reload_routed():
 
 
 @pytest.mark.parametrize("module_name", [
-    "agent_gateway.southbound.orchestration.delegated.router",
+    "agent_gateway.southbound.orchestration.delegated.client",
     "agent_gateway.southbound.control.runtime",
     "agent_gateway.extensions.runtime_management_extension.agent_authorization",
 ])
@@ -63,7 +63,7 @@ import sys
 import agent_gateway.extensions.runtime_management_extension
 
 assert 'agent_gateway.extensions.runtime_management_extension.extension' not in sys.modules
-assert 'agent_gateway.southbound.orchestration.delegated.router' not in sys.modules
+assert 'agent_gateway.southbound.orchestration.delegated.client' not in sys.modules
 assert 'agent_gateway.southbound.control.runtime' not in sys.modules
 """
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
@@ -72,10 +72,10 @@ assert 'agent_gateway.southbound.control.runtime' not in sys.modules
 
 def test_legacy_runtime_modules_are_aliases():
     from agent_gateway.extensions.runtime_management_extension import runtime_routed_client, session_route_client
-    from agent_gateway.southbound.orchestration.delegated import router as delegated_router
+    from agent_gateway.southbound.orchestration.delegated import client as delegated_client
     from agent_gateway.southbound.control import runtime
 
-    assert issubclass(runtime_routed_client.RuntimeRoutedAgentClient, delegated_router.DelegatedRouter)
+    assert issubclass(runtime_routed_client.RuntimeRoutedAgentClient, delegated_client.DelegatedAgentClient)
     assert session_route_client is runtime
 
 
@@ -214,7 +214,7 @@ def test_runtime_exception_identity():
     assert agent_authorization.FatalRouteError is session_route_client.FatalRouteError is runtime.FatalRouteError
 
 
-def test_delegated_router_import_does_not_require_runtime_extension():
+def test_delegated_client_import_does_not_require_runtime_extension():
     code = """
 import sys
 
@@ -224,7 +224,7 @@ class BlockRuntimeExtension:
             raise ModuleNotFoundError(fullname)
 
 sys.meta_path.insert(0, BlockRuntimeExtension())
-from agent_gateway.southbound.orchestration.delegated.router import DelegatedRouter
+from agent_gateway.southbound.orchestration.delegated.client import DelegatedAgentClient
 """
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
