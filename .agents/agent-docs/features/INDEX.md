@@ -510,6 +510,7 @@ generated: true
 | [F_20261223_1402_message-mode-rejection-events](F_20261223_1402_message-mode-rejection-events.md) | F | Team 与 PTC 模式拒绝回包共用事件发布逻辑 | mingo007 | 无独立 D：MessageHandler 内部复用四条模式拒绝路径的回包逻辑，判断顺序和事件契约不变，无需独立设计。 |
 | [F_20261225_1214_message-handler-background-task-ownership](F_20261225_1214_message-handler-background-task-ownership.md) | F | MessageHandler 统一持有并收尾后台任务 | mingo007 | 无独立 D：仅统一既有 MessageHandler 内部后台任务的所有权，不改变外部接口、任务语义或数据形态，无需独立设计。 |
 | [F_20261225_1631_southbound-readability](F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
+| [F_20261228_2058_message-stream-consumer-close](F_20261228_2058_message-stream-consumer-close.md) | F | MessageHandler 在消费中断时等待南向流关闭 | mingo007 | 无独立 D：单模块收回自己消费的迭代器的关闭责任，沿用客户端异步迭代接口和异常处理约定。 |
 
 <a id="module-routing"></a>
 

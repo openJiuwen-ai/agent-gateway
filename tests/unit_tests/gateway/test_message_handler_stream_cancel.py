@@ -404,6 +404,149 @@ async def test_cancel_stream_tasks_only_affects_same_channel() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [True, False])
+@pytest.mark.parametrize("close_error", [True, False])
+async def test_stream_consumer_closes_suspended_dispatch_before_releasing_tracking(monkeypatch, cancel, close_error):
+    from agent_gateway.southbound.orchestration.static.client import build_static_client
+
+    msg = _chat_send_message(channel_id="web", session_id="session")
+    env = e2a_from_agent_fields(
+        request_id=msg.id, channel_id="web", session_id=msg.session_id,
+        req_method=ReqMethod.CHAT_SEND, params=msg.params, is_stream=True,
+    )
+    client = build_static_client("ws://unused")
+    handler = _TestMessageHandler.create_with_client(client)
+    publishing = asyncio.Event()
+    released = []
+
+    async def source(current):
+        try:
+            yield AgentResponseChunk(request_id=current.request_id, channel_id="web", payload={"content": "first"})
+        finally:
+            await asyncio.sleep(0)
+            released.append(handler._stream_tasks.get(current.request_id))
+            if close_error:
+                raise RuntimeError("close failed")
+
+    async def publish(chunk, **kwargs):
+        assert chunk.payload == {"content": "first"}
+        publishing.set()
+        if cancel:
+            await asyncio.Event().wait()
+        raise RuntimeError("publish failed")
+
+    monkeypatch.setattr(client, "_send_request_stream_native", source)
+    # Hold the dispatch iterator so garbage collection cannot do the consumer's job.
+    stream = client.send_request_stream(env)
+    monkeypatch.setattr(client, "send_request_stream", lambda _: stream)
+    monkeypatch.setattr(handler, "publish_stream_chunk", publish)
+    await handler._start_stream_task(msg, env, msg.id)
+    task = handler._stream_tasks[msg.id]
+    try:
+        await asyncio.wait_for(publishing.wait(), timeout=2)
+        if cancel:
+            task.cancel()
+        await asyncio.wait_for(task, timeout=2)
+        assert released == [task]
+        assert msg.id not in handler._stream_tasks
+        assert msg.id not in handler._stream_sessions
+        assert env._gateway_trace_outcome == ("cancelled" if cancel else "failed")
+        outputs = await _drain_robot_messages(handler)
+        errors = [m.payload["error"] for m in outputs if m.payload.get("event_type") == "chat.error"]
+        if cancel:
+            assert errors == []
+        else:
+            assert len(errors) == 1 and "publish failed" in errors[0]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await stream.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["cancel", "publish_error", "cancel_again"])
+async def test_interrupted_stream_close_cannot_block_consumer(monkeypatch, caplog, ending):
+    from agent_gateway.message_handler import message_handler as module
+
+    cancel = ending != "publish_error"
+    if ending != "cancel_again":
+        monkeypatch.setattr(module, "_BACKGROUND_TASK_DRAIN_TIMEOUT_SECONDS", 0.05)
+    msg = _chat_send_message(channel_id="web", session_id="session")
+    env = e2a_from_agent_fields(
+        request_id=msg.id, channel_id="web", session_id=msg.session_id,
+        req_method=ReqMethod.CHAT_SEND, params=msg.params, is_stream=True,
+    )
+    publishing = asyncio.Event()
+    release = asyncio.Event()
+    closing = asyncio.Future()
+    close_cancelled = asyncio.Event()
+
+    async def stream(current):
+        try:
+            yield AgentResponseChunk(request_id=current.request_id, channel_id="web", payload={"content": "first"})
+        finally:
+            closing.set_result(asyncio.current_task())
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                close_cancelled.set()
+                await release.wait()
+                raise RuntimeError("late close failure") from None
+
+    async def publish(chunk, **kwargs):
+        publishing.set()
+        if cancel:
+            await asyncio.Event().wait()
+        raise RuntimeError("publish failed")
+
+    handler = _TestMessageHandler.create_with_client(SimpleNamespace(send_request_stream=stream))
+    monkeypatch.setattr(handler, "publish_stream_chunk", publish)
+    await handler._start_stream_task(msg, env, msg.id)
+    consumer = handler._stream_tasks[msg.id]
+    try:
+        await asyncio.wait_for(publishing.wait(), 2)
+        if cancel:
+            consumer.cancel()
+        closer = await asyncio.wait_for(closing, 2)
+        if ending == "cancel_again":
+            consumer.cancel()
+        outputs = await _drain_robot_messages(handler)
+        errors = [m.payload["error"] for m in outputs if m.payload.get("event_type") == "chat.error"]
+        assert errors == ([] if cancel else ["publish failed"])
+        done, _ = await asyncio.wait([consumer], timeout=1)
+        assert consumer in done
+        await consumer
+        await asyncio.wait_for(close_cancelled.wait(), 1)
+        assert closer in handler._fire_and_forget_tasks
+        assert msg.id not in handler._stream_tasks
+        assert msg.id not in handler._stream_sessions
+        assert env._gateway_trace_outcome == ("cancelled" if cancel else "failed")
+        assert ("Timed out closing stream" in caplog.text) == (ending != "cancel_again")
+    finally:
+        release.set()
+        consumer.cancel()
+        await asyncio.gather(consumer, *handler._fire_and_forget_tasks, return_exceptions=True)
+    assert closer not in handler._fire_and_forget_tasks
+    assert "late close failure" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_interrupted_iterator_without_aclose_keeps_original_error():
+    class ReadOnlyStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise RuntimeError("stream read failed")
+
+    handler = _TestMessageHandler.create_with_client(SimpleNamespace(send_request_stream=lambda _: ReadOnlyStream()))
+    env = SimpleNamespace(request_id="no-close", channel="web", params={})
+    await handler.process_stream(env, "session", None)
+    outputs = await _drain_robot_messages(handler)
+    assert [m.payload["error"] for m in outputs if m.payload.get("event_type") == "chat.error"] == ["stream read failed"]
+
+
+@pytest.mark.asyncio
 async def test_process_stream_publishes_error_and_stops_processing_on_connection_close() -> None:
     handler = _TestMessageHandler.create_with_client(_DisconnectingStreamAgentClient())
     env = SimpleNamespace(
