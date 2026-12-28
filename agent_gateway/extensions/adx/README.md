@@ -55,3 +55,12 @@ AgentServers; custom Agents do not receive the Gateway credential automatically.
 The same metadata retains the node endpoint and node-context file bindings.
 Swarm applies those bindings to its tool connection while keeping the user's
 static runtime, rootfs, resource and workspace configuration.
+
+## Default node CA certificate mount
+
+`gateway.adx.ca_cert_path` names a host certificate path (empty disables it).
+Every Environment created by the Gateway mounts that path read-only at the same
+target inside the sandbox, unless the launch specification already mounts that
+target. Gateway only provides the file; each Agent chooses whether and how to
+consume it (for example `NODE_EXTRA_CA_CERTS` for Node-based MCP/HTTPS clients,
+or `SSL_CERT_FILE` for OpenSSL-based clients).
