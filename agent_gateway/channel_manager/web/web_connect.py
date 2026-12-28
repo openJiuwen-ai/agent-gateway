@@ -2331,6 +2331,20 @@ class WebChannel(BaseWsChannel):
         projected, _ = await self._resolve_web_frames(msg, frames, recipients=recipients)
         return projected
 
+    async def _project_web_frames_for_recipients(
+        self, msg: Message, frames: tuple[dict[str, Any], ...], *,
+        recipients: tuple[Any, ...],
+    ) -> tuple[list[dict[str, Any]], set[Any]]:
+        """Project per recipient principal and return the peers allowed to receive."""
+        recipient_groups = list(self._web_recipient_groups(recipients).values()) or [None]
+        projected, allowed_groups, _ = await self._resolve_web_frames_groups(
+            msg, frames, recipient_groups=recipient_groups,
+        )
+        allowed = {
+            peer for group in allowed_groups if group is not None for peer in group
+        }
+        return projected, allowed
+
     async def _resolve_web_frames(
         self, msg: Message, frames: tuple[dict[str, Any], ...], *,
         recipients: tuple[Any, ...] | None = None,
@@ -2341,8 +2355,11 @@ class WebChannel(BaseWsChannel):
         when the delivery decision suppressed them and ``"projection-empty"``
         when projection produced nothing.
         """
+        recipient_groups = (
+            list(self._web_recipient_groups(recipients).values()) if recipients else [None]
+        )
         projected, _, reason = await self._resolve_web_frames_groups(
-            msg, frames, recipient_groups=[recipients],
+            msg, frames, recipient_groups=recipient_groups,
         )
         return projected, reason
 
@@ -2469,14 +2486,12 @@ class WebChannel(BaseWsChannel):
             provenance = "untrusted" if principal_id is not None else "anonymous"
         if recipients:
             principals = {self.connection_user_id(peer) for peer in recipients}
-            if len(principals) == 1:
-                verified_principal = next(iter(principals))
-                if verified_principal is not None:
-                    principal_id = verified_principal
-                    provenance = "host"
-                elif source_ws is None:
-                    principal_id = claimed_principal
-                    provenance = "untrusted" if principal_id is not None else "anonymous"
+            if len(principals) == 1 and None not in principals:
+                principal_id = next(iter(principals))
+                provenance = "host"
+            else:
+                principal_id = None
+                provenance = "anonymous"
         delivery_context = BusinessContext(
             protocol="web", phase="delivery_decide", session_id=msg.session_id,
             principal_id=principal_id, provenance=provenance,
@@ -2583,10 +2598,13 @@ class WebChannel(BaseWsChannel):
                 if getattr(peer, "session_live", False) and not getattr(peer, "closed", False)
             }
             if peers:
-                frames = await self._project_web_frames(msg, (self._serialize_frame(msg, None),))
+                frames, allowed = await self._project_web_frames_for_recipients(
+                    msg, (self._serialize_frame(msg, None),), recipients=tuple(peers),
+                )
                 for frame in frames:
                     for peer in peers:
-                        self._enqueue_send(peer, frame)
+                        if peer in allowed:
+                            self._enqueue_send(peer, frame)
             else:
                 logger.debug(
                     "[WebChannel] session live has no subscriber session_id=%s id=%s",
@@ -2613,10 +2631,14 @@ class WebChannel(BaseWsChannel):
                 payload=msg.payload if isinstance(msg.payload, dict) else {},
             )
             frame = self._serialize_frame(msg, None)  # 返回 dict，由 writer 统一序列化
-            clients = self.clients
-            for frame in await self._project_web_frames(msg, (frame,)):
+            clients = set(self.clients)
+            frames, allowed = await self._project_web_frames_for_recipients(
+                msg, (frame,), recipients=tuple(clients),
+            )
+            for frame in frames:
                 for w in clients:
-                    self._enqueue_send(w, frame)
+                    if w in allowed:
+                        self._enqueue_send(w, frame)
             logger.debug(
                 "[WebChannel] health_check.relay broadcast to %d client(s) id=%s",
                 len(clients), getattr(msg, "id", ""),
@@ -2624,9 +2646,19 @@ class WebChannel(BaseWsChannel):
             return
 
         if outbound_policy.is_cron_run_updated(msg):
-            frames = await self._project_web_frames(msg, (self._serialize_frame(msg, None),))
-            for client in self.clients:
-                if not self._matches_cron_recipient(client, msg):
+            targets = {
+                client for client in self.clients
+                if self._matches_cron_recipient(client, msg)
+            }
+            frame = self._serialize_frame(msg, None)
+            if targets:
+                frames, allowed = await self._project_web_frames_for_recipients(
+                    msg, (frame,), recipients=tuple(targets),
+                )
+            else:
+                frames, allowed = await self._project_web_frames(msg, (frame,)), set()
+            for client in targets:
+                if client not in allowed:
                     continue
                 for frame in frames:
                     self._enqueue_send(client, frame)
@@ -2636,20 +2668,28 @@ class WebChannel(BaseWsChannel):
         # AgentOS 下必须按 job.user_id 限定接收者。空 user_id 是历史单用户任务，
         # 仍保持原有广播行为。
         if msg.event_type == EventType.CHAT_FINAL and outbound_policy.is_cron_push(msg):
-            frames = await self._project_web_frames(msg, (self._serialize_frame(msg, None),))
             cron_user_id = str(msg.payload.get("user_id") or "").strip()
             # 个人版没填用户是空串；历史误写成 ``default`` 的也当无主。
             # 按登录名过滤会对不上当前网页连接，结果只留在历史里，不刷新就看不到。
             from agent_gateway.enterprise.edition import is_enterprise
 
             if not is_enterprise() and (not cron_user_id or cron_user_id == "default"):
-                clients = list(self.clients)
+                clients = set(self.clients)
             else:
-                clients = [
+                clients = {
                     ws for ws in self.clients
                     if self.connection_user_id(ws) == cron_user_id
-                ]
+                }
+            frame = self._serialize_frame(msg, None)
+            if clients:
+                frames, allowed = await self._project_web_frames_for_recipients(
+                    msg, (frame,), recipients=tuple(clients),
+                )
+            else:
+                frames, allowed = await self._project_web_frames(msg, (frame,)), set()
             for w in clients:
+                if w not in allowed:
+                    continue
                 for frame in frames:
                     self._enqueue_send(w, frame)
             run_id = (msg.payload.get("cron") or {}).get("run_id", "")
@@ -2672,10 +2712,14 @@ class WebChannel(BaseWsChannel):
         # 对无 session_id 的 payload 放行，作为普通 assistant 消息渲染。
         if outbound_policy.is_proactive_notification(msg):
             frame = self._serialize_frame(msg, None)  # 返回 dict，由 writer 统一序列化
-            clients = self.clients
-            for frame in await self._project_web_frames(msg, (frame,)):
+            clients = set(self.clients)
+            frames, allowed = await self._project_web_frames_for_recipients(
+                msg, (frame,), recipients=tuple(clients),
+            )
+            for frame in frames:
                 for w in clients:
-                    self._enqueue_send(w, frame)
+                    if w in allowed:
+                        self._enqueue_send(w, frame)
             logger.debug(
                 "[WebChannel] proactive_notification broadcast to %d client(s) id=%s",
                 len(clients), getattr(msg, "id", ""),
@@ -2694,8 +2738,11 @@ class WebChannel(BaseWsChannel):
             clients = self._session_message_target_clients(
                 msg.session_id, owner_scope_id, anonymous_owner
             )
-            for frame in await self._project_web_frames(msg, (self._serialize_frame(msg),)):
-                await self._broadcast_to(frame, clients)
+            frames, allowed = await self._project_web_frames_for_recipients(
+                msg, (self._serialize_frame(msg),), recipients=tuple(clients),
+            )
+            for frame in frames:
+                await self._broadcast_to(frame, clients & allowed)
             return
 
         if msg.type == "res":
@@ -2761,16 +2808,20 @@ class WebChannel(BaseWsChannel):
                     OutboundOutcome.NO_TARGET, TargetLevel.REQUEST, "web", "no-request-target",
                 ))
                 return
-            projected_frames, empty_reason = await self._resolve_web_frames(
-                msg, (frame,), recipients=tuple(ws_set),
+            recipient_groups = list(self._web_recipient_groups(ws_set).values())
+            projected_frames, allowed_groups, empty_reason = await self._resolve_web_frames_groups(
+                msg, (frame,), recipient_groups=recipient_groups,
             )
             if not projected_frames:
                 self._log_outbound_resolution(msg, OutboundResolution(
                     OutboundOutcome.NO_TARGET, level, "web", empty_reason,
                 ))
                 return
+            allowed = {
+                peer for group in allowed_groups if group is not None for peer in group
+            }
             for projected in projected_frames:
-                await self._broadcast_to(projected, ws_set)
+                await self._broadcast_to(projected, allowed)
             self._log_outbound_resolution(msg, OutboundResolution(
                 OutboundOutcome.DELIVERED, level, "web", "resolved",
             ))

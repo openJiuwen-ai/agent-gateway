@@ -434,7 +434,75 @@ async def test_delivery_multi_principal_recipients_are_not_dropped(boundary):
     assert await channel._resolve_web_frames(
         _message(), (_frame(),), recipients=recipients,
     ) == ([_frame()], "")
-    assert seen == [None]
+    assert seen == ["alice", "bob"]
+
+
+async def test_delivery_anonymous_recipient_group_does_not_inherit_host_principal(boundary):
+    channel, bus = boundary
+    seen = []
+
+    async def delivery(event, ops, next_handler):
+        seen.append((event.event_input.context.principal_id, event.event_input.context.provenance))
+        return await next_handler(event)
+
+    bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    channel._ws_by_id["ws-1"] = SimpleNamespace(_web_connection_user_id="bob")
+    msg = Message(
+        id="m1", type="event", channel_id="web", session_id="s1", params={},
+        timestamp=time.time(), ok=True, payload={"content": "he"},
+        event_type=EventType.CHAT_DELTA,
+        metadata={"ws_id": "ws-1", "user_id": "bob"},
+    )
+    anonymous = (SimpleNamespace(_web_connection_user_id=None),)
+    assert await channel._resolve_web_frames(msg, (_frame(),), recipients=anonymous) == ([_frame()], "")
+    assert seen == [(None, "anonymous")]
+
+
+async def test_res_broadcast_decides_per_principal_and_filters_denied_recipients(boundary):
+    from agent_gateway.routing.keys import AgentRef, RoutingKey, WebDeliveryTarget
+    from agent_gateway.routing.session_sharing import RoutingTarget
+
+    channel, bus = boundary
+
+    class _Peer(SimpleNamespace):
+        __hash__ = object.__hash__
+
+    alice = _Peer(
+        _jiuwen_ws_id="ws-a", _web_connection_user_id="alice", closed=False,
+    )
+    bob = _Peer(
+        _jiuwen_ws_id="ws-b", _web_connection_user_id="bob", closed=False,
+    )
+    channel._ws_by_id.update({"ws-a": alice, "ws-b": bob})
+    keys = [
+        RoutingKey(
+            user_id=user_id, channel_id="web", app_id="default",
+            agent_ref=AgentRef(mode="team", id="default"), session_id="s1",
+        )
+        for user_id in ("alice", "bob")
+    ]
+    channel._clients_by_key = {keys[0]: [alice], keys[1]: [bob]}
+    target = RoutingTarget(
+        intent="godview", routing_keys=keys, delivery=WebDeliveryTarget(ws_id=""),
+    )
+    seen = []
+
+    async def delivery(event, ops, next_handler):
+        seen.append((event.event_input.context.principal_id, event.event_input.context.provenance))
+        if event.event_input.context.principal_id == "bob":
+            return Rejected("FORBIDDEN", "blocked")
+        return await next_handler(event)
+
+    bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    sent = []
+    channel._enqueue_send = lambda peer, frame: sent.append((peer._jiuwen_ws_id, frame["type"]))
+    message = Message(
+        id="m1", type="res", channel_id="web", session_id="s1", params={},
+        timestamp=time.time(), ok=True, payload={},
+    )
+    await channel.send(message, routing_target=target)
+    assert set(seen) == {("alice", "host"), ("bob", "host")}
+    assert sent == [("ws-a", "res")]
 
 
 async def test_team_fanout_decides_and_sends_per_verified_principal(boundary):
