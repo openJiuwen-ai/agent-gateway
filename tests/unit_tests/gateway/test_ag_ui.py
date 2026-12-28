@@ -1149,7 +1149,7 @@ async def test_discarded_native_tool_frames_cannot_satisfy_host_pending_batch(tm
     async with client(app) as http:
         events = decode(await http.post(RUN_PATH, json=body(tools=tools)))
     assert [event["type"] for event in events] == ["RUN_STARTED", "RUN_ERROR"]
-    assert events[-1]["code"] == "HOST_PROTOCOL_ERROR"
+    assert events[-1]["code"] == "INVALID_PROJECTION"
     assert len(host.cancelled) == 1
     saved, active = store.load("alice", "thread")
     assert active is None and saved["blocked"] and saved["pending"] == []
