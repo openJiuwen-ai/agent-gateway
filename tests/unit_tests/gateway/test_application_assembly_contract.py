@@ -113,8 +113,8 @@ sys.meta_path.insert(0, WithoutFoundation())
 
 from agent_gateway import app_gateway
 from agent_gateway.application.preparation import preload_web_modules
-from agent_gateway.southbound.orchestration.client import assemble_client
-from agent_gateway.southbound.orchestration.static.client import StaticAgentClient
+from agent_gateway.southbound.clients.assembly import assemble_client
+from agent_gateway.southbound.clients.static.client import StaticAgentClient
 from agent_gateway.extensions.runtime_management_extension.extension import register_extensions
 from agent_gateway.enterprise.team.abandoned_hold import (
     release_abandoned_holds, run_abandoned_hold_release_loop,
@@ -798,7 +798,7 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     from agent_gateway.extensions import redis
     from agent_gateway.storage_assembly import setup
     from agent_gateway.routing import third_agent, session_metadata_remote, mcp_remote
-    from agent_gateway.southbound.orchestration.static import client as static_client
+    from agent_gateway.southbound.clients.static import client as static_client
     from agent_gateway.message_handler import message_handler
     from agent_gateway.channel_manager import channel_manager
     from agent_gateway.channel_manager.persistent_output import resolve_output_file
@@ -1031,7 +1031,7 @@ def _stub_service_assembly(
     from agent_gateway.extensions import redis
     from agent_gateway.storage_assembly import setup
     from agent_gateway.routing import third_agent, session_metadata_remote, mcp_remote
-    from agent_gateway.southbound.orchestration import assembly as southbound_assembly
+    from agent_gateway.southbound.clients import assembly as southbound_assembly
     from agent_gateway.message_handler import message_handler
     from agent_gateway.channel_manager import channel_manager
     from agent_gateway.im_pipeline import inbound as im_inbound, outbound as im_outbound

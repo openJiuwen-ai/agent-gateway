@@ -28,12 +28,6 @@ from agent_gateway.extensions_v2.business_models import (
 from agent_gateway.extensions_v2.business_runtime import invoke_business
 from agent_gateway.extensions_v2.business_streams import ManagedStream, wrap_stream
 
-# Keep existing imports through southbound.client and common.client.agent_client working.
-from agent_gateway.runtime.events import (
-    TERMINAL_ERROR_EVENT_TYPES as TERMINAL_ERROR_EVENT_TYPES,
-    is_failed_agent_chunk as is_failed_agent_chunk,
-)
-
 logger = logging.getLogger(__name__)
 
 

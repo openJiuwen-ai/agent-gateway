@@ -18,7 +18,7 @@ from fastapi import FastAPI, Request
 
 from e2a.agent_models import AgentResponse
 
-from agent_gateway.southbound.client import AgentBroadcastResult
+from agent_gateway.southbound.clients.base import AgentBroadcastResult
 
 
 def _load_quota_routers():

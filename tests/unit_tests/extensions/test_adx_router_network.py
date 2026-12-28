@@ -28,7 +28,7 @@ from agent_gateway.common.expert_packages import METADATA_KEY
 from agent_gateway.extensions.adx.control_client import AdxControlClient
 from agent_gateway.extensions.adx.router_client import AdxRouterClient
 from agent_gateway.health_check import HEALTH_CHECK_CHANNEL_ID
-from agent_gateway.southbound.client import SouthboundAgentClient
+from agent_gateway.southbound.clients.base import SouthboundAgentClient
 from agent_gateway.southbound.data.websocket import WebSocketConnection
 from e2a.constants import E2A_WIRE_SERVER_PUSH_KEY
 from e2a.models import E2AEnvelope

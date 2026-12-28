@@ -90,8 +90,8 @@ async def test_missing_catalog_and_unsupported_filters(monkeypatch):
 
 @pytest.fixture(params=["managed", "adx"])
 async def target_client(request, monkeypatch):
-    from agent_gateway.southbound.orchestration.managed.agent_manager import AgentManager
-    from agent_gateway.southbound.orchestration.managed.router import ManagedRouter
+    from agent_gateway.southbound.clients.managed.agent_manager import AgentManager
+    from agent_gateway.southbound.clients.managed.router import ManagedRouter
 
     if request.param == "managed":
         client = object.__new__(ManagedRouter)
@@ -111,7 +111,7 @@ async def target_client(request, monkeypatch):
 
 async def test_target_catalog_does_not_create_or_expose_resources(monkeypatch, target_client):
     from agent_gateway.extensions.agentos.agentos_router.models import AgentInfo, AgentStatus
-    from agent_gateway.southbound.orchestration.managed.agent_manager import AgentRuntime
+    from agent_gateway.southbound.clients.managed.agent_manager import AgentRuntime
 
     ops, runtime, _ = await _fixture(monkeypatch)
     runtime.channel.agent_client = target_client

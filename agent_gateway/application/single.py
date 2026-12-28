@@ -30,7 +30,7 @@ from agent_gateway.telemetry import shutdown_gateway_telemetry
 
 if TYPE_CHECKING:
     from agent_gateway.channel_manager.channel_manager import ChannelManager
-    from agent_gateway.southbound.client import AgentServerClient
+    from agent_gateway.southbound.clients.base import AgentServerClient
 
 logger = logging.getLogger("gateway")
 _AGENT_PREWARM_EXCLUDED_CHANNELS = frozenset({"acp", "a2a"})

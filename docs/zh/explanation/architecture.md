@@ -110,6 +110,31 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 
 ### 扩展升级与客户端选择
 
+[clients/mode.py](../../../agent_gateway/southbound/clients/mode.py) 读取客户端模式，校验配置与扩展注册。
+要追踪最终用哪个客户端，从 [clients/assembly.py](../../../agent_gateway/southbound/clients/assembly.py) 的 `assemble_client` 开始。
+它调用同文件的 `resolve_agent_server_client`，优先使用扩展返回的客户端，仅在内置直连时调用 `websocket_factory`。
+显式指定 `runtime` 时，缺少合规的 Runtime 客户端会导致启动失败。
+
+追踪一条请求时，从 [clients/base.py](../../../agent_gateway/southbound/clients/base.py) 的 `SouthboundAgentClient` 开始。
+`send_request` 和 `send_request_stream` 各经过一次 `gateway.southbound_dispatch`。扩展接管或拒绝时跳过默认发送。
+默认路径继续调用场景客户端的 `_send_request_native` 或 `_send_request_stream_native`。按实际选中的客户端继续追踪。
+
+| 场景 | 默认发送实现 |
+| --- | --- |
+| 个人版和企业版固定直连 | [static/client.py](../../../agent_gateway/southbound/clients/static/client.py) 中的 `StaticAgentClient` |
+| 一体机托管 | `AdxRouterClient` 继承 [managed/router.py](../../../agent_gateway/southbound/clients/managed/router.py) 中 `ManagedRouter` 的发送方法 |
+| 企业版 Runtime | `RuntimeRoutedAgentClient` 继承 [delegated/router.py](../../../agent_gateway/southbound/clients/delegated/router.py) 中 `DelegatedRouter` 的发送方法 |
+
+**旧导入迁移**　升级前请更新扩展、脚本和测试中的导入与补丁目标。下表省略 `agent_gateway.` 前缀。
+`southbound.orchestration` 包已移除。三个场景的子包整体迁移，文件名和类名不变。
+
+| 旧模块或子包 | 新入口 |
+| --- | --- |
+| `southbound.orchestration` 下的 `static`、`managed`、`delegated` | 改从 `southbound.clients` 下的同名子包导入。AgentOS、ADX 和 Runtime 的扩展入口保持不变 |
+| `southbound.client`、`common.client.agent_client` | 扩展使用 `from agent_gateway import AgentServerClient`。公共分发在 `southbound.clients.base`，流式失败判定在 `runtime.events` |
+| `agent_client_mode`、`southbound.orchestration.mode` | 模式与校验在 `southbound.clients.mode`，`resolve_agent_server_client` 在 `southbound.clients.assembly` |
+| `southbound.orchestration.client`、`southbound.orchestration.assembly` | 装配与启动在 `southbound.clients.assembly`，`SouthboundAgentClient` 在 `southbound.clients.base` |
+
 `agent_gateway` 和 `agent_gateway.routing.agent_client` 已移除 `WebSocketAgentServerClient`。
 升级前请检查扩展、脚本和测试的导入、实例化与继承。
 
@@ -123,8 +148,8 @@ Gateway 命令行入口优先使用 `--agent-server-url`，其次使用 `AGENT_S
 主机取 `AGENT_SERVER_HOST`，默认为 `127.0.0.1`。端口依次取 `AGENT_SERVER_PORT`、`AGENT_PORT`，默认为 `18092`。
 
 ```python
-from agent_gateway.southbound.orchestration.assembly import resolve_envelope_preparer
-from agent_gateway.southbound.orchestration.static.client import build_static_client
+from agent_gateway.southbound.clients.assembly import resolve_envelope_preparer
+from agent_gateway.southbound.clients.static.client import build_static_client
 
 client = build_static_client(uri, prepare_envelope=resolve_envelope_preparer())
 ```

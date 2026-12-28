@@ -7,11 +7,11 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from agent_gateway.agent_client_mode import (
+from agent_gateway.southbound.clients.assembly import resolve_agent_server_client
+from agent_gateway.southbound.clients.mode import (
     ROUTER_CLIENT_TYPES,
     AgentClientModeError,
     is_runtime_agent_client,
-    resolve_agent_server_client,
     validate_agent_client_configuration,
 )
 from agent_gateway.extensions.manager import ExtensionManager
@@ -84,8 +84,8 @@ def test_a_class_name_is_not_a_runtime_capability():
 @pytest.mark.parametrize("enterprise", [False, True])
 def test_fixed_assembly_declares_deployment_capabilities(enterprise):
     from agent_gateway.routing.e2a_proxy import is_agentos_routing_client, is_legacy_shared_directory_client
-    from agent_gateway.southbound.orchestration.client import assemble_client
-    from agent_gateway.southbound.orchestration.static.client import StaticAgentClient
+    from agent_gateway.southbound.clients.assembly import assemble_client
+    from agent_gateway.southbound.clients.static.client import StaticAgentClient
 
     client = assemble_client(
         None, profile=_profile(enterprise=enterprise, client_mode="websocket"), uri="ws://agent:18092",
@@ -99,7 +99,7 @@ def test_fixed_assembly_declares_deployment_capabilities(enterprise):
 
 
 def test_static_profile_fixed_assembly_uses_default_shared_layout(monkeypatch):
-    from agent_gateway.southbound.orchestration.client import assemble_client
+    from agent_gateway.southbound.clients.assembly import assemble_client
     from agent_gateway.startup.deployment_profile import resolve_deployment_profile
 
     monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
@@ -113,8 +113,8 @@ def test_static_profile_fixed_assembly_uses_default_shared_layout(monkeypatch):
 @pytest.mark.parametrize("enterprise", [False, True])
 @pytest.mark.parametrize("shared_directory_layout", [False, True])
 def test_extension_static_client_preserves_declared_layout(enterprise, shared_directory_layout):
-    from agent_gateway.southbound.orchestration.client import assemble_client
-    from agent_gateway.southbound.orchestration.static.client import build_static_client
+    from agent_gateway.southbound.clients.assembly import assemble_client
+    from agent_gateway.southbound.clients.static.client import build_static_client
 
     uri = "ws://agent:18092"
     client = build_static_client(uri, shared_directory_layout=shared_directory_layout)
@@ -130,8 +130,8 @@ def test_extension_static_client_preserves_declared_layout(enterprise, shared_di
 
 @pytest.mark.parametrize("enterprise", [False, True])
 def test_extension_static_client_defaults_to_remote_layout(enterprise):
-    from agent_gateway.southbound.orchestration.static.client import build_static_client
-    from agent_gateway.southbound.orchestration.client import assemble_client
+    from agent_gateway.southbound.clients.static.client import build_static_client
+    from agent_gateway.southbound.clients.assembly import assemble_client
 
     uri = "ws://agent:18092"
     client = build_static_client(uri)
@@ -149,10 +149,10 @@ def test_extension_static_client_defaults_to_remote_layout(enterprise):
 def test_dynamic_assembly_reuses_the_extension_client(platform):
     from agent_gateway.extensions.adx.router_client import AdxRouterClient
     from agent_gateway.routing.e2a_proxy import is_agentos_routing_client, is_legacy_shared_directory_client
-    from agent_gateway.southbound.orchestration.client import assemble_client
-    from agent_gateway.southbound.orchestration.client import SouthboundAgentClient
+    from agent_gateway.southbound.clients.assembly import assemble_client
+    from agent_gateway.southbound.clients.base import SouthboundAgentClient
     from agent_gateway.extensions.runtime_management_extension.runtime_routed_client import RuntimeRoutedAgentClient
-    from agent_gateway.southbound.orchestration.managed.router import AgentOSRouterClient
+    from agent_gateway.southbound.clients.managed.router import AgentOSRouterClient
 
     client_type = {
         "agentos_router": AgentOSRouterClient,
@@ -245,7 +245,7 @@ async def test_selected_runtime_import_failure_is_fatal(monkeypatch):
 async def test_app_runtime_load_failure_never_constructs_websocket(monkeypatch):
     from agent_gateway import app_gateway
     from agent_gateway.application import services
-    from agent_gateway.southbound.orchestration.static import client as static_client
+    from agent_gateway.southbound.clients.static import client as static_client
 
     monkeypatch.setenv("GATEWAY_AGENT_CLIENT_MODE", "runtime")
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")

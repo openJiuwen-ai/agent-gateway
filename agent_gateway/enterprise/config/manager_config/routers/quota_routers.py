@@ -11,7 +11,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from agent_gateway.common.protocol_methods import ReqMethod
-from agent_gateway.southbound.client import broadcast_agent_request
+from agent_gateway.southbound.clients.base import broadcast_agent_request
 
 from ..core.quota import (
     TeamQuotaPolicyService,

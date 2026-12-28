@@ -31,7 +31,7 @@ from agent_gateway.common.config_panel import config_set_handlers as _gw_config_
 from agent_gateway.cron.controller import CronController
 from agent_gateway.heartbeat import HeartbeatServiceUnavailableError
 from agent_gateway.routing.keys import AgentRef, RoutingKey
-from agent_gateway.southbound.orchestration.static.client import build_static_client
+from agent_gateway.southbound.clients.static.client import build_static_client
 
 
 @pytest.fixture
@@ -1417,7 +1417,7 @@ async def test_project_remove_carries_trusted_routing_identity(monkeypatch: pyte
     Web connection has to be attached explicitly; business ``params`` are no
     identity source.
     """
-    from agent_gateway.southbound.orchestration.delegated.router import identity_from_envelope
+    from agent_gateway.southbound.clients.delegated.router import identity_from_envelope
 
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
     send_request, cron, channel = _bind_project_remove(monkeypatch)

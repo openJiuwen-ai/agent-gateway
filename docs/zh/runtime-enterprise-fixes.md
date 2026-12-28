@@ -8,7 +8,7 @@
 - 企业聊天准入缺少模块或 `instance_agent_resource` 仓储时返回 `SERVICE_UNAVAILABLE`，不再跳过 enabled、expiry、match 策略。
 - 显式 `GATEWAY_AGENT_CLIENT_MODE=runtime` 时，Runtime 扩展缺失/加载失败不再回落 WebSocket。与配置选择的 AgentOS/ADX 冲突、重复注册南向客户端均启动失败。
 - Runtime 能力使用显式 `agent_client_mode = "runtime"` 标记，Web 配置分支不依赖类名字符串。
-- router 客户端类型统一由 `agent_client_mode.ROUTER_CLIENT_TYPES` 维护，Runtime 冲突校验与 SSH 渠道准入共用，新增 router 类型只改一处。
+- router 客户端类型统一由 `agent_gateway.southbound.clients.mode.ROUTER_CLIENT_TYPES` 维护，Runtime 冲突校验与 SSH 渠道准入共用，新增 router 类型只改一处。
 - 同一扩展实例重复注册南向客户端保持幂等；不同客户端扩展重复注册仍启动失败。
 - HTTP 与 WebSocket 均按可信 bot 查询 `packages_for_bot`，分别编码为 HTTP 头和信封字段；客户端提供的专家包名单不作为来源。企业出站缺少可信 bot 时记 warning 后按空名单继续：下游空名单拒绝受控专家包、只放行用户自有包，因此这是失败关闭而非放行。
 - Runtime Manager 返回无业务错误码的 HTTP429（包括空体、非JSON体）时允许路由重试；明确的 fatal 业务码仍优先。

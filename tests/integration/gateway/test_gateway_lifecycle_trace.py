@@ -56,7 +56,7 @@ async def test_gateway_startup_sweep_tracing_is_configured_before_connect(monkey
     from agent_gateway.common import config
     from agent_gateway.extensions.agentos.agentos_router.registry_client import InstanceRecord
     from agent_gateway.extensions.agentos.agentos_router.router_client import AgentOSRouterClient
-    from agent_gateway.southbound.orchestration.managed.agent_manager import AgentManager
+    from agent_gateway.southbound.clients.managed.agent_manager import AgentManager
 
     class StopAfterSweep(Exception):
         pass

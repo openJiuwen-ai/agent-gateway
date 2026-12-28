@@ -77,7 +77,7 @@ async def test_web_ws_and_http_use_explicit_credentials_over_real_as_network(
     from agent_gateway.channel_manager.web.web_channel_app import build_web_channel_app
     from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
     from agent_gateway.message_handler.message_handler import MessageHandler
-    from agent_gateway.southbound.orchestration.static.client import build_static_client
+    from agent_gateway.southbound.clients.static.client import build_static_client
 
     auth_dir = tmp_path / "auth"
     auth_dir.mkdir()

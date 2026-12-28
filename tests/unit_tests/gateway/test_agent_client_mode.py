@@ -8,11 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_gateway.agent_client_mode import (
-    AgentClientModeError,
-    read_agent_client_mode,
-    resolve_agent_server_client,
-)
+from agent_gateway.southbound.clients.assembly import resolve_agent_server_client
+from agent_gateway.southbound.clients.mode import AgentClientModeError, read_agent_client_mode
 
 
 class _RenamedRuntimeClient:

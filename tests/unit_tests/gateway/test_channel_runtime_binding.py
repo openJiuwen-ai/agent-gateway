@@ -124,7 +124,7 @@ def test_managed_router_only_imports_channel_type_from_channel_manager() -> None
         Path(__file__).resolve().parents[3]
         / "agent_gateway"
         / "southbound"
-        / "orchestration"
+        / "clients"
         / "managed"
         / "router.py"
     )

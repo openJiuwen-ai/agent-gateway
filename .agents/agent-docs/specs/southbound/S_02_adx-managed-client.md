@@ -4,11 +4,11 @@ title: 一体机 ADX 托管客户端规约
 type: S
 author: zhuyutong
 author_email: zhuyutong8@huawei.com
-modules: [extensions/adx, southbound/orchestration/managed, extensions_v2/handler_ops]
+modules: [extensions/adx, southbound/clients/managed, extensions_v2/handler_ops]
 files:
   - agent_gateway/application/channel_mount.py
   - agent_gateway/extensions/adx/router_client.py
-  - agent_gateway/southbound/orchestration/managed/router.py
+  - agent_gateway/southbound/clients/managed/router.py
   - agent_gateway/extensions_v2/handler_ops/gateway_ops.py
 ---
 

@@ -15,8 +15,8 @@ from e2a.models import E2AEnvelope
 from agent_gateway.common.expert_packages import METADATA_KEY
 from agent_gateway.extensions_v2.business_models import Rejected, UnaryResult
 from agent_gateway.extensions_v2.business_runtime import execute_operation, invoke_business, run_business_handler
-from agent_gateway.southbound import client as client_module
-from agent_gateway.southbound.orchestration.assembly import assemble_client
+from agent_gateway.southbound.clients import base as client_module
+from agent_gateway.southbound.clients.assembly import assemble_client
 from agent_gateway.startup.deployment_profile import DeploymentProfile
 from tests.unit_tests.gateway.test_static_southbound_client import URL, Socket
 

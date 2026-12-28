@@ -50,9 +50,20 @@ def test_websocket_import_does_not_load_southbound_client() -> None:
     code = (
         "import sys\n"
         "from agent_gateway.southbound.data.websocket import WebSocketConnection\n"
-        "print('agent_gateway.southbound.client' in sys.modules)\n"
+        "assert 'agent_gateway.southbound.clients.base' not in sys.modules\n"
     )
-    assert _run_isolated(code) == "False"
+    _run_isolated(code)
+
+
+def test_reading_client_mode_does_not_load_assembly_or_dispatch() -> None:
+    code = (
+        "import sys\n"
+        "from agent_gateway.southbound.clients.mode import read_agent_client_mode\n"
+        "assert read_agent_client_mode({}) == ''\n"
+        "assert 'agent_gateway.southbound.clients.base' not in sys.modules\n"
+        "assert 'agent_gateway.southbound.clients.assembly' not in sys.modules\n"
+    )
+    _run_isolated(code)
 
 
 def test_lazy_reexports_remain_usable() -> None:
@@ -62,6 +73,8 @@ def test_lazy_reexports_remain_usable() -> None:
         "    GatewayHealthCheckService, HEALTH_CHECK_CHANNEL_ID,\n"
         "    HealthCheckConfig, IHealthCheck, MessageHandler,\n"
         ")\n"
+        "from agent_gateway.southbound.clients import base\n"
+        "assert AgentServerClient is base.AgentServerClient\n"
         "print(ChannelManager.__name__)\n"
     )
     assert _run_isolated(code) == "ChannelManager"

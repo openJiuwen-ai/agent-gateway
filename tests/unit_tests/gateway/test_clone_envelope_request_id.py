@@ -11,7 +11,7 @@ import pytest
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 
-from agent_gateway.southbound.client import (
+from agent_gateway.southbound.clients.base import (
     AgentServerClient,
     broadcast_agent_request,
     clone_envelope,

@@ -3,7 +3,7 @@
 """Legacy AgentServer client entry point; transport lives in southbound.data."""
 
 from e2a.models import E2AEnvelope
-from agent_gateway.southbound.client import AgentServerClient, SouthboundAgentClient
+from agent_gateway.southbound.clients.base import AgentServerClient, SouthboundAgentClient
 
 from agent_gateway.southbound.data.websocket import (
     AGENT_REQUEST_TIMEOUT_SECONDS,
@@ -21,7 +21,7 @@ from agent_gateway.southbound.data.websocket import (
 
 async def _stamp_expert_packages(envelope: E2AEnvelope) -> None:
     """Retain the standalone helper for callers outside the client assembly."""
-    from agent_gateway.southbound.orchestration.assembly import resolve_envelope_preparer
+    from agent_gateway.southbound.clients.assembly import resolve_envelope_preparer
 
     prepare = resolve_envelope_preparer()
     if prepare is not None:

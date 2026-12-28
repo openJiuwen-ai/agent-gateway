@@ -167,7 +167,7 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
         rows = []
         try:
             if kind == "targets":
-                from agent_gateway.southbound.orchestration.managed.router import ManagedRouter
+                from agent_gateway.southbound.clients.managed.router import ManagedRouter
 
                 client = getattr(runtime.channel, "agent_client", None)
                 if not isinstance(client, ManagedRouter):

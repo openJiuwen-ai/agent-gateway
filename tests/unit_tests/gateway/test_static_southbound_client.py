@@ -32,12 +32,12 @@ from agent_gateway.southbound.data.websocket import (
     AgentServerUnaryTimeout,
     DuplicateRequestIdError,
 )
-from agent_gateway.southbound.orchestration.client import SouthboundAgentClient
-from agent_gateway.southbound.orchestration.static.client import (
+from agent_gateway.southbound.clients.base import SouthboundAgentClient
+from agent_gateway.southbound.clients.static.client import (
     StaticAgentClient,
     build_static_client,
 )
-from agent_gateway.southbound.orchestration.static.router import (
+from agent_gateway.southbound.clients.static.router import (
     RouteRequest,
     StaticRouter,
 )
@@ -229,7 +229,7 @@ async def test_recovery_keeps_reconnecting_after_handshake_rejection(sockets, mo
 
 @pytest.mark.parametrize("enterprise", [False, True])
 async def test_static_client_preserves_unary_stream_push_and_reconnect(sockets, enterprise, monkeypatch):
-    from agent_gateway.southbound.orchestration.assembly import assemble_client
+    from agent_gateway.southbound.clients.assembly import assemble_client
     from agent_gateway.startup.deployment_profile import DeploymentProfile
 
     profile = DeploymentProfile(
