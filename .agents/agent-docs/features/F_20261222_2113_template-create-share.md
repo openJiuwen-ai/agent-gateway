@@ -98,3 +98,48 @@ design_note: 同构 create 流程去重，保留校验顺序、模块内取仓�
   `persistence.create_template_via_service`；logger 名、级别不变，生产日志格式不含这些来源字段。
 - `model_template` / `permissions_template` 的 `delete` 仍内联。
 - `a2a_access_policy_template` / `a2a_outbound_template` 仍自维护 upsert 流程。
+
+## 2026-12-28 实施演进：14 个模板服务的更新校验和结果处理
+
+继创建流程共享后，同一组服务把 `update` 的公共规则也交给 `persistence.py`。
+首版「不触碰 update」仅描述当时的范围。本次保留创建、删除和两类 A2A 服务的实现，
+也不改变 PATCH 接口、字段规则、持久化格式和刷新策略。无独立设计，Refs #121。
+
+`template_routers._add_template_crud` 调用各服务的 `update`。`prepare_template_update` 先检查
+ID 和非空更新对象，再用各服务的请求模型校验，最后归一化 ID，以保留多个参数同时非法时
+的报错顺序。专家包服务仍把假值 ID 视为缺失。`finish_template_update` 在写入未命中时抛出
+原有 `ValueError`，仅成功才写日志。更新日志沿用服务的集合名和 logger，`stacklevel=2`
+保留服务调用位置，不套用创建日志的 `repo.store_name`。
+
+没有把整个更新过程套入创建流程。Agent、Embedding 和 Model 只在行更新时读取，
+其余 11 个服务预读未命中后仍可再次读取。合并两次读取会改变记录在两次读取之间出现时
+的结果。各服务保留取仓库、字段合并和写入顺序。创建与更新契约测试共用 `SERVICE_CASES`。
+
+### 更新流程验证
+
+Windows、Python 3.14、`PYTHONUTF8=1`，`python -m pytest --no-cov -q -o log_cli=false`：
+
+- `tests/unit_tests/enterprise/` 下的 `test_template_persistence_contract.py`、`test_template_id_normalization.py`、
+  `test_template_switch_contract.py`、`test_expert_package_template_swarmflow.py`、`test_advanced_config_template_service.py`、
+  `test_a2ui_config_service.py`、`test_recommendation_config_service.py`、`test_model_template.py`、`test_source_config_template_schema.py`，
+  以及 `tests/unit_tests/gateway/` 下的 `test_execution_guard_template.py`、`test_expert_package_skips_refresh.py`、
+  `test_react_template.py`、`test_agentos_template.py`、`test_package_allowlist_catalog.py`。
+  `c0f968152` 和 `6f4539aaa` 两个基线各 260 通过，候选新增 43 项后各 303 通过。新增用例覆盖更新校验顺序、读写次数、
+  未命中和日志，以及 React 模板首读未命中、再次读到、写入时消失的情形。
+- 12 月 22 日在 `bf6309cd7` 上运行上述范围除 `test_model_template.py`、`test_source_config_template_schema.py`、
+  `test_agentos_template.py`、`test_package_allowlist_catalog.py` 外的测试，原实现加回归与候选各 186 通过。
+  12 月 26 日在 `0aca99c8d` 上适配已合入的创建流程，完整范围基线 260 通过，加回归后原实现和候选各 303 通过。
+- 本次重放 14 类服务各 14 组输入，与 12 月 26 日基线快照比较，196 组结果、异常、入参、
+  仓库调用与格式化日志均一致。覆盖正常更新、未命中、两次读取间出现、写入时消失、读写异常及非法输入。
+  首读未命中、再次可读时 11 类成功，另 3 类仍报未找到。
+- FastAPI TestClient 通过实际路由与服务执行 28 次 PATCH。未命中返回 404、不写入也不刷新；
+  命中返回 200、写入一次，除专家包外各刷新一次。仓库与刷新函数使用替身，读写竞争通过顺序返回模拟。
+  未连接企业集群或真实数据库。读库策略、请求模型或错误映射变化后需重验。
+
+### 2026-12-28 检视修订（!1366）
+
+14 个服务的 `update` 直接传入取仓库用的 `_TABLE`，不再各自维护集合名和未命中标签。
+表名为单数，校验错误与成功日志沿用加 `s` 的集合名，未命中仍将表名中的下划线换为空格。
+契约测试保留独立的集合名预期，避免表名变化时预期随实现一起改变。
+在上述环境和范围重验，`7d2f7fbed` 基线 260 项通过，修订后 303 项通过；
+196 组服务调用与 28 次 PATCH 对照原快照均无差异。新增不同命名规则的模板时需复核文案。

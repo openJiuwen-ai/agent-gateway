@@ -1,11 +1,10 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved
 
-"""企业模板落库的共享原语：按 template_id 读取 / upsert / 更新 / 删除单行，以及服务层 create / delete 的共享外壳。
+"""企业模板共享原语：按 template_id 读写单行，复用服务层创建、更新和删除的公共规则。
 
-各模板模块只保留自身的字段建模与校验，读写与时间戳策略统一走这里，
-避免各模块各抄一份流程：服务层 create 外壳覆盖 14 个模板模块（a2a_access_policy /
-a2a_outbound 自维护 upsert 流程），update 骨架目前由 11 个模块复用，
-expert_package / extension_config / skill_prebuilt 仍自维护各自的更新流程。
+除 a2a_access_policy / a2a_outbound 外，14 个服务共享创建流程、更新入参检查和结果处理。
+其中 11 个模块还复用行更新骨架，expert_package / extension_config / skill_prebuilt
+仍自行处理行更新。
 """
 
 from __future__ import annotations
@@ -13,7 +12,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from agent_gateway.config.enterprise.repository import EnterpriseRecordRepository
 
@@ -23,6 +22,7 @@ from .template_id import normalize_template_id
 
 RowBuilder = Callable[[datetime], dict[str, Any]]
 UpdatesNormalizer = Callable[[dict[str, Any]], None]
+_Request = TypeVar("_Request")
 
 
 class _TemplateRowBuilder(Protocol):
@@ -82,6 +82,36 @@ async def apply_template_update(
     if updated is None:
         return None
     return {"template_id": str(updated.get("template_id", tid))}
+
+
+def prepare_template_update(
+    table: str,
+    template_id: str | None,
+    updates: dict[str, Any],
+    validate: Callable[[dict[str, Any]], _Request],
+) -> tuple[str, _Request]:
+    """先校验请求模型再归一化 ID，保留两者同时非法时的报错顺序。"""
+    # Manager 的更新校验和成功日志使用复数集合名，仓库表名为单数。
+    if template_id is None:
+        raise ValueError(f"{table}s.update requires template_id")
+    if not isinstance(updates, dict) or not updates:
+        raise ValueError(f"{table}s.update requires non-empty updates")
+    request = validate(updates)
+    return normalize_template_id(template_id), request
+
+
+def finish_template_update(
+    table: str,
+    tid: str,
+    row: dict[str, Any] | None,
+    *,
+    logger: logging.Logger,
+) -> None:
+    """将更新未命中转为 Manager 的错误，仅成功时记录服务日志。"""
+    if row is None:
+        label = table.replace("_", " ")
+        raise ValueError(f"{label} template_id={tid!r} not found")
+    logger.info("[ManagerConfigReceiver] %s update template_id=%s", f"{table}s", tid, stacklevel=2)
 
 
 async def delete_template_row(repo: EnterpriseRecordRepository, template_id: Any) -> bool:
@@ -144,6 +174,8 @@ __all__ = (
     "UpdatesNormalizer",
     "apply_template_update",
     "create_template_via_service",
+    "prepare_template_update",
+    "finish_template_update",
     "get_template_row",
     "upsert_template_row",
     "delete_template_row",
