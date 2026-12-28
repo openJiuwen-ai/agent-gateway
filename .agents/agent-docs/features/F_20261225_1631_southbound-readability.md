@@ -4,7 +4,7 @@ title: 南向请求链路与客户端选择的可读性重构
 type: F
 author: zhuyutong
 author_email: zhuyutong8@huawei.com
-modules: [southbound, southbound/data, southbound/orchestration, runtime, message_handler]
+modules: [southbound, southbound/data, southbound/orchestration, southbound/orchestration/managed, extensions/adx, runtime, message_handler]
 files:
   - agent_gateway/runtime/events.py
   - agent_gateway/southbound/client.py
@@ -15,6 +15,12 @@ files:
   - agent_gateway/southbound/orchestration/assembly.py
   - tests/unit_tests/gateway/test_agent_client_mode.py
   - tests/unit_tests/gateway/test_runtime_client_assembly.py
+  - agent_gateway/southbound/orchestration/managed/router.py
+  - agent_gateway/extensions/adx/router_client.py
+  - agent_gateway/southbound/orchestration/client.py
+  - tests/integration/gateway/test_link_tls_clients.py
+  - tests/unit_tests/gateway/test_application_assembly_contract.py
+  - tests/unit_tests/gateway/test_static_southbound_client.py
 designs: []
 design_note: 沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。
 ---
@@ -39,7 +45,7 @@ WebSocket 和 `MessageHandler` 直接使用同一实现。`southbound.client` �
 
 2026-12-28 修订 [!1343](https://gitcode.com/openJiuwen/agent-gateway/pull/1343)。
 早期方案把两个模块上移到南向根目录，仍需跨文件追踪选择和直连工厂。
-两个模块都服务于客户端，现保留在 `southbound/orchestration/`，待迁移到 `clients/` 时再一起移动，避免两次改路径。
+P03 将两个模块保留在 `southbound/orchestration/`，当时计划后续一起移到 `clients/`。该计划在 P05a 前取消。
 
 `mode.py` 负责模式读取、配置与扩展注册校验。`assembly.py` 的 `assemble_client` 是
 `resolve_agent_server_client` 唯一的生产调用方，两个函数相邻。保留扩展优先级、显式 Runtime 失败和直连延迟构造。
@@ -51,3 +57,17 @@ WebSocket 和 `MessageHandler` 直接使用同一实现。`southbound.client` �
 - 18 个文件共 670 项定向单测通过，覆盖配置、注册、启动、延迟导入、固定直连、ADX 和 Runtime。
 - `test_enterprise_static_network.py` 和 `test_link_tls_clients.py` 共 15 项本地集成测试通过。
 - 独立目录安装 wheel，从四个入口分别导入，验证函数与异常身份、装配补丁及扩展路径不加载直连实现。未运行全仓测试或部署真实服务。
+
+## P05a　统一取实例和引用交接，分离 ADX 准备
+
+2026-12-28。#489 已取消 P04 目录迁移，取代 P03 中迁入 `clients/` 的计划。保留 `southbound/client.py` 与 `orchestration/`。
+删除只转发到 `assembly` 的 `orchestration/client.py`。4 个测试文件的 9 处导入分别指向装配模块和公共客户端模块。保留其他兼容入口和原有断言。
+
+`ManagedRouter._resolve_agent` 依次取实例、执行平台准备、向调用方交接活动引用。ADX 只实现取实例错误映射和按需配置网络，不再覆写整个流程。
+网络错误在准备阶段分类，时间戳在释放前记录。释放异常改由托管路由日志记录，保留原始错误。详见[托管客户端规约](../specs/southbound/S_02_adx-managed-client.md)。
+
+以 `6f4539aaa` 为基线，macOS、Python 3.11.18，使用 `uv sync --frozen --extra test`。
+
+- 修改前后各运行 27 个文件的定向单测和本地集成测试，均为 873 项通过。覆盖 ADX、AgentOS 路由与 SSH、渠道同步、业务分发、客户端装配、WebSocket 回环和 TLS。
+- 临时对照 10 组取实例和准备分支，检查 WebSocket 就绪上下文、错误链、释放条件和实例 ID。使用模拟 ADX 后端及连接复验新建和复用，单次及流式准备失败均未发送业务报文，恢复后复用原实例，活动引用数归零。
+- 独立安装 wheel 验证旧装配别名消失、延迟加载和 JiuwenSwarm 使用的两个入口仍可用。未运行全仓测试或部署真实服务。
