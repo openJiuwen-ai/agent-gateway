@@ -106,6 +106,11 @@ _GATEWAY_ONLY: dict[str, str] = {
         "GET /sessions/{session_id}/commands/compact/{operation_id}；"
         "协议包 RUNTIME_HTTP_ROUTES 尚未登记，待 agent-protocol 补声明后移出本白名单"
     ),
+    "workspace.quota_policy.refresh": (
+        "工作区配额策略缓存刷新：AgentServer 已提供 "
+        "POST /workspace/quota-policies/refresh，Gateway 策略投影变更后南向通知；"
+        "协议包 RUNTIME_HTTP_ROUTES 尚未登记该 REST 成员"
+    ),
 }
 
 #: 协议包仍声明、Gateway 已下线的方法。新增项必须写明为什么、以及何时移除。

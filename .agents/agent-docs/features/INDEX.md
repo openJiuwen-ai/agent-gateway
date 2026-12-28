@@ -17,6 +17,7 @@ generated: true
 | [application](#module-application) |
 | [channel_manager](#module-channel_manager) |
 | [channel_manager/im_platforms](#module-channel_manager-im_platforms) |
+| [channel_manager/im_platforms/dingtalk](#module-channel_manager-im_platforms-dingtalk) |
 | [channel_manager/im_platforms/feishu](#module-channel_manager-im_platforms-feishu) |
 | [channel_manager/im_platforms/wecom](#module-channel_manager-im_platforms-wecom) |
 | [channel_manager/im_platforms/welink](#module-channel_manager-im_platforms-welink) |
@@ -80,6 +81,7 @@ generated: true
 | [F_20261224_1424_application-prewarm-lifecycle](F_20261224_1424_application-prewarm-lifecycle.md) | F | 单进程宿主的渠道预热同步任务归属 | mingo007 | 无独立 D：仅收拢 application 内已有的预热任务和请求构造，保留回调、启停阶段和南向契约。 |
 | [F_20261224_1721_cron-layered-store-factory](F_20261224_1721_cron-layered-store-factory.md) | F | Cron 目录分层与统一存储工厂实施与决策归档 | d-0771 | 无独立 D：基于已确认的目录分层、工厂收敛与接口兼容方案实施，未在仓内另建独立设计提案。 |
 | [F_20261225_1045_managed-router-channel-boundary](F_20261225_1045_managed-router-channel-boundary.md) | F | 应用层桥接渠道能力并解除托管路由反向依赖 | mingo007 | [D-20261225-1045-managed-router-channel-boundary](../designs/active/D-20261225-1045-managed-router-channel-boundary/design.md) |
+| [F_20261225_1155_cron-store-migration-capability](F_20261225_1155_cron-store-migration-capability.md) | F | Cron 启动迁移改由存储能力驱动 | mingo007 | [D-20261225-1152-cron-store-migration-capability](../designs/active/D-20261225-1152-cron-store-migration-capability/design.md) |
 
 <a id="module-channel_manager"></a>
 
@@ -102,6 +104,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261219_1534_im-workspace-file-dedup](F_20261219_1534_im-workspace-file-dedup.md) | F | 共享工作区文件候选解析器 | mingo007 | 无独立 D：IM 渠道内部共享文件筛选逻辑，保留各渠道的候选提取规则。 |
+
+<a id="module-channel_manager-im_platforms-dingtalk"></a>
+
+## channel_manager/im_platforms/dingtalk
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261225_1328_dingtalk-stop-task-drain](F_20261225_1328_dingtalk-stop-task-drain.md) | F | 钉钉停机等待后台任务结束 | mingo007 | 无独立 D：单个 channel 调整既有后台任务集合的停机等待顺序，不改变任务契约或跨模块设计，因此无需独立设计。 |
 
 <a id="module-channel_manager-im_platforms-feishu"></a>
 
@@ -194,6 +204,8 @@ generated: true
 | [F_20261223_1752_web-session-clients](F_20261223_1752_web-session-clients.md) | F | Web 会话投递共用活跃连接遍历 | mingo007 | 无独立 D：仅复用 Web 内部会话连接的遍历，不改变投递策略、协议或注册表结构。 |
 | [F_20261224_1213_web-orphan-delivery-policy](F_20261224_1213_web-orphan-delivery-policy.md) | F | Web 响应与事件共用请求断连续投规则 | mingo007 | 无独立 D：Web 模块内部收拢既有投递规则，不改变公开接口、协议或状态结构。 |
 | [F_20261224_2158_user-plane-expert-http](F_20261224_2158_user-plane-expert-http.md) | F | 企业版用户面专家包路由与上传门禁 | whds5279 | 无独立 D：无独立 D：在既有统一 HTTP 面与专家包白名单契约上新增企业版用户面专家包写接口和上传门禁，不改管理面同步契约；当前契约见 S_02_user_plane_expert_http。 |
+| [F_20261225_1334_web-lifecycle-watch-stop-ownership](F_20261225_1334_web-lifecycle-watch-stop-ownership.md) | F | Web 与 TUI 生命周期轮询停机归属 | mingo007 | 无独立 D：在现有共享生命周期注册器上补齐任务收尾，并由仅有的两个宿主调用；不新增公共协议、持久化形态或方案取舍，因此无需独立设计。 |
+| [F_20261225_1812_extension-forward-drain-ownership](F_20261225_1812_extension-forward-drain-ownership.md) | F | 扩展管理转发任务取消收尾 | mingo007 | 无独立 D：单一 helper 的任务所有权修复，不改变管理接口、响应格式或 AgentServer 契约，因此无需独立设计。 |
 
 <a id="module-common"></a>
 
@@ -272,7 +284,10 @@ generated: true
 | [F_20261223_1347_cron-event-run-state](F_20261223_1347_cron-event-run-state.md) | F | 定时任务唤醒和推送共用运行记录初始化 | mingo007 | 无独立 D：只复用调度器内部的运行记录查找和构造，不改事件、持久化或认领规则。 |
 | [F_20261224_1721_cron-layered-store-factory](F_20261224_1721_cron-layered-store-factory.md) | F | Cron 目录分层与统一存储工厂实施与决策归档 | d-0771 | 无独立 D：基于已确认的目录分层、工厂收敛与接口兼容方案实施，未在仓内另建独立设计提案。 |
 | [F_20261224_1936_cron-session-activity](F_20261224_1936_cron-session-activity.md) | F | Cron 会话忙态和取消清理共用活动任务筛选规则 | mingo007 | 无独立 D：仅统一调度器内已有的用户、会话和任务存活判断，不改公开接口、取消流程或数据形态。 |
+| [F_20261225_1155_cron-store-migration-capability](F_20261225_1155_cron-store-migration-capability.md) | F | Cron 启动迁移改由存储能力驱动 | mingo007 | [D-20261225-1152-cron-store-migration-capability](../designs/active/D-20261225-1152-cron-store-migration-capability/design.md) |
+| [F_20261225_1234_cron-scheduler-background-task-ownership](F_20261225_1234_cron-scheduler-background-task-ownership.md) | F | CronScheduler 统一持有并收尾辅助任务 | mingo007 | 无独立 D：仅统一 CronScheduler 内既有辅助异步任务的所有权和停机收尾，不改变调度、执行或持久化契约，无需独立设计。 |
 | [F_20261225_1618_cron-controller-input-preparation](F_20261225_1618_cron-controller-input-preparation.md) | F | Cron 控制器创建与更新输入准备拆分实施记录 | d-0771 | 无独立 D：按已确认的定时任务控制器输入准备与写后出口拆分方案实施，未在仓内另建独立设计提案。 |
+| [F_20261226_1601_cron-scheduler-reload-planning](F_20261226_1601_cron-scheduler-reload-planning.md) | F | Cron 调度排期纯函数与重载职责拆分实施记录 | d-0771 | 无独立 D：按已确认的调度排期与重载内部职责收敛方案实施，未在仓内另建独立设计提案。 |
 
 <a id="module-enterprise"></a>
 
@@ -364,6 +379,7 @@ generated: true
 | [F_20261215_2310_builtin_system_plugins](F_20261215_2310_builtin_system_plugins.md) | F | Gateway 如何加载内置系统插件和普通系统插件 | lizhiyuan | 无独立 D：沿用 Gateway 扩展运行时规约，在现有加载流程中读取应用准备的安装记录。 |
 | [F_20261223_0150_orphaned-hub-client](F_20261223_0150_orphaned-hub-client.md) | F | 删除已无调用方的 Gateway SkillHub 客户端模块 | mingo007 | 无独立 D：纯删除无调用方的模块与其单测，不改在用路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
 | [F_20261224_1746_business-invocation-scope](F_20261224_1746_business-invocation-scope.md) | F | V2 业务调用作用域与流登记解耦 | mingo007 | 无独立 D：单模块内部依赖方向调整，沿用既有业务事件、Ops 与流生命周期契约，无独立设计。 |
+| [F_20261225_1812_extension-forward-drain-ownership](F_20261225_1812_extension-forward-drain-ownership.md) | F | 扩展管理转发任务取消收尾 | mingo007 | 无独立 D：单一 helper 的任务所有权修复，不改变管理接口、响应格式或 AgentServer 契约，因此无需独立设计。 |
 
 <a id="module-extensions_v2-management"></a>
 
@@ -412,6 +428,7 @@ generated: true
 | [F_20261223_1316_tui-disconnect-holder-checks](F_20261223_1316_tui-disconnect-holder-checks.md) | F | TUI 断连取消检查按会话复用持有状态 | mingo007 | 无独立 D：仅在一次同步过滤中复用查询结果，不改变协议、会话归属或延迟取消策略。 |
 | [F_20261223_1552_adx-websocket-connection](F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 | [F_20261224_1535_retire-websocket-client](F_20261224_1535_retire-websocket-client.md) | F | 退役 WebSocket 兼容客户端并明确南向发送契约 | zhuyutong | 无独立 D：沿用 GitCode 议题 477 已确认的第三阶段，未另建独立设计。 |
+| [F_20261225_1334_web-lifecycle-watch-stop-ownership](F_20261225_1334_web-lifecycle-watch-stop-ownership.md) | F | Web 与 TUI 生命周期轮询停机归属 | mingo007 | 无独立 D：在现有共享生命周期注册器上补齐任务收尾，并由仅有的两个宿主调用；不新增公共协议、持久化形态或方案取舍，因此无需独立设计。 |
 
 <a id="module-runtime"></a>
 
@@ -431,6 +448,7 @@ generated: true
 | [F_20261219_1738_cron-etcd-migration-delta](F_20261219_1738_cron-etcd-migration-delta.md) | F | 定时任务只回写需要迁移且版本未变的 etcd 记录 | mingo007 | 无独立 D：沿用现有模式推断和版本条件写接口，不改变任务格式或公开契约。 |
 | [F_20261223_1744_cron-job-builder](F_20261223_1744_cron-job-builder.md) | F | Cron 统一使用 build_cron_job 构建任务 | mingo007 | 无独立 D：移除文件后端的 build_job 浅封装，共享构建函数更名为 build_cron_job；参数契约和存储格式不变。 |
 | [F_20261224_1721_cron-layered-store-factory](F_20261224_1721_cron-layered-store-factory.md) | F | Cron 目录分层与统一存储工厂实施与决策归档 | d-0771 | 无独立 D：基于已确认的目录分层、工厂收敛与接口兼容方案实施，未在仓内另建独立设计提案。 |
+| [F_20261225_1155_cron-store-migration-capability](F_20261225_1155_cron-store-migration-capability.md) | F | Cron 启动迁移改由存储能力驱动 | mingo007 | [D-20261225-1152-cron-store-migration-capability](../designs/active/D-20261225-1152-cron-store-migration-capability/design.md) |
 
 <a id="module-scripts-gateway_perf"></a>
 

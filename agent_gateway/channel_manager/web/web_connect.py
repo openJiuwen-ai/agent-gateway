@@ -2017,6 +2017,10 @@ class WebChannel(BaseWsChannel):
         self._detached_origins.clear()
         await self.delivery.clear()
 
+        stop_lifecycle_watches = getattr(self, "stop_lifecycle_watches", None)
+        if callable(stop_lifecycle_watches):
+            await stop_lifecycle_watches()
+
         watcher = getattr(self, "web_registry_watcher", None)
         if watcher is not None:
             try:

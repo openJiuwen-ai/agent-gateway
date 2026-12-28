@@ -12,6 +12,7 @@ from e2a.message import ReqMethod
 from agent_gateway.routing.agent_client import DuplicateRequestIdError
 from agent_gateway.routing.e2a_proxy import fetch_agent_unary
 from agent_gateway.common.request_identity import apply_routing_metadata
+from agent_gateway.telemetry import unsampled_background_trace
 
 
 _SESSION_TARGET_METHODS = frozenset({"session.archive", "session.unarchive", "session.delete"})
@@ -20,6 +21,10 @@ _SESSION_TARGET_METHODS = frozenset({"session.archive", "session.unarchive", "se
 # keeps polling for that Session until the completion event arrives, bounded by
 # this deadline so a lost event cannot pin the watcher forever.
 _PENDING_DELETE_TIMEOUT_SECONDS = 300.0
+
+# 停机等待生命周期轮询任务退出的上限（秒）。超时后记录未结束任务并继续停机，
+# 避免不响应取消的轮询把 channel/server 的 stop() 永久挂起。
+_LIFECYCLE_WATCH_STOP_TIMEOUT_SECONDS = 5.0
 
 
 def release_session_context_hook(resolve_message_handler):
@@ -358,9 +363,10 @@ def register_lifecycle_handlers(
             live = {id(ws) for ws in clients}
             delivered = {key: value for key, value in delivered.items() if key[0] in live}
             try:
-                ok, response = await call(
-                    "project.lifecycle", {"events": True}, None, user_id, poll_ws
-                )
+                with unsampled_background_trace("gw.project.lifecycle.poll", channel=channel.channel_id):
+                    ok, response = await call(
+                        "project.lifecycle", {"events": True}, None, user_id, poll_ws
+                    )
                 if ok:
                     # A connection may join or disconnect while the poll is in flight.
                     clients = scoped_clients(user_id, scope)
@@ -520,6 +526,29 @@ def register_lifecycle_handlers(
             task.add_done_callback(discard_context)
 
     channel.ensure_lifecycle_watch = ensure_watch
+
+    async def stop_lifecycle_watches():
+        tasks = tuple(task for task in watchers.values() if not task.done())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            done, still_pending = await asyncio.wait(
+                tasks, timeout=_LIFECYCLE_WATCH_STOP_TIMEOUT_SECONDS,
+            )
+            if done:
+                # 取走已结束任务的异常，避免 "Task exception was never retrieved"。
+                await asyncio.gather(*done, return_exceptions=True)
+            if still_pending:
+                logging.getLogger(__name__).warning(
+                    "lifecycle watchers did not stop within %ss; continuing shutdown: %s",
+                    _LIFECYCLE_WATCH_STOP_TIMEOUT_SECONDS,
+                    sorted(task.get_name() for task in still_pending),
+                )
+        watchers.clear()
+        watcher_contexts.clear()
+        pending_deletes.clear()
+
+    channel.stop_lifecycle_watches = stop_lifecycle_watches
 
     def record_session_results(payload: dict, *, scope, deleting: bool) -> list[dict]:
         """Register pending deletes before any follow-up awaits; return completed items only."""

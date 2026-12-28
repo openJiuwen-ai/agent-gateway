@@ -48,6 +48,7 @@ from agent_gateway.cron.domain.models import (
 from agent_gateway.cron.model_adapter import resolve_cron_model
 from agent_gateway.cron.storage.store_base import CronJobStoreBackend
 from agent_gateway.runtime.work_mode import resolve_request_work_mode
+from agent_gateway.telemetry import unsampled_background_trace
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +180,22 @@ class CronController:
         waiter = getattr(self, "_startup_waiter", None)
         if waiter is not None:
             await waiter()
+
+    @_serialize_mutation
+    async def reconcile_owner(self, username: str, iam_id: str) -> None:
+        """Finish the AgentOS account switch before admitting Web/TUI requests."""
+        from agent_gateway.cron.storage.etcd_store import EtcdCronJobStore
+
+        if not isinstance(self._store, EtcdCronJobStore):
+            raise RuntimeError("Cron owner reconciliation requires the shared etcd store")
+        if await self._store.reconcile_owner(username, iam_id):
+            # reload also discards queued pushes and cancels runs of deleted jobs.
+            # Other replicas receive the same deletes via the existing etcd watch.
+            await self._scheduler.reload()
+
+    async def owner_matches(self, username: str, iam_id: str) -> bool:
+        check = getattr(self._store, "owner_matches", None)
+        return await check(username, iam_id) if callable(check) else True
 
     async def _gate_allowed(
         self,
@@ -579,9 +596,10 @@ class CronController:
         ))
         if not keys:
             return []
-        verdicts = await asyncio.gather(
-            *(self._gate_allowed(pid, uid, group_id, bot_id) for pid, uid, group_id, bot_id in keys)
-        )
+        with unsampled_background_trace("gw.cron.list", channel="__cron__"):
+            verdicts = await asyncio.gather(
+                *(self._gate_allowed(pid, uid, group_id, bot_id) for pid, uid, group_id, bot_id in keys)
+            )
         allowed = dict(zip(keys, verdicts))
         # 仅企业版：HTTP 无常驻 WS，list 挂 active_session_id 供前端订 live。
         # 个人版仍走 WebSocket 推送，不挂这个字段。

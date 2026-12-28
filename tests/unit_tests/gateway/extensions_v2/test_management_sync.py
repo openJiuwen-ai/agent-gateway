@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -63,6 +64,143 @@ async def test_container_forward_requires_all_gateway_members(monkeypatch) -> No
     )
 
     assert captured["metadata"] == {"extensions_v2_require_all_members": True}
+
+
+@pytest.mark.asyncio
+async def test_container_forward_drains_proxy_task_when_caller_is_cancelled(monkeypatch) -> None:
+    from e2a.message import ReqMethod
+
+    started = asyncio.Event()
+    drained = asyncio.Event()
+
+    async def fake_proxy(**kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0)
+            raise
+        finally:
+            drained.set()
+
+    async def fake_sync():
+        return None
+
+    monkeypatch.setattr(handlers, "proxy_unary_request", fake_proxy)
+    monkeypatch.setattr(handlers, "_sync_gateway_members", fake_sync)
+    monkeypatch.setattr(handlers, "_SYNC_POLL_SECONDS", 0.001)
+    task = asyncio.create_task(handlers._forward_with_member_sync(
+        channel=object(),
+        resolve_client=lambda: object(),
+        ws=object(),
+        req_id="req-cancel",
+        params={},
+        session_id=None,
+        user_id=None,
+        method=ReqMethod.EXTENSIONS_V2_INSTALL,
+    ))
+    await started.wait()
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert drained.is_set()
+
+
+@pytest.mark.asyncio
+async def test_container_forward_logs_proxy_error_when_caller_is_cancelled(
+    monkeypatch, caplog
+) -> None:
+    from e2a.message import ReqMethod
+
+    fail_proxy = asyncio.Event()
+    proxy_failed = asyncio.Event()
+
+    async def fake_proxy(**kwargs):
+        await fail_proxy.wait()
+        try:
+            raise RuntimeError("proxy failed during member sync")
+        finally:
+            proxy_failed.set()
+
+    async def fake_sync():
+        fail_proxy.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(handlers, "proxy_unary_request", fake_proxy)
+    monkeypatch.setattr(handlers, "_sync_gateway_members", fake_sync)
+    monkeypatch.setattr(handlers, "_SYNC_POLL_SECONDS", 0.001)
+    task = asyncio.create_task(handlers._forward_with_member_sync(
+        channel=object(),
+        resolve_client=lambda: object(),
+        ws=object(),
+        req_id="req-error",
+        params={},
+        session_id=None,
+        user_id=None,
+        method=ReqMethod.EXTENSIONS_V2_INSTALL,
+    ))
+    await proxy_failed.wait()
+
+    task.cancel()
+    with caplog.at_level("WARNING", logger=handlers.__name__):
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    messages = [record.message for record in caplog.records]
+    assert messages.count(
+        "[GatewayExtensions] forwarded management task failed while draining"
+    ) == 1
+
+
+@pytest.mark.asyncio
+async def test_container_forward_repeated_cancel_still_drains_proxy_task(monkeypatch) -> None:
+    from e2a.message import ReqMethod
+
+    started = asyncio.Event()
+    cancelling = asyncio.Event()
+    release = asyncio.Event()
+    drained = asyncio.Event()
+
+    async def fake_proxy(**kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelling.set()
+            await release.wait()
+            raise
+        finally:
+            drained.set()
+
+    async def fake_sync():
+        return None
+
+    monkeypatch.setattr(handlers, "proxy_unary_request", fake_proxy)
+    monkeypatch.setattr(handlers, "_sync_gateway_members", fake_sync)
+    monkeypatch.setattr(handlers, "_SYNC_POLL_SECONDS", 0.001)
+    task = asyncio.create_task(handlers._forward_with_member_sync(
+        channel=object(),
+        resolve_client=lambda: object(),
+        ws=object(),
+        req_id="req-repeated-cancel",
+        params={},
+        session_id=None,
+        user_id=None,
+        method=ReqMethod.EXTENSIONS_V2_INSTALL,
+    ))
+    await started.wait()
+    task.cancel()
+    await cancelling.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done()
+
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert drained.is_set()
 
 
 def test_bundle_projection_forces_disabled_for_an_inactive_record(tmp_path) -> None:

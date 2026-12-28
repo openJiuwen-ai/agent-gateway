@@ -46,6 +46,8 @@ gateway:
     etcd_endpoints: <<ETCD_ENDPOINTS>>
     # 作业键前缀，与 EtcdCronJobStore 的默认值一致。
     etcd_prefix: /jiuwenswarm/cron/jobs/
+    # 仅 AgentOS + etcd：默认开启。IAM 首次登录绑定并保留存量任务，后续 UUID 变化时清理旧任务。
+    reconcile_owner_on_login: true
 
   # AgentClient 配置 - Gateway 连接到 AgentServer 的方式
   # type: websocket（默认） | agentos_router（AgentOS 扩展）

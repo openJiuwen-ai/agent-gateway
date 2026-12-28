@@ -53,10 +53,20 @@ def test_startup_queries_are_control_plane():
     assert {
         "extensions.v2.catalog", "plugin_packages.list", "agent_templates.list",
         "agent_groups.list", "project.pinned_sessions",
+        "team.history.get", "personal_context.fetch.list_services", "personal_context.runtime.status",
+        "personal_context.fetch.get_run_status", "jiuwenmate.conversation.list", "jiuwenmate.schedule.list",
+        "group.get", "group.history.get", "group.execution.list",
     } <= CONTROL_PLANE_TRACE_METHODS
 
 
 @pytest.mark.parametrize("method,params,sampled", [
+    ("project.get_cron_sessions", {"project_id": "default", "cron_id": "job"}, False),
+    ("session.input.intent", {"session_id": "session"}, False),
+    ("chat.send", {"attach_only": True, "query": "", "mode": "team"}, False),
+    ("chat.send", {"attach_only": True, "query": "private input"}, True),
+    ("chat.send", {"attach_only": True, "media_items": [{"id": "image"}]}, True),
+    ("chat.send", {"attach_only": "true"}, True),
+    ("group.history.clear", {"group_id": "group"}, True),
     ("command.mcp", {"action": "show"}, False),
     ("command.mcp", {"action": "install"}, True),
     ("webui.dispatch", {"event": "ui.ready"}, False),

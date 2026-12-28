@@ -230,3 +230,57 @@ async def test_web_connection_uses_the_identity_the_handshake_verified() -> None
         await client.shutdown()
     websocket.accept.assert_awaited_once()
     assert seen == [("alice", "alice")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["web", "tui"])
+@pytest.mark.parametrize("fail", [False, True])
+async def test_cron_owner_reconciliation_gates_handshake(channel, fail) -> None:
+    client = _router_client(FakeAdxControlClient(), auth_client=_Iam())
+    reconcile = AsyncMock(side_effect=RuntimeError("internal failure") if fail else None)
+    client.set_cron_owner_reconciler(reconcile)
+    try:
+        result = await client.authenticate_http(path="/ws?token=t", headers={}, channel=channel)
+    finally:
+        await client.shutdown()
+    reconcile.assert_awaited_once_with("alice", _IAM_USER_ID)
+    assert result.success is not fail
+    if fail:
+        assert result.extensions["error_code"] == "CRON_OWNER_RECONCILIATION_FAILED"
+        assert "internal failure" not in result.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["web", "tui"])
+@pytest.mark.parametrize("case", ["auth_off", "denied", "mismatch", "missing_username", "missing_id"])
+async def test_cron_owner_requires_verified_identity(channel, case) -> None:
+    iam = _Iam(username=None if case == "missing_username" else "alice")
+    if case in {"denied", "missing_id"}:
+        iam.authenticate = AsyncMock(return_value=AuthResult(
+            success=case != "denied", user_id="" if case == "missing_id" else _IAM_USER_ID,
+            extensions={"username": "alice"},
+        ))
+    client = _router_client(FakeAdxControlClient(), auth_client=None if case == "auth_off" else iam)
+    reconcile = AsyncMock()
+    client.set_cron_owner_reconciler(reconcile)
+    try:
+        headers = {"X-User-Id": "bob"} if case == "mismatch" else {}
+        result = await client.authenticate_http(path="/ws?token=t", headers=headers, channel=channel)
+    finally:
+        await client.shutdown()
+    assert result.success is (case == "auth_off")
+    reconcile.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["file-api", "web-proxy"])
+async def test_other_iam_channels_skip_cron_owner_reconciliation(channel) -> None:
+    client = _router_client(FakeAdxControlClient(), auth_client=_Iam())
+    reconcile = AsyncMock()
+    client.set_cron_owner_reconciler(reconcile)
+    try:
+        result = await client.authenticate_http(path="/?token=t", headers={}, channel=channel)
+    finally:
+        await client.shutdown()
+    assert result.success
+    reconcile.assert_not_awaited()

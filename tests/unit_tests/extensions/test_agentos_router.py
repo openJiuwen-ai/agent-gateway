@@ -440,6 +440,40 @@ async def test_preparation_timeout_releases_runtime_without_retiring_it(stream: 
 
 
 @pytest.mark.asyncio
+async def test_broadcast_request_prepares_outbound_envelope() -> None:
+    backend = FakeAdxControlClient()
+    prepared: list[E2AEnvelope] = []
+
+    async def prepare(envelope: E2AEnvelope) -> None:
+        prepared.append(envelope)
+        envelope.channel_context["prepared"] = True
+
+    client = _router_client(backend, prepare_envelope=prepare)
+    try:
+        created = await client.send_request(_envelope())
+        assert created.ok
+        prepared.clear()
+        send_calls_before = backend.send_calls
+
+        results = await client.broadcast_request(
+            E2AEnvelope(
+                request_id="quota-refresh-1",
+                channel="gateway",
+                method="workspace.quota_policy.refresh",
+                params={},
+            )
+        )
+
+        assert results and results[0].ok
+        assert backend.send_calls == send_calls_before + 1
+        assert len(prepared) == 1
+        assert prepared[0].channel_context.get("prepared") is True
+        assert prepared[0].method == "workspace.quota_policy.refresh"
+    finally:
+        await client.disconnect()
+
+
+@pytest.mark.asyncio
 async def test_swarm_request_creates_builtin_supervisor_runtime() -> None:
     """jiuwenswarm (builtin) now goes through _resolve_agent/_create_agent,
     using an inline supervisor+code_path runtime_spec (no registry image lookup)."""
@@ -5886,6 +5920,7 @@ async def test_visible_old_instance_is_deleted_again_before_replacement(recovery
 async def test_background_retirement_retries_without_new_create(recovery_router):
     router, frontend, _ = recovery_router()
     visible = True
+    poll_flags = []
 
     async def delete(_):
         nonlocal visible
@@ -5894,6 +5929,8 @@ async def test_background_retirement_retries_without_new_create(recovery_router)
         visible = False
 
     async def get(_):
+        parent = telemetry.inject_request_headers({}).get("traceparent", "")
+        poll_flags.append(parent.rsplit("-", 1)[-1])
         if visible:
             return {"status": "running"}
         raise AgentNotFoundError("gone")
@@ -5907,6 +5944,7 @@ async def test_background_retirement_retries_without_new_create(recovery_router)
         task = lifecycle.retirement_task
         assert task is not None
         await asyncio.wait_for(asyncio.shield(task), 5)
+        assert poll_flags == ["00", "00"]
         assert frontend.delete_sandbox.await_count == 2
         frontend.delete_sandbox.assert_awaited_with(old.info.sandbox_id)
         assert not lifecycle.retired_instance

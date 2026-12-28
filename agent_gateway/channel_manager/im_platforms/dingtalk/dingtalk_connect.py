@@ -7,6 +7,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Coroutine
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -41,6 +42,9 @@ logger = logging.getLogger(__name__)
 _TOKEN_RETRY_SECONDS = 30.0
 # Swarm membership checks can run three CLI calls, each with a 30-second limit.
 _LIFECYCLE_ACK_TIMEOUT_SECONDS = 120.0
+# Shared upper bound for the cancellation waits in stop(); a callback that ignores
+# cancellation must not keep shutdown waiting forever.
+_STOP_CANCEL_TIMEOUT_SECONDS = 5.0
 
 # Reuse compiled patterns on the chat.final fallback-file path.
 _WORKSPACE_FILENAME_PATTERN = re.compile(
@@ -198,14 +202,6 @@ class DingTalkHandler(CallbackHandler):
         conversation_type = chatbot_msg.conversation_type or "1"  # 1: 单聊；2：群聊
         return conversation_id, conversation_type
 
-    def _create_message_task(self, message: DingTalkInboundMessage) -> None:
-        """创建异步任务处理消息"""
-        task = asyncio.create_task(
-            self.channel.handle_incoming_message(message)
-        )
-        self.channel._background_tasks.add(task)
-        task.add_done_callback(self.channel._background_tasks.discard)
-
     async def process(self, message: CallbackMessage):
         """处理传入的流消息"""
         try:
@@ -272,17 +268,16 @@ class DingTalkHandler(CallbackHandler):
             )
 
             # 转发到通道（非阻塞）
-            self._create_message_task(
-                DingTalkInboundMessage(
-                    content=content,
-                    sender_id=sender_id,
-                    sender_name=sender_name,
-                    conversation_id=conversation_id,
-                    conversation_type=conversation_type,
-                    files=files,
-                    message_id=str(raw_data.get("msgId") or ""),
-                )
+            inbound = DingTalkInboundMessage(
+                content=content,
+                sender_id=sender_id,
+                sender_name=sender_name,
+                conversation_id=conversation_id,
+                conversation_type=conversation_type,
+                files=files,
+                message_id=str(raw_data.get("msgId") or ""),
             )
+            self.channel._spawn_inbound_task(self.channel.handle_incoming_message(inbound))
 
             return AckMessage.STATUS_OK, "OK"
 
@@ -400,6 +395,12 @@ class DingTalkChannel(BaseChannel):
         """Install an async host callback returning an InboundDisposition."""
         self._persistent_inbound_callback = callback
 
+    def _spawn_inbound_task(self, coro: Coroutine[Any, Any, None]) -> None:
+        """Keep both inbound paths owned by the channel until completion or stop()."""
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
     def enqueue_persistent_event(self, raw_data: dict) -> None:
         """Schedule the claimed JM path; failures can never enter personal mode."""
         from agent_gateway.channel_manager.persistent_events import DingTalkInboundEvent
@@ -419,9 +420,7 @@ class DingTalkChannel(BaseChannel):
         if self._persistent_inbound_callback is None:
             logger.warning("[DingTalk] bound JM route is unavailable")
             return
-        task = asyncio.create_task(self._dispatch_persistent_event(event))
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        self._spawn_inbound_task(self._dispatch_persistent_event(event))
 
     async def _dispatch_persistent_event(self, event) -> None:
         try:
@@ -772,7 +771,7 @@ class DingTalkChannel(BaseChannel):
         if self._stream_task and not self._stream_task.done():
             self._stream_task.cancel()
             try:
-                await asyncio.wait_for(self._stream_task, timeout=5.0)
+                await asyncio.wait_for(self._stream_task, timeout=_STOP_CANCEL_TIMEOUT_SECONDS)
             except asyncio.TimeoutError:
                 logger.warning("等待钉钉 Stream 任务取消超时")
             except asyncio.CancelledError:
@@ -780,6 +779,33 @@ class DingTalkChannel(BaseChannel):
             except Exception as e:
                 logger.warning(f"等待钉钉 Stream 任务取消时出错: {e}")
         self._stream_task = None
+
+        # Drain owned callbacks before their HTTP and SDK dependencies disappear.
+        # Callbacks can still be scheduled while earlier ones unwind, so keep
+        # cancelling until nothing is left or the shared cancel budget is spent.
+        deadline = time.monotonic() + _STOP_CANCEL_TIMEOUT_SECONDS
+        while True:
+            pending_tasks = tuple(self._background_tasks)
+            if not pending_tasks:
+                break
+            for task in pending_tasks:
+                task.cancel()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            _done, still_pending = await asyncio.wait(pending_tasks, timeout=remaining)
+            if still_pending:
+                break
+
+        # Late arrivals and callbacks that ignore cancellation must not keep
+        # running against the dependencies closed below.
+        leftover_tasks = tuple(self._background_tasks)
+        for task in leftover_tasks:
+            task.cancel()
+        unfinished = sum(1 for task in leftover_tasks if not task.done())
+        if unfinished:
+            logger.warning("等待钉钉后台任务取消超时，残留 %d 个任务", unfinished)
+        self._background_tasks.clear()
 
         # 关闭 WebSocket 连接
         if self._client and hasattr(self._client, 'websocket') and self._client.websocket:
@@ -809,11 +835,6 @@ class DingTalkChannel(BaseChannel):
         if self._http:
             await self._http.aclose()
             self._http = None
-
-        # 取消未完成的后台任务
-        for task in self._background_tasks:
-            task.cancel()
-        self._background_tasks.clear()
 
     def _is_token_valid(self) -> bool:
         """检查当前令牌是否有效"""

@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import sys
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from datetime import datetime
@@ -1282,8 +1283,23 @@ async def _forward_with_member_sync(
             await _sync_gateway_members()
         await task
     finally:
+        active_error = sys.exc_info()[1]
         if not task.done():
             task.cancel()
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not task.cancelled():
+            task_error = task.exception()
+            if task_error is not None and task_error is not active_error:
+                logger.warning(
+                    "[GatewayExtensions] forwarded management task failed while draining",
+                    exc_info=task_error,
+                )
 
 
 def _refresh_management_payload(payload: dict[str, Any]) -> dict[str, Any]:
