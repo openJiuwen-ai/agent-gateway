@@ -4,7 +4,7 @@ title: 南向请求链路与客户端选择的可读性重构
 type: F
 author: zhuyutong
 author_email: zhuyutong8@huawei.com
-modules: [southbound, southbound/data, southbound/orchestration, southbound/orchestration/managed, extensions/adx, extensions/agentos, extensions_v2/handler_ops, runtime, message_handler]
+modules: [southbound, southbound/data, southbound/orchestration, southbound/orchestration/managed, southbound/orchestration/static, extensions/adx, extensions/agentos, extensions_v2/handler_ops, runtime, message_handler]
 files:
   - agent_gateway/runtime/events.py
   - agent_gateway/southbound/client.py
@@ -13,6 +13,8 @@ files:
   - tests/unit_tests/gateway/test_gateway_lazy_exports.py
   - agent_gateway/southbound/orchestration/mode.py
   - agent_gateway/southbound/orchestration/assembly.py
+  - agent_gateway/southbound/orchestration/static/client.py
+  - agent_gateway/southbound/orchestration/static/recovery.py
   - tests/unit_tests/gateway/test_agent_client_mode.py
   - tests/unit_tests/gateway/test_runtime_client_assembly.py
   - agent_gateway/southbound/orchestration/managed/client.py
@@ -67,6 +69,19 @@ design_note: 沿用 GitCode 议题 489 的分阶段方案，未另建独立设�
 - 基线、本次提取和与 !1369 的试合并版本分别运行相同的 52 个文件，各 1380 项通过，覆盖渠道配置、托管请求、ADX、AgentOS、V2、回环网络、TLS 和定时任务投递。既有同步用例改用组件及真实的配置保存入口，未增加用例。
 - 与 !1369 的 `da8463975` 双向试合并，结果树相同，发送逻辑落在 `managed/client.py`。用临时脚本在三个版本对照 14 个场景，含首发和复用、防递归、取消释放、退役、失败上限、广播增量及旧代回写。
 - 独立安装候选 wheel，确认同步组件和 ADX、AgentOS 两个扩展入口可导入。未运行全仓测试或部署真实服务。
+
+## P08　分离个人版进程恢复
+
+2026-12-28。个人版和企业直连共用固定目标的发送流程，只有注入重启回调的个人版需要跟踪实例替换。
+将 `_PersonalRecovery` 和握手状态解析一起放到 `static/recovery.py`，保留原有日志分类。
+`static/client.py` 仍在发送前检查可用性，断开时先关闭恢复任务再关闭传输。
+装配入口和两种部署的差异见[固定目标客户端规约](../specs/southbound/S_03_static-client.md)。
+
+在 macOS、Python 3.11.18 上对比 `develop@c2828c7cf` 与本次拆分。
+
+- 相同的 22 个测试文件各通过 827 项，覆盖装配、直连、握手失败、业务分发和 TLS。沿用已有用例。
+- 仓外用本地 WebSocket 对比正常替换、重启回调抛错和恢复中关闭。重复故障只触发一次重启，恢复期的单次和流式请求都未发出。前两种场景仅在新连接上收到恢复后主动发送的两条请求，关闭后无残留恢复任务。
+- 独立安装 wheel 后复验上述三种场景，并核对个人版有无回调和企业直连的装配结果。未运行全仓测试或真实 AgentServer 进程重启。
 
 ## P02　让数据面独立判断流式分片是否失败
 
