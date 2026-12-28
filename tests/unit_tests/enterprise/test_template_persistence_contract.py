@@ -256,8 +256,8 @@ UPDATE_CASES: tuple[tuple[ModuleType, str, str], ...] = (
 
 _UPDATE_CASE_IDS = [module.__name__.rsplit(".", 1)[-1] for module, *_ in UPDATE_CASES]
 
-# 服务层 create 共享外壳的接线契约：(module, 服务类名, 校验错误中的模板集合名)
-CREATE_CASES: tuple[tuple[ModuleType, str, str], ...] = (
+# 服务层 create / update 契约：(module, 服务类名, 校验错误中的模板集合名)
+SERVICE_CASES: tuple[tuple[ModuleType, str, str], ...] = (
     (a2ui_template, "A2UITemplateService", "a2ui_templates"),
     (
         advanced_config_template,
@@ -298,7 +298,7 @@ CREATE_CASES: tuple[tuple[ModuleType, str, str], ...] = (
     (source_config_template, "SourceConfigTemplateService", "source_config_templates"),
 )
 
-_CREATE_CASE_IDS = [module.__name__.rsplit(".", 1)[-1] for module, *_ in CREATE_CASES]
+_SERVICE_CASE_IDS = [module.__name__.rsplit(".", 1)[-1] for module, *_ in SERVICE_CASES]
 
 _TEMPLATE_BY_MODULE = {
     module: (builder_name, template, template_id, template_name)
@@ -308,12 +308,12 @@ _TEMPLATE_BY_MODULE = {
 # 委托共享外壳前自行校验 body / template_id + template_name 的模块
 _BODY_REQUIRED_CASES = tuple(
     case
-    for case in CREATE_CASES
+    for case in SERVICE_CASES
     if case[0] in {execution_guard_template, permissions_template, react_template}
 )
 _NAME_REQUIRED_CASES = tuple(
     case
-    for case in CREATE_CASES
+    for case in SERVICE_CASES
     if case[0] in {a2ui_template, advanced_config_template, recommendation_template}
 )
 
@@ -772,6 +772,105 @@ async def test_module_update_returns_none_when_row_missing(
     repo.update.assert_not_awaited()
 
 
+@pytest.mark.parametrize("module,service_name,kind", SERVICE_CASES, ids=_SERVICE_CASE_IDS)
+@pytest.mark.asyncio
+async def test_service_update_validates_before_repository_access(
+    module: ModuleType,
+    service_name: str,
+    kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requested = _patch_module_repo(module, monkeypatch, AsyncMock())
+    service = getattr(module, service_name)()
+
+    with pytest.raises(ValueError) as missing:
+        await service.update(None, {})
+    assert str(missing.value) == f"{kind}.update requires template_id"
+    with pytest.raises(ValueError) as empty:
+        await service.update("", {})
+    required = "template_id" if module is expert_package_template else "non-empty updates"
+    assert str(empty.value) == f"{kind}.update requires {required}"
+    with pytest.raises(ValueError, match="TemplateUpdateRequest"):
+        await service.update("  ", {"template_name": []})
+    assert requested == []
+
+
+@pytest.mark.parametrize("module,service_name,kind", SERVICE_CASES, ids=_SERVICE_CASE_IDS)
+@pytest.mark.asyncio
+async def test_service_update_writes_and_logs_collection_name(
+    module: ModuleType,
+    service_name: str,
+    kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    builder, template, tid, _ = _TEMPLATE_BY_MODULE[module]
+    repo = AsyncMock(store_name=module._TABLE)
+    repo.get.return_value = getattr(module, builder)(copy.deepcopy(template), now=_FIRST)
+    repo.update.return_value = {"template_id": tid}
+    requested = _patch_module_repo(module, monkeypatch, repo)
+    service = getattr(module, service_name)()
+
+    with caplog.at_level(logging.INFO, logger=module.logger.name):
+        result = await service.update(template["template_id"], {"template_name": "new"})
+
+    assert result is None
+    assert requested == [module._TABLE]
+    repo.get.assert_awaited_once_with(template_id=tid)
+    repo.update.assert_awaited_once()
+    match, updates = repo.update.await_args.args
+    assert match == {"template_id": tid}
+    assert updates["template_name"] == "new"
+    assert [
+        record.getMessage() for record in caplog.records if record.name == module.logger.name
+    ] == [f"[ManagerConfigReceiver] {kind} update template_id={tid}"]
+
+
+@pytest.mark.parametrize("module,service_name,kind", SERVICE_CASES, ids=_SERVICE_CASE_IDS)
+@pytest.mark.asyncio
+async def test_service_update_missing_row_preserves_read_count_and_error(
+    module: ModuleType,
+    service_name: str,
+    kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    repo = AsyncMock()
+    repo.get.return_value = None
+    _patch_module_repo(module, monkeypatch, repo)
+    service = getattr(module, service_name)()
+    with caplog.at_level(logging.INFO, logger=module.logger.name):
+        with pytest.raises(ValueError) as missing:
+            await service.update(" tpl-1 ", {"template_name": "new"})
+
+    label = kind.removesuffix("s").replace("_", " ")
+    assert str(missing.value) == f"{label} template_id='tpl-1' not found"
+    single_read = module in {agent_template, embedding_template, model_template}
+    assert repo.get.await_count == (1 if single_read else 2)
+    repo.update.assert_not_awaited()
+    assert not any(record.name == module.logger.name for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_service_update_row_appears_then_write_misses(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    repo = AsyncMock()
+    repo.get.side_effect = [None, {"template_id": "tpl-1"}]
+    repo.update.return_value = None
+    _patch_module_repo(react_template, monkeypatch, repo)
+    service = react_template.ReactTemplateService()
+
+    with caplog.at_level(logging.INFO, logger=react_template.logger.name):
+        with pytest.raises(ValueError, match="^react template template_id='tpl-1' not found$"):
+            await service.update(" tpl-1 ", {"body": {"max_iterations": 3}})
+
+    repo.update.assert_awaited_once()
+    assert repo.update.await_args.args[1]["data"] == {"max_iterations": 3}
+    assert not any(record.name == react_template.logger.name for record in caplog.records)
+
+
 def _demo_build_row(template: dict[str, Any], *, now: datetime) -> dict[str, Any]:
     return {
         "template_id": "tpl-1",
@@ -848,7 +947,7 @@ async def test_create_via_service_updates_existing_row_preserving_created_at(
     assert result == {"template_id": "tpl-1"}
 
 
-@pytest.mark.parametrize("module,service_name,_kind", CREATE_CASES, ids=_CREATE_CASE_IDS)
+@pytest.mark.parametrize("module,service_name,_kind", SERVICE_CASES, ids=_SERVICE_CASE_IDS)
 @pytest.mark.asyncio
 async def test_service_create_persists_row_through_shared_shell(
     module: ModuleType,
@@ -882,7 +981,7 @@ async def test_service_create_persists_row_through_shared_shell(
     ] == [f"[ManagerConfigReceiver] {module._TABLE} create template_id={template_id}"]
 
 
-@pytest.mark.parametrize("module,service_name,kind", CREATE_CASES, ids=_CREATE_CASE_IDS)
+@pytest.mark.parametrize("module,service_name,kind", SERVICE_CASES, ids=_SERVICE_CASE_IDS)
 @pytest.mark.asyncio
 async def test_service_create_rejects_non_dict_before_touching_repository(
     module: ModuleType,
