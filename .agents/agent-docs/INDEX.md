@@ -167,6 +167,8 @@ generated: true
 |---|---|---|---|---|
 | [F_20261223_1414_feishu-post-decode-once](features/F_20261223_1414_feishu-post-decode-once.md) | F | 飞书富文本正文和内嵌图片复用一次解码与语言选择 | mingo007 | 无独立 D：仅复用飞书单条入站消息的解码结果，不改变协议、下载或落盘策略，无需独立设计。 |
 | [F_20261225_1320_feishu-progress-stop-ownership](features/F_20261225_1320_feishu-progress-stop-ownership.md) | F | Feishu 群进度提示停机收尾 | mingo007 | 无独立 D：单个 channel 调用既有共享 tracker 收尾接口，不改变 tracker 契约或跨模块设计，因此无需独立设计。 |
+| [F_20261228_2040_feishu-reply-ack](features/F_20261228_2040_feishu-reply-ack.md) | F | 飞书渠道持有并在停机时排空数字分身回执 | mingo007 | 无独立 D：飞书渠道内部的回执任务管理，沿用主回复和回执路由，不调整跨模块契约。 |
+| [B_20261228_2040_feishu-reply-ack](bugfix/channel_manager/B_20261228_2040_feishu-reply-ack.md) | B | 飞书停止后仍有数字分身回执在运行，迟到的主回复还能追加回执 | mingo007 | 无独立 D：恢复单渠道 stop 清理后台任务的职责，不修改消息或共享协议。 |
 
 <a id="module-channel_manager-im_platforms-wechat"></a>
 

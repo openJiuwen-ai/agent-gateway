@@ -455,6 +455,7 @@ class FeishuChannel(BaseChannel):
             send_hint=self._send_group_progress_hint,
         )
         self._stopping = False
+        self._ack_tasks: set[asyncio.Task[None]] | None = set()
         # 按 request_id 聚合 chat.delta，避免同一任务被拆分成多条消息发送到飞书。
         self._stream_text_buffers: dict[str, str] = {}
         # 已经发过 chat.error 的请求：结束时不再补一句"[状态] 已完成"，避免看起来像是成功了
@@ -617,6 +618,8 @@ class FeishuChannel(BaseChannel):
             return
 
         self._warn_unenforced_allow_from()
+        if self._ack_tasks is None:
+            self._ack_tasks = set()
         self._running = True
         self._main_loop = asyncio.get_running_loop()
         self._websocket_connected.clear()
@@ -899,6 +902,11 @@ class FeishuChannel(BaseChannel):
         self._stream_text_buffers.clear()
         self._errored_stream_keys.clear()
         self._group_progress.cancel_all()
+        ack_tasks, self._ack_tasks = self._ack_tasks, None
+        if ack_tasks:
+            for task in ack_tasks:
+                task.cancel()
+            await asyncio.gather(*ack_tasks, return_exceptions=True)
         for session in list(self._cardkit_sessions.values()):
             try:
                 await session.finalize()
@@ -1237,6 +1245,22 @@ class FeishuChannel(BaseChannel):
         if not str(metadata.get("feishu_chat_id") or "").strip():
             return False
         return True
+
+    def _schedule_reply_ack(self, metadata: dict[str, Any], content: str, receive_id: str) -> None:
+        tasks = self._ack_tasks
+        if tasks is None:
+            return
+        if self._should_send_interaction_ack(metadata):
+            task = asyncio.create_task(self._send_interaction_ack(metadata, content), name="feishu-interaction-ack")
+        elif self._should_send_group_ack(metadata):
+            group_chat_id = str(metadata.get("feishu_chat_id") or "").strip()
+            if not group_chat_id or group_chat_id == receive_id:
+                return
+            task = asyncio.create_task(self._send_group_ack(metadata, content), name="feishu-group-ack")
+        else:
+            return
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
 
     async def _send_interaction_ack(self, metadata: dict[str, Any], content: str) -> None:
         """追问场景下在群内补发简短确认。"""
@@ -2256,6 +2280,8 @@ class FeishuChannel(BaseChannel):
             logger.warning("飞书客户端未初始化")
             return
 
+        # 主回复可能跨越 stop/start；旧回复不能向重启后的实例追加回执。
+        ack_tasks = self._ack_tasks
         try:
             payload = msg.payload if isinstance(msg.payload, dict) else {}
             event_name = getattr(msg.event_type, "value", None) or payload.get("event_type") or ""
@@ -2508,12 +2534,8 @@ class FeishuChannel(BaseChannel):
             card_content = self._build_card_content(content_str)
             await self._send_feishu_message(receive_id, id_type, card_content, msg.id)
 
-            if msg.group_digital_avatar and self._should_send_interaction_ack(meta):
-                asyncio.create_task(self._send_interaction_ack(meta, content_str))
-            elif msg.group_digital_avatar and self._should_send_group_ack(meta):
-                group_chat_id = str(meta.get("feishu_chat_id") or "").strip()
-                if group_chat_id and group_chat_id != receive_id:
-                    asyncio.create_task(self._send_group_ack(meta, content_str))
+            if msg.group_digital_avatar and ack_tasks is self._ack_tasks:
+                self._schedule_reply_ack(meta, content_str, receive_id)
 
             try:
                 chat_id = ""
