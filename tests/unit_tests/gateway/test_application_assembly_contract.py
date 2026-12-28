@@ -113,7 +113,7 @@ sys.meta_path.insert(0, WithoutFoundation())
 
 from agent_gateway import app_gateway
 from agent_gateway.application.preparation import preload_web_modules
-from agent_gateway.southbound.orchestration.client import assemble_client
+from agent_gateway.southbound.orchestration.assembly import assemble_client
 from agent_gateway.southbound.orchestration.static.client import StaticAgentClient
 from agent_gateway.extensions.runtime_management_extension.extension import register_extensions
 from agent_gateway.enterprise.team.abandoned_hold import (

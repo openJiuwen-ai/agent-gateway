@@ -2237,6 +2237,175 @@ class CronSchedulerService:
                 logger.warning("[Cron] scheduler loop error: %s", exc, exc_info=True)
                 await asyncio.sleep(0.5)
 
+    async def _event_admitted(
+        self, job: CronJob | None, state: CronRunState | None, ev: _Event
+    ) -> bool:
+        """核对归属、补发重试、投递目标与项目，只决定是否继续处理事件。"""
+        owner = ""
+        if ev.kind == "push_update" and state is not None:
+            owner = str(state.exec_user_id or "").strip()
+        if not owner and job is not None:
+            owner = self._job_owner(job)
+        ownership = await self._workspace_owner_allowed(owner)
+        if ownership is None:
+            if ev.kind == "push_update":
+                pending = self._runs.get(ev.run_id)
+                if pending is not None and pending.result_text and not pending.pushed_final:
+                    retry_at = datetime.fromtimestamp(
+                        self._now_fn() + self._workspace_ownership_refresh_interval, tz=ZoneInfo("UTC"),
+                    )
+                    self._schedule_event(retry_at, ev.kind, ev.job_id, ev.run_id)
+            return False
+        if not ownership:
+            logger.info(
+                "[Cron] %s skipped: job=%s is not owned by this workspace",
+                ev.kind,
+                ev.job_id,
+            )
+            return False
+        if job is not None and not is_scheduled_task_supported(job.targets):
+            logger.info(
+                "[Cron] dropping unsupported target event job=%s target=%s",
+                job.id,
+                job.targets,
+            )
+            return False
+        if (
+            job is not None
+            and not self._use_db_schedule()
+            and not await self.project_execution_allowed(
+                job.project_id, job.user_id, job.group_id, job.bot_id
+            )
+        ):
+            return False
+        return True
+
+    async def _handle_proactive_wake(self, job: CronJob, ev: _Event) -> None:
+        """主动推荐 wake 独立执行分支：认领、请求、记录结果并负责续排。"""
+        previous_state = self._runs.get(ev.run_id)
+        manually_triggered = bool(previous_state and previous_state.manually_triggered)
+        # Reload may retain a due scheduled wake for a job now disabled in
+        # the store. Manual run-now requests remain valid for disabled jobs.
+        if not job.enabled and not manually_triggered:
+            logger.info(
+                "[Cron] skipping disabled proactive.tick job=%s run_id=%s",
+                job.id, ev.run_id,
+            )
+            return
+        if not await self._claim_wake(job, ev.run_id):
+            return
+        logger.info("[Cron] triggering proactive.tick for job=%s run_id=%s", job.id, ev.run_id)
+        try:
+            # Create run state for tracking
+            tz = ZoneInfo(job.timezone)
+            push_ts = int(ev.run_id.split(":")[-1])
+            push_dt = datetime.fromtimestamp(push_ts, tz=tz)
+            wake_dt = cron_wake_datetime(push_dt, job.wake_offset_seconds)
+            state = CronRunState(
+                run_id=ev.run_id,
+                job_id=job.id,
+                wake_at_iso=wake_dt.isoformat(),
+                push_at_iso=push_dt.isoformat(),
+                job_name=job.name,
+                targets=job.targets,
+                session_id=job.session_id,
+                chat_type=job.chat_type,
+                timezone=job.timezone,
+                exec_mode=normalize_cron_job_mode(job.mode),
+                exec_user_id=str(job.user_id or "").strip() or None,
+                manually_triggered=manually_triggered,
+            )
+            self._runs[ev.run_id] = state
+            state.status = "running"
+            state.started_at = self._now_fn()
+
+            # Send proactive.tick request to AgentServer via WebSocket
+            envelope = e2a_from_agent_fields(
+                request_id=f"proactive-tick-{ev.run_id}",
+                channel_id="__cron__",
+                session_id=f"cron_{job.id}",
+                req_method=ReqMethod.PROACTIVE_TICK,
+                params={"target_channel": job.targets or None},
+                is_stream=False,
+                timestamp=self._now_fn(),
+                metadata={"cron": {"job_id": job.id, "run_id": ev.run_id}},
+                user_id=str(job.user_id or "").strip() or None,
+            )
+            resp = await self._agent_client.send_request(envelope)
+
+            state.finished_at = self._now_fn()
+            if resp.ok:
+                success = resp.payload.get("success", False) if resp.payload else False
+                state.status = "succeeded" if success else "skipped"
+                # 主 agent 在后台生成推荐；success 仅表示已经触发。
+                state.result_text = "推荐已触发" if success else "本次未触发推荐（暂无合适内容、会话忙碌或未满足推荐条件）"
+                logger.info("[Cron] proactive.tick completed job=%s success=%s", job.id, success)
+            else:
+                state.status = "failed"
+                state.error = resp.payload.get("error", "unknown") if resp.payload else "unknown"
+                logger.warning("[Cron] proactive.tick failed job=%s: %s", job.id, state.error)
+        except Exception as exc:
+            state = self._runs.get(ev.run_id)
+            if state is not None:
+                state.status = "failed"
+                state.error = str(exc)
+                state.finished_at = self._now_fn()
+            logger.warning("[Cron] proactive.tick failed job=%s: %s", job.id, exc, exc_info=True)
+        state = self._runs.get(ev.run_id)
+        if manually_triggered and state is not None and state.status in {"skipped", "failed"}:
+            text = "主动推荐检查失败，请稍后重试" if state.status == "failed" else state.result_text
+            try:
+                await self._push_to_targets(job, state, text=text or "本次未触发推荐", is_placeholder=False)
+                state.pushed_final = True
+            except Exception as exc:
+                logger.warning("[Cron] proactive result notification failed job=%s: %s", job.id, exc)
+        # 主动推荐由 wake 收尾统一续排，push 不再重复续排。
+        await self._schedule_following(job)
+
+    async def _schedule_following(self, job: CronJob) -> None:
+        """按 DB 重载或本地时间推算下一轮；仅由规定的两个触发点调用。
+
+        主动推荐过期只标 expired、不改 enabled（enabled 归设置开关同步管理）；
+        面板修改 cron_expr 或关闭后重开开关可恢复，单纯重跑配置同步不会清除 expired。
+        """
+        is_proactive = getattr(job, "mode", "") == "proactive.tick"
+        label = "proactive.tick" if is_proactive else "push"
+        if self._use_db_schedule():
+            await self.reload()
+            return
+        try:
+            push_dt, wake_dt, next_run_id = self._compute_next_run(job, now_ts=self._now_fn())
+            if push_dt.timestamp() <= self._now_fn():
+                logger.info(
+                    "[Cron] one-shot job=%s push_dt is in the past (%s), "
+                    "marking expired instead of rescheduling",
+                    job.id, push_dt.isoformat(),
+                )
+                patch = {"expired": True}
+                if not is_proactive:
+                    patch["enabled"] = False
+                    job.enabled = False
+                job.expired = True
+                await self._store.update_job(job.id, patch)
+                return
+            self._schedule_event(wake_dt, "wake", job.id, next_run_id)
+            self._schedule_event(push_dt, "push", job.id, next_run_id)
+        except Exception as exc:  # noqa: BLE001
+            if self._is_croniter_no_next_date(exc):
+                try:
+                    patch = {"expired": True}
+                    if not is_proactive:
+                        patch["enabled"] = False
+                        job.enabled = False
+                    job.expired = True
+                    await self._store.update_job(job.id, patch)
+                except Exception as update_exc:  # noqa: BLE001
+                    logger.warning("[Cron] mark expired after %s failed job=%s: %s", label, job.id, update_exc)
+            elif is_proactive:
+                logger.warning("[Cron] reschedule after proactive.tick failed job=%s: %s", job.id, exc)
+            else:
+                logger.warning("[Cron] compute next run failed after push job=%s: %s", job.id, exc)
+
     async def _handle_event(self, ev: _Event) -> None:
         job = self._jobs.get(ev.job_id)
         # 多副本 / 新建后立刻 run_now：事件堆里已有 wake，但本机 _jobs 还没
@@ -2253,157 +2422,11 @@ class CronSchedulerService:
                     ev.run_id,
                 )
         state = self._runs.get(ev.run_id)
-        owner = ""
-        if ev.kind == "push_update" and state is not None:
-            owner = str(state.exec_user_id or "").strip()
-        if not owner and job is not None:
-            owner = self._job_owner(job)
-        ownership = await self._workspace_owner_allowed(owner)
-        if ownership is None:
-            if ev.kind == "push_update":
-                pending = self._runs.get(ev.run_id)
-                if pending is not None and pending.result_text and not pending.pushed_final:
-                    retry_at = datetime.fromtimestamp(
-                        self._now_fn() + self._workspace_ownership_refresh_interval, tz=ZoneInfo("UTC"),
-                    )
-                    self._schedule_event(retry_at, ev.kind, ev.job_id, ev.run_id)
-            return
-        if not ownership:
-            logger.info(
-                "[Cron] %s skipped: job=%s is not owned by this workspace",
-                ev.kind,
-                ev.job_id,
-            )
-            return
-        if job is not None and not is_scheduled_task_supported(job.targets):
-            logger.info(
-                "[Cron] dropping unsupported target event job=%s target=%s",
-                job.id,
-                job.targets,
-            )
-            return
-        if (
-            job is not None
-            and not self._use_db_schedule()
-            and not await self.project_execution_allowed(
-                job.project_id, job.user_id, job.group_id, job.bot_id
-            )
-        ):
+        if not await self._event_admitted(job, state, ev):
             return
 
-        # Handle proactive.tick mode: send WebSocket request to AgentServer
         if job is not None and job.mode == "proactive.tick" and ev.kind == "wake":
-            previous_state = self._runs.get(ev.run_id)
-            manually_triggered = bool(previous_state and previous_state.manually_triggered)
-            # Reload may retain a due scheduled wake for a job now disabled in
-            # the store. Manual run-now requests remain valid for disabled jobs.
-            if not job.enabled and not manually_triggered:
-                logger.info(
-                    "[Cron] skipping disabled proactive.tick job=%s run_id=%s",
-                    job.id, ev.run_id,
-                )
-                return
-            if not await self._claim_wake(job, ev.run_id):
-                return
-            logger.info("[Cron] triggering proactive.tick for job=%s run_id=%s", job.id, ev.run_id)
-            try:
-                # Create run state for tracking
-                tz = ZoneInfo(job.timezone)
-                push_ts = int(ev.run_id.split(":")[-1])
-                push_dt = datetime.fromtimestamp(push_ts, tz=tz)
-                wake_dt = cron_wake_datetime(push_dt, job.wake_offset_seconds)
-                state = CronRunState(
-                    run_id=ev.run_id,
-                    job_id=job.id,
-                    wake_at_iso=wake_dt.isoformat(),
-                    push_at_iso=push_dt.isoformat(),
-                    job_name=job.name,
-                    targets=job.targets,
-                    session_id=job.session_id,
-                    chat_type=job.chat_type,
-                    timezone=job.timezone,
-                    exec_mode=normalize_cron_job_mode(job.mode),
-                    exec_user_id=str(job.user_id or "").strip() or None,
-                    manually_triggered=manually_triggered,
-                )
-                self._runs[ev.run_id] = state
-                state.status = "running"
-                state.started_at = self._now_fn()
-
-                # Send proactive.tick request to AgentServer via WebSocket
-                envelope = e2a_from_agent_fields(
-                    request_id=f"proactive-tick-{ev.run_id}",
-                    channel_id="__cron__",
-                    session_id=f"cron_{job.id}",
-                    req_method=ReqMethod.PROACTIVE_TICK,
-                    params={"target_channel": job.targets or None},
-                    is_stream=False,
-                    timestamp=self._now_fn(),
-                    metadata={"cron": {"job_id": job.id, "run_id": ev.run_id}},
-                    user_id=str(job.user_id or "").strip() or None,
-                )
-                resp = await self._agent_client.send_request(envelope)
-
-                state.finished_at = self._now_fn()
-                if resp.ok:
-                    success = resp.payload.get("success", False) if resp.payload else False
-                    state.status = "succeeded" if success else "skipped"
-                    # 主 agent 在后台生成推荐；success 仅表示已经触发。
-                    state.result_text = "推荐已触发" if success else "本次未触发推荐（暂无合适内容、会话忙碌或未满足推荐条件）"
-                    logger.info("[Cron] proactive.tick completed job=%s success=%s", job.id, success)
-                else:
-                    state.status = "failed"
-                    state.error = resp.payload.get("error", "unknown") if resp.payload else "unknown"
-                    logger.warning("[Cron] proactive.tick failed job=%s: %s", job.id, state.error)
-            except Exception as exc:
-                state = self._runs.get(ev.run_id)
-                if state is not None:
-                    state.status = "failed"
-                    state.error = str(exc)
-                    state.finished_at = self._now_fn()
-                logger.warning("[Cron] proactive.tick failed job=%s: %s", job.id, exc, exc_info=True)
-            state = self._runs.get(ev.run_id)
-            if manually_triggered and state is not None and state.status in {"skipped", "failed"}:
-                text = "主动推荐检查失败，请稍后重试" if state.status == "failed" else state.result_text
-                try:
-                    await self._push_to_targets(job, state, text=text or "本次未触发推荐", is_placeholder=False)
-                    state.pushed_final = True
-                except Exception as exc:
-                    logger.warning("[Cron] proactive result notification failed job=%s: %s", job.id, exc)
-            # proactive.tick 走专属分支提前 return，跳过下方 643 通用 reschedule。
-            # 企业版下一趟已经写进库里的 next_run_at，重新装入即可。
-            # 个人版必须在这里排下一次，否则只在 reload 时才排，期间漏跑
-            # （实测：19:56 tick 完，20:00 整点不触发，因为没 reload）。
-            if self._use_db_schedule():
-                await self.reload()
-                return
-            try:
-                push_dt, wake_dt, next_run_id = self._compute_next_run(job, now_ts=self._now_fn())
-                if push_dt.timestamp() <= self._now_fn():
-                    logger.info(
-                        "[Cron] one-shot job=%s push_dt is in the past (%s), "
-                        "marking expired instead of rescheduling",
-                        job.id, push_dt.isoformat(),
-                    )
-                    job.expired = True
-                    await self._store.update_job(job.id, {"expired": True})
-                    return
-                self._schedule_event(wake_dt, "wake", job.id, next_run_id)
-                self._schedule_event(push_dt, "push", job.id, next_run_id)
-            except Exception as exc:  # 兜底：reschedule 失败不阻断本次 tick 结果（下个 reload 会重排）
-                if self._is_croniter_no_next_date(exc):
-                    try:
-                        is_proactive = getattr(job, "mode", "") == "proactive.tick"
-                        patch = {"expired": True}
-                        if not is_proactive:
-                            patch["enabled"] = False
-                            job.enabled = False
-                        job.expired = True
-                        await self._store.update_job(job.id, patch)
-                    except Exception as update_exc:  # 兜底：标记过期失败仅告警，不影响主流程
-                        logger.warning("[Cron] mark expired after proactive.tick failed job=%s: %s", job.id, update_exc)
-                else:
-                    logger.warning("[Cron] reschedule after proactive.tick failed job=%s: %s", job.id, exc)
+            await self._handle_proactive_wake(job, ev)
             return
 
         if job is None and ev.kind != "push_update":
@@ -2492,45 +2515,10 @@ class CronSchedulerService:
                 except Exception as update_exc:
                     logger.warning("[Cron] mark expired after push failed job=%s: %s", job.id, update_exc)
                 return
-            # proactive.tick 的 wake 分支（525）已处理执行 + reschedule，push 事件
-            # 在此仅 _on_push（已 return，不做推送）。若 push 也 reschedule，会和
-            # wake 的 reschedule 重复排 wake 事件，形成 push→reschedule→wake→
-            # reschedule→push 循环（实测每 6 秒反复 triggering 同一 run_id）。
-            # proactive.tick 跳过 push 的 reschedule，由 wake 分支统一管调度。
+            # tick 的 push 不撤销 wake 已完成的续排，也不重复续排。
             if getattr(job, "mode", "") == "proactive.tick":
                 return
-            if self._use_db_schedule():
-                await self.reload()
-                return
-            try:
-                push_dt, wake_dt, next_run_id = self._compute_next_run(job, now_ts=self._now_fn())
-                if push_dt.timestamp() <= self._now_fn():
-                    logger.info(
-                        "[Cron] one-shot job=%s push_dt is in the past (%s), "
-                        "marking expired instead of rescheduling",
-                        job.id, push_dt.isoformat(),
-                    )
-                    job.enabled = False
-                    job.expired = True
-                    await self._store.update_job(job.id, {"enabled": False, "expired": True})
-                    return
-                self._schedule_event(wake_dt, "wake", job.id, next_run_id)
-                self._schedule_event(push_dt, "push", job.id, next_run_id)
-            except Exception as exc:  # noqa: BLE001
-                if self._is_croniter_no_next_date(exc):
-                    # 执行后无下一次：将任务标记为过期并停用。
-                    try:
-                        job.enabled = False
-                        job.expired = True
-                        await self._store.update_job(job.id, {"enabled": False, "expired": True})
-                    except Exception as update_exc:  # noqa: BLE001
-                        logger.warning(
-                            "[Cron] mark expired after push failed job=%s: %s",
-                            job.id,
-                            update_exc,
-                        )
-                else:
-                    logger.warning("[Cron] compute next run failed after push job=%s: %s", job.id, exc)
+            await self._schedule_following(job)
         elif ev.kind == "push_update":
             if not self._push_allowed(ev.run_id):
                 logger.debug(

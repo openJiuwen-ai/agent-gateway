@@ -4,8 +4,8 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -29,7 +29,6 @@ from agent_gateway.southbound.data.websocket import WebSocketConnection
 from agent_gateway.southbound.orchestration.assembly import resolve_envelope_preparer
 from agent_gateway.southbound.orchestration.managed.agent_manager import (
     AgentCreateFailed,
-    AgentFailure,
     AgentManager,
     AgentPreCreateError,
     AgentRuntime,
@@ -37,14 +36,15 @@ from agent_gateway.southbound.orchestration.managed.agent_manager import (
     classify_failure,
     format_failure,
 )
-from agent_gateway.southbound.orchestration.managed.router import ManagedRouter, resolve_agent_workspace, sandbox_name
+from agent_gateway.southbound.orchestration.managed.client import (
+    ManagedAgentClient,
+    resolve_agent_workspace,
+    sandbox_name,
+)
 from agent_gateway.trace_context import outbound_trace_headers
 
 
-logger = logging.getLogger(__name__)
-
-
-class AdxRouterClient(AdxFileMixin, ManagedRouter):
+class AdxRouterClient(AdxFileMixin, ManagedAgentClient):
     """Managed client with ADX-specific sandbox, file and health-check behavior."""
 
     agent_client_mode = "adx_router"
@@ -112,48 +112,21 @@ class AdxRouterClient(AdxFileMixin, ManagedRouter):
                 raise AgentPreCreateError(str(exc)) from exc
         return await super()._create_agent_impl(agent_info, operation, trace_id)
 
-    async def _resolve_agent(
-        self, envelope: E2AEnvelope, *, acquire: bool = False, ws_ready: bool = False,
-        trace_id: str | None = None,
-    ) -> AgentRuntime:
-        try:
-            runtime = await super()._resolve_agent(
-                envelope, acquire=acquire, ws_ready=ws_ready, trace_id=trace_id,
-            )
-        except AdxControlError as exc:
-            failure = classify_failure(exc)
-            raise AgentCreateFailed(
-                format_failure(failure), failure=failure,
-            ) from exc
+    def _map_resolve_error(self, exc: Exception) -> AgentCreateFailed | None:
+        if not isinstance(exc, AdxControlError):
+            return None
+        failure = classify_failure(exc)
+        return AgentCreateFailed(format_failure(failure), failure=failure)
+
+    async def _prepare_runtime(self, runtime: AgentRuntime) -> None:
         try:
             launch = self._control.config.builtin_launch or {}
             if 'network' in launch and runtime.info.agent_type == BUILTIN_AGENT_TYPE:
                 workspace = resolve_agent_workspace(runtime.info.user_id, workspace_root=self._workspace_root)
                 await self._control.ensure_builtin_network(runtime.info.sandbox_id, workspace)
-        except (Exception, asyncio.CancelledError) as exc:
-            if acquire:
-                await asyncio.shield(self._release_after_network_failure(runtime))
-            if isinstance(exc, AdxControlError):
-                classified = classify_failure(exc, stage="network_update")
-                failure = AgentFailure(
-                    code="NETWORK_UPDATE_FAILED",
-                    message=classified.message,
-                    occurred_at=classified.occurred_at,
-                    attempts=classified.attempts,
-                    stage="network_update",
-                    retryable=classified.retryable,
-                )
-                raise AgentCreateFailed(
-                    format_failure(failure), failure=failure,
-                ) from exc
-            raise
-        return runtime
-
-    async def _release_after_network_failure(self, runtime: AgentRuntime) -> None:
-        try:
-            await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
-        except Exception:
-            logger.exception("Failed to release AgentServer activity after network update failure")
+        except AdxControlError as exc:
+            failure = replace(classify_failure(exc, stage="network_update"), code="NETWORK_UPDATE_FAILED")
+            raise AgentCreateFailed(format_failure(failure), failure=failure) from exc
 
     async def shutdown(self) -> None:
         try:

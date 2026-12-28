@@ -282,7 +282,7 @@ def _router_client(
     )
 
 
-def test_managed_router_defaults_to_a_data_connection() -> None:
+def test_managed_client_defaults_to_a_data_connection() -> None:
     router = _router_client(FakeAdxControlClient(), ws_client_factory=None)
     connection = router._ws_pool._factory()
     assert isinstance(connection, WebSocketConnection)
@@ -2626,7 +2626,7 @@ def _pre_reconnect_client(monkeypatch, manager=None, **kwargs):
     backend = FakeAdxControlClient()
     client = _router_client(backend, FakeRegistryClient(), resolved_manager, **kwargs)
     monkeypatch.setattr(
-        "agent_gateway.southbound.orchestration.managed.router.random.uniform",
+        "agent_gateway.southbound.orchestration.managed.client.random.uniform",
         lambda _low, _high: 0.0,
     )
     return client, backend, resolved_manager
@@ -5988,12 +5988,12 @@ async def test_background_cleanup_stops_after_round_budget(
     router, frontend, _ = recovery_router()
     frontend.get_agent_info = AsyncMock(return_value={"status": "running"})
     monkeypatch.setattr(
-        "agent_gateway.southbound.orchestration.managed.router"
+        "agent_gateway.southbound.orchestration.managed.client"
         "._RETIRED_SANDBOX_MAX_CLEANUP_ROUNDS",
         2,
     )
     monkeypatch.setattr(
-        "agent_gateway.southbound.orchestration.managed.router"
+        "agent_gateway.southbound.orchestration.managed.client"
         "._RETIRED_SANDBOX_BUDGET_SECONDS",
         3600.0,
     )
@@ -6801,7 +6801,7 @@ async def test_retired_sandbox_delete_logs_sparsely_and_keeps_count(caplog) -> N
 
     重试循环无上限，若每轮都打 INFO，卡住的旧沙箱会持续刷屏。
     """
-    from agent_gateway.southbound.orchestration.managed import router as mr
+    from agent_gateway.southbound.orchestration.managed import client as managed_client_module
 
     client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
     lifecycle = SimpleNamespace(
@@ -6811,12 +6811,12 @@ async def test_retired_sandbox_delete_logs_sparsely_and_keeps_count(caplog) -> N
     )
     try:
         with caplog.at_level(logging.DEBUG):
-            for _ in range(mr._RETIRED_SANDBOX_LOG_EVERY + 1):
+            for _ in range(managed_client_module._RETIRED_SANDBOX_LOG_EVERY + 1):
                 await client._delete_retired_sandbox(lifecycle)
     finally:
         await client.shutdown()
 
-    assert lifecycle.retired_delete_attempts == mr._RETIRED_SANDBOX_LOG_EVERY + 1
+    assert lifecycle.retired_delete_attempts == managed_client_module._RETIRED_SANDBOX_LOG_EVERY + 1
     info_events = [
         r for r in caplog.records
         if "sandbox.delete.retry" in r.getMessage() and r.levelno == logging.INFO
@@ -6827,7 +6827,7 @@ async def test_retired_sandbox_delete_logs_sparsely_and_keeps_count(caplog) -> N
     ]
     # attempt 1 与每第 10 次为 INFO，其余降 DEBUG。
     assert len(info_events) == 2, [r.getMessage() for r in info_events]
-    assert len(debug_events) == mr._RETIRED_SANDBOX_LOG_EVERY - 1
+    assert len(debug_events) == managed_client_module._RETIRED_SANDBOX_LOG_EVERY - 1
 
 
 @pytest.mark.asyncio
@@ -6860,11 +6860,11 @@ async def test_sandbox_observability_loop_reports_baseline_then_only_changes(cap
     manager = AgentManager()
     client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), manager)
     # 缩短周期，避免测试等待 5 分钟。
-    from agent_gateway.southbound.orchestration.managed import router as managed_router_module
+    from agent_gateway.southbound.orchestration.managed import client as managed_client_module
     try:
         with caplog.at_level(logging.INFO):
             with patch.object(
-                managed_router_module, "_SANDBOX_INVENTORY_INTERVAL_SECONDS", 0.02
+                managed_client_module, "_SANDBOX_INVENTORY_INTERVAL_SECONDS", 0.02
             ):
                 task = asyncio.create_task(client._sandbox_observability_loop())
                 await asyncio.sleep(0.12)
@@ -7289,7 +7289,7 @@ async def test_orphan_inventory_reports_replacement_with_same_count(caplog) -> N
     一个孤儿消失同时另一个出现，数量不变；只比较数量会让新孤儿及其
     时长从未进入日志，上一行仍在描述已消失的那个。
     """
-    from agent_gateway.southbound.orchestration.managed import router as managed_router_module
+    from agent_gateway.southbound.orchestration.managed import client as managed_client_module
 
     manager = AgentManager()
     client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), manager)
@@ -7302,9 +7302,9 @@ async def test_orphan_inventory_reports_replacement_with_same_count(caplog) -> N
     try:
         with caplog.at_level(logging.INFO):
             with patch.object(
-                managed_router_module, "_SANDBOX_INVENTORY_INTERVAL_SECONDS", 0.02
+                managed_client_module, "_SANDBOX_INVENTORY_INTERVAL_SECONDS", 0.02
             ), patch.object(
-                managed_router_module, "_ORPHAN_REPORT_EVERY_PASSES", 1000
+                managed_client_module, "_ORPHAN_REPORT_EVERY_PASSES", 1000
             ):
                 task = asyncio.create_task(client._sandbox_observability_loop())
                 first = await _wait_for_events(caplog, "sandbox.orphan.inventory", 1)
@@ -7336,7 +7336,7 @@ async def test_steady_orphan_is_reported_periodically(caplog) -> None:
     只在集合变化时输出会让时长永远是产生瞬间的 ≈0，与「暴露泄漏时长」目标
     相悖。周期重报用 INFO，不按 5 分钟节奏告警。
     """
-    from agent_gateway.southbound.orchestration.managed import router as managed_router_module
+    from agent_gateway.southbound.orchestration.managed import client as managed_client_module
 
     manager = AgentManager()
     client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), manager)
@@ -7348,9 +7348,9 @@ async def test_steady_orphan_is_reported_periodically(caplog) -> None:
     try:
         with caplog.at_level(logging.INFO):
             with patch.object(
-                managed_router_module, "_SANDBOX_INVENTORY_INTERVAL_SECONDS", 0.02
+                managed_client_module, "_SANDBOX_INVENTORY_INTERVAL_SECONDS", 0.02
             ), patch.object(
-                managed_router_module, "_ORPHAN_REPORT_EVERY_PASSES", 3
+                managed_client_module, "_ORPHAN_REPORT_EVERY_PASSES", 3
             ):
                 task = asyncio.create_task(client._sandbox_observability_loop())
                 lines = await _wait_for_events(caplog, "sandbox.orphan.inventory", 2)

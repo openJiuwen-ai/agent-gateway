@@ -15,11 +15,11 @@ from agent_gateway.extensions_v2.business_models import EventStreamResult, Rejec
 from agent_gateway.extensions_v2.business_streams import wrap_stream
 from agent_gateway.southbound import client as client_module
 from agent_gateway.southbound.orchestration.delegated.router import DelegatedRouter
-from agent_gateway.southbound.orchestration.managed.router import ManagedRouter
+from agent_gateway.southbound.orchestration.managed.client import ManagedAgentClient
 from agent_gateway.southbound.orchestration.static.client import StaticAgentClient
 
 
-CLIENTS = (StaticAgentClient, ManagedRouter, AdxRouterClient, DelegatedRouter)
+CLIENTS = (StaticAgentClient, ManagedAgentClient, AdxRouterClient, DelegatedRouter)
 
 
 def test_only_orchestration_clients_require_native_dispatch_methods():

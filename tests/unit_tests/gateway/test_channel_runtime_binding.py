@@ -119,14 +119,14 @@ async def test_channel_mount_uses_the_application_binding_boundary() -> None:
     assert bind.call_args.kwargs["subscribe_events"] is state.subscribe
 
 
-def test_managed_router_only_imports_channel_type_from_channel_manager() -> None:
+def test_managed_client_only_imports_channel_type_from_channel_manager() -> None:
     source_path = (
         Path(__file__).resolve().parents[3]
         / "agent_gateway"
         / "southbound"
         / "orchestration"
         / "managed"
-        / "router.py"
+        / "client.py"
     )
     tree = ast.parse(source_path.read_text(encoding="utf-8"))
     imported: list[str] = []

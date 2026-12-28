@@ -131,7 +131,7 @@ def test_adx_extension_delegates_third_party_and_key_issuer(monkeypatch,tmp_path
 
 @pytest.mark.asyncio
 async def test_adx_ssh_relay_forwards_trace_and_releases_activity(monkeypatch, tmp_path):
-    from agent_gateway.southbound.orchestration.managed import router as managed
+    from agent_gateway.southbound.orchestration.managed import client as managed
     from tests.unit_tests.extensions.test_agentos_ssh_relay import _relay_session, _ssh_envelope
 
     extension = AgentOSRouter(settings(monkeypatch, tmp_path))

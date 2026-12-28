@@ -32,7 +32,7 @@ from agent_gateway.southbound.data.websocket import (
     AgentServerUnaryTimeout,
     DuplicateRequestIdError,
 )
-from agent_gateway.southbound.orchestration.client import SouthboundAgentClient
+from agent_gateway.southbound.client import SouthboundAgentClient
 from agent_gateway.southbound.orchestration.static.client import (
     StaticAgentClient,
     build_static_client,

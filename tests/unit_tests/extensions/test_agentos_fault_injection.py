@@ -27,7 +27,7 @@ from agent_gateway.extensions.agentos.agentos_router.stale_cleanup import (
     cleanup_stale_sandboxes,
 )
 from agent_gateway.southbound.control.managed import ManagedSandboxControl
-from agent_gateway.southbound.orchestration.managed import router as managed_router_module
+from agent_gateway.southbound.orchestration.managed import client as managed_client_module
 
 from .test_agentos_router import (  # noqa: F401 - shared fakes/helpers
     FakeAdxControlClient,
@@ -140,7 +140,7 @@ async def test_registry_unreachable_registration_gives_up_with_error(caplog) -> 
         # 的 test_register_agent_gives_up_at_backoff_cap 一致），否则单个用例
         # 在 CI 上真实阻塞约 31 秒且耗时不稳定。
         with caplog.at_level(logging.INFO), patch.object(
-            managed_router_module.asyncio, "sleep", new=AsyncMock()
+            managed_client_module.asyncio, "sleep", new=AsyncMock()
         ):
             ok = await client._call_registry_with_backoff(
                 "registry.register",
@@ -233,7 +233,7 @@ async def test_async_deleted_sandbox_clears_retired_fence() -> None:
         shared_sandbox_owner="",
     )
     client._managed_control.query = AsyncMock(
-        side_effect=managed_router_module.AgentNotFoundError("gone")
+        side_effect=managed_client_module.AgentNotFoundError("gone")
     )
     try:
         observed = await client._observe_retired_sandbox(lifecycle, allow_retry=False)

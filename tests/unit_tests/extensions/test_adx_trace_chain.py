@@ -283,7 +283,7 @@ async def test_background_read_keeps_startup_parent_but_not_delivery(tmp_path, m
 @pytest.mark.parametrize("enabled", [True, False])
 async def test_background_probe_and_pre_reconnect_are_unsampled(tmp_path, monkeypatch, exporter, enabled):
     monkeypatch.setattr(
-        "agent_gateway.southbound.orchestration.managed.router._PRE_RECONNECT_MAX_DELAY_SECONDS", 0,
+        "agent_gateway.southbound.orchestration.managed.client._PRE_RECONNECT_MAX_DELAY_SECONDS", 0,
     )
     if not enabled:
         monkeypatch.setattr(telemetry, "_runtime", None)
@@ -327,7 +327,7 @@ async def test_background_probe_and_pre_reconnect_are_unsampled(tmp_path, monkey
 @pytest.mark.asyncio
 async def test_user_waiting_for_background_reconnect_keeps_own_trace(tmp_path, monkeypatch, exporter):
     monkeypatch.setattr(
-        "agent_gateway.southbound.orchestration.managed.router._PRE_RECONNECT_MAX_DELAY_SECONDS", 0,
+        "agent_gateway.southbound.orchestration.managed.client._PRE_RECONNECT_MAX_DELAY_SECONDS", 0,
     )
     async with _network(tmp_path, monkeypatch) as (router, _, handshakes, _):
         runtime = await router._resolve_agent(_request())

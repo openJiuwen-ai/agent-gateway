@@ -1,15 +1,15 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Common client capabilities and deployment assembly."""
+"""Select, assemble and start the southbound client."""
 
 from __future__ import annotations
 
 import ssl
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
-from agent_gateway.southbound.orchestration.mode import resolve_agent_server_client
 from agent_gateway.southbound.client import AgentServerClient, SouthboundAgentClient as SouthboundAgentClient
 from agent_gateway.southbound.control.local import RestartAgentServer
+from agent_gateway.southbound.orchestration.mode import AgentClientModeError, is_runtime_agent_client
 
 if TYPE_CHECKING:
     from e2a.models import E2AEnvelope
@@ -51,6 +51,51 @@ def assemble_client(
     return resolve_agent_server_client(
         extension, mode=profile.client_mode, websocket_factory=websocket_factory,
     )
+
+
+def resolve_agent_server_client(
+    extension: Any,
+    *,
+    mode: str,
+    websocket_factory: Callable[[], Any],
+) -> Any:
+    """按环境变量选出往 Agent 发消息的客户端。
+
+    没写、websocket，以及其他不是 http / runtime 的值：有扩展就用扩展，否则用 WebSocket。
+    runtime：注册表里的客户端必须显式声明 agent_client_mode="runtime"，否则启动失败；
+    扩展未加载、get_client() 返回空、客户端缺能力标记三种情况分别给出可定位的报错。
+    http：没有单独的 HTTP 客户端，启动失败。
+    """
+    if mode == "http":
+        raise AgentClientModeError(
+            "GATEWAY_AGENT_CLIENT_MODE=http 不能启动：没有单独的 HTTP 客户端。"
+            "发给 Pod 的网页请求由 runtime 客户端在内部完成，请改成 runtime 或 websocket。"
+        )
+    if mode == "runtime":
+        if extension is None:
+            raise AgentClientModeError(
+                "GATEWAY_AGENT_CLIENT_MODE=runtime，但 runtime 扩展包未加载，启动失败。"
+                "请确认 runtime_management_extension 已放在扩展搜索目录里。"
+            )
+        client = extension.get_client()
+        if client is None:
+            metadata = getattr(extension, "metadata", None)
+            label = str(getattr(metadata, "id", None) or type(extension).__name__)
+            raise AgentClientModeError(
+                "GATEWAY_AGENT_CLIENT_MODE=runtime，runtime 扩展包已加载但没有返回客户端，启动失败。"
+                f"扩展：{label}；请检查该扩展的 get_client() 实现。"
+            )
+        if not is_runtime_agent_client(client):
+            raise AgentClientModeError(
+                "GATEWAY_AGENT_CLIENT_MODE=runtime，但已加载的客户端没有声明 "
+                f'agent_client_mode="runtime"，启动失败。客户端：{type(client).__name__}'
+                f"（{type(client).__module__}）。这通常说明 gateway 与扩展版本不匹配："
+                "请升级 runtime_management_extension，或确认该扩展就是 runtime 客户端。"
+            )
+        return client
+    if extension is not None:
+        return extension.get_client()
+    return websocket_factory()
 
 
 async def start_client(

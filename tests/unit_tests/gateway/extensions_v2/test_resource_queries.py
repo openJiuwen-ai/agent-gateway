@@ -91,10 +91,10 @@ async def test_missing_catalog_and_unsupported_filters(monkeypatch):
 @pytest.fixture(params=["managed", "adx"])
 async def target_client(request, monkeypatch):
     from agent_gateway.southbound.orchestration.managed.agent_manager import AgentManager
-    from agent_gateway.southbound.orchestration.managed.router import ManagedRouter
+    from agent_gateway.southbound.orchestration.managed.client import ManagedAgentClient
 
     if request.param == "managed":
-        client = object.__new__(ManagedRouter)
+        client = object.__new__(ManagedAgentClient)
         client._agent_manager = AgentManager()
         yield client
         return
