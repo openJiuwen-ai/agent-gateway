@@ -435,3 +435,25 @@ async def test_enterprise_obs_cancel_while_upstream_request_pending_clears_trans
         await _read_request(params={"url": "http://obs/allowed"})
     transport.request.assert_not_called()
     transport.clear.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_enterprise_download_event_boundary_cancel_clears_transport(monkeypatch):
+    upstream, transport, _verify = _obs_download(monkeypatch)
+
+    async def handler(event, ops, next_handler):
+        return await next_handler(event)
+
+    await _file_runtime(monkeypatch, handler)
+    real_to_thread = asyncio.to_thread
+
+    async def interrupt_request(fn, *args, **kwargs):
+        if fn is transport.request:
+            raise asyncio.CancelledError()
+        return await real_to_thread(fn, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", interrupt_request)
+    with pytest.raises(asyncio.CancelledError):
+        await _read_request(params={"url": "http://obs/allowed"})
+    transport.request.assert_not_called()
+    transport.clear.assert_called_once()
