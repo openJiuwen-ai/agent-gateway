@@ -16,6 +16,7 @@ files:
   - tests/unit_tests/gateway/test_agent_client_mode.py
   - tests/unit_tests/gateway/test_runtime_client_assembly.py
   - agent_gateway/southbound/orchestration/managed/client.py
+  - agent_gateway/southbound/orchestration/managed/router.py
   - agent_gateway/extensions/agentos/agentos_router/router_client.py
   - agent_gateway/extensions/agentos/agentos_router/third_agent.py
   - agent_gateway/extensions/agentos/auth_revocation/instance_stop.py
@@ -106,3 +107,22 @@ V2 实例查询按新基类识别托管客户端。详见[托管客户端规约]
 - 迁移前后各运行相同的 54 个文件，各 1385 项通过。覆盖 ADX、AgentOS、鉴权、装配、业务分发、V2 查询、渠道、WebSocket 回环、TLS 和定时任务投递。保留已有断言，未新增测试。
 - 独立安装候选 wheel，分别先导入 AgentOS 包级客户端、新实现和 ADX 扩展，验证延迟加载、继承与模块身份、工作区补丁和旧内部路径移除。
 - 从 JiuwenSwarm `008f2b9412` 单独取出 `test_agentos_file_transfer.py` 与 `test_agentos_file_api_iam.py`，使用候选 wheel 运行，49 项通过。未改下游依赖，未运行全仓测试或部署真实服务。
+
+## P06a　把实例选择从托管客户端拆出
+
+2026-12-28。P05b 释放的 `managed/router.py` 现在定义独立的 `ManagedRouter`。它只持有客户端已有的
+`AgentManager`，没有发送接口或连接池。普通请求和 SSH 允许创建，中断和清理只查就绪实例。
+两条路径共用 `InstanceRequest` 解析用户、实例类型和会话。客户端在取实例前需要实例类型来决定是否追踪
+WebSocket 就绪，因此普通路径先解析再调用 `resolve_or_create`。创建回调按次传入，保留扩展覆写和调用时替换的效果。
+
+`ManagedAgentClient` 保留准备、错误映射、发送和引用交接。文件、预热和 Web 端点沿用各自的获取流程。
+见[托管客户端规约](../specs/southbound/S_02_adx-managed-client.md)。
+
+清理请求与中断统一向 `get_agent` 传入会话 ID。此前清理路径在没有会话值或未启用会话键时传入 `key_values=None`。
+`AgentManager` 仅按配置的字段生成实例键，因此未启用时忽略会话，启用且缺值时仍报错。客户端保留三类请求各自的错误处理。
+
+基于 `develop@87b048bbd`，使用 macOS、Python 3.11.18 验证。
+
+- 基线、P06a、与 [!1370](https://gitcode.com/openJiuwen/agent-gateway/pull/1370) 的 `8aa494d52` 试合并版本分别运行相同的 64 个测试文件，各 1804 项通过。两种合入顺序得到相同文件树。
+- 仓外对照 34 个场景，实例选择、响应或异常、准备、发包和按代次释放行为一致。对照 96 组字段顺序、会话和实例类型，所得实例键或参数错误一致。
+- 本地 WSS 和 OTel SDK 验证单次、流式、实例复用、首次同步和广播的追踪上下文。独立安装 wheel，验证四种导入顺序、扩展入口和选址类边界。未跑全仓或部署真实一体机。
