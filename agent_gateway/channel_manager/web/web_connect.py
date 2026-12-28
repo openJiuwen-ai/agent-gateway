@@ -2536,8 +2536,12 @@ class WebChannel(BaseWsChannel):
         if isinstance(decision, Dropped):
             logger.warning("[WebChannel] delivery decision dropped: event=%s", raw_event)
             return False
-        # invoke_business converges every result onto DeliveryPlan, Dropped or
-        # Rejected, so a foreign result never reaches this point.
+        if not isinstance(decision, DeliveryPlan):
+            logger.warning(
+                "[WebChannel] delivery decision returned invalid result: event=%s result=%s",
+                raw_event, type(decision).__name__,
+            )
+            return False
         if not decision.targets:
             logger.warning("[WebChannel] delivery decision returned no target: event=%s", raw_event)
             return False
