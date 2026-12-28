@@ -231,7 +231,7 @@ class AdxControlClient:
 
     async def get_agent_info(self, instance_id: str, *, trace_id: str | None = None,
                              wait_op: TraceOperation | None = None) -> dict:
-        trace_id = _resolve_trace_id(trace_id)
+        # Let the GET span supply an implicit ID even if the original Web writer has finished.
         value = await self._lookup(instance_id, trace_id=trace_id, wait_op=wait_op)
         if value is None:
             raise AdxEnvironmentNotFoundError('ADX Environment not found', code='NOT_FOUND')
