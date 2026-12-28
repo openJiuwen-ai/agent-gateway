@@ -7,9 +7,12 @@ import asyncio
 import base64
 import json
 import mimetypes
+import re
+from collections.abc import Mapping
 from typing import Any
 from urllib.parse import quote
 
+import anyio
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
@@ -17,6 +20,7 @@ from agent_gateway.channel_manager.web.container_file_http import (
     _DOCUMENT_INLINE_CSP,
     _VERIFIED_ASSET_TOKEN_KIND,
     _decode_download_token_payload,
+    _status_for_transfer_code,
     serve_verified_download,
 )
 from agent_gateway.common.attachment_safety import safe_upload_filename
@@ -28,6 +32,45 @@ from agent_gateway.common.obs_files import (
 )
 from agent_gateway.common.tenant_key import build_tenant_key
 from agent_gateway.common.request_identity import normalize_routing_identity
+from agent_gateway.extensions_v2.business_models import (
+    FileRead,
+    Rejected,
+)
+from agent_gateway.extensions_v2.business_streams import ManagedStream
+
+_READ_OPTION_KEYS = frozenset({"range"})
+_ALLOWED_RESULT_HEADERS = frozenset({
+    "accept-ranges", "content-disposition", "content-length", "content-range",
+    "content-security-policy", "content-type",
+})
+_CONTENT_RANGE_RE = re.compile(r"^bytes (?:(?P<start>\d+)-(?P<end>\d+)|\*)/(?:\d+|\*)$")
+
+
+def _file_options_error(options: Any, allowed: frozenset[str]) -> str | None:
+    if not isinstance(options, Mapping):
+        return "options must be a mapping"
+    if any(not isinstance(key, str) or key not in allowed for key in options):
+        return "unsupported file option"
+    return None
+
+
+def _valid_http_text(value: str) -> bool:
+    return not any(ord(char) < 0x20 or ord(char) == 0x7F for char in value)
+
+
+def _valid_content_range(value: str) -> bool:
+    match = _CONTENT_RANGE_RE.fullmatch(value)
+    if match is None:
+        return False
+    start, end = match.group("start"), match.group("end")
+    return start is None or int(start) <= int(end)
+
+
+def _content_length_header(external_length: str | None, content: bytes) -> str:
+    expected = str(len(content))
+    if external_length is not None and external_length != expected:
+        raise ValueError("content length mismatch")
+    return expected
 
 
 def _audit_file_upload(
@@ -118,6 +161,116 @@ async def require_user_plane(request: Request) -> None:
     verdict = await guard_user_plane_request(request)
     if verdict is not None and not verdict.allowed:
         raise UserPlaneRejected(verdict)
+
+
+class _EnterpriseFileResponse(StreamingResponse):
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.body_iterator.aclose()
+
+
+async def _enterprise_read_content(
+    request: Request, result, *, trusted_stream_length: str | None = None,
+) -> Response:
+    if not isinstance(result, FileRead) or not isinstance(result.content, (bytes, ManagedStream)):
+        return JSONResponse({"error": "invalid file result", "code": "INTERNAL_ERROR"}, status_code=502)
+    content = result.content
+    streaming = False
+    try:
+        try:
+            metadata = result.metadata
+            if not isinstance(metadata, Mapping):
+                raise ValueError("invalid metadata")
+            raw_headers = metadata.get("headers", {})
+            if not isinstance(raw_headers, Mapping):
+                raise ValueError("invalid headers")
+            status = metadata.get("status_code", 200)
+            if isinstance(status, bool) or not isinstance(status, int):
+                raise ValueError("invalid status")
+            # The result becomes the final HTTP response: a 1xx status would let
+            # the ASGI server emit an incomplete or protocol-invalid response.
+            if status < 200 or status > 599:
+                raise ValueError("invalid status")
+            media_type = metadata.get("media_type", "application/octet-stream")
+            if not isinstance(media_type, str) or not media_type or not _valid_http_text(media_type):
+                raise ValueError("invalid media type")
+            headers: dict[str, str] = {}
+            for name, value in raw_headers.items():
+                if not isinstance(name, str):
+                    raise ValueError("invalid header name")
+                key = name.lower()
+                if key not in _ALLOWED_RESULT_HEADERS:
+                    continue
+                if not isinstance(value, str) or not _valid_http_text(value):
+                    raise ValueError("invalid header value")
+                headers[key] = value
+            if "content-range" in headers and not _valid_content_range(headers["content-range"]):
+                raise ValueError("invalid content range")
+            headers["cache-control"] = "no-store"
+            headers["x-content-type-options"] = "nosniff"
+            # Only the known-safe policies may come from an extension result; any
+            # other value falls back to the strict sandbox policy.
+            if headers.get("content-security-policy") not in ("sandbox", _DOCUMENT_INLINE_CSP):
+                headers["content-security-policy"] = "sandbox"
+            if status in (204, 304):
+                headers.pop("content-length", None)
+                return Response(status_code=status, headers=headers, media_type=media_type)
+            external_length = headers.pop("content-length", None)
+            if external_length is not None and (
+                not external_length.isascii() or not external_length.isdigit()
+            ):
+                raise ValueError("invalid content length")
+            if request.method == "HEAD":
+                if isinstance(content, bytes) and content:
+                    headers["content-length"] = _content_length_header(external_length, content)
+                elif external_length is not None:
+                    headers["content-length"] = external_length
+                elif isinstance(content, bytes):
+                    headers["content-length"] = "0"
+                return Response(status_code=status, headers=headers, media_type=media_type)
+            if status == 416:
+                headers["content-length"] = (
+                    _content_length_header(external_length, content)
+                    if isinstance(content, bytes) else "0"
+                )
+                return Response(status_code=status, headers=headers, media_type=media_type)
+            if isinstance(content, bytes):
+                headers["content-length"] = _content_length_header(external_length, content)
+                return Response(content, status_code=status, headers=headers, media_type=media_type)
+            if trusted_stream_length is not None:
+                if (
+                    not trusted_stream_length.isascii()
+                    or not trusted_stream_length.isdigit()
+                    or (external_length is not None and external_length != trusted_stream_length)
+                ):
+                    raise ValueError("invalid content length")
+                headers["content-length"] = trusted_stream_length
+            # Extension-provided stream lengths cannot be verified without
+            # buffering, so they are omitted and the response stays chunked.
+            response = _EnterpriseFileResponse(content, status_code=status, headers=headers, media_type=media_type)
+            streaming = True
+            return response
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            return JSONResponse({"error": "invalid file result", "code": "INTERNAL_ERROR"}, status_code=502)
+    finally:
+        if isinstance(content, ManagedStream) and not streaming:
+            with anyio.CancelScope(shield=True):
+                await content.aclose()
+
+
+async def _enterprise_read_result(
+    request: Request, result, *, trusted_stream_length: str | None = None,
+) -> Response:
+    if isinstance(result, Rejected):
+        status_code = 503 if result.code == "SERVICE_UNAVAILABLE" else _status_for_transfer_code(result.code)
+        return JSONResponse(
+            {"error": "file_read_rejected", "code": result.code},
+            status_code=status_code,
+        )
+    return await _enterprise_read_content(request, result, trusted_stream_length=trusted_stream_length)
 
 
 async def serve_presigned_download(request: Request, url: str, identity: dict) -> Response:
