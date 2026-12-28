@@ -7,7 +7,7 @@ author_email: maoqiming1@huawei.com
 modules:
   - agent_gateway/cron
 files:
-  - agent_gateway/cron/live_bus.py
+  - agent_gateway/cron/delivery/live_bus.py
   - tests/unit_tests/gateway/test_cron_live_bus.py
 designs: []
 design_note: 仅调整进程内回放缓存的过期索引，订阅、TTL 与 Redis 契约不变。
@@ -34,3 +34,17 @@ Windows / Python 3.14，基于 `c7a957059`。固定单调时钟，预置 2,000 �
 `python -m pytest --no-cov -q` 运行 `tests/unit_tests/gateway/` 下的 `test_cron_live_bus.py`、
 `test_cron_scheduler.py` 以及 `test_app_web_handlers.py` 的两项 `test_run_notification_subscription_*`：
 220 项通过。覆盖续期换序、同时到期、最后退订、主动清空后复用、到期后同帧重发和 SSE 订阅。未连接真实 Redis 集群。
+
+## 2026-12-28：仅接收远端帧的副本
+
+`CronLiveBus` 已位于 `cron/delivery/live_bus.py`。没有本地发布时，Redis 直播与回放仍可建立会话去重窗口。
+最后退订时把这类窗口纳入同一过期索引。不能立即删除，否则短时间重连会重复接收回声；
+也不为远端帧额外复制本地回放。原有单调时钟、续期顺序和按需清理不变。
+Redis 回放读取返回后按原队列确认订阅，避免已退订队列改变新订阅者的去重结果。见[故障记录](../bugfix/cron/B_20261228_2146_cron-remote-replay-expiry.md)。
+
+Windows / Python 3.14，在 `974299ddd` 及本次工作区运行 `python -m pytest --no-cov`，
+选择 `test_cron_live_bus.py`、`test_cron_scheduler.py`、`test_web_http_user_plane.py` 以及
+`test_app_web_handlers.py` 的 Cron 直播元数据和两组运行通知订阅用例。基线 295 通过、候选 297 通过，
+两侧仅 `test_reload_ghost_remote_cancel_tracked_without_blocking_reload` 在 `reload()` 返回后
+立即检查后台取消已启动的断言失败。候选直播总线 26 项全部通过；另用默认与立即执行任务工厂核对快速回放。
+未连接真实 Redis 集群；订阅注册、远端回放时序或 TTL 变化后须重验。
