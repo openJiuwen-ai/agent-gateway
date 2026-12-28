@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import inspect
-import ipaddress
 import logging
 import os
 import socket
@@ -75,7 +74,6 @@ logger = logging.getLogger(__name__)
 
 # How often the background keeper retries ports that failed to bind.
 _BIND_RETRY_INTERVAL = 5.0
-_PROXY_TLS_LOOPBACK = "127.0.0.1"
 
 # Upstream response phases use separate limits: SSE streams stay unlimited,
 # but a black-holed upstream must not hold a runtime or socket forever.
@@ -140,18 +138,12 @@ def _outbound_ip() -> str:
 
 
 def resolve_advertise_host(channel: Any) -> str:
-    """Host written into ``3rdagent.web`` ``url``.
-
-    Prefer ``advertise_host``. Dual listeners advertise the VIP even if
-    ``GATEWAY_HOST`` names the node. Single listeners keep the legacy fallback.
-    """
+    """Resolve the direct host for 3rdagent.web, preferring advertise_host."""
     config = _proxy_config(channel)
     advertised = str(config.advertise_host or "").strip()
     if advertised:
         return advertised
     listen_host = str(config.listen_host or "").strip()
-    if getattr(getattr(channel, "config", None), "plaintext_host", ""):
-        return listen_host
     env_host = str(os.environ.get("GATEWAY_HOST") or "").strip()
     if env_host:
         return env_host
@@ -186,24 +178,6 @@ def _listener_ssl_context(channel: Any) -> ssl.SSLContext | None:
     if not isinstance(context, ssl.SSLContext):
         context = getattr(config, "ssl_context", None)
     return context if isinstance(context, ssl.SSLContext) else None
-
-
-def _proxy_listener_hosts(channel: Any, listen_host: str) -> tuple[str, str]:
-    """Return the primary host and optional HTTP/WS host for a registered port."""
-    web = getattr(channel, "config", None)
-    if _listener_ssl_context(channel) is None:
-        return listen_host, ""
-    if getattr(web, "web_proxy_loopback_only", False):
-        return _PROXY_TLS_LOOPBACK, ""
-    if not getattr(web, "plaintext_host", ""):
-        return listen_host, ""
-
-    # The node IP enables compatibility for 19000. Legacy agent URLs use the
-    # login VIP instead, rendered into web_proxy.listen_host at deployment.
-    vip = ipaddress.IPv4Address(listen_host)
-    if vip.is_unspecified or vip.is_multicast or vip.is_reserved or str(vip) == _PROXY_TLS_LOOPBACK:
-        raise ValueError("web_proxy.listen_host must be a specific unicast VIP distinct from the TLS loopback")
-    return _PROXY_TLS_LOOPBACK, str(vip)
 
 
 class WebPortManager:
@@ -366,15 +340,13 @@ async def _start_listener(
 ) -> _PortBinding:
     from agent_gateway.transport.uvicorn_listener import WebProxyListener
 
-    primary_host, plaintext_host = _proxy_listener_hosts(channel, listen_host)
     app = build_agent_port_app(channel, agent_type)
     listener = WebProxyListener(
         app,
-        host=primary_host,
+        host=listen_host,
         port=port,
         ws_per_message_deflate=True,
         ssl_context=_listener_ssl_context(channel),
-        plaintext_host=plaintext_host,
     )
     binding = _PortBinding(agent_type=agent_type, port=port, listener=listener)
     app.state.binding = binding
@@ -1091,9 +1063,8 @@ async def handle_3rdagent_web(
 
     manager = _manager_for(channel)
     desired_port = manager.desired_port(agent_type)
-    web = getattr(channel, "config", None)
-    if desired_port is None or getattr(web, "web_proxy_loopback_only", False):
-        logger.debug("[WebProxy] no direct web endpoint for agent=%s", agent_type)
+    if desired_port is None:
+        logger.debug("[WebProxy] no web endpoint registered for agent=%s", agent_type)
         await channel.send_response(
             ws,
             req_id,
@@ -1164,7 +1135,7 @@ async def handle_3rdagent_web(
         host = resolve_advertise_host(channel)
         url = build_web_url(
             host=host, port=bound_port, user_id=uid, token=token,
-            secure=_listener_ssl_context(channel) is not None and not getattr(web, "plaintext_host", ""),
+            secure=_listener_ssl_context(channel) is not None,
         )
         logger.info("[WebProxy] 3rdagent.web: agent=%s port=%s", agent_type, bound_port)
         await channel.send_response(
