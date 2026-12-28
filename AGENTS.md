@@ -36,6 +36,14 @@ agent-gateway 是 AgentServer 的渠道/协议前置网关（Python 包 `agent_g
 - Prefer small, targeted diffs. Do not refactor unrelated areas
   opportunistically.
 
+## Maintenance Scope
+
+- TUI 已停止维护。除非用户明确要求，需求分析、设计、开发和测试验收默认不包含 TUI 新功能适配，
+  检视时不将 TUI 未与 Web 等渠道同步新增能力视为遗漏。此规则不适用于 CLI。
+- 保留现有 TUI 实现，不因停止维护而删除或重构，也不为新需求增加 TUI 专属兼容逻辑。
+  共享协议、公共组件和其他渠道仍须遵守既有契约与回归测试要求。
+- 历史设计、spec 和开发记录中的 TUI 描述不代表后续功能需要同步适配。
+
 ## Core Boundaries
 
 - 禁止反向 import jiuwenswarm；守卫脚本 `scripts/check_no_jiuwenswarm_import.py`（基线只减不增）。
