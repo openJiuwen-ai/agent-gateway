@@ -152,7 +152,7 @@ def test_dynamic_assembly_reuses_the_extension_client(platform):
     from agent_gateway.southbound.orchestration.assembly import assemble_client
     from agent_gateway.southbound.client import SouthboundAgentClient
     from agent_gateway.extensions.runtime_management_extension.runtime_routed_client import RuntimeRoutedAgentClient
-    from agent_gateway.southbound.orchestration.managed.router import AgentOSRouterClient
+    from agent_gateway.southbound.orchestration.managed.client import AgentOSRouterClient
 
     client_type = {
         "agentos_router": AgentOSRouterClient,

@@ -4,7 +4,7 @@ title: 南向请求链路与客户端选择的可读性重构
 type: F
 author: zhuyutong
 author_email: zhuyutong8@huawei.com
-modules: [southbound, southbound/data, southbound/orchestration, southbound/orchestration/managed, extensions/adx, runtime, message_handler]
+modules: [southbound, southbound/data, southbound/orchestration, southbound/orchestration/managed, extensions/adx, extensions/agentos, extensions_v2/handler_ops, runtime, message_handler]
 files:
   - agent_gateway/runtime/events.py
   - agent_gateway/southbound/client.py
@@ -15,7 +15,11 @@ files:
   - agent_gateway/southbound/orchestration/assembly.py
   - tests/unit_tests/gateway/test_agent_client_mode.py
   - tests/unit_tests/gateway/test_runtime_client_assembly.py
-  - agent_gateway/southbound/orchestration/managed/router.py
+  - agent_gateway/southbound/orchestration/managed/client.py
+  - agent_gateway/extensions/agentos/agentos_router/router_client.py
+  - agent_gateway/extensions/agentos/agentos_router/third_agent.py
+  - agent_gateway/extensions/agentos/auth_revocation/instance_stop.py
+  - agent_gateway/extensions_v2/handler_ops/gateway_ops.py
   - agent_gateway/extensions/adx/router_client.py
   - agent_gateway/southbound/orchestration/client.py
   - tests/integration/gateway/test_link_tls_clients.py
@@ -71,3 +75,19 @@ P03 将两个模块保留在 `southbound/orchestration/`，当时计划后续一
 - 修改前后各运行 27 个文件的定向单测和本地集成测试，均为 873 项通过。覆盖 ADX、AgentOS 路由与 SSH、渠道同步、业务分发、客户端装配、WebSocket 回环和 TLS。
 - 临时对照 10 组取实例和准备分支，检查 WebSocket 就绪上下文、错误链、释放条件和实例 ID。使用模拟 ADX 后端及连接复验新建和复用，单次及流式准备失败均未发送业务报文，恢复后复用原实例，活动引用数归零。
 - 独立安装 wheel 验证旧装配别名消失、延迟加载和 JiuwenSwarm 使用的两个入口仍可用。未运行全仓测试或部署真实服务。
+
+## P05b　将托管客户端移到 managed/client.py
+
+2026-12-28。P05a 中的 `ManagedRouter` 本身是 `SouthboundAgentClient` 的子类，承担单次和流式请求。
+将它改名为 `ManagedAgentClient`，从 `orchestration/managed/router.py` 移至同目录的 `client.py`。
+这一步只调整内部类名、导入、补丁及类型判断，保留取实例、渠道同步、发送和释放的实现。选址职责尚未拆出。
+
+`AdxRouterClient` 和 `AgentOSRouterClient` 保留扩展入口。AgentOS 的旧模块与新实现共享模块对象，
+使现有工作区补丁仍作用于请求执行时读取的变量。旧内部类与模块不设别名，直接导入者需迁移。
+V2 实例查询按新基类识别托管客户端。详见[托管客户端规约](../specs/southbound/S_02_adx-managed-client.md)。
+
+以 [!1365](https://gitcode.com/openJiuwen/agent-gateway/pull/1365) 的 `daea47914` 为基线，使用 macOS、Python 3.11.18 和 `uv sync --frozen --extra test`。
+
+- 迁移前后各运行相同的 54 个文件，各 1385 项通过。覆盖 ADX、AgentOS、鉴权、装配、业务分发、V2 查询、渠道、WebSocket 回环、TLS 和定时任务投递。保留已有断言，未新增测试。
+- 独立安装候选 wheel，分别先导入 AgentOS 包级客户端、新实现和 ADX 扩展，验证延迟加载、继承与模块身份、工作区补丁和旧内部路径移除。
+- 从 JiuwenSwarm `008f2b9412` 单独取出 `test_agentos_file_transfer.py` 与 `test_agentos_file_api_iam.py`，使用候选 wheel 运行，49 项通过。未改下游依赖，未运行全仓测试或部署真实服务。

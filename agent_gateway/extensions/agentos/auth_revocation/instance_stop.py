@@ -17,11 +17,11 @@ StopHandler = Callable[[DeletionMark], Awaitable[Any]]
 
 
 class InstanceStopHandler:
-    """Execute one deletion mark through injected managed-router capabilities.
+    """Execute one deletion mark through injected managed client capabilities.
 
     The handler only parses the mark and schedules the call. Locating a runtime,
     waiting for an in-flight restore, checking generation identity and reusing
-    the shared sandbox cleanup all belong to ``ManagedRouter``.
+    the shared sandbox cleanup all belong to ``ManagedAgentClient``.
     """
 
     def __init__(

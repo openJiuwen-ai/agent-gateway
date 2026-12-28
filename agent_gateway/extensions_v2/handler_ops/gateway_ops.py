@@ -167,10 +167,10 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
         rows = []
         try:
             if kind == "targets":
-                from agent_gateway.southbound.orchestration.managed.router import ManagedRouter
+                from agent_gateway.southbound.orchestration.managed.client import ManagedAgentClient
 
                 client = getattr(runtime.channel, "agent_client", None)
-                if not isinstance(client, ManagedRouter):
+                if not isinstance(client, ManagedAgentClient):
                     return bm.Rejected("NOT_SUPPORTED", "no managed target catalog is bound")
                 if identity.get("identity_source") != "verified":
                     return bm.Rejected("FORBIDDEN")

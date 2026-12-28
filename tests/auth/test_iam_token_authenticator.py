@@ -80,7 +80,7 @@ class TestScenario:
 
     @pytest.mark.asyncio
     async def test_router_wires_the_gate_with_the_same_verifier(self):
-        """ManagedRouter 用同一个认证器构造门禁，auth_enabled 仍看认证器"""
+        """ManagedAgentClient 用同一个认证器构造门禁，auth_enabled 仍看认证器"""
         iam = _Iam()
         client = _router_client(FakeAdxControlClient(), auth_client=iam)
         try:
