@@ -149,12 +149,14 @@ client = build_static_client(uri, prepare_envelope=resolve_envelope_preparer())
 
 ### 一体机的 ADX 南向客户端
 
-扩展或测试若直接引用旧的内部类 `managed.router.ManagedRouter`，请改为从
+[`managed.router.ManagedRouter`](../../../agent_gateway/southbound/orchestration/managed/router.py) 现在只负责选实例。
+扩展或测试若需要原来的托管客户端，请从
 `agent_gateway.southbound.orchestration.managed.client` 导入 `ManagedAgentClient`。
 `AdxRouterClient` 和 `AgentOSRouterClient` 的扩展导入路径保持不变。
 
 在 ADX 部署中，`agentos_router` 扩展返回的 `AdxRouterClient` 直接复用 `ManagedAgentClient` 的实例管理和请求编排。
-[`ManagedAgentClient._resolve_agent`](../../../agent_gateway/southbound/orchestration/managed/client.py) 取得新建或复用的实例后，
+客户端与它持有的 `ManagedRouter` 共用同一个 `AgentManager`。停止对话和清理会话走 `resolve_existing`，只查就绪实例，避免为清理请求新建沙箱。
+普通聊天走 [`ManagedAgentClient._resolve_agent`](../../../agent_gateway/southbound/orchestration/managed/client.py)，通过 `resolve_or_create` 复用或新建实例后，
 调用 [`AdxRouterClient._prepare_runtime`](../../../agent_gateway/extensions/adx/router_client.py) 按需更新内置实例的网络配置。
 准备失败或被取消时，`ManagedAgentClient` 释放本次已取得的活动引用。准备成功后，调用方在请求或会话结束时释放引用。
 
