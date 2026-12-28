@@ -14,7 +14,7 @@ files:
 
 # 一体机 ADX 托管客户端规约
 
-修订于 2026-12-25。适用于 `agentos_router` 扩展装配的 ADX 客户端。见[客户端合并](../../features/F_20261221_1037_adx-managed-client.md)、[托管连接解耦](../../features/F_20261223_1552_adx-websocket-connection.md)和[渠道边界设计](../../designs/active/D-20261225-1045-managed-router-channel-boundary/design.md)。
+修订于 2026-12-28。适用于 `agentos_router` 扩展装配的 ADX 客户端。见[客户端合并](../../features/F_20261221_1037_adx-managed-client.md)、[托管连接解耦](../../features/F_20261223_1552_adx-websocket-connection.md)和[渠道边界设计](../../designs/active/D-20261225-1045-managed-router-channel-boundary/design.md)。
 
 ## 装配与职责
 
@@ -34,7 +34,9 @@ files:
 ## 请求与资源边界
 
 - 普通单次和流式请求各进入一次 `gateway.southbound_dispatch`。ADX 单次健康检查在客户端本地响应，关闭状态返回 `ADX_ROUTER_CLOSED` 错误。健康检查不进入业务分发，不激活用户实例。
-- SSH 中继解析实例时透传 `trace_id`，中继期间持有实例活动引用，结束时释放。内置实例网络更新失败或取消时，释放本次已取得的引用。关闭未连接过的客户端也要释放 ADX 控制端 HTTP 资源。
+- `ManagedRouter._resolve_agent` 取得新建或复用的实例后，先恢复 WebSocket 就绪上下文，再调用 `_prepare_runtime`。默认不做额外准备。ADX 仅在内置实例配置了 `network` 时检查网络。中断、仅清理等只查询已有实例的路径不进入准备流程。
+- 取实例阶段，ADX 仅将透出的 `AdxControlError` 转为 `AgentCreateFailed`。网络准备阶段的 `AdxControlError` 由 ADX 映射为 `NETWORK_UPDATE_FAILED`，阶段为 `network_update`。两者均保留原始异常链，其他错误和取消原样传递。
+- 准备失败或被取消时，仅 `acquire=True` 的本次引用由父类按 `runtime.key` 和 `expected_agent_id` 受保护地释放一次。成功后由调用方在请求或会话结束时释放。SSH 中继透传 `trace_id`，中继期间持有引用。关闭未连接过的客户端也要释放 ADX 控制端 HTTP 资源。
 - V2 的 `ops.targets()` 按当前已验证用户读取本进程中已有且带实例 ID 的记录，逐条核对归属。仅声明身份或匿名访问被拒绝。每条结果仅暴露 `instance_id`、`agent_type`、`status`，跨用户筛选返回空页。查询不创建实例、不触发连接。
 
 ## 验证入口

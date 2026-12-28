@@ -121,6 +121,10 @@ To trace client selection, start at `assemble_client` in [assembly.py](../../../
 It calls `resolve_agent_server_client` in the same module to prefer the registered extension's client and invoke `websocket_factory` only for built-in direct connections.
 Explicit `runtime` mode fails startup if no valid Runtime client is available.
 
+The forwarding module `agent_gateway.southbound.orchestration.client` has been removed. In extensions and tests,
+import `assemble_client` from `agent_gateway.southbound.orchestration.assembly` and `SouthboundAgentClient`
+from [`agent_gateway.southbound.client`](../../../agent_gateway/southbound/client.py).
+
 `WebSocketAgentServerClient` has been removed from `agent_gateway` and `agent_gateway.routing.agent_client`.
 Check imports, constructors and subclasses in extensions, scripts and tests before upgrading.
 
@@ -156,8 +160,14 @@ The streaming method returns an asynchronous iterator. Incomplete subclasses can
 ### ADX southbound client on appliances
 
 In ADX deployments, the `agentos_router` extension returns an `AdxRouterClient` that inherits
-instance management and request orchestration from `ManagedRouter`. Business requests, file
-operations and SSH relays share the same instance records. V2 business extensions can call
+instance management and request orchestration from `ManagedRouter`.
+[`ManagedRouter._resolve_agent`](../../../agent_gateway/southbound/orchestration/managed/router.py) calls
+[`AdxRouterClient._prepare_runtime`](../../../agent_gateway/extensions/adx/router_client.py) on new and reused
+instances to update the built-in instance's network configuration when needed. If preparation fails or is cancelled,
+`ManagedRouter` releases any activity hold acquired by this call. On success, the caller releases the hold
+when the request or session ends.
+
+Business requests, file operations and SSH relays share the same instance records. V2 business extensions can call
 `ops.targets()` to list the verified caller's existing instances. Each entry contains only the
 instance ID, agent type and status. The query never creates or wakes an instance.
 
