@@ -35,6 +35,7 @@ from agent_gateway.extensions_v2.business_models import (
     BusinessContext,
     FileInput,
     FileMutation,
+    FileOperation,
     FileRead,
     FileWritten,
     Rejected,
@@ -259,7 +260,7 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
     native_error: BaseException | None = None
 
     async def execute_native(value):
-        if value.operation not in {"read", "download"} or value.target is not None or value.content is not None:
+        if value.operation not in {FileOperation.READ, FileOperation.DOWNLOAD} or value.target is not None or value.content is not None:
             return Rejected("INVALID_ARGUMENT")
         if _file_options_error(value.options, _READ_OPTION_KEYS) is not None:
             return Rejected("INVALID_ARGUMENT")
@@ -392,7 +393,7 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
             "gateway.southbound_file",
             FileInput(BusinessContext(protocol="http", phase="southbound_file", principal_id=identity["user_id"],
                                       tenant_id=tenant, session_id=request.query_params.get("session_id")),
-                      "download", key, options={"range": request.headers.get("range", "")}),
+                      FileOperation.DOWNLOAD, key, options={"range": request.headers.get("range", "")}),
             native,
         )
     except Exception:
@@ -444,7 +445,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
         native_error: BaseException | None = None
 
         async def execute_native(value):
-            if value.operation not in {"read", "download"} or value.target is not None or value.content is not None:
+            if value.operation not in {FileOperation.READ, FileOperation.DOWNLOAD} or value.target is not None or value.content is not None:
                 return Rejected("INVALID_ARGUMENT")
             if not isinstance(value.path, str) or not value.path or "\x00" in value.path:
                 return Rejected("INVALID_ARGUMENT")
@@ -508,7 +509,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             FileInput(BusinessContext(protocol="http", phase="southbound_file", principal_id=identity["user_id"],
                                       tenant_id=build_tenant_key(identity["group_id"], identity["bot_id"], identity["user_id"]),
                                       session_id=session_id),
-                      "read", path, options={"range": request.headers.get("range", "")}),
+                      FileOperation.READ, path, options={"range": request.headers.get("range", "")}),
             native,
         )
         if isinstance(result, Rejected):
@@ -565,7 +566,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
         native_error: BaseException | None = None
 
         async def execute_native(value):
-            if value.operation != "write":
+            if value.operation != FileOperation.WRITE:
                 return Rejected("INVALID_ARGUMENT", "unsupported upload operation")
             if not isinstance(value.path, str) or not isinstance(value.content, bytes):
                 return Rejected("INVALID_ARGUMENT", "invalid upload")
@@ -609,7 +610,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
                         protocol="http", phase="southbound_file", principal_id=identity["user_id"],
                         tenant_id=build_tenant_key(identity["group_id"], identity["bot_id"], identity["user_id"]),
                     ),
-                    "write", filename, content,
+                    FileOperation.WRITE, filename, content,
                 ),
                 native,
             )
@@ -690,7 +691,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
         native_error: BaseException | None = None
 
         async def execute_native(value):
-            if value.operation != "delete":
+            if value.operation != FileOperation.DELETE:
                 return Rejected("INVALID_ARGUMENT", "unsupported upload operation")
             if not isinstance(value.path, str) or not value.path:
                 return Rejected("INVALID_ARGUMENT", "invalid upload URL")
@@ -705,7 +706,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
                 return Rejected("INVALID_ARGUMENT", "invalid upload URL")
             except Exception:
                 return Rejected("SERVICE_UNAVAILABLE", "object store unavailable")
-            return FileMutation(value.path, "delete")
+            return FileMutation(value.path, FileOperation.DELETE)
 
         async def native(value):
             nonlocal native_called, native_result, native_error
@@ -735,16 +736,16 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
                         protocol="http", phase="southbound_file", principal_id=identity["user_id"],
                         tenant_id=build_tenant_key(identity["group_id"], identity["bot_id"], identity["user_id"]),
                     ),
-                    "delete", payload["url"],
+                    FileOperation.DELETE, payload["url"],
                 ),
                 native,
             )
         except Exception:
-            if not isinstance(native_result, FileMutation) or native_result.operation != "delete":
+            if not isinstance(native_result, FileMutation) or native_result.operation != FileOperation.DELETE:
                 return JSONResponse(
                     {"ok": False, "error": "object_store_unavailable"}, status_code=503
                 )
-        if isinstance(native_result, FileMutation) and native_result.operation == "delete":
+        if isinstance(native_result, FileMutation) and native_result.operation == FileOperation.DELETE:
             # Removal already committed; a later handler failure cannot undo it.
             result = native_result
         if isinstance(result, Rejected):
@@ -757,7 +758,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             # Server-side failures (e.g. INTERNAL_ERROR from a handler crash or
             # an invalid result) must not look like client input errors.
             return JSONResponse({"ok": False, "error": "upload_failed"}, status_code=502)
-        if not isinstance(result, FileMutation) or result.operation != "delete":
+        if not isinstance(result, FileMutation) or result.operation != FileOperation.DELETE:
             return JSONResponse({"ok": False, "error": "invalid_upload_result"}, status_code=502)
         return JSONResponse({"ok": True})
 
