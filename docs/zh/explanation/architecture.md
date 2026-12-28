@@ -106,10 +106,12 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 由它注入鉴权、信封准备、HTTP 客户端工厂和链路配置。
 要跟踪单次或流式发送，请看它的父类
 [`DelegatedAgentClient`](../../../agent_gateway/southbound/orchestration/delegated/client.py)。
-Gateway 向 Runtime 查询目标 Pod，通过 HTTP/SSE 转发请求并维护租约。Pod 的创建和回收由 Runtime 负责。
+客户端持有一个 [`DelegatedRouter`](../../../agent_gateway/southbound/orchestration/delegated/router.py)，
+由它向 Runtime 查询目标 Pod 并重试查询。中断时优先选择当前会话仍在推流的 Pod，工具应答只发回调用来源。
+客户端负责 HTTP/SSE 发送、业务重发和租约维护。Runtime 负责创建和回收 Pod。
 
-直接引用内部类 `delegated.router.DelegatedRouter` 的代码请改用 `delegated.client.DelegatedAgentClient`。
-旧入口不保留别名。按模块名筛选日志时，请将末尾的 `delegated.router` 改为 `delegated.client`。
+原先用 `delegated.router.DelegatedRouter` 发送请求的代码请改用 `delegated.client.DelegatedAgentClient`。
+同名的 `DelegatedRouter` 现在只负责选址，不提供发送接口。按模块名筛选日志时仍使用 `delegated.client`。
 
 ### 固定地址 WebSocket 直连
 

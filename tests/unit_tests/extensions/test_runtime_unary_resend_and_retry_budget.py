@@ -142,7 +142,7 @@ def test_route_does_not_retry_when_wait_exceeds_limit_or_budget(retry_after):
     client = _make_client(route, _FakeHTTP(None))
 
     with pytest.raises(RetryableRouteError) as caught:
-        asyncio.run(client._route_with_retry(
+        asyncio.run(client._pod_router.resolve(
             session_id="S1", group_id="g", bot_id="b", request_id="RID",
             user_id="u", budget_seconds=1.0,
         ))
@@ -165,7 +165,7 @@ def test_route_budget_bounds_an_in_flight_request(monkeypatch):
 
     monkeypatch.setattr(route, "route", stall)
     with pytest.raises(RetryableRouteError, match="route deadline exceeded"):
-        asyncio.run(client._route_with_retry(
+        asyncio.run(client._pod_router.resolve(
             session_id="S1", group_id="g", bot_id="b", request_id="RID",
             user_id="u", budget_seconds=0.01,
         ))
@@ -229,7 +229,7 @@ def test_budget_exhaustion_re_raises_last_retryable_error(monkeypatch):
     async def _no_sleep(_delay):
         return None
 
-    monkeypatch.setattr(runtime_client_module.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
     route = _FakeRoute(retry_after=1.0, always_fail=True)
     client = _make_client(route, _FakeHTTP(None))
 
@@ -251,7 +251,7 @@ def test_budget_exhaustion_re_raises_last_retryable_error(monkeypatch):
 
     with pytest.raises(RetryableRouteError) as caught:
         asyncio.run(
-            client._route_with_retry(
+            client._pod_router.resolve(
                 session_id="S1", group_id="g", bot_id="b", request_id="RID",
                 user_id="u", budget_seconds=0.05,
             )
