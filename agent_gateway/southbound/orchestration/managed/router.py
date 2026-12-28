@@ -1866,12 +1866,13 @@ class ManagedRouter(SouthboundAgentClient):
             current = current_request_trace()
             owner = preparation.operation if preparation is not None else None
             is_owner = preparation is not None and preparation.owner_task is asyncio.current_task()
-            if owner is not None and is_owner:
-                scope = bind_request_trace(owner)
-            elif owner is not None:
-                scope = trace_operation("gw.agent.ws.prepare", links=[owner])
-            else:
+            if owner is None or (current is not None and current.is_control_plane):
+                # A sampled sandbox creation must not resample its caller's handshake retries.
                 scope = bind_request_trace(current) if current is not None else nullcontext()
+            elif is_owner:
+                scope = bind_request_trace(owner)
+            else:
+                scope = trace_operation("gw.agent.ws.prepare", links=[owner])
             with scope:
                 await self._wait_environment_running(
                     instance_id,
@@ -4460,8 +4461,11 @@ class ManagedRouter(SouthboundAgentClient):
 
     async def _create_agent(self, agent_info: AgentInfo) -> AgentInfo:
         trace_id = str(agent_info.metadata.get("trace_id") or "").strip()
+        current = current_request_trace()
         operation = start_gateway_trace(
             "gw.agent.create",
+            # AgentServer records startup even if the triggering poll is unsampled.
+            root=current is not None and current.is_control_plane,
             attributes={"agent_type": agent_info.agent_type, "user_id": agent_info.user_id},
             trace_context={"x-trace-id": trace_id} if trace_id else None,
         )
