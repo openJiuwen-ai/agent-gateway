@@ -471,11 +471,10 @@ def attach_ag_ui_routes(
         recipient = RecipientSpec("ag-ui", run.run_id, run.thread_id)
         projection_context = replace(context, phase="event_project")
 
-        async def project(mapper, payload):
+        async def project(mapper: EventMapper, payload: dict[str, Any]) -> list[BaseEvent]:
             async def native(value):
-                candidate = deepcopy(mapper)
                 return ProjectedFrames(tuple(
-                    ProtocolFrame(event.type, event) for event in candidate.consume(deepcopy(value.payload))
+                    ProtocolFrame(event.type, event) for event in mapper.preview(deepcopy(value.payload))
                 ))
 
             result = await invoke_business(
@@ -489,7 +488,7 @@ def attach_ag_ui_routes(
                 if (payload.get("event_type") == EXECUTION_STATUS
                         and payload.get("state") in {"completed", "waiting_client_tools"}):
                     raise AGUIError("terminal execution frame cannot be dropped", "INVALID_PROJECTION", 502)
-                return mapper, []
+                return []
             if not isinstance(result, ProjectedFrames):
                 raise AGUIError("invalid AG-UI projection result", "INVALID_PROJECTION", 502)
             frames = []
@@ -505,10 +504,9 @@ def attach_ag_ui_routes(
                     raise AGUIError(
                         "terminal execution projection produced no frames", "INVALID_PROJECTION", 502,
                     )
-                return mapper, []
-            candidate = deepcopy(mapper)
-            candidate.accept_frames(frames, payload)
-            return candidate, frames
+                return []
+            mapper.accept_frames(frames, payload)
+            return frames
 
         async def events():
             nonlocal entered
@@ -585,7 +583,7 @@ def attach_ag_ui_routes(
                                 continue
                             if not accepted:
                                 raise AGUIError("host did not confirm input acceptance", "HOST_PROTOCOL_ERROR", 502)
-                            mapper, projected = await project(mapper, payload)
+                            projected = await project(mapper, payload)
                             for event in projected:
                                 if isinstance(event, RunFinishedEvent):
                                     terminal = event

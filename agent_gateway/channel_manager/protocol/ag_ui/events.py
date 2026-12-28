@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from copy import deepcopy
+from copy import copy
 from typing import Any
 
 from ag_ui.core import (
@@ -41,20 +41,28 @@ class EventMapper:
         self.usage = None
         self._tool_streams: dict[str, dict[str, Any]] = {}
 
+    def preview(self, payload: dict[str, Any]) -> list[BaseEvent]:
+        """Generate native frames without committing output an extension may replace."""
+        candidate = copy(self)
+        # consume() only appends to calls; its other state changes are assignments.
+        candidate.calls = self.calls.copy()
+        return candidate.consume(payload)
+
     def accept_frames(self, frames: list[BaseEvent], payload: dict[str, Any]) -> None:
         """Reduce only the final public frames, using host facts for resumable tools."""
         def invalid():
             raise AGUIError("invalid AG-UI frame sequence or association", "INVALID_PROJECTION", 502)
 
+        # Completed calls are append-only, but partial arguments can span batches.
+        call_count = len(self.calls)
         snapshot = (
             self.message_id,
             self.started,
             self.ended,
             self.text,
-            deepcopy(self.calls),
             self.finished,
             self.usage,
-            deepcopy(self._tool_streams),
+            {key: stream.copy() for key, stream in self._tool_streams.items()},
         )
         try:
             started_tool_call_in_batch = False
@@ -138,12 +146,12 @@ class EventMapper:
                     and not self.finished):
                 invalid()
         except Exception:
+            del self.calls[call_count:]
             (
                 self.message_id,
                 self.started,
                 self.ended,
                 self.text,
-                self.calls,
                 self.finished,
                 self.usage,
                 self._tool_streams,
