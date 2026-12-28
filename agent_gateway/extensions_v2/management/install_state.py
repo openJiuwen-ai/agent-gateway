@@ -534,6 +534,26 @@ class ExtensionInstallState:
 
         self._transaction(change)
 
+    def clear_stale_member_claim(self, bundle_id: str, bundle_version: str, package_id: str) -> None:
+        """Clear stale runtime state unless the peer has begun reactivating the bundle."""
+
+        def change(packages, bundles):
+            key = _key(bundle_id, bundle_version)
+            record = bundles.get(key)
+            if record is None or record.active or record.status == "pending":
+                return None, False
+            members = list(record.member_records)
+            for index, member in enumerate(members):
+                if member.package_id != package_id:
+                    continue
+                if member.active or member.status in {"pending", "active"}:
+                    members[index] = replace(member, active=False, status="disabled", updated_at=_timestamp())
+                    bundles[key] = replace(record, member_records=tuple(members))
+                    return None, True
+            return None, False
+
+        self._transaction(change)
+
     def mark_bundle_member(
         self,
         bundle_id: str,
