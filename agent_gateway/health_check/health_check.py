@@ -136,10 +136,15 @@ class GatewayHealthCheckService(IHealthCheck):
         self._message_handler = message_handler
         self._running = False
         self._task: asyncio.Task | None = None
+        self._lifecycle_lock = asyncio.Lock()
         self._last_tick_ok: bool | None = None
         self._last_tick_at: float | None = None
 
     async def start(self) -> None:
+        async with self._lifecycle_lock:
+            self._start_locked()
+
+    def _start_locked(self) -> None:
         if self._running:
             return
         self._running = True
@@ -150,14 +155,21 @@ class GatewayHealthCheckService(IHealthCheck):
         )
 
     async def stop(self) -> None:
+        async with self._lifecycle_lock:
+            await self._stop_locked()
+
+    async def _stop_locked(self) -> None:
         self._running = False
-        if self._task is not None:
-            self._task.cancel()
+        task = self._task
+        if task is not None:
+            task.cancel()
             try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
+                # 允许探活任务被取消，但不能吞掉等待方自身的取消。
+                await asyncio.gather(task, return_exceptions=True)
+                if not task.cancelled():
+                    task.result()
+            finally:
+                self._task = None
         logger.info("Gateway health check stopped")
 
     def is_running(self) -> bool:
@@ -331,34 +343,35 @@ class GatewayHealthCheckService(IHealthCheck):
         active_hours: dict[str, str] | None = None,
     ) -> None:
         """更新探活配置并在需要时重启服务。"""
-        updated = False
-
+        if every is None and target is None and active_hours is None:
+            return
         if every is not None:
             if every <= 0:
                 raise ValueError("health_check 'every' must be > 0")
-            self._config.interval_seconds = float(every)
-            updated = True
+            every = float(every)
 
-        if target is not None:
-            self._config.relay_channel_id = target
-            updated = True
+        # 旧探活退出后才切换配置，避免它向新目标转发结果。
+        async with self._lifecycle_lock:
+            was_running = self._running
+            if was_running:
+                try:
+                    await self._stop_locked()
+                except asyncio.CancelledError:
+                    self._start_locked()
+                    raise
 
-        if active_hours is not None:
-            self._config.active_hours = active_hours
-            updated = True
+            if every is not None:
+                self._config.interval_seconds = every
+            if target is not None:
+                self._config.relay_channel_id = target
+            if active_hours is not None:
+                self._config.active_hours = active_hours
 
-        if not updated:
-            return
+            self._last_tick_ok = None
+            self._last_tick_at = None
 
-        was_running = self._running
-        if was_running:
-            await self.stop()
-
-        self._last_tick_ok = None
-        self._last_tick_at = None
-
-        if was_running:
-            await self.start()
+            if was_running:
+                self._start_locked()
 
         logger.info(
             "Gateway health check config updated: every=%s, target=%s, active_hours=%s",
