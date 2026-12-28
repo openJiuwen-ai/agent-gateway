@@ -289,6 +289,8 @@ generated: true
 | [F_20261225_1234_cron-scheduler-background-task-ownership](F_20261225_1234_cron-scheduler-background-task-ownership.md) | F | CronScheduler 统一持有并收尾辅助任务 | mingo007 | 无独立 D：仅统一 CronScheduler 内既有辅助异步任务的所有权和停机收尾，不改变调度、执行或持久化契约，无需独立设计。 |
 | [F_20261225_1618_cron-controller-input-preparation](F_20261225_1618_cron-controller-input-preparation.md) | F | Cron 控制器创建与更新输入准备拆分实施记录 | d-0771 | 无独立 D：按已确认的定时任务控制器输入准备与写后出口拆分方案实施，未在仓内另建独立设计提案。 |
 | [F_20261226_1601_cron-scheduler-reload-planning](F_20261226_1601_cron-scheduler-reload-planning.md) | F | Cron 调度排期纯函数与重载职责拆分实施记录 | d-0771 | 无独立 D：按已确认的调度排期与重载内部职责收敛方案实施，未在仓内另建独立设计提案。 |
+| [F_20261228_1047_cron-event-admission](F_20261228_1047_cron-event-admission.md) | F | Cron 事件公共准入与归属重试收敛实施记录 | d-0771 | 无独立 D：按已确认的调度器事件准入收敛方案实施，未在仓内另建独立设计提案。 |
+| [F_20261228_1053_cron-schedule-following](F_20261228_1053_cron-schedule-following.md) | F | Cron 统一续排入口与事件分派收尾拆分实施记录 | d-0771 | 无独立 D：按已确认的调度器续排收敛与事件分派拆分方案实施，未在仓内另建独立设计提案。 |
 
 <a id="module-enterprise"></a>
 
