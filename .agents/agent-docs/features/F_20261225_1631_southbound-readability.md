@@ -26,6 +26,8 @@ files:
   - tests/integration/gateway/test_link_tls_clients.py
   - tests/unit_tests/gateway/test_application_assembly_contract.py
   - tests/unit_tests/gateway/test_static_southbound_client.py
+  - agent_gateway/southbound/orchestration/delegated/rpc_origins.py
+  - tests/unit_tests/extensions/test_runtime_route_errors.py
   - agent_gateway/southbound/orchestration/managed/channel_sync.py
   - tests/unit_tests/gateway/test_channel_sync.py
 designs: []
@@ -126,3 +128,15 @@ WebSocket 就绪，因此普通路径先解析再调用 `resolve_or_create`。�
 - 基线、P06a、与 [!1370](https://gitcode.com/openJiuwen/agent-gateway/pull/1370) 的 `8aa494d52` 试合并版本分别运行相同的 64 个测试文件，各 1804 项通过。两种合入顺序得到相同文件树。
 - 仓外对照 34 个场景，实例选择、响应或异常、准备、发包和按代次释放行为一致。对照 96 组字段顺序、会话和实例类型，所得实例键或参数错误一致。
 - 本地 WSS 和 OTel SDK 验证单次、流式、实例复用、首次同步和广播的追踪上下文。独立安装 wheel，验证四种导入顺序、扩展入口和选址类边界。未跑全仓或部署真实一体机。
+
+## P10　提取委托客户端的反向 RPC 来源表
+
+2026-12-28。反向 RPC 的工具应答要回到发起调用的 Pod，即使会话路由已经改变。
+将登记、回滚、应答匹配和淘汰集中到 `delegated/rpc_origins.py` 的 `RpcOriginTable`。
+每个委托客户端持有一张表，仍由客户端解析推送、执行鉴权和 HTTP 发送。P10a 拆出选址时复用这张表。
+
+- 推送在调用处理器前按 `(session_id, jsonrpc_id)` 登记。失败或取消只撤销本次登记，同键的新记录不受影响。
+- 鉴权后先取出精确匹配的记录。过期命中直接拒绝，未命中时仅允许一方缺少会话且 RPC ID 唯一的兼容匹配。
+  发送前消费来源，失败不改投。保留 30 分钟有效期和 8192 条上限。广播只读有效来源，断连清空。
+- 在 macOS、Python 3.11.18 上，`develop@bedd325e4`、P10 和与 [!1386](https://gitcode.com/openJiuwen/agent-gateway/pull/1386) 的 `2e7a7f36f` 合并版各运行 32 个测试文件，均为 1095 项通过。双向试合并结果相同，改动随改名落在 `delegated/client.py`。
+- 仓外用两个回环 HTTP 服务模拟不同 Pod。三版对照同键覆盖后取消、跨会话同 ID、过期、鉴权和 HTTP 失败等场景，收到的 12 次请求一致，均未重新查询路由。分别独立安装 P10 和合并版的 wheel 复验通过。未跑全仓或连接真实企业 Runtime。
