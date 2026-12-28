@@ -150,6 +150,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261223_0046_xiaoyi-orphaned-helpers](F_20261223_0046_xiaoyi-orphaned-helpers.md) | F | 删除 XiaoYi 适配器里无调用方的响应构造与图片提取代码 | mingo007 | 无独立 D：纯删除无调用方代码，不改任何在用路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
+| [F_20261228_2117_xiaoyi-push-window-owner](F_20261228_2117_xiaoyi-push-window-owner.md) | F | 由小艺用户推送任务连续处理待发批次 | mingo007 | 无独立 D：小艺通道内部修复离线发送任务的生命周期，不改变寻址、协议和失败策略。 |
 
 <a id="module-channel_manager-protocol-acp"></a>
 
