@@ -1411,7 +1411,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
 
     async def _3rdagent_list(ws, req_id, params, session_id, user_id=None):
         from agent_gateway.extensions_v2.business_models import (
-            BusinessContext, ControlApplied, ControlInput, ControlValue, Rejected,
+            BusinessContext, ControlApplied, ControlInput, ControlOperation, ControlValue, Rejected,
         )
         from agent_gateway.extensions_v2.business_runtime import invoke_business
 
@@ -1444,7 +1444,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                         protocol="tui", phase="southbound_control", principal_id=uid or None,
                         session_id=session_id or None,
                     ),
-                    "3rdagent.list", params,
+                    ControlOperation.AGENT_LIST, params,
                 ),
                 native,
             )
@@ -1476,7 +1476,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
 
     async def _3rdagent_switch(ws, req_id, params, session_id, user_id=None):
         from agent_gateway.extensions_v2.business_models import (
-            BusinessContext, ControlApplied, ControlInput, ControlValue, Rejected,
+            BusinessContext, ControlApplied, ControlInput, ControlOperation, ControlValue, Rejected,
         )
         from agent_gateway.extensions_v2.business_runtime import invoke_business
 
@@ -1504,7 +1504,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                         protocol="tui", phase="southbound_control", principal_id=uid or None,
                         session_id=session_id or None,
                     ),
-                    "3rdagent.switch", params,
+                    ControlOperation.AGENT_SWITCH, params,
                 ),
                 native,
             )

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
 
 
@@ -316,10 +317,20 @@ class CancelNotFound:
     run_id: str | None = None
 
 
+class FileOperation(StrEnum):
+    STAT = "stat"
+    LIST = "list"
+    UPLOAD = "upload"
+    DOWNLOAD = "download"
+    READ = "read"
+    WRITE = "write"
+    DELETE = "delete"
+
+
 @dataclass(frozen=True, slots=True)
 class FileInput:
     context: BusinessContext
-    operation: str
+    operation: FileOperation | str
     path: str
     content: Any = None
     options: Mapping[str, Any] = field(default_factory=_mapping)
@@ -351,7 +362,7 @@ class FileWritten:
 @dataclass(frozen=True, slots=True)
 class FileMutation:
     path: str
-    operation: str
+    operation: FileOperation | str
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,10 +371,18 @@ class SignedAccess:
     metadata: Mapping[str, Any] = field(default_factory=_mapping)
 
 
+class ControlOperation(StrEnum):
+    AGENT_LIST = "3rdagent.list"
+    AGENT_SWITCH = "3rdagent.switch"
+    PATH_SELECT_DIRECTORY = "path.select_directory"
+    WORKSPACE_ENTRIES_DELETE = "workspace.entries.delete"
+    BROWSER_RUNTIME_RESTART = "browser.runtime_restart"
+
+
 @dataclass(frozen=True, slots=True)
 class ControlInput:
     context: BusinessContext
-    operation: str
+    operation: ControlOperation | str
     args: Mapping[str, Any] = field(default_factory=_mapping)
     target: TargetSpec | None = None
 
