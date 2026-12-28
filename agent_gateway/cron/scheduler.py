@@ -40,6 +40,7 @@ from agent_gateway.cron.domain.models import (
     normalize_cron_job_mode,
     resolve_cron_job_timeout_seconds,
 )
+from agent_gateway.cron.planning import keep_due, scheduled_times
 from agent_gateway.cron.storage.store_base import CronJobStoreBackend
 from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES
 from agent_gateway.telemetry import bind_request_trace, current_request_trace, trace_operation
@@ -1294,78 +1295,8 @@ class CronSchedulerService:
                 len(jobs),
             )
 
-        # 保留飞行中的 push_update 事件，但仅限于仍存在于 store 中的 job。
-        # 不存在的 job 的 push_update 不应继续推送：store 已无记录意味着
-        # 用户已明确删除了这些任务（或删除了整个文件），它们的运行结果
-        # 也应该中止，否则会形成"幽灵任务"——/cron 显示无任务但后台仍在推送。
-        pending_push_updates = [
-            ev for _, _, ev in self._events
-            if ev.kind == "push_update" and ev.job_id in new_global_job_ids
-        ]
-        # 已到点但尚未被主循环消费的 wake/push 事件必须原样保留。
-        # 运行期 reload 可能恰好落在触发边界之后、事件被消费之前——
-        # 最常见的触发源是本调度器自己：每次 run 成功后
-        # _mark_last_session_ready 写 last_session_id 会 bump store
-        # revision，5s 轮询随即 reload。下方重排只按 now 向未来计算
-        # （_compute_next_run），这一轮会被静默吞掉：无 wake、无 session、
-        # 无推送、无日志（实测：每 2 分钟的任务，上一轮在边界前 4s 完成
-        # 触发 reload，11:00 那轮整体丢失，用户看到侧边栏缺一个
-        # cron-session）。保留后 _on_wake/_on_push 自身的幂等保护
-        # （already_active / pushed_final / placeholder_sent）可防止
-        # 已开始或已完成的 run 被重复触发；被删除 job 的事件不保留，
-        # 与 push_update 同口径防幽灵任务。
-        now_ts = self._now_fn()
-        due_unconsumed_events = [
-            ev for at_ts, _, ev in self._events
-            if ev.kind in ("wake", "push") and at_ts <= now_ts and ev.job_id in new_global_job_ids
-        ]
-        due_unconsumed_job_ids = {ev.job_id for ev in due_unconsumed_events}
-        self._events.clear()
-        self._pending_wakes.clear()
-        # 不重置 _seq：保留的 push_update 事件携带原始 seq 值，
-        # 若重置为 0，新调度事件的 seq 会从 1 开始递增，与保留事件的 seq 碰撞。
-        # 当 at_ts 也相同时，heapq 元组比较回退到 _Event 比较（即使 _Event
-        # 已加 order=True，仍应避免 seq 碰撞以保证排序语义正确）。
-        for ev in pending_push_updates:
-            self._enqueue_event(ev)
-        if due_unconsumed_events:
-            logger.info(
-                "[Cron] reload kept %d due unconsumed event(s): %s",
-                len(due_unconsumed_events),
-                ", ".join(
-                    f"{ev.kind}:{ev.run_id}" for ev in due_unconsumed_events
-                ),
-            )
-        for ev in due_unconsumed_events:
-            self._enqueue_event(ev)
-
-        # 取消并清理不再存在于 store 中的运行任务（ghost tasks）。
-        # 这些 task 的 job 已经没有持久化记录了，继续运行只会产生
-        # 无法被用户管理（无 job_id 可删除）的后台任务。
-        # 同时向 AgentServer 发送 CHAT_CANCEL 中断请求，否则
-        # task.cancel() 只取消 gateway 端的等待协程，AgentServer
-        # 仍会继续执行 LLM 请求（用户看到的"后台还在派发"现象）。
-        ghost_run_ids = [
-            rid for rid, state in self._runs.items()
-            if state.job_id not in new_global_job_ids
-        ]
-        for rid in ghost_run_ids:
-            state = self._runs[rid]
-            task = self._run_tasks.pop(rid, None)
-            if task is not None and not task.done():
-                logger.info(
-                    "[Cron] cancelling ghost run task: job_id=%s run_id=%s "
-                    "(job no longer in store)",
-                    state.job_id,
-                    rid,
-                )
-                task.cancel()
-                # 向 AgentServer 发送 fire-and-forget 中断请求，让后端真正停止 LLM 处理
-                self._spawn_background_task(
-                    self._cancel_agent_session(state),
-                    name=f"cron-ghost-cancel-{state.job_id}",
-                )
-            self._runs.pop(rid, None)
+        due_unconsumed_job_ids = self._retain_events(new_global_job_ids)
+        self._cancel_ghost_runs(new_global_job_ids)
 
         now = self._now_fn()
         use_db_schedule = self._use_db_schedule()
@@ -1394,105 +1325,189 @@ class CronSchedulerService:
                     job.targets,
                 )
                 continue
-            try:
-                if use_db_schedule:
-                    push_dt, wake_dt, run_id = await self._next_run_from_db(job)
-                    if push_dt is None:
-                        continue
-                else:
-                    push_dt, wake_dt, run_id = self._compute_next_run(job, now_ts=now)
-            except Exception as exc:  # noqa: BLE001
-                if self._is_croniter_no_next_date(exc):
-                    # A one-shot may be more than the missed-trigger window late
-                    # while its original wake/push is still queued. Let those
-                    # events run; the push handler will mark the job expired.
-                    if job.enabled and job.id in due_unconsumed_job_ids:
-                        continue
-                    # 已过期的 one-shot：标记 expired 并停用，避免 UI 仍显示"运行中/已暂停"。
-                    # 这里故意不提前 continue 掉 disabled 的任务——一个单次任务如果在到期前
-                    # 被手动暂停，同样需要能被检测到"已经没有下一次执行时间"从而转入过期态，
-                    # 否则会永远卡在"已暂停"（见 2026-07-16 bugfix）。
-                    # proactive job 的 enabled 由 ConfigPanel 开关管，scheduler 不碰。
-                    # 幂等保护：已经是 expired+disabled 状态的任务不再重复写回——
-                    # store.update_job 每次都会刷 updated_at 和 cron_jobs.json 的 mtime，
-                    # 若对已过期任务每次 reload 都写一次，会形成"mtime 变 → _check_store_changed
-                    # 触发 reload → 又写一次 → mtime 又变"的循环（每 5 秒一轮），导致过期任务的
-                    # updated_at 一直是最新的、永远排在任务列表最前面（PR #3756 review 期间
-                    # 发现的 Bug7 回归）
-                    is_proactive = getattr(job, "mode", "") == "proactive.tick"
-                    already_expired = bool(getattr(job, "expired", False))
-                    already_disabled = is_proactive or not bool(getattr(job, "enabled", True))
-                    if not (already_expired and already_disabled):
-                        try:
-                            patch = {"expired": True}
-                            if not is_proactive:
-                                patch["enabled"] = False
-                                job.enabled = False
-                            job.expired = True
-                            await self._store.update_job(job.id, patch)
-                        except Exception as update_exc:  # noqa: BLE001
-                            logger.warning(
-                                "[Cron] mark expired failed job=%s: %s",
-                                job.id,
-                                update_exc,
-                            )
-                else:
-                    logger.warning("[Cron] compute next run failed job=%s: %s", job.id, exc)
-                continue
-            if not job.enabled:
-                continue
-            # 幂等保护：reload 清空事件队列后重新排入，但同一 run_id
-            # 可能已执行中或已完成（wake_offset 过大时 wake_dt 在过去，
-            # 每次 reload 都会立刻触发）。跳过已活跃 run 的 wake 事件，
-            # 但 push 事件仍需排入——_on_push 内部有 pushed_final 兜底。
-            existing = self._runs.get(run_id)
-            already_active = (
-                existing is not None
-                and existing.status in ("running", "succeeded", "failed")
-            ) or (
-                run_id in self._run_tasks
-                and not self._run_tasks[run_id].done()
+            await self._plan_job(
+                job,
+                now=now,
+                use_db_schedule=use_db_schedule,
+                due_ids=due_unconsumed_job_ids,
             )
-            # 崩溃恢复保护：gateway 重启后 _runs/_run_tasks 清空，already_active
-            # 失效。若 wake_dt 已在过去（本应在崩溃前触发的 wake），重排 wake 会
-            # 立即触发 _on_wake 创建新 agent task（新 session_id），而 AgentServer
-            # 上原 task 可能还在跑 → 重复执行。此时跳过 wake 重排，宁可丢结果也
-            # 不重复触发。push 事件也不排（崩溃后 _runs 无 state，_on_push 会重建
-            # state 并推占位——但此时根本没有执行，推占位会误导用户）。
-            # 仅当内存无该 run 记录且处于进程启动 grace 窗口内时启用：运行期
-            # reload 也会出现"existing is None + wake 刚过去"（_events.clear()
-            # 抹掉尚未到点的合法 wake），不加 grace 会误丢合法任务。
-            wake_already_passed = wake_dt.timestamp() <= now
-            in_boot_grace = (now - self._boot_time) < self._CRASH_RECOVERY_GRACE_SECONDS
-            crash_recovery_skip = run_id in self._crash_recovery_skipped_runs
-            crash_recovery_candidate = (
-                not use_db_schedule
-                and existing is None
-                and wake_already_passed
-                and in_boot_grace
-            )
-            if not crash_recovery_skip and crash_recovery_candidate:
-                crash_recovery_skip = True
-                # Keep the suppression for this job lifetime.  A remote task
-                # can still be running after its push time, and a later reload
-                # must never revive this exact run_id.
-                self._crash_recovery_skipped_runs[run_id] = job.id
-            if not already_active and not crash_recovery_skip:
-                self._schedule_event(wake_dt, "wake", job.id, run_id)
-            # push 事件：已 active 时仍需排入——_on_push 内部有 pushed_final 兜底，
-            # 若 agent 还没完成到达 push 时间会推"正在执行中"占位，完成后 push_update
-            # 仍可补发最终结果。崩溃恢复分支除外（无 state、无执行，推占位会误导）。
-            if not crash_recovery_skip:
-                self._schedule_event(push_dt, "push", job.id, run_id)
-            if crash_recovery_skip:
-                logger.info(
-                    "[Cron] reload skip wake+push (crash recovery, wake_dt in past) "
-                    "job=%s run_id=%s wake_dt=%s",
-                    job.id, run_id, wake_dt.isoformat(),
-                )
 
         await self._sync_store_revision()
         self._reload_event.set()
+
+    def _retain_events(self, global_ids: set[str]) -> set[str]:
+        """同步重建保留事件的堆与 wake 索引，返回到点未消费事件的 job ID 集合。"""
+        # 保留飞行中的 push_update 事件，但仅限于仍存在于 store 中的 job。
+        # 不存在的 job 的 push_update 不应继续推送：store 已无记录意味着
+        # 用户已明确删除了这些任务（或删除了整个文件），它们的运行结果
+        # 也应该中止，否则会形成"幽灵任务"——/cron 显示无任务但后台仍在推送。
+        pending_push_updates = [
+            ev for _, _, ev in self._events
+            if ev.kind == "push_update" and ev.job_id in global_ids
+        ]
+        # 已到点但尚未被主循环消费的 wake/push 事件必须原样保留。
+        # 运行期 reload 可能恰好落在触发边界之后、事件被消费之前——
+        # 最常见的触发源是本调度器自己：每次 run 成功后
+        # _mark_last_session_ready 写 last_session_id 会 bump store
+        # revision，5s 轮询随即 reload。下方重排只按 now 向未来计算
+        # （_compute_next_run），这一轮会被静默吞掉：无 wake、无 session、
+        # 无推送、无日志（实测：每 2 分钟的任务，上一轮在边界前 4s 完成
+        # 触发 reload，11:00 那轮整体丢失，用户看到侧边栏缺一个
+        # cron-session）。保留后 _on_wake/_on_push 自身的幂等保护
+        # （already_active / pushed_final / placeholder_sent）可防止
+        # 已开始或已完成的 run 被重复触发；被删除 job 的事件不保留，
+        # 与 push_update 同口径防幽灵任务。
+        now_ts = self._now_fn()
+        due_unconsumed_events = [
+            ev for at_ts, _, ev in self._events
+            if keep_due(ev.kind, ev.job_id, at_ts, global_ids, now_ts)
+        ]
+        due_unconsumed_job_ids = {ev.job_id for ev in due_unconsumed_events}
+        self._events.clear()
+        self._pending_wakes.clear()
+        # 不重置 _seq：保留的 push_update 事件携带原始 seq 值，
+        # 若重置为 0，新调度事件的 seq 会从 1 开始递增，与保留事件的 seq 碰撞。
+        # 当 at_ts 也相同时，heapq 元组比较回退到 _Event 比较（即使 _Event
+        # 已加 order=True，仍应避免 seq 碰撞以保证排序语义正确）。
+        for ev in pending_push_updates:
+            self._enqueue_event(ev)
+        if due_unconsumed_events:
+            logger.info(
+                "[Cron] reload kept %d due unconsumed event(s): %s",
+                len(due_unconsumed_events),
+                ", ".join(
+                    f"{ev.kind}:{ev.run_id}" for ev in due_unconsumed_events
+                ),
+            )
+        for ev in due_unconsumed_events:
+            self._enqueue_event(ev)
+        return due_unconsumed_job_ids
+
+    def _cancel_ghost_runs(self, global_ids: set[str]) -> None:
+        """同步取消并清理全局已消失任务的运行态，远端取消交给受管后台任务。"""
+        # 取消并清理不再存在于 store 中的运行任务（ghost tasks）。
+        # 这些 task 的 job 已经没有持久化记录了，继续运行只会产生
+        # 无法被用户管理（无 job_id 可删除）的后台任务。
+        # 同时向 AgentServer 发送 CHAT_CANCEL 中断请求，否则
+        # task.cancel() 只取消 gateway 端的等待协程，AgentServer
+        # 仍会继续执行 LLM 请求（用户看到的"后台还在派发"现象）。
+        ghost_run_ids = [
+            rid for rid, state in self._runs.items()
+            if state.job_id not in global_ids
+        ]
+        for rid in ghost_run_ids:
+            state = self._runs[rid]
+            task = self._run_tasks.pop(rid, None)
+            if task is not None and not task.done():
+                logger.info(
+                    "[Cron] cancelling ghost run task: job_id=%s run_id=%s "
+                    "(job no longer in store)",
+                    state.job_id,
+                    rid,
+                )
+                task.cancel()
+                # 向 AgentServer 发送 fire-and-forget 中断请求，让后端真正停止 LLM 处理
+                self._spawn_background_task(
+                    self._cancel_agent_session(state),
+                    name=f"cron-ghost-cancel-{state.job_id}",
+                )
+            self._runs.pop(rid, None)
+
+    async def _plan_job(
+        self,
+        job: CronJob,
+        *,
+        now: float,
+        use_db_schedule: bool,
+        due_ids: set[str],
+    ) -> None:
+        """按共享排期时刻处理单个任务的下一次计划、过期写与启动抑制入堆。"""
+        try:
+            if use_db_schedule:
+                push_dt, wake_dt, run_id = await self._next_run_from_db(job)
+                if push_dt is None:
+                    return
+            else:
+                push_dt, wake_dt, run_id = self._compute_next_run(job, now_ts=now)
+        except Exception as exc:  # noqa: BLE001
+            if self._is_croniter_no_next_date(exc):
+                # 已到点但未消费的启用任务由事件处理器完成过期处理。
+                # 暂停的一次性任务仍需判断过期；主动推荐的 enabled 由配置控制。
+                # 已满足目标状态时不重复写入，避免 revision/mtime 引发重载循环。
+                if job.enabled and job.id in due_ids:
+                    return
+                is_proactive = getattr(job, "mode", "") == "proactive.tick"
+                already_expired = bool(getattr(job, "expired", False))
+                already_disabled = is_proactive or not bool(getattr(job, "enabled", True))
+                if not (already_expired and already_disabled):
+                    try:
+                        patch = {"expired": True}
+                        if not is_proactive:
+                            patch["enabled"] = False
+                            job.enabled = False
+                        job.expired = True
+                        await self._store.update_job(job.id, patch)
+                    except Exception as update_exc:  # noqa: BLE001
+                        logger.warning(
+                            "[Cron] mark expired failed job=%s: %s",
+                            job.id,
+                            update_exc,
+                        )
+            else:
+                logger.warning("[Cron] compute next run failed job=%s: %s", job.id, exc)
+            return
+        if not job.enabled:
+            return
+        # 幂等保护：reload 清空事件队列后重新排入，但同一 run_id
+        # 可能已执行中或已完成（wake_offset 过大时 wake_dt 在过去，
+        # 每次 reload 都会立刻触发）。跳过已活跃 run 的 wake 事件，
+        # 但 push 事件仍需排入——_on_push 内部有 pushed_final 兜底。
+        existing = self._runs.get(run_id)
+        already_active = (
+            existing is not None
+            and existing.status in ("running", "succeeded", "failed")
+        ) or (
+            run_id in self._run_tasks
+            and not self._run_tasks[run_id].done()
+        )
+        # 崩溃恢复保护：gateway 重启后 _runs/_run_tasks 清空，already_active
+        # 失效。若 wake_dt 已在过去（本应在崩溃前触发的 wake），重排 wake 会
+        # 立即触发 _on_wake 创建新 agent task（新 session_id），而 AgentServer
+        # 上原 task 可能还在跑 → 重复执行。此时跳过 wake 重排，宁可丢结果也
+        # 不重复触发。push 事件也不排（崩溃后 _runs 无 state，_on_push 会重建
+        # state 并推占位——但此时根本没有执行，推占位会误导用户）。
+        # 仅当内存无该 run 记录且处于进程启动 grace 窗口内时启用：运行期
+        # reload 也会出现"existing is None + wake 刚过去"（_events.clear()
+        # 抹掉尚未到点的合法 wake），不加 grace 会误丢合法任务。
+        wake_already_passed = wake_dt.timestamp() <= now
+        in_boot_grace = (now - self._boot_time) < self._CRASH_RECOVERY_GRACE_SECONDS
+        crash_recovery_skip = run_id in self._crash_recovery_skipped_runs
+        crash_recovery_candidate = (
+            not use_db_schedule
+            and existing is None
+            and wake_already_passed
+            and in_boot_grace
+        )
+        if not crash_recovery_skip and crash_recovery_candidate:
+            crash_recovery_skip = True
+            # Keep the suppression for this job lifetime.  A remote task
+            # can still be running after its push time, and a later reload
+            # must never revive this exact run_id.
+            self._crash_recovery_skipped_runs[run_id] = job.id
+        if not already_active and not crash_recovery_skip:
+            self._schedule_event(wake_dt, "wake", job.id, run_id)
+        # push 事件：已 active 时仍需排入——_on_push 内部有 pushed_final 兜底，
+        # 若 agent 还没完成到达 push 时间会推"正在执行中"占位，完成后 push_update
+        # 仍可补发最终结果。崩溃恢复分支除外（无 state、无执行，推占位会误导）。
+        if not crash_recovery_skip:
+            self._schedule_event(push_dt, "push", job.id, run_id)
+        if crash_recovery_skip:
+            logger.info(
+                "[Cron] reload skip wake+push (crash recovery, wake_dt in past) "
+                "job=%s run_id=%s wake_dt=%s",
+                job.id, run_id, wake_dt.isoformat(),
+            )
+
 
     def remember_lifecycle_owner(self, user_id: str | None) -> None:
         owner = str(user_id or "")
@@ -2048,16 +2063,7 @@ class CronSchedulerService:
                     raise original_exc
             else:
                 raise original_exc
-        # proactive.tick 无视 wake_offset——到点就执行，不提前 wake。
-        # 否则 wake_dt = push_dt - offset 可能在过去，导致 reschedule 后立刻
-        # 触发 → 每 6 秒循环（实测 14:26-14:28 反复 triggering 同一 run_id）。
-        if getattr(job, "mode", "") == "proactive.tick":
-            offset = 0
-        else:
-            offset = max(0, int(job.wake_offset_seconds or 0))
-        wake_dt = push_dt - timedelta(seconds=offset)
-        run_id = f"{job.id}:{int(push_dt.timestamp())}"
-        return push_dt, wake_dt, run_id
+        return scheduled_times(job, push_dt)
 
     @staticmethod
     def _is_croniter_no_next_date(exc: Exception) -> bool:
@@ -2085,13 +2091,7 @@ class CronSchedulerService:
             push_dt = await ensure_job_next_run_at(job)
         if push_dt is None:
             return None, None, ""
-        if getattr(job, "mode", "") == "proactive.tick":
-            offset = 0
-        else:
-            offset = max(0, int(job.wake_offset_seconds or 0))
-        wake_dt = push_dt - timedelta(seconds=offset)
-        run_id = f"{job.id}:{int(push_dt.timestamp())}"
-        return push_dt, wake_dt, run_id
+        return scheduled_times(job, push_dt)
 
     async def _claim_wake(self, job: CronJob, run_id: str) -> bool:
         """这一趟能不能由本机开跑。
