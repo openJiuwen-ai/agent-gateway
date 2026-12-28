@@ -14,6 +14,7 @@ generated: true
 
 | 模块 |
 |---|
+| [application](#module-application) |
 | [auth](#module-auth) |
 | [channel_manager](#module-channel_manager) |
 | [channel_manager/im_platforms/dingtalk](#module-channel_manager-im_platforms-dingtalk) |
@@ -38,6 +39,15 @@ generated: true
 | [southbound/orchestration/delegated](#module-southbound-orchestration-delegated) |
 | [startup](#module-startup) |
 | [storage_assembly](#module-storage_assembly) |
+| [transport](#module-transport) |
+
+<a id="module-application"></a>
+
+## application
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261228_1651_agentos_web_tls](channel_manager/B_20261228_1651_agentos_web_tls.md) | B | AgentOS Web TLS 仍对外提供明文入口 | gcw_3GcDk5mt | [D-20261228-1631-agentos-northbound-tls](../designs/active/D-20261228-1631-agentos-northbound-tls/design.md) |
 
 <a id="module-auth"></a>
 
@@ -56,6 +66,7 @@ generated: true
 |---|---|---|---|---|
 | [B_20261208_2134_enterprise-models-catalog](channel_manager/B_20261208_2134_enterprise-models-catalog.md) | B | 企业版 web models.list 下发幽灵模型条目 | zmingh | 无独立 D：无独立 D，方案取舍浓缩于修复与遗留节；服务端另一半修复见 jiuwenswarm 仓 B_20261208_2127。 |
 | [B_20261217_0823_duplicate-processing-status](message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
+| [B_20261228_1651_agentos_web_tls](channel_manager/B_20261228_1651_agentos_web_tls.md) | B | AgentOS Web TLS 仍对外提供明文入口 | gcw_3GcDk5mt | [D-20261228-1631-agentos-northbound-tls](../designs/active/D-20261228-1631-agentos-northbound-tls/design.md) |
 
 <a id="module-channel_manager-im_platforms-dingtalk"></a>
 
@@ -255,3 +266,11 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261218_1725_ag-ui-claim-recovery](ag_ui/B_20261218_1725_ag-ui-claim-recovery.md) | B | AG-UI 未派发请求的占用恢复与主备选库 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+
+<a id="module-transport"></a>
+
+## transport
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261228_1651_agentos_web_tls](channel_manager/B_20261228_1651_agentos_web_tls.md) | B | AgentOS Web TLS 仍对外提供明文入口 | gcw_3GcDk5mt | [D-20261228-1631-agentos-northbound-tls](../designs/active/D-20261228-1631-agentos-northbound-tls/design.md) |

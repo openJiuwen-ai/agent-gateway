@@ -22,7 +22,7 @@ from agent_gateway.application.connection import (
 )
 from agent_gateway.application.optional_channels import OptionalChannels
 from agent_gateway.application.services import assemble_services
-from agent_gateway.application.web import assemble_web, web_plaintext_host
+from agent_gateway.application.web import assemble_web
 from agent_gateway.application.tui_acp import assemble_tui_acp
 from agent_gateway.common.security.link_tls import ServerTLS
 from agent_gateway.startup.startup_context import StartupContext
@@ -188,10 +188,9 @@ class AgentPrewarmSync:
         self._periodic_task = None
 
 
-def _web_tls_contexts(ctx: StartupContext) -> tuple[str, Any, Any]:
+def _web_tls_contexts(ctx: StartupContext) -> tuple[Any, Any]:
     # 证书先于任何连接加载，配置非法时立即终止启动。
     web_tls = ServerTLS.from_env("web")
-    plaintext_host = web_plaintext_host(ctx.web_host, tls_enabled=web_tls.enabled)
     web_ssl_context = web_tls.ssl_context(host=ctx.web_host)
     # 动态代理端口面向浏览器共享证书，但不继承 19000 的可选 mTLS 要求。
     web_proxy_listener_ssl_context = (
@@ -199,7 +198,7 @@ def _web_tls_contexts(ctx: StartupContext) -> tuple[str, Any, Any]:
         if web_ssl_context is not None
         else None
     )
-    return plaintext_host, web_ssl_context, web_proxy_listener_ssl_context
+    return web_ssl_context, web_proxy_listener_ssl_context
 
 
 async def _sync_proactive_tick_job(cron_controller: Any) -> None:
@@ -234,7 +233,7 @@ async def run_single(ctx: StartupContext) -> None:
     ctx.log_stage = log_startup_stage
     ctx.startup_t0 = startup_t0
     log_startup_stage("run_entered")
-    plaintext_host, web_ssl_context, web_proxy_listener_ssl_context = _web_tls_contexts(ctx)
+    web_ssl_context, web_proxy_listener_ssl_context = _web_tls_contexts(ctx)
     restart_request = GatewayRestartRequest()
     from agent_gateway.startup.deployment_profile import resolve_deployment_profile
 
@@ -270,7 +269,6 @@ async def run_single(ctx: StartupContext) -> None:
             on_config_saved=_on_config_saved,
             ssl_context=web_ssl_context,
             web_proxy_listener_ssl_context=web_proxy_listener_ssl_context,
-            plaintext_host=plaintext_host,
         )
         optional_channels = OptionalChannels(
             channel_manager=channel_manager, message_handler=services.message_handler,

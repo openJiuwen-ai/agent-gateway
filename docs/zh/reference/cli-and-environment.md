@@ -34,11 +34,12 @@ AG-UI 随 WebChannel 默认启用，`/api/ag-ui/run` 默认接受任意 Origin�
 
 WebChannel 根据部署形态和 Gateway 数据库配置自动选择 AG-UI 线程存储。个人版沿用本地 SQLite，企业分布式、主备或多副本部署必须使用共享数据库。详见[跨副本续跑与存储切换](../AG-UI.md#跨副本续跑与存储切换)。
 
+WebChannel 使用 `--host` 或 `WEB_HOST`，动态端口使用 `channels.web_proxy.listen_host`。启用 Web TLS 后，Gateway 不再额外提供明文入口。一体机部署脚本会将两个监听地址设为 `127.0.0.1`，外部通过 Nginx 使用 HTTPS/WSS。无证书部署沿用原 HTTP/WS 配置。
+
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `WEB_HOST` | `127.0.0.1` | WebChannel 绑定地址 |
 | `WEB_PORT` | `19000` | WebChannel 端口 |
-| `AGENT_GATEWAY_WEB_PLAINTEXT_HOST` | 未设置 | 主监听启用 TLS 时，在另一个具体 IP 的同一端口提供明文 HTTP/WS。留空或设为 `off` 关闭。企业版强制链路 mTLS 模式不允许启用此入口 |
 | `WEB_PATH` | `/ws` | WebChannel WebSocket 路径 |
 | `WEB_WS_PERMESSAGE_DEFLATE` | 关闭 | 网关 WebSocket 是否启用 permessage-deflate 帧压缩。压缩需对每帧做 zlib，内网 / 单机部署下 CPU 开销大于带宽收益，因此默认关闭；公网弱网部署可设为 `1` 开启 |
 | `GATEWAY_HOST` | `127.0.0.1` | TUI 路由绑定地址 |
