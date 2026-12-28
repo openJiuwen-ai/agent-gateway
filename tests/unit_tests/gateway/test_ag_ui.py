@@ -1126,6 +1126,30 @@ async def test_business_custom_tool_frames_drive_pending_state(tmp_path, busines
     store.save("alice", "thread", saved, release=True)
 
 
+async def test_discarded_native_tool_frames_cannot_satisfy_host_pending_batch(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import Dropped
+
+    app, host, store = make_app(tmp_path)
+    host.behavior = "tools"
+
+    async def projection(event, ops, next_handler):
+        result = await next_handler(event)
+        if event.event_input.event == "chat.client_tool_request":
+            assert result.frames
+            return Dropped()
+        return result
+
+    business_bus.register_event_handler("gateway.event_project", projection, {})
+    tools = [{"name": "set_value", "description": "set", "parameters": {}}]
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body(tools=tools)))
+    assert [event["type"] for event in events] == ["RUN_STARTED", "RUN_ERROR"]
+    assert events[-1]["code"] == "HOST_PROTOCOL_ERROR"
+    assert len(host.cancelled) == 1
+    saved, active = store.load("alice", "thread")
+    assert active is None and saved["blocked"] and saved["pending"] == []
+
+
 @pytest.mark.parametrize("failure", ["content", "end", "tool_args", "tool_end", "parent", "run", "after_run"])
 async def test_final_frame_reducer_rejects_invalid_associations(failure):
     from ag_ui.core import (TextMessageStartEvent, TextMessageContentEvent, TextMessageEndEvent,
@@ -1149,6 +1173,31 @@ async def test_final_frame_reducer_rejects_invalid_associations(failure):
     with pytest.raises(AGUIError) as error:
         mapper.accept_frames(frames, tool_request())
     assert error.value.code == "INVALID_PROJECTION"
+
+
+async def test_invalid_frame_batch_rolls_back_partial_arguments_and_only_new_calls():
+    from ag_ui.core import ToolCallStartEvent, ToolCallArgsEvent, ToolCallEndEvent
+
+    mapper = EventMapper("t", "r", "execution", [{"name": "set_value"}])
+    mapper.accept_frames([
+        ToolCallStartEvent(tool_call_id="call1", tool_call_name="set_value", parent_message_id="m"),
+        ToolCallArgsEvent(tool_call_id="call1", delta="{}"),
+        ToolCallEndEvent(tool_call_id="call1"),
+    ], tool_request())
+    payload = tool_request("call2", "interrupt2")
+    mapper.accept_frames([
+        ToolCallStartEvent(tool_call_id="call2", tool_call_name="set_value", parent_message_id="m"),
+        ToolCallArgsEvent(tool_call_id="call2", delta='{"value":'),
+    ], payload)
+    finish = [ToolCallArgsEvent(tool_call_id="call2", delta="1}"), ToolCallEndEvent(tool_call_id="call2")]
+    with pytest.raises(AGUIError) as error:
+        mapper.accept_frames([*finish, ToolCallEndEvent(tool_call_id="unknown")], payload)
+    assert error.value.code == "INVALID_PROJECTION"
+    assert mapper.calls == [{"id": "call1", "interrupt_id": "interrupt1"}]
+
+    mapper.accept_frames(finish, payload)
+    assert mapper.calls == [{"id": "call1", "interrupt_id": "interrupt1"},
+                            {"id": "call2", "interrupt_id": "interrupt2"}]
 
 
 @pytest.mark.parametrize("outcome", [
