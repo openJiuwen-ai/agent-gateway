@@ -1559,6 +1559,39 @@ async def test_cron_job_list_scopes_identity_by_edition(monkeypatch, edition, us
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["list", "meta", "create", "get", "update", "delete", "toggle", "preview", "run_now"])
+async def test_cron_job_checks_availability_before_params(action):
+    channel = _bind(cron_controller={"value": None})
+    await channel.methods[f"cron.job.{action}"](object(), "unavailable", None, None)
+    assert channel.responses == [{
+        "id": "unavailable", "ok": False, "payload": None, "error": "cron not available", "code": "INTERNAL_ERROR",
+    }]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["get", "update", "delete", "toggle", "preview", "run_now"])
+async def test_cron_job_validates_id_before_action_fields_and_ownership(action):
+    ref = {"value": None}
+    channel = _bind(cron_controller=ref)
+    handler = channel.methods[f"cron.job.{action}"]
+    lookup = AsyncMock(return_value=None)
+    ref["value"] = SimpleNamespace(get_job=lookup)
+
+    await handler(object(), "shape", [], None)
+    await handler(object(), "blank", {"id": "  ", "patch": 1, "enabled": 1}, None)
+    lookup.assert_not_awaited()
+    assert [(r["id"], r["code"], r["error"]) for r in channel.responses] == [
+        ("shape", "BAD_REQUEST", "params must be object"),
+        ("blank", "BAD_REQUEST", "id is required"),
+    ]
+
+    await handler(object(), "lookup", {"id": "  job-1  ", "enabled": False}, None, "owner")
+    lookup.assert_awaited_once_with("job-1", project_id=None, user_id="owner", group_id="", bot_id="")
+    assert len(channel.responses) == 3
+    assert channel.responses[-1]["code"] == "NOT_FOUND"
+
+
+@pytest.mark.asyncio
 async def test_cron_job_update_rejects_a_different_authenticated_owner() -> None:
     cron = _OwnedCronController()
     channel = _bind(cron_controller=cron)
