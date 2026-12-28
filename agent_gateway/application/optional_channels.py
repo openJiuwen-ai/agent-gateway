@@ -785,33 +785,36 @@ class OptionalChannels:
             task = asyncio.create_task(self._run_channel(rt), name=f"{key.channel_id}-{key.app_id}")
             rt.start_task = task
             channel.start_task = task
-            task.add_done_callback(lambda t: self._on_start_done(rt, t))
+            task.add_done_callback(partial(self._on_start_done, key.channel_id))
         else:
             # 监听归属共享协议运行时（如 TUI）：实例注册即就绪，不自建 start 任务。
             rt.state = LifecycleState.RUNNING
 
     async def _run_channel(self, rt: ChannelRuntime) -> None:
-        # 启动任务开始执行即标记 RUNNING；部分通道 start() 建立后台任务后立即返回。
+        # 在任务完成前写入结果；进入停止流程后，迟到的 start() 不再拥有状态。
         rt.state = LifecycleState.RUNNING
-        await rt.channel.start()
+        try:
+            await rt.channel.start()
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            if rt.state is LifecycleState.RUNNING:
+                rt.state = LifecycleState.FAILED
+                rt.last_error = str(exc)
+            raise
+        # 部分通道（如小艺）建立保活任务后正常返回，仍处于运行态。
+        if rt.state is LifecycleState.RUNNING and not getattr(rt.channel, "_running", False):
+            rt.state = LifecycleState.FAILED
+            rt.last_error = _START_NOT_RUNNING
 
-    def _on_start_done(self, rt: ChannelRuntime, task: asyncio.Task) -> None:
+    def _on_start_done(self, channel_id: str, task: asyncio.Task) -> None:
         if task.cancelled():
             return
         exc = task.exception()
         if exc is not None:
-            rt.state = LifecycleState.FAILED
-            rt.last_error = str(exc)
-            hook = self._start_failed_hooks.get(resolve_family(rt.key.channel_id))
+            hook = self._start_failed_hooks.get(resolve_family(channel_id))
             if hook is not None:
                 hook(exc)
-        elif getattr(rt.channel, "_running", False):
-            # start() 正常返回不等于服务退出：小艺等通道建立保活任务后即返回。
-            rt.state = LifecycleState.RUNNING
-        else:
-            # 未进入运行态即返回，多为前置校验失败或可选依赖缺失，不能与正常停止同构。
-            rt.state = LifecycleState.FAILED
-            rt.last_error = _START_NOT_RUNNING
 
     async def _stop_runtime(self, key: ChannelKey, *, background_wait: bool | None = None) -> None:
         rt = self._runtimes.pop(key, None)
