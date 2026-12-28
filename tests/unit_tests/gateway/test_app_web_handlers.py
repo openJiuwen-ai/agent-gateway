@@ -1417,7 +1417,7 @@ async def test_project_remove_carries_trusted_routing_identity(monkeypatch: pyte
     Web connection has to be attached explicitly; business ``params`` are no
     identity source.
     """
-    from agent_gateway.southbound.orchestration.delegated.router import identity_from_envelope
+    from agent_gateway.southbound.orchestration.delegated.client import identity_from_envelope
 
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
     send_request, cron, channel = _bind_project_remove(monkeypatch)

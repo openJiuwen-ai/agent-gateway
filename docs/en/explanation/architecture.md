@@ -102,6 +102,20 @@ supported, and restricted combinations (IM under AgentOS, proxy channels under
 personal/enterprise, plain A2A under enterprise) keep an explicit state. See the
 [northbound channel support matrix](../reference/northbound-support-matrix.md).
 
+### Enterprise Runtime client
+
+With `GATEWAY_AGENT_CLIENT_MODE=runtime`, the Runtime extension still constructs
+[`RuntimeRoutedAgentClient`](../../../agent_gateway/extensions/runtime_management_extension/runtime_routed_client.py).
+It supplies authorization, envelope preparation, the HTTP client factory and link settings.
+Follow unary and streaming requests in its parent class,
+[`DelegatedAgentClient`](../../../agent_gateway/southbound/orchestration/delegated/client.py).
+Gateway asks Runtime for a target Pod, forwards requests over HTTP/SSE and maintains the lease.
+Runtime creates and reclaims Pods.
+
+Update internal imports from `delegated.router.DelegatedRouter` to `delegated.client.DelegatedAgentClient`.
+There is no alias for the old class. For module-based log filters, change the suffix from
+`delegated.router` to `delegated.client`.
+
 ### Fixed WebSocket connections
 
 When Runtime is not selected and no extension supplies a southbound client, both editions use

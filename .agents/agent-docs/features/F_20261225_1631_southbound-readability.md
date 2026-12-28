@@ -28,11 +28,32 @@ files:
   - tests/unit_tests/gateway/test_static_southbound_client.py
   - agent_gateway/southbound/orchestration/managed/channel_sync.py
   - tests/unit_tests/gateway/test_channel_sync.py
+  - agent_gateway/southbound/orchestration/delegated/client.py
+  - agent_gateway/extensions/runtime_management_extension/runtime_routed_client.py
+  - tests/unit_tests/extensions/test_runtime_extension_packaging.py
+  - tests/unit_tests/extensions/test_runtime_identity_admission.py
+  - tests/unit_tests/extensions/test_runtime_state_lifecycle.py
+  - tests/unit_tests/gateway/test_ag_ui_routing.py
+  - tests/unit_tests/gateway/test_app_web_handlers.py
+  - tests/unit_tests/gateway/test_business_southbound_dispatch.py
+  - tests/unit_tests/gateway/test_message_handler_cron_push.py
 designs: []
 design_note: 沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。
 ---
 
 # 南向请求链路与客户端选择的可读性重构
+
+## P09a　明确 Runtime 委托客户端的发送入口
+
+2026-12-28。原 `DelegatedRouter` 实现了南向客户端的单次和流式发送。
+将其迁至 `delegated/client.py` 并改名为 `DelegatedAgentClient`，保留原方法体。
+扩展仍装配 `RuntimeRoutedAgentClient`，父类和模块属性转发指向新实现，构造注入保持不变。
+旧客户端不设别名，给后续独立的 Pod 选址类留出 `DelegatedRouter` 名称。
+反向 RPC 来源记录和选址仍在客户端，日志分类随模块路径迁移。
+
+- 基于 `develop@c2828c7cf`，macOS、Python 3.11.18。迁移前后运行同一组 26 个测试文件，各 956 项通过。仅迁移已有引用，覆盖延迟加载、鉴权、重发、保活、反向 RPC 和回环 TLS。
+- 独立安装 Gateway wheel，验证非 Runtime 模式延迟加载、Runtime 注册、构造注入、模块属性转发，以及屏蔽 Runtime 扩展时直接导入父类。
+- 与 !1372 的 `bc11f6671` 和 !1374 的 `97bb8d7ed` 试合并，追加一体机和固定地址场景后共 1343 项通过。未跑全仓测试或连接真实企业 Runtime。
 
 ## P06　托管客户端的渠道同步
 
