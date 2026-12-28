@@ -10,7 +10,7 @@ import mimetypes
 import re
 from collections.abc import Mapping
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import anyio
 from fastapi import APIRouter, Depends, FastAPI, Request
@@ -33,10 +33,14 @@ from agent_gateway.common.obs_files import (
 from agent_gateway.common.tenant_key import build_tenant_key
 from agent_gateway.common.request_identity import normalize_routing_identity
 from agent_gateway.extensions_v2.business_models import (
+    BusinessContext,
+    FileInput,
+    FileOperation,
     FileRead,
     Rejected,
 )
-from agent_gateway.extensions_v2.business_streams import ManagedStream
+from agent_gateway.extensions_v2.business_runtime import invoke_business
+from agent_gateway.extensions_v2.business_streams import ManagedStream, wrap_stream
 
 _READ_OPTION_KEYS = frozenset({"range"})
 _ALLOWED_RESULT_HEADERS = frozenset({
@@ -274,7 +278,7 @@ async def _enterprise_read_result(
 
 
 async def serve_presigned_download(request: Request, url: str, identity: dict) -> Response:
-    """Proxy OBS's signed GET; no Gateway/AgentServer shared signing key."""
+    """Proxy OBS's signed GET inside the typed file boundary."""
     try:
         store = AttachmentStore.from_env()
         tenant = build_tenant_key(identity["group_id"], identity["bot_id"], identity["user_id"])
@@ -286,105 +290,187 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
         _audit_file_download(request, success=False, message="object_store_unavailable")
         return JSONResponse({"error": "object_store_unavailable"}, status_code=503)
 
-    transport = _obs_http_client()
-    upstream = None
-    closed = False
+    failure_body: str | None = None
+    failure_status = 502
+    display_name = ""
+    disposition = "attachment"
+    native_called = False
+    native_error: BaseException | None = None
+    native_file_read: FileRead | None = None
+    native_stream_length: str | None = None
 
-    def close():
-        nonlocal closed
-        if closed:
-            return
-        closed = True
+    async def execute_native(value):
+        nonlocal native_file_read, native_stream_length
+        if value.operation not in {FileOperation.READ, FileOperation.DOWNLOAD} or value.target is not None or value.content is not None:
+            return Rejected("INVALID_ARGUMENT")
+        if _file_options_error(value.options, _READ_OPTION_KEYS) is not None:
+            return Rejected("INVALID_ARGUMENT")
+        if not isinstance(value.path, str):
+            return Rejected("INVALID_ARGUMENT")
+        current_url, current_key = url, key
+        if value.path != key:
+            try:
+                current_key = store.download_key(value.path, tenant)
+                current_url = value.path
+            except (ValueError, TypeError, KeyError):
+                return Rejected("FORBIDDEN")
+        range_header = value.options.get("range", "")
+        if not isinstance(range_header, str):
+            return Rejected("INVALID_ARGUMENT")
+        transport = _obs_http_client()
+        upstream = None
+        closed = False
+
+        def close():
+            nonlocal closed
+            if closed:
+                return
+            closed = True
+            try:
+                if upstream is not None:
+                    try:
+                        upstream.close()
+                    finally:
+                        upstream.release_conn()
+            finally:
+                transport.clear()
+
+        def fail(message: str, status_code: int, code: str) -> Rejected:
+            nonlocal failure_body, failure_status
+            failure_body, failure_status = message, status_code
+            _audit_file_download(request, success=False, message=message)
+            return Rejected(code)
+
+        retained = False
         try:
-            if upstream is not None:
+            headers = {"Range": range_header} if range_header else {}
+            if request.method == "HEAD" and not range_header:
+                headers["Range"] = "bytes=0-0"
+            upstream = await asyncio.to_thread(
+                transport.request, "GET", current_url, headers=headers,
+                redirect=False, preload_content=False,
+            )
+            if request.method == "HEAD" and not range_header and upstream.status == 416:
                 try:
                     upstream.close()
                 finally:
                     upstream.release_conn()
+                upstream = await asyncio.to_thread(
+                    transport.request, "GET", current_url, headers={},
+                    redirect=False, preload_content=False,
+                )
+            if upstream.status not in {200, 206}:
+                status_code = upstream.status if upstream.status in {403, 404, 410, 416} else 502
+                code = {403: "FORBIDDEN", 404: "NOT_FOUND", 410: "GONE", 416: "RANGE_NOT_SATISFIABLE"}.get(
+                    upstream.status, "INTERNAL_ERROR",
+                )
+                return fail("obs_download_failed", status_code, code)
+            session_id = request.query_params.get("session_id")
+            if session_id and upstream.headers.get("x-amz-meta-session-id") != session_id:
+                return fail("download_context_mismatch", 403, "FORBIDDEN")
+            object_name = current_key.rsplit("/", 1)[-1]
+            displayed_name = safe_upload_filename(
+                request.query_params.get("name") or object_name, fallback="download",
+            )
+            mime = mimetypes.guess_type(object_name)[0] or "application/octet-stream"
+            inline = request.query_params.get("inline", "").lower() in {"1", "true"}
+            is_document = mime in ("text/html", "application/xhtml+xml")
+            safe_inline = ((mime.startswith(("image/", "audio/", "video/")) and mime != "image/svg+xml")
+                           or is_document)
+            decided_disposition = "inline" if inline and safe_inline else "attachment"
+            nonlocal display_name, disposition
+            display_name, disposition = displayed_name, decided_disposition
+            response_headers = {
+                "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(display_name, safe='')}",
+                "Accept-Ranges": "bytes", "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": _DOCUMENT_INLINE_CSP if inline and is_document else "sandbox",
+            }
+            for name in ("Content-Length", "Content-Range"):
+                if upstream.headers.get(name):
+                    response_headers[name] = upstream.headers[name]
+
+            class Source:
+                async def __aiter__(self):
+                    try:
+                        while True:
+                            data = await asyncio.to_thread(upstream.read, 65536)
+                            if not data:
+                                break
+                            yield data
+                    finally:
+                        close()
+
+                async def aclose(self):
+                    close()
+
+            content = wrap_stream(Source())
+            retained = True
+            upstream_length = response_headers.get("Content-Length")
+            native_stream_length = upstream_length if isinstance(upstream_length, str) else None
+            native_file_read = FileRead(
+                content, {"status_code": upstream.status, "headers": response_headers, "media_type": mime},
+            )
+            return native_file_read
         finally:
-            transport.clear()
+            if not retained:
+                close()
+
+    async def native(value):
+        nonlocal native_called, native_error
+        if native_called:
+            # ``ops.gateway.file`` bypasses the runtime result cache, so a second
+            # native call would open a second OBS upstream and hand the same
+            # single-consumer stream to a second consumer.
+            if native_error is not None:
+                raise native_error
+            return Rejected("FORBIDDEN", "obs download already executed in this scope")
+        native_called = True
+        try:
+            result = await execute_native(value)
+        except BaseException as exc:
+            native_error = exc
+            raise
+        native_error = None
+        return result
 
     try:
-        range_header = request.headers.get("range", "")
-        headers = {"Range": range_header} if range_header else {}
-        # OBS signs a GET, not a HEAD. Probe one byte without downloading the file.
-        if request.method == "HEAD" and not range_header:
-            headers["Range"] = "bytes=0-0"
-        upstream = await asyncio.to_thread(
-            transport.request, "GET", url, headers=headers,
-            redirect=False, preload_content=False,
+        result = await invoke_business(
+            "gateway.southbound_file",
+            FileInput(BusinessContext(protocol="http", phase="southbound_file", principal_id=identity["user_id"],
+                                      tenant_id=tenant, session_id=request.query_params.get("session_id")),
+                      FileOperation.DOWNLOAD, key, options={"range": request.headers.get("range", "")}),
+            native,
         )
-        if request.method == "HEAD" and not range_header and upstream.status == 416:
-            # Empty objects cannot satisfy bytes=0-0; their ordinary GET is valid.
-            try:
-                upstream.close()
-            finally:
-                upstream.release_conn()
-            upstream = await asyncio.to_thread(
-                transport.request, "GET", url, headers={},
-                redirect=False, preload_content=False,
-            )
-        if upstream.status not in {200, 206}:
-            status = upstream.status if upstream.status in {403, 404, 410, 416} else 502
-            close()
-            _audit_file_download(request, success=False, message="obs_download_failed")
-            return JSONResponse({"error": "obs_download_failed"}, status_code=status)
-        session_id = request.query_params.get("session_id")
-        if session_id and upstream.headers.get("x-amz-meta-session-id") != session_id:
-            close()
-            _audit_file_download(request, success=False, message="download_context_mismatch")
-            return JSONResponse({"error": "download_context_mismatch"}, status_code=403)
-        # mime 从可信对象名（签名 URL 验证过的真实对象 key 末段）推导，不信客户端可控的
-        # ?name=，否则 ?name=x.html 可把任意文本产物伪装成可执行 HTML（越权放大）。
-        object_name = key.rsplit("/", 1)[-1]
-        display_name = safe_upload_filename(
-            request.query_params.get("name") or object_name,
-            fallback="download",
-        )
-        mime = mimetypes.guess_type(object_name)[0] or "application/octet-stream"
-        inline = request.query_params.get("inline", "").lower() in {"1", "true"}
-        is_document = mime in ("text/html", "application/xhtml+xml")
-        safe_inline = (
-            (mime.startswith(("image/", "audio/", "video/")) and mime != "image/svg+xml")
-            or is_document
-        )
-        disposition = "inline" if inline and safe_inline else "attachment"
-        sandbox_csp = _DOCUMENT_INLINE_CSP if inline and is_document else "sandbox"
-        response_headers = {
-            "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(display_name, safe='')}",
-            "Accept-Ranges": "bytes", "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff", "Content-Security-Policy": sandbox_csp,
-        }
-        for key in ("Content-Length", "Content-Range"):
-            if upstream.headers.get(key):
-                response_headers[key] = upstream.headers[key]
-        status = upstream.status
-        if request.method == "HEAD":
-            close()
-            return Response(status_code=status, headers=response_headers, media_type=mime)
     except Exception:
-        close()
         _audit_file_download(request, success=False, message="obs_download_failed")
         return JSONResponse({"error": "obs_download_failed"}, status_code=502)
-
-    async def stream():
-        try:
-            while True:
-                data = await asyncio.to_thread(upstream.read, 65536)
-                if not data:
-                    break
-                yield data
-        finally:
-            close()
-
-    _audit_file_download(
-        request,
-        success=True,
-        filename=display_name,
-        message="file_download",
-        preview=(disposition == "inline"),
+    if isinstance(result, Rejected):
+        if failure_body is not None:
+            return JSONResponse({"error": failure_body}, status_code=failure_status)
+        _audit_file_download(request, success=False, message="obs_download_failed")
+        status_code = 503 if result.code == "SERVICE_UNAVAILABLE" else _status_for_transfer_code(result.code)
+        return JSONResponse({"error": "obs_download_failed"}, status_code=status_code)
+    response = await _enterprise_read_result(
+        request, result,
+        trusted_stream_length=native_stream_length if result is native_file_read else None,
     )
-    return StreamingResponse(stream(), status_code=status, headers=response_headers, media_type=mime)
+    if isinstance(response, JSONResponse):
+        _audit_file_download(request, success=False, message="invalid_file_result")
+        return response
+    status_code = int(getattr(response, "status_code", 0) or 0)
+    if status_code not in (200, 206):
+        _audit_file_download(request, success=False, message=f"download_failed_{status_code}")
+        return response
+    disposition_header = response.headers.get("content-disposition", "")
+    audit_name = display_name
+    if "filename*=UTF-8''" in disposition_header:
+        audit_name = unquote(disposition_header.split("filename*=UTF-8''", 1)[1])
+    _audit_file_download(
+        request, success=True, filename=audit_name, message="file_download",
+        preview=disposition_header.startswith("inline"),
+    )
+    return response
 
 
 def register_enterprise_file_routes(app: FastAPI, channel) -> None:
