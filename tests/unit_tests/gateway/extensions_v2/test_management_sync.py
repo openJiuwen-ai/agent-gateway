@@ -555,6 +555,105 @@ async def test_local_cli_refuses_new_installs_during_startup(monkeypatch, locale
     assert response == {"ok": False, "payload": {"error": StartupConflictPendingError().message(locale)}}
 
 
+@pytest.fixture
+async def cli_install(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from agent_gateway.extensions_v2.management import local_cli
+
+    archive = tmp_path / "demo.zip"
+    archive.touch()
+    runtime = SimpleNamespace(
+        channel=SimpleNamespace(agent_client=object()),
+        config=SimpleNamespace(install_dir=tmp_path, dependency_timeout=12),
+        packages=SimpleNamespace(ensure_install_allowed=Mock()),
+        sync_container_members=AsyncMock(),
+    )
+    monkeypatch.setattr(local_cli.LocalControl, "start", AsyncMock())
+    monkeypatch.setattr(local_cli, "_SYNC_POLL_SECONDS", 0.001)
+    control = await local_cli.start_local_cli(runtime)
+    return control._handler, {"paths": [str(archive)], "locale": "en"}, runtime
+
+
+@pytest.mark.parametrize("during_sync", [False, True])
+async def test_cli_install_cancellation_drains_forwarding(cli_install, monkeypatch, during_sync, caplog):
+    from agent_gateway.extensions_v2.management import local_cli
+
+    handle, params, runtime = cli_install
+    started = asyncio.Event()
+    syncing = asyncio.Event()
+    cancelling = asyncio.Event()
+    release = asyncio.Event()
+    child = None
+
+    async def forward(**kwargs):
+        nonlocal child
+        child = asyncio.current_task()
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelling.set()
+            await release.wait()
+            raise OSError("forward cleanup failed")
+
+    async def sync():
+        syncing.set()
+        await asyncio.Event().wait()
+
+    runtime.sync_container_members.side_effect = sync
+    monkeypatch.setattr(local_cli, "fetch_agent_unary", forward)
+    request = asyncio.create_task(handle("install", params))
+    try:
+        async with asyncio.timeout(5):
+            await (syncing if during_sync else started).wait()
+            request.cancel("first")
+            await asyncio.sleep(0)
+            assert not request.done()
+            await cancelling.wait()
+            request.cancel("second")
+            await asyncio.sleep(0)
+            assert not request.done() and not child.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError, match="first"):
+                await request
+        assert child.done()
+        assert "forward cleanup failed" in caplog.text
+    finally:
+        release.set()
+        for task in (request, child):
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_cli_install_keeps_forward_result_after_sync_error(cli_install, monkeypatch):
+    from agent_gateway.extensions_v2.management import local_cli
+
+    handle, params, runtime = cli_install
+    synced = asyncio.Event()
+    captured = {}
+
+    async def forward(**kwargs):
+        captured.update(kwargs)
+        await synced.wait()
+        return True, {"reports": []}
+
+    async def sync():
+        if not synced.is_set():
+            synced.set()
+            raise OSError("sync unavailable")
+
+    runtime.sync_container_members.side_effect = sync
+    monkeypatch.setattr(local_cli, "fetch_agent_unary", forward)
+    async with asyncio.timeout(5):
+        assert await handle("install", params) == {"ok": True, "payload": {"reports": []}}
+    assert captured["metadata"] == {"extensions_v2_require_all_members": True}
+    assert captured["params"] == params
+    assert captured["timeout_seconds"] == 42
+    assert runtime.sync_container_members.await_count == 2
+
+
 def _query_fixture() -> tuple[_FakeManager, dict]:
     local_state = {
         "active": [
