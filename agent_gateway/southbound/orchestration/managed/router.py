@@ -3143,6 +3143,33 @@ class ManagedRouter(SouthboundAgentClient):
         ws_ready: bool = False,
         trace_id: str | None = None,
     ) -> AgentRuntime:
+        """Hand off the activity hold to the caller only after platform preparation."""
+        try:
+            runtime = await self._get_or_create_runtime(
+                envelope, acquire=acquire, ws_ready=ws_ready, trace_id=trace_id,
+            )
+        except Exception as exc:
+            mapped = self._map_resolve_error(exc)
+            if mapped is None:
+                raise
+            raise mapped from exc
+
+        try:
+            await self._prepare_runtime(runtime)
+        except (Exception, asyncio.CancelledError):
+            if acquire:
+                await asyncio.shield(self._release_after_prepare_failure(runtime))
+            raise
+        return runtime
+
+    async def _get_or_create_runtime(
+        self,
+        envelope: E2AEnvelope,
+        *,
+        acquire: bool,
+        ws_ready: bool,
+        trace_id: str | None,
+    ) -> AgentRuntime:
         user_id = self._extract_user_id(envelope)
         agent_type = self._extract_agent_type(envelope)
         token = _ws_readiness_required.set(ws_ready and self._uses_websocket(agent_type))
@@ -3158,6 +3185,19 @@ class ManagedRouter(SouthboundAgentClient):
             )
         finally:
             _ws_readiness_required.reset(token)
+
+    def _map_resolve_error(self, exc: Exception) -> AgentCreateFailed | None:
+        """Return a platform-specific creation error, or None to propagate the original."""
+        return None
+
+    async def _prepare_runtime(self, runtime: AgentRuntime) -> None:
+        """Apply optional platform setup to both new and reused instances."""
+
+    async def _release_after_prepare_failure(self, runtime: AgentRuntime) -> None:
+        try:
+            await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
+        except Exception:
+            logger.exception("Failed to release AgentServer activity after runtime preparation failed")
 
     # ---------- idle sandbox reclamation ----------
 

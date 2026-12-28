@@ -115,6 +115,10 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 它调用同文件的 `resolve_agent_server_client`，优先使用扩展返回的客户端，仅在内置直连时调用 `websocket_factory`。
 显式指定 `runtime` 时，缺少合规的 Runtime 客户端会导致启动失败。
 
+旧转发模块 `agent_gateway.southbound.orchestration.client` 已移除。扩展或测试若使用该路径，
+请从 `agent_gateway.southbound.orchestration.assembly` 导入 `assemble_client`，
+从 [`agent_gateway.southbound.client`](../../../agent_gateway/southbound/client.py) 导入 `SouthboundAgentClient`。
+
 `agent_gateway` 和 `agent_gateway.routing.agent_client` 已移除 `WebSocketAgentServerClient`。
 升级前请检查扩展、脚本和测试的导入、实例化与继承。
 
@@ -146,6 +150,10 @@ client = build_static_client(uri, prepare_envelope=resolve_envelope_preparer())
 ### 一体机的 ADX 南向客户端
 
 在 ADX 部署中，`agentos_router` 扩展返回的 `AdxRouterClient` 直接复用 `ManagedRouter` 的实例管理和请求编排。
+[`ManagedRouter._resolve_agent`](../../../agent_gateway/southbound/orchestration/managed/router.py) 取得新建或复用的实例后，
+调用 [`AdxRouterClient._prepare_runtime`](../../../agent_gateway/extensions/adx/router_client.py) 按需更新内置实例的网络配置。
+准备失败或被取消时，`ManagedRouter` 释放本次已取得的活动引用。准备成功后，调用方在请求或会话结束时释放引用。
+
 业务请求、文件操作和 SSH 中继共用同一份实例记录。V2 业务扩展通过 `ops.targets()` 可以只读查询当前已验证用户的已有实例，
 每条记录只含实例 ID、Agent 类型和状态。查询不会创建或唤醒实例。
 
