@@ -159,15 +159,19 @@ The streaming method returns an asynchronous iterator. Incomplete subclasses can
 
 ### ADX southbound client on appliances
 
-If your extension or test imports the former internal class `managed.router.ManagedRouter`, import
-`ManagedAgentClient` from `agent_gateway.southbound.orchestration.managed.client` instead.
+[`managed.router.ManagedRouter`](../../../agent_gateway/southbound/orchestration/managed/router.py) now only selects instances.
+Extensions and tests that need the former client should import `ManagedAgentClient` from
+`agent_gateway.southbound.orchestration.managed.client`.
 The extension import paths for `AdxRouterClient` and `AgentOSRouterClient` are unchanged.
 
 In ADX deployments, the `agentos_router` extension returns an `AdxRouterClient` that inherits
 instance management and request orchestration from `ManagedAgentClient`.
-[`ManagedAgentClient._resolve_agent`](../../../agent_gateway/southbound/orchestration/managed/client.py) calls
-[`AdxRouterClient._prepare_runtime`](../../../agent_gateway/extensions/adx/router_client.py) on new and reused
-instances to update the built-in instance's network configuration when needed. If preparation fails or is cancelled,
+The client and its `ManagedRouter` share one `AgentManager`. Interrupts and session cleanup use
+`resolve_existing` to find a ready instance without starting a sandbox.
+For ordinary chat, [`ManagedAgentClient._resolve_agent`](../../../agent_gateway/southbound/orchestration/managed/client.py)
+uses `resolve_or_create` to reuse or create an instance, then calls
+[`AdxRouterClient._prepare_runtime`](../../../agent_gateway/extensions/adx/router_client.py)
+to update the built-in instance's network configuration when needed. If preparation fails or is cancelled,
 `ManagedAgentClient` releases any activity hold acquired by this call. On success, the caller releases the hold
 when the request or session ends.
 

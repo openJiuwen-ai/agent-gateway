@@ -136,6 +136,12 @@ from agent_gateway.extensions.agentos.agentos_router.backend import (
 from agent_gateway.southbound.control.managed import ManagedSandboxControl, SandboxCreateRequest
 from agent_gateway.southbound.data.managed_websocket import ManagedWebSocketPool
 from agent_gateway.southbound.data.websocket import WebSocketConnection
+from agent_gateway.southbound.orchestration.managed.router import (
+    InstanceRequest,
+    ManagedRouter,
+    UnsupportedAgentType as UnsupportedAgentType,
+    extract_agent_type,
+)
 from agent_gateway.telemetry import (
     TraceOperation, bind_request_trace, current_request_trace, current_trace_env,
     start_gateway_trace, trace_operation, unsampled_background_trace, bind_cleanup_trace, current_cleanup_trace,
@@ -456,10 +462,6 @@ def _extract_placement_ips(instance_info: Mapping[str, Any] | None) -> tuple[str
     return node_ip, sandbox_ip
 
 
-class UnsupportedAgentType(ValueError):
-    pass
-
-
 class EphemeralKeyIssueError(RuntimeError):
     """A configured issuer could not mint an ephemeral SSH key."""
 
@@ -753,6 +755,7 @@ class ManagedAgentClient(SouthboundAgentClient):
         self._strict_ws_headers = strict_ws_headers
         self._registry = registry
         self._agent_manager = agent_manager
+        self._instance_router = ManagedRouter(agent_manager)
         self._sandbox_lifecycles: dict[str, _SandboxLifecycle] = {}
         # 登记失败后留下的待补登标记：注册中心不可用时登记是后台任务，退避封顶
         # 后放弃本轮。沙箱照常服务，但注册中心没有它 —— Gateway 重启后启动清扫
@@ -2176,25 +2179,17 @@ class ManagedAgentClient(SouthboundAgentClient):
         # chat.interrupt（含断连延迟 cancel）不得冷启动沙箱：没有就绪的
         # builtin 实例时直接视为成功 no-op，避免与断连清理竞态重建出孤儿沙箱。
         if self._is_cancel_method(envelope):
-            runtime = await self._agent_manager.get_agent(
-                self._extract_user_id(envelope),
-                self._extract_agent_type(envelope),
-                key_values={"session_id": envelope.session_id},
-                acquire=True,
-            )
-            if runtime is None or not runtime.is_ready():
+            runtime = await self._instance_router.resolve_existing(InstanceRequest.from_envelope(envelope))
+            if runtime is None:
                 return self._cancel_noop_response(envelope)
         elif self._is_cleanup_only_method(envelope):
             # webui.connection.closed 和 cron.sessions.delete 只清理已有 AgentServer
             # 进程内的东西（连接级视图、定时任务的会话）；没有 READY 实例时直接成功
             # no-op，不得为清理请求冷启动新沙箱，否则刚释放的沙箱会被重建。
             try:
-                runtime = await self._agent_manager.get_agent(
-                    self._extract_user_id(envelope),
-                    self._extract_agent_type(envelope),
-                    key_values=self._agent_key_values(envelope.session_id),
-                    acquire=True,
-                )
+                runtime = await self._instance_router.resolve_existing(InstanceRequest.from_envelope(envelope))
+                if runtime is None:
+                    return self._nothing_to_clean_response(envelope)
             except ValueError as exc:
                 if not self._is_cron_sessions_delete(envelope):
                     # Nothing names an instance to clean (no user, or a key
@@ -2206,8 +2201,6 @@ class ManagedAgentClient(SouthboundAgentClient):
                 # like any other, so that the job is tried again later.
                 self._log_route("route.error", envelope, level=logging.WARNING, error=str(exc))
                 return self._routing_error_response(envelope, str(exc))
-            if runtime is None or not runtime.is_ready():
-                return self._nothing_to_clean_response(envelope)
         else:
             try:
                 runtime = await self._resolve_agent(envelope, acquire=True, ws_ready=True)
@@ -2997,7 +2990,7 @@ class ManagedAgentClient(SouthboundAgentClient):
             return
         self._apply_current_agent_type_for_ssh(envelope)
         try:
-            agent_type = self._extract_agent_type(envelope)
+            agent_type = extract_agent_type(envelope)
             if self._uses_websocket(agent_type):
                 ssh_relay.fail_session(
                     relay_session,
@@ -3170,18 +3163,11 @@ class ManagedAgentClient(SouthboundAgentClient):
         ws_ready: bool,
         trace_id: str | None,
     ) -> AgentRuntime:
-        user_id = self._extract_user_id(envelope)
-        agent_type = self._extract_agent_type(envelope)
-        token = _ws_readiness_required.set(ws_ready and self._uses_websocket(agent_type))
+        request = InstanceRequest.from_envelope(envelope)
+        token = _ws_readiness_required.set(ws_ready and self._uses_websocket(request.agent_type))
         try:
-            return await self._agent_manager.get_or_create_agent(
-                user_id,
-                agent_type,
-                key_values={"session_id": envelope.session_id},
-                creator=self._create_agent,
-                metadata={"session_id": envelope.session_id},
-                acquire=acquire,
-                trace_id=trace_id,
+            return await self._instance_router.resolve_or_create(
+                request, creator=self._create_agent, acquire=acquire, trace_id=trace_id,
             )
         finally:
             _ws_readiness_required.reset(token)
@@ -5809,23 +5795,6 @@ class ManagedAgentClient(SouthboundAgentClient):
                     sandbox_id=str(agent_info.sandbox_id or ""),
                 ),
             )
-
-    @staticmethod
-    def _extract_user_id(envelope: E2AEnvelope) -> str:
-        user_id = str(envelope.user_id or "").strip()
-        if not user_id:
-            raise ValueError("user_id is required for AgentOS routing")
-        return user_id
-
-    @staticmethod
-    def _extract_agent_type(envelope: E2AEnvelope) -> str:
-        raw = envelope.params.get("agent_type")
-        if raw is None:
-            raw = envelope.channel_context.get("agent_type")
-        try:
-            return AgentRuntime.normalize_agent_type(raw)
-        except ValueError as exc:
-            raise UnsupportedAgentType(str(exc)) from exc
 
     @staticmethod
     def _is_cancel_method(envelope: E2AEnvelope) -> bool:

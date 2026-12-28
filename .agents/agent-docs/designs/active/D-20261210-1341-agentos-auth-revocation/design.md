@@ -22,6 +22,8 @@ files: []
 
 # AgentOS 账户吊销订阅设计方案
 
+> **名称说明**　本文中的 `ManagedRouter` 指原托管客户端，现为 [`ManagedAgentClient`](../../../../../agent_gateway/southbound/orchestration/managed/client.py)，实例停止入口为 `stop_instance` 和 `stop_user_instances`。Web/TUI 握手认证已由应用层 [`bind_channel_runtime`](../../../../../agent_gateway/application/channel_mount.py) 装配，旧的 `set_channel_manager` 仅用于兼容扩展客户端。 [!1372](https://gitcode.com/openJiuwen/agent-gateway/pull/1372) 中的 `ManagedRouter` 只负责实例选址，详见[托管客户端规约](../../../specs/southbound/S_02_adx-managed-client.md)。
+
 ## 1. 设计定位与阅读说明
 
 管理员在管理面删除一个已经登录的用户后，这个用户已经建立的连接仍然可以继续发请求，服务端也没有办法主动注销它。本方案让账户删除同时撤销访问资格：Gateway 每个进程订阅管理面发布的删除通知，停止为被删除账户派发请求和投递结果，并关闭该账户在本进程的连接。

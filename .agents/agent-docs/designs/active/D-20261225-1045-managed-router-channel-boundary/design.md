@@ -21,6 +21,8 @@ files: []
 
 # 解除托管路由对北向渠道实现的依赖
 
+> **名称说明**　本文中的 `ManagedRouter` 和 `managed/router.py` 指原托管客户端及其实现文件。渠道绑定请从 [应用层 `bind_channel_runtime`](../../../../../agent_gateway/application/channel_mount.py) 跟到 [`managed/client.py` 中的 `ManagedAgentClient.bind_channel_runtime`](../../../../../agent_gateway/southbound/orchestration/managed/client.py)。 [!1372](https://gitcode.com/openJiuwen/agent-gateway/pull/1372) 中的 `ManagedRouter` 只负责实例选址，详见[托管客户端规约](../../../specs/southbound/S_02_adx-managed-client.md)。
+
 ## 1. 设计定位与阅读说明
 
 本设计处理南向托管路由反向依赖北向渠道实现的问题。先说明当前调用链和需要保持的行为，再给出装配层注入、南向绑定接口与兼容回退方案，最后定义验证与实施边界。实际实现和验证结果不在本文填写。
