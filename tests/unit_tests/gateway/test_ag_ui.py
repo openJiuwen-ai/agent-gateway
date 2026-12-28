@@ -1713,8 +1713,9 @@ async def test_no_handler_execution_error_matches_baseline(tmp_path, business_bu
     app, host, _ = make_app(tmp_path)
 
     async def stream(principal, sid, request_id, params):
+        if params.get("emit"):
+            yield {}
         raise RuntimeError("host failed")
-        yield {}
 
     host.stream = stream
     async with client(app) as http:
