@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from secrets import token_urlsafe
 import os
 import time
 import uuid
@@ -17,11 +18,24 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from agent_gateway.extensions_v2.business_models import (
+    BusinessContext,
+    Rejected,
+    ResolvedTarget,
+    TargetInput,
+    TargetRef,
+    TargetSpec,
+)
+from agent_gateway.extensions_v2.business_runtime import invoke_business
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 
 from agent_gateway.common.request_identity import web_routing_identity
-from agent_gateway.southbound.control.interfaces import TargetControl, TargetRequest
+from agent_gateway.southbound.control.interfaces import (
+    ResolvedTarget as ControlResolvedTarget,
+    TargetControl,
+    TargetRequest,
+)
 from agent_gateway.southbound.control.runtime import (
     FatalRouteError,
     RetryableRouteError,
@@ -1128,6 +1142,85 @@ class DelegatedRouter(SouthboundAgentClient):
             payload={"event_type": "chat.interrupt_result", "success": True},
         )
 
+    async def _resolve_target_business(self, request: TargetRequest) -> ControlResolvedTarget:
+        value = TargetInput(
+            BusinessContext(
+                protocol="e2a", phase="southbound_target", session_id=request.session_id,
+                principal_id=request.user_id, tenant_id=request.group_id,
+                attributes={"bot_id": request.bot_id, "request_id": request.request_id},
+            ),
+            purpose="session.route",
+        )
+        registry: dict[str, tuple[TargetSpec, ControlResolvedTarget]] = {}
+        allocated = False
+        committed = False
+        native_called = False
+        allocation_token: str | None = None
+        native_resolved: ControlResolvedTarget | None = None
+        native_error: BaseException | None = None
+
+        async def native(current: TargetInput) -> ResolvedTarget | Rejected:
+            nonlocal allocated, allocation_token, native_called, native_resolved, native_error
+            native_called = True
+            try:
+                resolved = await self._target_control.resolve_target(request)
+            except BaseException as exc:
+                native_error = exc
+                raise
+            allocated = True
+            token = getattr(resolved, "allocation_token", None)
+            allocation_token = token.strip() if isinstance(token, str) and token.strip() else None
+            native_error = None
+            native_resolved = resolved
+            description = TargetSpec(
+                instance_id=resolved.target.instance_id, transport=resolved.target.transport.value,
+            )
+            reference = TargetRef(token_urlsafe(32))
+            registry[reference.token] = (description, resolved)
+            return ResolvedTarget(description, reference)
+
+        try:
+            result = await invoke_business("gateway.southbound_target", value, native)
+            if native_error is not None:
+                raise native_error
+            if isinstance(result, Rejected):
+                raise FatalRouteError(result.message, code=result.code)
+            resolved = None
+            if (
+                isinstance(result, ResolvedTarget)
+                and isinstance(result.target, TargetSpec)
+                and isinstance(result.reference, TargetRef)
+                and type(result.reference.token) is str
+            ):
+                registered = registry.pop(result.reference.token, None)
+                if registered is not None:
+                    description, candidate = registered
+                    if result.target == description:
+                        resolved = candidate
+            if resolved is None:
+                if not native_called:
+                    await native(value)
+                    if native_error is not None:
+                        raise native_error
+                resolved = native_resolved
+            committed = True
+            commit = getattr(self._target_control, "commit_target", None)
+            if callable(commit) and allocation_token:
+                try:
+                    await commit(request, allocation_token)
+                except Exception as exc:  # noqa: BLE001 - commit bookkeeping is best effort
+                    logger.warning("[RuntimeRouted] target commit cleanup failed: %s", exc)
+            return resolved
+        finally:
+            registry.clear()
+            if allocated and not committed and allocation_token:
+                release = getattr(self._target_control, "release_target", None)
+                if callable(release):
+                    try:
+                        await asyncio.shield(release(request, allocation_token))
+                    except Exception as exc:  # noqa: BLE001 - compensation is best effort
+                        logger.warning("[RuntimeRouted] target release failed: %s", exc)
+
     async def _route_with_retry(
         self,
         *,
@@ -1146,7 +1239,7 @@ class DelegatedRouter(SouthboundAgentClient):
             async with budget:
                 for attempt in range(1, self._route_attempts + 1):
                     try:
-                        result = await self._target_control.resolve_target(TargetRequest(
+                        result = await self._resolve_target_business(TargetRequest(
                             session_id=session_id,
                             group_id=group_id,
                             bot_id=bot_id,

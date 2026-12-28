@@ -36,6 +36,7 @@ class RouteResult:
     mtls_deployment_id: str = ""
     mtls_binding_id: str = ""
     mtls_binding_epoch: int = 0
+    allocation_token: str = ""
 
 
 class RouteError(Exception):
@@ -75,6 +76,7 @@ class RuntimeTargetControl:
 
     def __init__(self, client: DelegatedControl[RouteResult]) -> None:
         self._client = client
+        self._allocations: dict[str, str] = {}
 
     async def resolve_target(self, request: TargetRequest) -> ResolvedTarget:
         result = await self._client.route(
@@ -98,7 +100,24 @@ class RuntimeTargetControl:
             TransportKind.HTTP_SSE, f"{parsed.scheme}://{parsed.netloc}",
             instance_id=result.pod_id, binding=binding,
         )
-        return ResolvedTarget(target, result.request_id)
+        token = result.allocation_token or None
+        if token is not None:
+            self._allocations[request.session_id] = token
+        return ResolvedTarget(target, result.request_id, allocation_token=token)
+
+    async def commit_target(self, request: TargetRequest, allocation_token: str | None = None) -> None:
+        """Forget the allocation credential once the route is committed."""
+        if not allocation_token or self._allocations.get(request.session_id) != allocation_token:
+            return
+        self._allocations.pop(request.session_id, None)
+
+    async def release_target(
+        self, request: TargetRequest, allocation_token: str | None = None,
+    ) -> None:
+        """Best-effort compensation for an allocation that was not committed."""
+        if not allocation_token or self._allocations.get(request.session_id) != allocation_token:
+            return
+        self._allocations.pop(request.session_id, None)
 
 
 class RuntimeSessionRouteClient:
@@ -216,6 +235,7 @@ class RuntimeSessionRouteClient:
             mtls_deployment_id=str(rawdata.get("mtls_deployment_id") or "").strip(),
             mtls_binding_id=str(rawdata.get("mtls_binding_id") or "").strip(),
             mtls_binding_epoch=_positive_int(rawdata.get("mtls_binding_epoch")),
+            allocation_token=str(rawdata.get("allocation_token") or "").strip(),
         )
         self._validate_route_binding(result)
         return result
