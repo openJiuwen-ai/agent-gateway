@@ -737,17 +737,18 @@ class DelegatedAgentClient(SouthboundAgentClient):
         streams = self._session_stream_bases.setdefault(session_id, {})
         streams[stream_token] = base_url
         key = (session_id, group_id, bot_id, user_id)
-        keepalive = None
-        if self._touch_interval_seconds > 0:
-            keepalive = self._acquire_stream_keepalive(
-                key, route_id=route_id, base_url=base_url, task_name="runtime-stream-keepalive",
-            )
+        keepalive = self._acquire_stream_keepalive(
+            key, route_id=route_id, base_url=base_url, task_name="runtime-stream-keepalive",
+        )
         try:
             async for chunk in self._http.send_request_stream(envelope, base_url=base_url):
                 payload = getattr(chunk, "payload", None)
                 if (
                     isinstance(payload, dict)
                     and payload.get("event_type") == "chat.processing_status_deferred"
+                    # A buffered frame can outlive disconnect and a new stream with the same key.
+                    and keepalive is not None
+                    and self._stream_keepalives.get(key) is keepalive
                 ):
                     # Team short stream: keep the same session slot occupied while
                     # the background team producer continues (leader or members).
@@ -769,7 +770,9 @@ class DelegatedAgentClient(SouthboundAgentClient):
 
     def _acquire_stream_keepalive(
         self, key: tuple[str, str, str, str | None], route_id: str, base_url: str, task_name: str,
-    ) -> _StreamKeepalive:
+    ) -> _StreamKeepalive | None:
+        if not self._connected or self._touch_interval_seconds <= 0:
+            return None
         keepalive = self._stream_keepalives.get(key)
         if keepalive is None:
             task = asyncio.create_task(self._keep_stream_affinity(key, route_id, base_url), name=task_name)
@@ -809,11 +812,9 @@ class DelegatedAgentClient(SouthboundAgentClient):
         Per ``session_id``: leader/member work share one chat session, so this
         adds at most one extra keepalive user (still one SM session slot).
         A later deferred on the same session only refreshes the hold deadline.
-        No-op when touch is disabled. Ordinary enterprise chat never emits
+        No-op when disconnected or touch is disabled. Ordinary enterprise chat never emits
         ``processing_status_deferred``, so it never enters this path.
         """
-        if self._touch_interval_seconds <= 0:
-            return
         sid = str(session_id or "").strip()
         if not sid:
             return
@@ -832,6 +833,8 @@ class DelegatedAgentClient(SouthboundAgentClient):
         keepalive = self._acquire_stream_keepalive(
             key, route_id=route_id, base_url=base_url, task_name="runtime-team-busy-keepalive",
         )
+        if keepalive is None:
+            return
         self._busy_holds[sid] = _BusyHoldState(key=key, expires_at=expires_at)
         logger.info(
             "[RuntimeRouted] team busy affinity hold: session=%s users=%s ttl=%.0fs",
