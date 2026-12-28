@@ -167,6 +167,60 @@ async def test_materialize_race_keeps_explicit_language_for_next_lookup(monkeypa
     assert store.reads == ["alice", "alice"]
 
 
+def test_late_cache_fill_does_not_extend_usage_ttl(monkeypatch):
+    now = 10.0
+    monkeypatch.setattr("agent_gateway.config.user_preference.cache.time", SimpleNamespace(monotonic=lambda: now))
+    cache = UserPreferenceCache(ttl_seconds=60)
+    cache.put("alice", "en")
+    now = 20.0
+    cache.fill_miss(" alice ", "zh")
+    assert cache.get("alice", touch=False) == "en"
+    now = 71.0
+    assert cache.get("alice") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("uid", "operation"),
+    [("alice", "get"), (DEFAULT_USER_ID, "get"), ("alice", "create")],
+)
+async def test_late_cache_fill_preserves_explicit_save(monkeypatch, uid, operation):
+    store = _FakeStore()
+    cache = UserPreferenceCache()
+    svc = UserPreferenceService(cache=cache)
+    monkeypatch.setattr("agent_gateway.config.user_preference.service.get_persistent_store", lambda: store)
+    if operation == "create":
+        cache.put(DEFAULT_USER_ID, "zh")
+    else:
+        store.rows[uid] = {"user_id": uid, "preferred_language": "zh", "revision": 1}
+
+    original = getattr(store, operation)
+    ready = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delay_first_result(name, data):
+        result = dict(await original(name, data))
+        if not ready.is_set():
+            ready.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(store, operation, delay_first_result)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        first = group.create_task(svc.get_language(uid))
+        await ready.wait()
+        if uid == DEFAULT_USER_ID:
+            await svc.upsert_default_language("en")
+        else:
+            await svc.upsert_user_language(uid, "en")
+        release.set()
+
+    assert first.result() == "zh"
+    assert store.rows[uid]["preferred_language"] == "en"
+    assert await svc.get_language(uid) == "en"
+    assert store.reads == [uid, uid]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("read_error", [True, False])
 async def test_unreadable_or_invalid_preference_does_not_trigger_create(monkeypatch, read_error):

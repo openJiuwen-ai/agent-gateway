@@ -349,6 +349,8 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261219_1401_preference-insert-on-miss](features/F_20261219_1401_preference-insert-on-miss.md) | F | 复用用户语言偏好首次查询结果 | mingo007 | 无独立 D：单模块内部优化，沿用现有语言解析顺序、存储格式和唯一索引。 |
+| [F_20261228_2109_preference-cache-fill](features/F_20261228_2109_preference-cache-fill.md) | F | 区分用户语言缓存回填与显式保存 | mingo007 | 无独立 D：单模块修复缓存未命中后的回填，保留语言解析顺序、存储格式和接口。 |
+| [B_20261228_2109_preference-cache-fill](bugfix/config/B_20261228_2109_preference-cache-fill.md) | B | 较早的语言查询在保存完成后把本机缓存改回旧值 | mingo007 | 无独立 D：复用现有缓存锁保护已保存的条目，不改变持久化和公开契约。 |
 
 <a id="module-config_poll"></a>
 
