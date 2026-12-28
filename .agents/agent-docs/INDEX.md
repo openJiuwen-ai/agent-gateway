@@ -251,6 +251,7 @@ generated: true
 | [F_20261224_2158_user-plane-expert-http](features/F_20261224_2158_user-plane-expert-http.md) | F | 企业版用户面专家包路由与上传门禁 | whds5279 | 无独立 D：无独立 D：在既有统一 HTTP 面与专家包白名单契约上新增企业版用户面专家包写接口和上传门禁，不改管理面同步契约；当前契约见 S_02_user_plane_expert_http。 |
 | [F_20261225_1334_web-lifecycle-watch-stop-ownership](features/F_20261225_1334_web-lifecycle-watch-stop-ownership.md) | F | Web 与 TUI 生命周期轮询停机归属 | mingo007 | 无独立 D：在现有共享生命周期注册器上补齐任务收尾，并由仅有的两个宿主调用；不新增公共协议、持久化形态或方案取舍，因此无需独立设计。 |
 | [F_20261225_1812_extension-forward-drain-ownership](features/F_20261225_1812_extension-forward-drain-ownership.md) | F | 扩展管理转发任务取消收尾 | mingo007 | 无独立 D：单一 helper 的任务所有权修复，不改变管理接口、响应格式或 AgentServer 契约，因此无需独立设计。 |
+| [F_20261226_1920_web-maintenance-task-owner](features/F_20261226_1920_web-maintenance-task-owner.md) | F | Web 后台任务统一持有配置刷新与项目预热 | mingo007 | 无独立 D：复用 Web 模块已有任务登记入口，不改变 RPC 和南向契约或停机策略。 |
 | [B_20261202_1401_standalone-enable-result](bugfix/extensions_v2/B_20261202_1401_standalone-enable-result.md) | B | 独立 Gateway 扩展重新启用的加载回执 | Song Haoran | 无独立 D：修复既有启用操作的回执与实际激活语义。 |
 | [B_20261203_0953_execution-completion-marker](bugfix/message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
 | [B_20261207_1444_team-pause-stream-scope](bugfix/message_handler/B_20261207_1444_team-pause-stream-scope.md) | B | 团队暂停被拒或回包迟到时误撤接收流 | Yoggaboomin | 无独立 D：按任务中已确认的修复方案落实，沿用现有暂停事件与协议。 |

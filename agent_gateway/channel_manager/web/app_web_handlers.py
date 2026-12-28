@@ -1999,7 +1999,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         return (is_enterprise() if enterprise is None else enterprise) and owner
 
     def _schedule_clear_agent_config_cache(name: str) -> None:
-        asyncio.create_task(
+        spawn_background_task(
             _clear_agent_config_cache(_resolve(agent_client)),
             name=f"{name}.clear_agent_config_cache",
         )
@@ -2044,7 +2044,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             except Exception as exc:  # noqa: BLE001 - maintenance is non-blocking
                 logger.warning("[Project] agent.prewarm.sync failed: %s", exc)
 
-        asyncio.create_task(_sync(), name=f"{name}.agent_prewarm_sync")
+        spawn_background_task(_sync(), name=f"{name}.agent_prewarm_sync")
 
     def _resolve_env_vars(value: Any) -> Any:
         """Recursively resolve environment variables in config values."""
