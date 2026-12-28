@@ -33,12 +33,18 @@ from agent_gateway.common.obs_files import (
 from agent_gateway.common.tenant_key import build_tenant_key
 from agent_gateway.common.request_identity import normalize_routing_identity
 from agent_gateway.extensions_v2.business_models import (
+    BusinessContext,
+    FileInput,
+    FileMutation,
+    FileOperation,
     FileRead,
     Rejected,
 )
+from agent_gateway.extensions_v2.business_runtime import invoke_business
 from agent_gateway.extensions_v2.business_streams import ManagedStream
 
 _READ_OPTION_KEYS = frozenset({"range"})
+_MUTATION_OPTION_KEYS: frozenset[str] = frozenset()
 _ALLOWED_RESULT_HEADERS = frozenset({
     "accept-ranges", "content-disposition", "content-length", "content-range",
     "content-security-policy", "content-type",
@@ -516,16 +522,84 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             prefix = object_prefix(
                 identity["group_id"], identity["bot_id"], identity["user_id"]
             )
-            store = AttachmentStore.from_env()
-            await asyncio.to_thread(store.remove_upload, payload["url"], prefix)
         except (ValueError, TypeError):
             return JSONResponse(
                 {"ok": False, "error": "invalid_upload"}, status_code=400
             )
-        except Exception:
-            return JSONResponse(
-                {"ok": False, "error": "object_store_unavailable"}, status_code=503
+        native_called = False
+        native_result: FileMutation | Rejected | None = None
+        native_error: BaseException | None = None
+
+        async def execute_native(value):
+            if value.operation != FileOperation.DELETE:
+                return Rejected("INVALID_ARGUMENT", "unsupported upload operation")
+            if not isinstance(value.path, str) or not value.path:
+                return Rejected("INVALID_ARGUMENT", "invalid upload URL")
+            if value.content is not None or value.target is not None:
+                return Rejected("INVALID_ARGUMENT", "invalid delete input")
+            if _file_options_error(value.options, _MUTATION_OPTION_KEYS) is not None:
+                return Rejected("INVALID_ARGUMENT", "invalid delete options")
+            try:
+                store = AttachmentStore.from_env()
+                await asyncio.to_thread(store.remove_upload, value.path, prefix)
+            except (ValueError, TypeError):
+                return Rejected("INVALID_ARGUMENT", "invalid upload URL")
+            except Exception:
+                return Rejected("SERVICE_UNAVAILABLE", "object store unavailable")
+            return FileMutation(value.path, FileOperation.DELETE)
+
+        async def native(value):
+            nonlocal native_called, native_result, native_error
+            if native_called:
+                # ``ops.gateway.file`` bypasses the runtime result cache, so a second
+                # native call would remove a second object from OBS.
+                if native_error is not None:
+                    raise native_error
+                if native_result is None:
+                    return Rejected("FORBIDDEN", "object removal already in progress in this scope")
+                return native_result
+            native_called = True
+            try:
+                native_result = await execute_native(value)
+            except BaseException as exc:
+                native_error = exc
+                raise
+            native_error = None
+            return native_result
+
+        result: Any = None
+        try:
+            result = await invoke_business(
+                "gateway.southbound_file",
+                FileInput(
+                    BusinessContext(
+                        protocol="http", phase="southbound_file", principal_id=identity["user_id"],
+                        tenant_id=build_tenant_key(identity["group_id"], identity["bot_id"], identity["user_id"]),
+                    ),
+                    FileOperation.DELETE, payload["url"],
+                ),
+                native,
             )
+        except Exception:
+            if not isinstance(native_result, FileMutation) or native_result.operation != FileOperation.DELETE:
+                return JSONResponse(
+                    {"ok": False, "error": "object_store_unavailable"}, status_code=503
+                )
+        if isinstance(native_result, FileMutation) and native_result.operation == FileOperation.DELETE:
+            # Removal already committed; a later handler failure cannot undo it.
+            result = native_result
+        if isinstance(result, Rejected):
+            if result.code == "SERVICE_UNAVAILABLE":
+                return JSONResponse({"ok": False, "error": "object_store_unavailable"}, status_code=503)
+            if result.code == "FORBIDDEN":
+                return JSONResponse({"ok": False, "error": "forbidden_upload"}, status_code=403)
+            if result.code == "INVALID_ARGUMENT":
+                return JSONResponse({"ok": False, "error": "invalid_upload"}, status_code=400)
+            # Server-side failures (e.g. INTERNAL_ERROR from a handler crash or
+            # an invalid result) must not look like client input errors.
+            return JSONResponse({"ok": False, "error": "upload_failed"}, status_code=502)
+        if not isinstance(result, FileMutation) or result.operation != FileOperation.DELETE:
+            return JSONResponse({"ok": False, "error": "invalid_upload_result"}, status_code=502)
         return JSONResponse({"ok": True})
 
     @router.api_route("/file-api/download", methods=["GET", "HEAD"])
