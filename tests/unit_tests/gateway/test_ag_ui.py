@@ -1419,6 +1419,36 @@ async def test_business_projection_dropped_invalid_payload_fails_closed(tmp_path
     assert events[-1]["code"] == "HOST_PROTOCOL_ERROR"
 
 
+@pytest.mark.parametrize("payload", [
+    {"event_type": "chat.error", "error": "late execution failure"},
+    {"event_type": "runtime.error", "error": "runtime failed"},
+    {"event_type": "chat.client_tool_request"},
+])
+async def test_business_projection_empty_frames_cannot_hide_host_failure(tmp_path, business_bus, payload):
+    from agent_gateway.extensions_v2.business_models import ProjectedFrames
+
+    app, host, _ = make_app(tmp_path)
+
+    async def stream(principal, sid, request_id, params):
+        yield {"event_type": "execution.status", "request_id": request_id, "state": "accepted"}
+        yield {"request_id": request_id, **payload}
+
+    host.stream = stream
+
+    async def projection(event, ops, next_handler):
+        if event.event_input.payload.get("state") == "accepted":
+            return await next_handler(event)
+        return ProjectedFrames(())
+
+    business_bus.register_event_handler("gateway.event_project", projection, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert events[-1]["type"] == "RUN_ERROR"
+    assert events[-1]["code"] == "INVALID_PROJECTION"
+    assert not any(event["type"] == "RUN_FINISHED" for event in events)
+    assert host.cancelled
+
+
 async def test_business_delivery_dropping_intermediate_delta_fails_closed(tmp_path, business_bus):
     from agent_gateway.extensions_v2.business_models import Dropped
 
@@ -1773,8 +1803,7 @@ async def test_no_handler_execution_error_matches_baseline(tmp_path, business_bu
     app, host, _ = make_app(tmp_path)
 
     async def stream(principal, sid, request_id, params):
-        if params.get("emit"):
-            yield {}
+        yield {}
         raise RuntimeError("host failed")
 
     host.stream = stream

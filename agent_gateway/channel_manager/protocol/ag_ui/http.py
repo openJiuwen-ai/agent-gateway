@@ -505,8 +505,8 @@ def attach_ag_ui_routes(
                 True when the payload may be delivered.
 
             Raises:
-                AGUIError: The decision rejects the run, or asks for a plan this
-                    boundary cannot honour.
+                AGUIError: The decision rejects the run or the runtime rejects
+                    an invalid result.
             """
 
             async def native(value):
@@ -593,6 +593,9 @@ def attach_ag_ui_routes(
                     raise AGUIError(
                         "terminal execution projection produced no frames", "INVALID_PROJECTION", 502,
                     )
+                if is_undroppable_payload(payload):
+                    raise AGUIError("host fact cannot be dropped", "INVALID_PROJECTION", 502)
+                mapper.preview(deepcopy(payload))
                 return []
             mapper.accept_frames(frames, payload)
             return frames
