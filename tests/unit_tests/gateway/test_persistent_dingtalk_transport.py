@@ -390,7 +390,8 @@ async def test_claimed_route_rejects_whitelist_and_robot_identity_mismatch():
 
 
 @pytest.mark.asyncio
-async def test_stop_drains_owned_background_tasks_before_closing_http():
+@pytest.mark.parametrize("persistent", [False, True], ids=["ordinary", "persistent"])
+async def test_stop_drains_owned_background_tasks_before_closing_http(persistent):
     channel = _channel()
     started = asyncio.Event()
     cancelled = asyncio.Event()
@@ -406,15 +407,20 @@ async def test_stop_drains_owned_background_tasks_before_closing_http():
     async def close_http():
         http_closed_after_cancel.append(cancelled.is_set())
 
-    channel.set_persistent_inbound_callback(callback)
+    if persistent:
+        channel.set_persistent_inbound_callback(callback)
+    else:
+        channel.config.agent_id = ""
+        channel.handle_incoming_message = callback
     channel._http.aclose.side_effect = close_http
-    channel.enqueue_persistent_event(_callback())
-    task = next(iter(channel._background_tasks))
-    await started.wait()
+    ack = await asyncio.wait_for(DingTalkHandler(channel).process(SimpleNamespace(data=_callback())), timeout=2)
+    assert ack == (dingtalk_connect.AckMessage.STATUS_OK, "OK")
+    await asyncio.wait_for(started.wait(), timeout=2)
+    (task,) = channel._background_tasks
 
     await channel.stop()
 
-    assert task.done()
+    assert task.cancelled()
     assert http_closed_after_cancel == [True]
     assert not channel._background_tasks
 
