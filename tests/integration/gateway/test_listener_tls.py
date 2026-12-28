@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import asyncio
-import errno
 import ipaddress
 import socket
 import ssl
@@ -89,7 +88,7 @@ async def test_web_listener_serves_https_and_wss_only(pki: TlsPki) -> None:
             await _get(f"https://{address}/probe", True)
 
 
-async def test_web_listener_shares_port_and_lifespan_for_mtls_and_plaintext(pki: TlsPki) -> None:
+async def test_web_listener_serves_mtls_on_one_socket_and_releases_it(pki: TlsPki) -> None:
     events = []
 
     @asynccontextmanager
@@ -102,28 +101,24 @@ async def test_web_listener_shares_port_and_lifespan_for_mtls_and_plaintext(pki:
     app.router.lifespan_context = lifespan
     server = pki.issue("server")
     client = _trusting(pki, pki.issue("client", usages=(CLIENT_AUTH,)))
-    tls_host, plain_host = "127.0.0.1", "127.0.0.2"
+    tls_host = "127.0.0.1"
     listener = UvicornListener(
-        app, host=tls_host, plaintext_host=plain_host, port=0, ws_per_message_deflate=False,
+        app, host=tls_host, port=0, ws_per_message_deflate=False,
         ssl_context=ServerTLS("web", server.cert, server.key, pki.ca).ssl_context(host=tls_host),
     )
     try:
         await asyncio.wait_for(listener.start(), 5)
-        addresses = listener.bound_addresses
-        port = addresses[0][1]
-        assert set(addresses) == {(tls_host, port), (plain_host, port)}
+        ((host, port),) = listener.bound_addresses
+        assert host == tls_host
         assert events == ["startup"]
 
-        secure, plain = await asyncio.gather(
-            _get(f"https://{tls_host}:{port}/probe", client),
-            _get(f"http://{plain_host}:{port}/probe", True),
-        )
+        secure = await _get(f"https://{tls_host}:{port}/probe", client)
         assert secure.json() == {"scheme": "https"}
-        assert plain.json() == {"scheme": "http"}
         async with connect(f"wss://{tls_host}:{port}/ws", ssl=client) as wss:
             assert await wss.recv() == "ready"
-        async with connect(f"ws://{plain_host}:{port}/ws") as ws:
-            assert await ws.recv() == "ready"
+        with pytest.raises(_REFUSED):
+            async with connect(f"ws://{tls_host}:{port}/ws", open_timeout=5):
+                pytest.fail("plaintext WebSocket upgraded")
         with pytest.raises(_REFUSED):
             await _get(f"https://{tls_host}:{port}/probe", _trusting(pki))
         with pytest.raises(_REFUSED):
@@ -132,18 +127,17 @@ async def test_web_listener_shares_port_and_lifespan_for_mtls_and_plaintext(pki:
         await asyncio.wait_for(listener.stop(), 10)
 
     assert events == ["startup", "shutdown"]
-    for host, port in addresses:
-        socket.create_server((host, port)).close()
+    socket.create_server((host, port)).close()
 
 
-async def test_both_web_listeners_enforce_the_same_handshake_auth(pki: TlsPki) -> None:
+async def test_web_listener_enforces_handshake_auth_over_wss(pki: TlsPki) -> None:
     from agent_gateway.channel_manager.base import RobotMessageRouter
     from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
 
     server = pki.issue("server")
-    tls_host, plain_host = "127.0.0.1", "127.0.0.2"
+    tls_host = "127.0.0.1"
     config = WebChannelConfig(
-        enabled=True, host=tls_host, plaintext_host=plain_host, port=0,
+        enabled=True, host=tls_host, port=0,
         ssl_context=ServerTLS("web", server.cert, server.key).ssl_context(host=tls_host),
     )
     channel = WebChannel(config, RobotMessageRouter())
@@ -152,38 +146,33 @@ async def test_both_web_listeners_enforce_the_same_handshake_auth(pki: TlsPki) -
     try:
         await asyncio.wait_for(channel.wait_ready(), 15)
         port = channel._listener.bound_addresses[0][1]
-        for url, context in (
-            (f"wss://{tls_host}:{port}/ws", _trusting(pki)),
-            (f"ws://{plain_host}:{port}/ws", None),
-        ):
-            with pytest.raises(InvalidStatusCode) as exc:
-                async with connect(url, ssl=context, open_timeout=5):
-                    pytest.fail("unauthorized connection upgraded")
-            assert exc.value.status_code == 401
+        with pytest.raises(InvalidStatusCode) as exc:
+            async with connect(f"wss://{tls_host}:{port}/ws", ssl=_trusting(pki), open_timeout=5):
+                pytest.fail("unauthorized connection upgraded")
+        assert exc.value.status_code == 401
     finally:
         await asyncio.wait_for(channel.stop(), 10)
         await asyncio.wait_for(task, 5)
 
 
-async def test_occupied_plaintext_port_fails_readiness_and_releases_tls_port(pki: TlsPki) -> None:
-    tls_host, plain_host = "127.0.0.1", "127.0.0.2"
+async def test_occupied_tls_port_fails_readiness(pki: TlsPki) -> None:
+    tls_host = "127.0.0.1"
     server = pki.issue("server")
     context = ServerTLS("web", server.cert, server.key).ssl_context(host=tls_host)
-    with socket.create_server((plain_host, 0)) as occupied:
+    with socket.create_server((tls_host, 0)) as occupied:
         port = occupied.getsockname()[1]
         listener = UvicornListener(
-            _app(), host=tls_host, port=port, plaintext_host=plain_host,
+            _app(), host=tls_host, port=port,
             ws_per_message_deflate=False, ssl_context=context,
         )
         try:
-            with pytest.raises(OSError) as exc:
+            with pytest.raises(RuntimeError, match="startup failed"):
                 await asyncio.wait_for(listener.start(), 15)
-            assert exc.value.errno == errno.EADDRINUSE
-            with pytest.raises(OSError):
+            with pytest.raises(RuntimeError, match="startup failed"):
                 await asyncio.wait_for(listener.wait_ready(), 1)
-            socket.create_server((tls_host, port)).close()
         finally:
             await asyncio.wait_for(listener.stop(), 10)
+    socket.create_server((tls_host, port)).close()
 
 
 async def test_web_listener_client_certificate_required_and_optional(pki: TlsPki) -> None:
@@ -236,22 +225,19 @@ async def test_web_proxy_ports_use_one_way_tls_when_web_requires_client_certific
         await _stop_bindings([binding])
 
 
-async def test_web_proxy_shares_a_dynamic_port_for_plaintext_vip_and_local_tls(
-    monkeypatch: pytest.MonkeyPatch, pki: TlsPki, unused_tcp_port: int,
+async def test_web_proxy_serves_https_and_wss_only_on_configured_listener(
+    pki: TlsPki, unused_tcp_port: int,
 ) -> None:
-    from agent_gateway.application.web import web_plaintext_host
     from agent_gateway.channel_manager.base import RobotMessageRouter
     from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import WebProxyChannelConfig
     from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import WebPortManager
     from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
 
-    loopback = ipaddress.IPv4Address(socket.INADDR_LOOPBACK)
-    tls_host, node_host, vip = str(loopback), str(loopback + 1), str(loopback + 2)
-    monkeypatch.setenv("AGENT_GATEWAY_WEB_PLAINTEXT_HOST", node_host)
-    server = pki.issue("server", hosts=(tls_host, vip))
+    tls_host = "127.0.0.1"
+    server = pki.issue("server")
     tls = ServerTLS("web", server.cert, server.key, pki.ca)
     config = WebChannelConfig(
-        enabled=True, host=tls_host, plaintext_host=web_plaintext_host(tls_host, tls_enabled=tls.enabled),
+        enabled=True, host=tls_host,
         ssl_context=tls.ssl_context(host=tls_host),
         web_proxy_listener_ssl_context=tls.ssl_context(host=tls_host, verify_clients=False),
     )
@@ -259,7 +245,7 @@ async def test_web_proxy_shares_a_dynamic_port_for_plaintext_vip_and_local_tls(
     channel.web_proxy_enabled = True
     channel.web_proxy_auth_enabled = False
     channel.web_proxy_config = WebProxyChannelConfig(
-        enabled=True, auth_enabled=False, listen_host=vip, advertise_host=vip,
+        enabled=True, auth_enabled=False, listen_host=tls_host, advertise_host=_TEST_NET_IP,
     )
     manager = WebPortManager(channel)
     port = unused_tcp_port
@@ -272,28 +258,20 @@ async def test_web_proxy_shares_a_dynamic_port_for_plaintext_vip_and_local_tls(
         try:
             await manager.reconcile({"demo": port})
             assert manager.port_for("demo") == port
-            # Only the main Web port uses the node address. The proxy uses the VIP.
-            socket.create_server((node_host, port)).close()
-            plain, secure = await asyncio.gather(
-                _get(f"http://{vip}:{port}/probe?user_id=u", True),
-                _get(f"https://{tls_host}:{port}/probe?user_id=u", client),
-            )
-            assert plain.status_code == secure.status_code == 200
-            for url, context in (
-                (f"ws://{vip}:{port}/ws?user_id=u", None),
-                (f"wss://{tls_host}:{port}/ws?user_id=u", client),
-            ):
-                async with connect(url, ssl=context, open_timeout=5) as ws:
-                    assert await asyncio.wait_for(ws.recv(), 5) == "ready"
+            assert manager._bindings["demo"].listener.bound_addresses == ((tls_host, port),)
+            secure = await _get(f"https://{tls_host}:{port}/probe?user_id=u", client)
+            assert secure.status_code == 200
+            async with connect(f"wss://{tls_host}:{port}/ws?user_id=u", ssl=client, open_timeout=5) as ws:
+                assert await asyncio.wait_for(ws.recv(), 5) == "ready"
             with pytest.raises(_REFUSED):
                 await _get(f"http://{tls_host}:{port}/", True)
             with pytest.raises(_REFUSED):
-                await _get(f"https://{vip}:{port}/", client)
+                async with connect(f"ws://{tls_host}:{port}/ws?user_id=u", open_timeout=5):
+                    pytest.fail("plaintext WebSocket upgraded")
 
             await manager.reconcile({})
             assert manager.port_for("demo") is None
-            for host in (tls_host, vip):
-                socket.create_server((host, port)).close()
+            socket.create_server((tls_host, port)).close()
         finally:
             await manager.close_all()
 

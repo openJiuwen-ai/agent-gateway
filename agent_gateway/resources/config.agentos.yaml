@@ -282,8 +282,8 @@ channels:
     # 3rd-agent Web UI。端口由注册中心决定（写入 etcd），Gateway 只读并监听，
     # 不再本地分配。需要 agent_gateway.agent_client.type == agentos_router。
     # Gateway watch {A2X_REGISTRY_ETCD_NAMESPACE:-a2x-registry}/images/（无前导斜杠），
-    # 取每条 data.access_mode 里 name=web_svc_port 的 port 监听；浏览器访问
-    # http://<advertise_host>:<port>/?user_id=<uid>&token=<iam>（南向仍用 name=web 的口）。
+    # 注册端口取自 web_svc_port，南向仍用 web。一体机启用 Web TLS 时，
+    # 部署脚本将 listen_host 设为 127.0.0.1，由 Nginx 对外提供 HTTPS/WSS。
     enabled: true
     auth_enabled: true
     listen_host: "<<INGRESS_VIP>>"
