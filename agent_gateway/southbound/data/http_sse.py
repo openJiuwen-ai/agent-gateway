@@ -35,7 +35,7 @@ from agent_gateway.southbound.data.rest_map import (
     assemble_rest_request,
     normalize_agent_http_base,
 )
-from agent_gateway.southbound.data.constants import AGENT_REQUEST_TIMEOUT_SECONDS
+from agent_gateway.southbound.data.constants import AGENT_REQUEST_TIMEOUT_SECONDS, CANCELLED_RID_TTL_SECONDS
 
 if TYPE_CHECKING:
     from openjiuwen_runtime.foundation.security.link_profile import LinkProfile
@@ -120,8 +120,6 @@ _PUSH_MAX_CONNECT_FAILURES = _env_int("PUSH_MAX_CONNECT_FAILURES", 3)
 # 前端能感知并重建 SSE，而不是无限挂等（issue #115 现象 1：events/stream 失败
 # 3 次后直接丢弃客户端，前端无感知）。
 _PUSH_TERMINATED_EVENT_TYPE = "gateway.push_terminated"
-# 与 WebSocketConnection._delayed_cleanup_cancelled_request_id 对齐。
-_CANCELLED_RID_TTL_SECONDS = 2.0
 
 
 def _error_agent_response(envelope: E2AEnvelope, message: str, code: str) -> AgentResponse:
@@ -548,7 +546,7 @@ class HttpSseConnection:
         if not rid or rid in self._cancelled_request_ids:
             return
         self._cancelled_request_ids[rid] = asyncio.get_running_loop().call_later(
-            _CANCELLED_RID_TTL_SECONDS, self._cancelled_request_ids.pop, rid, None,
+            CANCELLED_RID_TTL_SECONDS, self._cancelled_request_ids.pop, rid, None,
         )
 
     async def clear_stream_cancelled(self, rid: str) -> None:
