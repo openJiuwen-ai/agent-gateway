@@ -1,3 +1,4 @@
+import asyncio
 import base64
 from dataclasses import replace
 from types import SimpleNamespace
@@ -247,3 +248,43 @@ async def test_no_handler_raw_file_failure_matches_baseline(monkeypatch):
     assert response.status_code == 404
     assert response.json() == {"error": "upload read failed", "code": "NOT_FOUND"}
     assert rpc.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_observed_file_stream_records_interruption_trace():
+    from agent_gateway.channel_manager.web.enterprise_files import _observed_file_stream
+
+    class Trace:
+        channel = "file-api"
+
+        def __init__(self):
+            self.outcomes = []
+            self.events = []
+
+        def record_outcome(self, outcome, **kwargs):
+            self.outcomes.append((outcome, kwargs))
+
+        def event(self, name, fields):
+            self.events.append((name, fields))
+
+    class FailingStreamingResponse:
+        def __init__(self):
+            trace = Trace()
+            self._transfer_trace = trace
+
+            async def body():
+                yield b"first"
+                raise asyncio.CancelledError()
+
+            self.body_iterator = body()
+
+    response = FailingStreamingResponse()
+    chunks = []
+    with pytest.raises(asyncio.CancelledError):
+        async for chunk in _observed_file_stream(response):
+            chunks.append(chunk)
+    assert chunks == [b"first"]
+    assert response._transfer_trace.outcomes == [("cancelled", {"reason": "file_stream_interrupted"})]
+    assert response._transfer_trace.events == [
+        ("file.stream.interrupted", {"outcome": "cancelled"}),
+    ]

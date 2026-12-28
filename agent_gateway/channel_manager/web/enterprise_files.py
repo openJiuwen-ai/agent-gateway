@@ -283,6 +283,25 @@ async def _enterprise_read_result(
     return await _enterprise_read_content(request, result, trusted_stream_length=trusted_stream_length)
 
 
+async def _observed_file_stream(response: StreamingResponse):
+    try:
+        async for chunk in response.body_iterator:
+            yield chunk
+    except BaseException as exc:
+        operation = getattr(response, "_transfer_trace", None)
+        if operation is not None and operation.channel == "file-api":
+            from agent_gateway.channel_manager.web.container_file_http import _file_exception_outcome
+
+            outcome = _file_exception_outcome(exc)
+            operation.record_outcome(outcome, reason="file_stream_interrupted")
+            operation.event("file.stream.interrupted", {"outcome": outcome})
+        raise
+    finally:
+        close = getattr(response.body_iterator, "aclose", None)
+        if close is not None:
+            await close()
+
+
 async def serve_presigned_download(request: Request, url: str, identity: dict) -> Response:
     """Proxy OBS's signed GET; no Gateway/AgentServer shared signing key."""
     try:
@@ -466,7 +485,10 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
                 payload = json.loads(response.body)
                 code = payload.get("code")
                 return Rejected(str(code) if code else "", str(payload.get("error") or "upload read failed"))
-            content = wrap_stream(response.body_iterator) if isinstance(response, StreamingResponse) else response.body
+            content = (
+                wrap_stream(_observed_file_stream(response))
+                if isinstance(response, StreamingResponse) else response.body
+            )
             response_headers = dict(response.headers)
             native_result = FileRead(content, {"status_code": response.status_code, "headers": response_headers,
                                                "media_type": response.media_type or "application/octet-stream"})
