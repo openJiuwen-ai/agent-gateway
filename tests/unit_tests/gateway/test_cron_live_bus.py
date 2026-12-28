@@ -105,6 +105,34 @@ def test_clear_and_reuse_session_does_not_inherit_old_deadline(monkeypatch) -> N
     assert queue.empty()
 
 
+def test_remote_only_live_window_expires_after_last_viewer_leaves(monkeypatch) -> None:
+    from agent_gateway.cron.delivery.live_bus import _encode_wire
+
+    bus, clock = _local_replay(monkeypatch)
+    frame = {"event": "chat.final", "payload": {"live_seq": 1}}
+    wire = _encode_wire(origin="other-pod", frame=frame)
+    first = bus.subscribe("remote", replay=False)
+    second = bus.subscribe("remote", replay=False)
+    bus._consume_redis_bridge_message("remote", wire)
+    assert first.get_nowait() == second.get_nowait() == frame
+    bus.unsubscribe("remote", first)
+    clock.now = 20
+    bus.subscribe("other", replay=False)
+    bus._consume_redis_bridge_message("remote", wire)
+    assert second.empty()
+    bus.unsubscribe("remote", second)
+
+    clock.now = 29
+    early = bus.subscribe("remote", replay=False)
+    bus._consume_redis_bridge_message("remote", wire)
+    assert early.empty()
+    bus.unsubscribe("remote", early)
+    clock.now = 39
+    late = bus.subscribe("remote", replay=False)
+    bus._consume_redis_bridge_message("remote", wire)
+    assert late.get_nowait() == frame
+
+
 def test_live_window_evicts_oldest_distinct_frame_for_all_viewers() -> None:
     bus = CronLiveBus(replay_size=1)
     sid = "cron_fifo"
@@ -237,9 +265,45 @@ def test_redis_backlog_also_marks_replayed_frames(monkeypatch) -> None:
         client.lrange.return_value = [_encode_wire(origin="other-pod", frame=frame)]
         monkeypatch.setattr("agent_gateway.cron.delivery.live_bus._redis_client", lambda: client)
         bus = CronLiveBus()
-        queue = asyncio.Queue()
-        await bus._redis_replay_into("cron_remote_replay", queue, set())
-        assert await queue.get() == {**frame, "replay": True}
+        monkeypatch.setattr(bus, "_ensure_redis_bridge", AsyncMock())
+        sid = "cron_remote_replay"
+        queue = bus.subscribe(sid)
+        assert await asyncio.wait_for(queue.get(), timeout=1) == {**frame, "replay": True}
+        bus.unsubscribe(sid, queue)
+        assert sid in bus._replay_deadline
+
+    asyncio.run(_run())
+
+
+def test_late_redis_replay_cannot_mark_a_replacement_viewers_frame_seen(monkeypatch) -> None:
+    from agent_gateway.cron.delivery.live_bus import _encode_wire
+
+    async def _run() -> None:
+        frame = {"event": "chat.final", "payload": {"live_seq": 1}}
+        wire = _encode_wire(origin="other-pod", frame=frame)
+        reading = asyncio.get_running_loop().create_future()
+        release = asyncio.Event()
+
+        async def backlog(*args):
+            reading.set_result(asyncio.current_task())
+            await release.wait()
+            return [wire]
+
+        client = SimpleNamespace(lrange=backlog)
+        monkeypatch.setattr("agent_gateway.cron.delivery.live_bus._redis_client", lambda: client)
+        bus = CronLiveBus()
+        monkeypatch.setattr(bus, "_ensure_redis_bridge", AsyncMock())
+        sid = "remote"
+        old = bus.subscribe(sid)
+        replay = await asyncio.wait_for(reading, timeout=1)
+        bus.unsubscribe(sid, old)
+        current = bus.subscribe(sid, replay=False)
+        release.set()
+        await asyncio.wait_for(replay, timeout=1)
+        bus._consume_redis_bridge_message(sid, wire)
+        assert old.empty()
+        assert current.get_nowait() == frame
+        bus.unsubscribe(sid, current)
 
     asyncio.run(_run())
 

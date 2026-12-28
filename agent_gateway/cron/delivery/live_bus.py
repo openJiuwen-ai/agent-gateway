@@ -306,6 +306,9 @@ class CronLiveBus:
         if not sid:
             return queue
         self._prune_expired_replay()
+        # Register before scheduling Redis replay, including with an eager task factory.
+        self._subscribers.setdefault(sid, set()).add(queue)
+        self._replay_deadline.pop(sid, None)
         if replay:
             # ``_seen`` only dedupes delivery to subscribers attached at publish
             # time, so it must not swallow a replay: when the effect rebuilds or
@@ -324,8 +327,6 @@ class CronLiveBus:
                 if task is not None and not task.done():
                     self._queue_seen[queue] = OrderedDict()
                     task.add_done_callback(lambda _: self._queue_seen.pop(queue, None))
-        self._subscribers.setdefault(sid, set()).add(queue)
-        self._replay_deadline.pop(sid, None)
         self._schedule(self._ensure_redis_bridge(sid))
         return queue
 
@@ -338,8 +339,8 @@ class CronLiveBus:
         self._queue_seen.pop(queue, None)
         if not bucket:
             self._subscribers.pop(sid, None)
-            # Keep replay briefly so a reconnect / slow run-now still catches up.
-            if sid in self._replay:
+            # A subscriber-only replica remembers Redis frames without a local replay buffer.
+            if sid in self._replay or sid in self._seen:
                 self._renew_replay_deadline(sid)
             self._stop_redis_bridge(sid)
 
@@ -524,6 +525,9 @@ class CronLiveBus:
             )
             # 订阅前的本地缓冲已由 subscribe() 同步回放；这里再读 _replay 会把
             # 订阅后已实时投递的帧重复入队，因此直接返回。
+            return
+        # A disconnected viewer must not suppress live frames for its replacement.
+        if queue not in self._subscribers.get(sid, ()):
             return
         for raw in items:
             decoded = _decode_wire(raw)
