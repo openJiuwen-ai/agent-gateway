@@ -333,6 +333,7 @@ async def test_web_channel_keeps_http_and_websocket_without_mtls(
     async def websocket_probe(channel, websocket):
         await websocket.accept()
         await websocket.send_text("connected")
+        await websocket.close()
 
     monkeypatch.setenv("JIUWENSWARM_EDITION", edition)
     monkeypatch.setenv("JIUWENSWARM_LINK_MTLS_MODE", mode)
@@ -355,6 +356,8 @@ async def test_web_channel_keeps_http_and_websocket_without_mtls(
                 assert response.json() == {"ok": True}
         async with connect(f"ws://{authority}/ws") as websocket:
             assert await asyncio.wait_for(websocket.recv(), 5) == "connected"
+            await asyncio.wait_for(websocket.wait_closed(), 5)
+            assert websocket.close_code == 1000
 
 
 @pytest.fixture
