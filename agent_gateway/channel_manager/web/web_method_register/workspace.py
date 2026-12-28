@@ -812,7 +812,7 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
 
     async def _delete(ws, req_id, params, session_id, user_id=None):
         from agent_gateway.extensions_v2.business_models import (
-            BusinessContext, ControlApplied, ControlInput, ControlValue, Rejected,
+            BusinessContext, ControlApplied, ControlInput, ControlOperation, ControlValue, Rejected,
         )
         from agent_gateway.extensions_v2.business_runtime import invoke_business
 
@@ -888,7 +888,7 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
         try:
             result = await invoke_business(
                 "gateway.southbound_control",
-                ControlInput(context, ReqMethod.WORKSPACE_ENTRIES_DELETE.value, p),
+                ControlInput(context, ControlOperation.WORKSPACE_ENTRIES_DELETE, p),
                 native,
             )
         except Exception as exc:  # noqa: BLE001

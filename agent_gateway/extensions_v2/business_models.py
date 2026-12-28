@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
 
 
@@ -360,10 +361,16 @@ class SignedAccess:
     metadata: Mapping[str, Any] = field(default_factory=_mapping)
 
 
+class ControlOperation(StrEnum):
+    PATH_SELECT_DIRECTORY = "path.select_directory"
+    WORKSPACE_ENTRIES_DELETE = "workspace.entries.delete"
+    BROWSER_RUNTIME_RESTART = "browser.runtime_restart"
+
+
 @dataclass(frozen=True, slots=True)
 class ControlInput:
     context: BusinessContext
-    operation: str
+    operation: ControlOperation | str
     args: Mapping[str, Any] = field(default_factory=_mapping)
     target: TargetSpec | None = None
 
