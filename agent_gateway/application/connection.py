@@ -78,8 +78,8 @@ async def _connect_with_retry(
         # Allow roughly 60s for the local AgentServer to start at a 0.25s cadence.
         max_retries = max(max_retries, 240)
     for attempt in range(1, max_retries + 1):
-        # 先 TCP 探测: 端口未通则不浪费一次 WS 握手, 直接进入退避等待.
-        if not _tcp_ready(timeout=0.05 if local_agent else 0.5):
+        # DNS 和 TCP 连接均可能阻塞。即使首连任务被取消，也由探测线程关闭套接字。
+        if not await asyncio.to_thread(_tcp_ready, timeout=0.05 if local_agent else 0.5):
             if attempt >= max_retries:
                 logger.error(
                     "[App] connect AgentServer failed after %d tries: port %s not listening  uri=%s",
