@@ -18,6 +18,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+from agent_gateway.telemetry import unsampled_background_trace
+
 logger = logging.getLogger(__name__)
 
 # 轮询间隔(秒):summary 层的默认刷新周期
@@ -817,7 +819,8 @@ class GitDiffWatcherRegistry:
                     )
                     return
                 wake_events = [w.wake_event for w in watches]
-                await self._compute_and_push(project_id, watches)
+                with unsampled_background_trace("gw.git.diff.poll", channel="web"):
+                    await self._compute_and_push(project_id, watches)
                 consecutive_errors = 0
                 # 等待:任一 wake_event set 或超时(取消 pending 避免任务泄漏)
                 wake_tasks = [asyncio.ensure_future(e.wait()) for e in wake_events]

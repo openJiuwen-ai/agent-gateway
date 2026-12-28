@@ -205,7 +205,7 @@ async def test_rejected_replacement_refreshes_startup_trace(tmp_path, monkeypatc
 @pytest.mark.parametrize("method,flags", [("chat.send", "01"), ("session.list", "00")])
 async def test_resumed_create_uses_resuming_request_trace(tmp_path, monkeypatch, exporter, method, flags, cancel_on):
     """The first POST owns startup context. A replay must preserve its exact body."""
-    async with _network(tmp_path, monkeypatch) as (router, _, _, _):
+    async with _network(tmp_path, monkeypatch) as (router, messages, handshakes, _):
         interrupted = None
         send = router._control.http.send
 
@@ -243,17 +243,40 @@ async def test_resumed_create_uses_resuming_request_trace(tmp_path, monkeypatch,
         if cancel_on == "GET":
             _, tid, parent, sampled = json.loads(replay.content)["env"]["TRACEPARENT"].split("-")
             assert tid == second.trace_id
-            assert (int(sampled, 16) & 1) == int(flags, 16)
-            if flags == "01":
-                assert exported[parent] == "gw.agent.create"
+            assert int(sampled, 16) & 1
+            assert exported[parent] == "gw.agent.create"
+        # Creation is traced even for session.list. Its handshake and delivery stay unsampled.
+        assert handshakes[0][1]["traceparent"].endswith(f"-{flags}")
+        assert int(messages[0]["traceparent"][-2:], 16) & 1 == int(flags, 16)
         for request in router.test_api.requests:
             _, trace_id, parent_id, sampled = request.headers["traceparent"].split("-")
-            assert (trace_id, sampled) == (second.trace_id, flags)
-            assert UUID(request.headers["x-trace-id"]).hex == second.trace_id
-            if flags == "01":
-                assert exported[parent_id] in {"adx.control.request", "adx.environment.wait"}
+            assert trace_id == UUID(request.headers["x-trace-id"]).hex == second.trace_id
+            if sampled == "00":
+                assert flags == "00" and request.method == "GET"
             else:
-                assert not exported
+                assert sampled == "01"
+                assert exported[parent_id] in {"adx.control.request", "adx.environment.wait"}
+
+
+@pytest.mark.asyncio
+async def test_background_read_keeps_startup_parent_but_not_delivery(tmp_path, monkeypatch, exporter):
+    async with _network(tmp_path, monkeypatch) as (router, messages, handshakes, _):
+        with telemetry.unsampled_background_trace("gw.git.diff.poll", channel="web"):
+            query = _request()
+            query.method = "project.git.diff_status"
+            assert (await router.send_request(query)).ok
+        await asyncio.gather(*router._background_tasks)
+
+        body, = router.test_api.creates
+        _, tid, pid, flags = body["env"]["TRACEPARENT"].split("-")
+        assert int(flags, 16) & 1
+        spans = exporter.get_finished_spans()
+        create, = (s for s in spans if s.name == "gw.agent.create")
+        assert create.parent is None
+        assert (int(tid, 16), int(pid, 16)) == (create.context.trace_id, create.context.span_id)
+        assert handshakes[0][1]["traceparent"].endswith("-00")
+        assert int(messages[0]["traceparent"][-2:], 16) & 1 == 0
+        assert not any(s.name in {"gw.e2a.request", "gw.agent.request"} for s in spans)
 
 
 @pytest.mark.asyncio
@@ -489,6 +512,27 @@ async def test_adx_calls_own_a_client_span(monkeypatch, tmp_path, exporter):
     assert [by_span_id[r.headers["traceparent"].split("-")[2]].name for r in requests] == [
         "adx.control.request", "adx.control.request", "adx.environment.wait",
     ]
+
+
+@pytest.mark.parametrize("method,flags", [("chat.send", "01"), ("session.list", "00")])
+async def test_instance_lookup_after_writer_stops(monkeypatch, exporter, method, flags):
+    response = httpx.Response(200, json=[{"id": "test-alice", "tenant_id": "appliance"}])
+    client = AdxControlClient(_config(monkeypatch), transport=httpx.MockTransport(lambda _: response))
+    owner = telemetry.start_request_trace("r", method, channel="web", connection_id="c")
+    try:
+        with telemetry.bind_request_trace(owner):
+            owner.finish("incomplete", reason="writer_stopped")
+            await client.get_agent_info("test-alice")
+    finally:
+        await client.close()
+
+    _, trace_id, parent_id, sampled = response.request.headers["traceparent"].split("-")
+    assert (trace_id, sampled) == (owner.trace_id, flags)
+    if flags == "01":
+        query, = (s for s in exporter.get_finished_spans() if s.name == "adx.control.request")
+        assert parent_id == f"{query.context.span_id:016x}"
+    else:
+        assert not exporter.get_finished_spans()
 
 
 @pytest.mark.parametrize("method,explicit", [("chat.send", None), (None, None), (None, TRACE_HEX)])
