@@ -16,6 +16,8 @@ from .persistence import (
     apply_template_update,
     create_template_via_service,
     delete_template_row,
+    finish_template_update,
+    prepare_template_update,
 )
 from .template_id import normalize_template_id
 
@@ -115,20 +117,12 @@ class ModelTemplateService:
         template_id: str,
         updates: dict[str, Any],
     ) -> None:
-        if template_id is None:
-            raise ValueError("model_templates.update requires template_id")
-        if not isinstance(updates, dict) or not updates:
-            raise ValueError("model_templates.update requires non-empty updates")
-        req = ModelTemplateUpdateRequest.model_validate(updates)
-        tid = normalize_template_id(template_id)
+        tid, req = prepare_template_update(
+            _TABLE, template_id, updates, ModelTemplateUpdateRequest.model_validate,
+        )
         repo = require_enterprise_repository(_TABLE)
         row = await update_model_template(repo, tid, req)
-        if row is None:
-            raise ValueError(f"model template template_id={tid!r} not found")
-        logger.info(
-            "[ManagerConfigReceiver] model_templates update template_id=%s",
-            tid,
-        )
+        finish_template_update(_TABLE, tid, row, logger=logger)
 
     async def delete(self, template_id: str) -> None:
         if template_id is None:
