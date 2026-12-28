@@ -9,7 +9,6 @@ import logging
 import os
 import time
 import uuid
-from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -35,6 +34,7 @@ from agent_gateway.southbound.client import (
     clone_envelope,
 )
 from agent_gateway.southbound.data.push_hub import EndpointPushPool
+from agent_gateway.southbound.orchestration.delegated.rpc_origins import RpcOriginTable, _RpcOrigin
 
 if TYPE_CHECKING:
     from openjiuwen_runtime.foundation.security.link_profile import LinkProfile
@@ -44,8 +44,6 @@ logger = logging.getLogger(__name__)
 _ROUTE_ATTEMPTS = 3
 _TOUCH_INTERVAL_SECONDS = 20.0
 _KEEPALIVE_MAX_BACKOFF_SHIFT = 3
-_RPC_ORIGIN_TTL_SECONDS = 30 * 60
-_MAX_RPC_ORIGINS = 8192
 # Upper bound for team busy-hold after processing_status_deferred. Prevents a
 # leaked hold (interrupt/error/AS crash with no terminal frame) from touching
 # forever. Follow-up deferred frames refresh the deadline.
@@ -339,12 +337,6 @@ def _may_resend(exc: BaseException, method: str) -> bool:
     return str(method or "") in _IDEMPOTENT_RESEND_METHODS
 
 
-@dataclass(frozen=True)
-class _RpcOrigin:
-    base_url: str
-    expires_at: float
-
-
 @dataclass
 class _StreamKeepalive:
     task: asyncio.Task[None]
@@ -388,7 +380,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
         self._on_server_push: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         self._push_pool = EndpointPushPool(lambda: http_factory(retry_push_connect=False))
         self._pod_clients = self._push_pool.clients  # compatibility with readiness observers
-        self._rpc_origins: OrderedDict[tuple[str, str], _RpcOrigin] = OrderedDict()
+        self._rpc_origins = RpcOriginTable(logger)
         self._last_rebind_warn = 0.0   # rebind 降级告警节流（滚动期旧 runtime 404 防刷屏）
         # session_id → active stream tokens and their AgentServer URLs.
         # 长工具无 chunk 时
@@ -407,23 +399,6 @@ class DelegatedAgentClient(SouthboundAgentClient):
     ) -> None:
         self._on_server_push = handler
 
-    def _prune_rpc_origins(self, now: float) -> None:
-        while self._rpc_origins:
-            oldest = next(iter(self._rpc_origins.values()))
-            if oldest.expires_at > now:
-                break
-            self._rpc_origins.popitem(last=False)
-
-    def _remember_rpc_origin(self, key: tuple[str, str], base_url: str) -> _RpcOrigin:
-        now = time.monotonic()
-        self._prune_rpc_origins(now)
-        origin = _RpcOrigin(base_url, now + _RPC_ORIGIN_TTL_SECONDS)
-        self._rpc_origins[key] = origin
-        self._rpc_origins.move_to_end(key)
-        if len(self._rpc_origins) > _MAX_RPC_ORIGINS:
-            self._rpc_origins.popitem(last=False)
-        return origin
-
     async def _handle_pod_push(self, base_url: str, wire: dict[str, Any]) -> None:
         from e2a.wire_codec import parse_agent_server_wire_chunk
 
@@ -434,7 +409,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
         payload = chunk.payload if isinstance(chunk.payload, dict) else {}
         rpc = payload.get("jsonrpc", payload)
         key = None
-        origin = None
+        origin: _RpcOrigin | None = None
         if isinstance(rpc, dict) and rpc.get("id") is not None and rpc.get("method"):
             # session_id 与读取侧（acp.tool_response 分支）同口径：先取推送
             # wire 顶层，缺失时回退 payload（部分 Pod 推送帧不带顶层键）。
@@ -442,12 +417,12 @@ class DelegatedAgentClient(SouthboundAgentClient):
                 _first_text(wire.get("session_id"), payload.get("session_id")),
                 str(rpc["id"]),
             )
-            origin = self._remember_rpc_origin(key, base_url)
+            origin = self._rpc_origins.remember(key, base_url)
         try:
             await handler(wire)
         except BaseException:
-            if key is not None and self._rpc_origins.get(key) is origin:
-                self._rpc_origins.pop(key, None)
+            if key is not None and origin is not None:
+                self._rpc_origins.rollback(key, origin)
             raise
 
     async def _ensure_pod_push(self, base_url: str) -> None:
@@ -537,31 +512,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
                 _first_text(envelope.session_id, params.get("session_id")),
                 str(params["jsonrpc_id"]) if params.get("jsonrpc_id") is not None else "",
             )
-            now = time.monotonic()
-            origin = self._rpc_origins.pop(key, None)
-            self._prune_rpc_origins(now)
-            if origin is None and key[1]:
-                # Only use the legacy fallback when one side lacks a session ID.
-                # A stale/evicted reply with an explicit session must not consume
-                # an unrelated session's remaining origin with the same RPC ID.
-                matches = [candidate for candidate in self._rpc_origins if candidate[1] == key[1]]
-                if len(matches) > 1:
-                    # JSON-RPC IDs are only unique within their session. An ambiguous
-                    # reply must not pick an arbitrary tenant or drop another session.
-                    logger.error(
-                        "[RuntimeRouted] reverse RPC origin ambiguous: "
-                        "jsonrpc_id=%s candidates=%s",
-                        key[1],
-                        sorted(self._rpc_origins[c].base_url for c in matches),
-                    )
-                    raise RuntimeError(
-                        "Reverse RPC origin Pod is ambiguous: "
-                        f"jsonrpc_id={key[1]} candidates={len(matches)}"
-                    )
-                if matches and not (key[0] and matches[0][0]):
-                    origin = self._rpc_origins.pop(matches[0])
-            if origin is None or origin.expires_at <= now:
-                raise RuntimeError("Reverse RPC origin Pod is unavailable")
+            origin = self._rpc_origins.consume(key)
             return await self._http.send_request(
                 envelope, base_url=origin.base_url, timeout=timeout,
             )
@@ -1223,9 +1174,8 @@ class DelegatedAgentClient(SouthboundAgentClient):
                     _add(value)
             else:
                 _add(streams)
-        self._prune_rpc_origins(time.monotonic())
-        for origin in self._rpc_origins.values():
-            _add(getattr(origin, "base_url", origin))
+        for base_url in self._rpc_origins.active_base_urls():
+            _add(base_url)
         return sorted(bases)
 
     async def broadcast_request(
