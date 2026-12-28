@@ -5,7 +5,7 @@ type: F
 author: mingo007
 author_email: maoqiming1@huawei.com
 modules: [channel_manager/web, extensions_v2]
-files: [agent_gateway/channel_manager/web/extension_package_handlers.py, tests/unit_tests/gateway/extensions_v2/test_management_sync.py]
+files: [agent_gateway/channel_manager/web/extension_package_handlers.py, agent_gateway/extensions_v2/management/local_cli.py, tests/unit_tests/gateway/extensions_v2/test_management_sync.py]
 designs: []
 design_note: 单一 helper 的任务所有权修复，不改变管理接口、响应格式或 AgentServer 契约，因此无需独立设计。
 ---
@@ -41,3 +41,17 @@ design_note: 单一 helper 的任务所有权修复，不改变管理接口、�
 - 已证明范围：helper 被取消时会取消并等待内部 proxy task 完成清理，重复取消不会打断 drain；未正常传播的任务异常会留下告警，普通组合包管理和相邻扩展管理路径保持通过。
 - 未覆盖范围：本地回归使用缓存的 `openjiuwen 0.1.22` 代替仓库钉住版本，完整依赖矩阵由 CI 验证；未进行真实容器安装联调。
 - 已知遗留：无。
+
+## 2026-12-28：本机 CLI 安装入口
+
+上述 Web 入口的决策继续有效。CLI 通过 `fetch_agent_unary` 取得结果而非写回 Web 响应，因此在
+`local_cli.py` 内沿用相同的任务归属规则，不依赖 Web 私有 helper。见[中断证据](../bugfix/extensions_v2/B_20261228_2139_cli-install-forwarding.md)。
+轮询和成员同步期间接到取消时，处理器只发出一次转发取消请求，再使用不会向子任务传播取消的
+`asyncio.wait` 等待其结束，记录未被消费的异常后重新抛出首次取消。正常安装保留 0.5 秒轮询和成功后的同步，
+其他操作不经过轮询。没有为每次轮询新增任务，也没有把转发交给后台恢复任务。
+
+在 `974299ddd` 加本次修改的 Windows / Python 3.14 环境中，`python -m pytest --no-cov` 选择
+`test_management_sync.py`、`test_gateway_review_hardening.py`、`test_gateway_package_management.py`
+及 `test_e2a_proxy{,_trace,_reconnect}.py`，203 通过，1 项因不能创建符号链接跳过。
+本机回环通过 `LocalControl` 和真实 E2A 代理、使用模拟 AgentServer 客户端验证安装、重载回执及处理器取消后的清理，
+活动处理器归零。未安装真实组合包；转发、轮询或关闭流程变化后需重验。
