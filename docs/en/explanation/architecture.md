@@ -114,6 +114,10 @@ bot's bindings or an empty list. Handling or rejecting a request skips the defau
 Enterprise direct connections support reconnection without sharing local directories or restarting
 the AgentServer process.
 
+Trace target selection and request delivery in [static/client.py](../../../agent_gateway/southbound/orchestration/static/client.py).
+In the personal edition, [static/recovery.py](../../../agent_gateway/southbound/orchestration/static/recovery.py) handles terminal instance failures when a `restart_agentserver` callback is configured.
+Each recovery attempt requests at most one restart. The client rejects new requests until the replacement is ready and does not replay them afterward.
+
 ### Upgrading extensions and choosing a client
 
 [mode.py](../../../agent_gateway/southbound/orchestration/mode.py) reads the client mode and validates configuration and extension registration.
