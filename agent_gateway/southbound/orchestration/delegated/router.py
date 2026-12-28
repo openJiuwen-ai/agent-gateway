@@ -10,7 +10,8 @@ import os
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -21,6 +22,8 @@ from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 
 from agent_gateway.common.request_identity import web_routing_identity
+from agent_gateway.extensions_v2.business_models import AuthorizationInput, Authorized, BusinessContext, Rejected
+from agent_gateway.extensions_v2.business_runtime import invoke_business
 from agent_gateway.southbound.control.interfaces import TargetControl, TargetRequest
 from agent_gateway.southbound.control.runtime import (
     FatalRouteError,
@@ -205,41 +208,58 @@ def _origin_http_base(raw: Any) -> str | None:
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
+def _envelope_routing_identity(envelope: Any) -> tuple[str, str, str]:
+    """Derive the envelope routing identity before defaults and authorization."""
+    params = envelope.params if isinstance(envelope.params, dict) else {}
+    raw_ctx = getattr(envelope, "channel_context", None)
+    ctx = raw_ctx if isinstance(raw_ctx, dict) else {}
+    # Web 进站把 group_id/bot_id 放在 channel_context.routing，不摊到顶层。
+    # session.create 不走聊天授权，这里必须自己读 routing，否则 group 会落到
+    # default，企业版按组织准入的 scope 匹配不上，创建对话直接失败。
+    routed = web_routing_identity(ctx)
+    user_id = _first_text(
+        getattr(envelope, "user_id", None),
+        params.get("user_id"),
+        _from_maps("user_id", params, ctx),
+        routed.get("user_id"),
+    )
+    group_id = (
+        _from_maps("group_id", params, ctx)
+        or routed.get("group_id")
+        or _first_text(getattr(envelope, "chat_id", None))
+    )
+    bot_id = _from_maps("bot_id", params, ctx) or routed.get("bot_id")
+    if not bot_id:
+        bot_id = _from_maps("app_id", params, ctx)
+    agent_ref = getattr(envelope, "agent_ref", None)
+    if not bot_id and isinstance(agent_ref, dict):
+        bot_id = _first_text(
+            agent_ref.get("bot_id"),
+            agent_ref.get("agent_id"),
+            agent_ref.get("id"),
+        )
+    if not bot_id:
+        bot_id = _first_text(getattr(envelope, "agent_id", None))
+    return group_id or "", bot_id or "", user_id or ""
+
+
+def _route_session_id(envelope: Any, group_id: str, bot_id: str, user_id: str | None) -> str | None:
+    """Resolve the routing session key shared by authorization and dispatch."""
+    params = envelope.params if isinstance(envelope.params, dict) else {}
+    session_id = _first_text(getattr(envelope, "session_id", None), params.get("session_id"))
+    if not session_id and group_id and bot_id:
+        session_id = f"{group_id}:{bot_id}:{user_id or '_'}"
+    return session_id
+
+
 def identity_from_envelope(
     envelope: E2AEnvelope,
     *,
     authorized_identity: tuple[str, str, str] | None = None,
 ) -> tuple[str, str, str, str, str | None]:
     """返回 ``session_id, group_id, bot_id, request_id, user_id``。"""
-    params = envelope.params if isinstance(envelope.params, dict) else {}
-    ctx = envelope.channel_context if isinstance(envelope.channel_context, dict) else {}
-    # Web 进站把 group_id/bot_id 放在 channel_context.routing，不摊到顶层。
-    # session.create 不走聊天授权，这里必须自己读 routing，否则 group 会落到
-    # default，企业版按组织准入的 scope 匹配不上，创建对话直接失败。
-    routed = web_routing_identity(ctx)
     request_id = _first_text(envelope.request_id)
-    user_id = _first_text(
-        envelope.user_id,
-        params.get("user_id"),
-        _from_maps("user_id", params, ctx),
-        routed.get("user_id"),
-    ) or None
-    group_id = (
-        _from_maps("group_id", params, ctx)
-        or routed.get("group_id")
-        or _first_text(envelope.chat_id)
-    )
-    bot_id = _from_maps("bot_id", params, ctx) or routed.get("bot_id")
-    if not bot_id:
-        bot_id = _from_maps("app_id", params, ctx)
-    if not bot_id and isinstance(envelope.agent_ref, dict):
-        bot_id = _first_text(
-            envelope.agent_ref.get("bot_id"),
-            envelope.agent_ref.get("agent_id"),
-            envelope.agent_ref.get("id"),
-        )
-    if not bot_id:
-        bot_id = _first_text(envelope.agent_id)
+    group_id, bot_id, user_id = _envelope_routing_identity(envelope)
     # 如果 envelope 没带 group_id/bot_id/user_id，用默认值 route 到 wildcard scope
     if not user_id:
         user_id = "default"
@@ -264,9 +284,7 @@ def identity_from_envelope(
     # 授权身份必须在合成 session key 前生效，不能仅覆盖最终路由参数。
     elif authorized_identity is not None:
         group_id, bot_id, user_id = authorized_identity
-    session_id = _first_text(envelope.session_id, params.get("session_id"))
-    if not session_id and group_id and bot_id:
-        session_id = f"{group_id}:{bot_id}:{user_id or '_'}"
+    session_id = _route_session_id(envelope, group_id, bot_id, user_id)
     if not (session_id and group_id and bot_id and request_id):
         raise FatalRouteError(
             "route requires session_id/group_id/bot_id/request_id on envelope",
@@ -355,6 +373,36 @@ class _StreamKeepalive:
 class _BusyHoldState:
     key: tuple[str, str, str, str | None]
     expires_at: float  # time.monotonic() deadline
+
+
+# Transport resources never enter a business input (see ``_dispatch_input``).
+_TRANSPORT_PARAM_KEYS = frozenset({"relay_session"})
+_HOST_PARAM_KEYS = _TRANSPORT_PARAM_KEYS | frozenset({
+    "user_id", "group_id", "bot_id", "gateway_id", "app_id", "agent_id", "chat_id", "session_id",
+})
+
+
+def _authorization_params(params: Any) -> Any:
+    if params is None:
+        return {}
+    if not isinstance(params, Mapping):
+        return params
+    return {
+        key: value for key, value in params.items()
+        if key not in _TRANSPORT_PARAM_KEYS
+    }
+
+
+def _authorization_envelope_params(envelope: Any, params: Any) -> dict[str, Any]:
+    host = getattr(envelope, "params", None)
+    host = host if isinstance(host, Mapping) else {}
+    merged = dict(params) if isinstance(params, Mapping) else {}
+    for key in _HOST_PARAM_KEYS:
+        if key in host:
+            merged[key] = host[key]
+        else:
+            merged.pop(key, None)
+    return merged
 
 
 class DelegatedRouter(SouthboundAgentClient):
@@ -526,11 +574,85 @@ class DelegatedRouter(SouthboundAgentClient):
             payload={},
         )
 
+    async def _authorize_business(self, envelope: E2AEnvelope) -> tuple[str, str, str] | None:
+        raw_context = getattr(envelope, "channel_context", None)
+        ctx = raw_context if isinstance(raw_context, dict) else {}
+        routing = web_routing_identity(ctx)
+        user_id = getattr(envelope, "user_id", None)
+        principal = routing.get("user_id") or user_id or None
+        method = str(getattr(envelope, "method", None) or "")
+        params = getattr(envelope, "params", {})
+        channel = getattr(envelope, "channel", None)
+        # Authorization must see the same session the request is routed to:
+        # params.session_id fallback and the identity-synthesized session key.
+        from agent_gateway.extensions.runtime_management_extension.invoke_ids import (
+            routing_triple_from_envelope,
+        )
+        route_group, route_bot, route_user = routing_triple_from_envelope(envelope)
+        if not (route_group and route_bot and route_user):
+            fallback_group, fallback_bot, fallback_user = _envelope_routing_identity(envelope)
+            route_group = route_group or fallback_group or "default"
+            route_bot = route_bot or fallback_bot or "default"
+            route_user = route_user or fallback_user or "default"
+        session_id = _route_session_id(envelope, route_group, route_bot, route_user)
+        context = BusinessContext(
+            protocol=str(channel or "web"),
+            phase="authorization",
+            principal_id=principal,
+            tenant_id=routing.get("group_id"),
+            session_id=session_id,
+            provenance="transport" if principal else "anonymous",
+            attributes={"routing": dict(routing)},
+        )
+        pending = AuthorizationInput(
+            context,
+            method,
+            {"session_id": session_id, "params": _authorization_params(params)},
+        )
+        original_params = pending.resource["params"]
+        authorized_identity = None
+        authorized_params = None
+        native_called = False
+        native_error = None
+
+        async def native(current: AuthorizationInput) -> Authorized | Rejected:
+            nonlocal authorized_identity, authorized_params, native_called, native_error
+            if not native_called:
+                native_called = True
+                try:
+                    resource = current.resource if isinstance(current.resource, Mapping) else {}
+                    current_params = resource.get("params", original_params)
+                    if current_params != original_params and isinstance(current_params, Mapping):
+                        final_params = _authorization_envelope_params(envelope, current_params)
+                        authorized_params = final_params
+                        auth_envelope = copy(envelope)
+                        auth_envelope.params = final_params
+                    else:
+                        auth_envelope = envelope
+                    authorized_identity = await self._authorize(auth_envelope)
+                except BaseException as exc:  # noqa: BLE001 - preserve native authorizer failure
+                    native_error = exc
+                    raise
+            if native_error is not None:
+                raise native_error
+            return Authorized()
+
+        decision = await invoke_business("gateway.authorization_decide", pending, native)
+        if native_error is not None:
+            raise native_error
+        if isinstance(decision, Rejected):
+            raise FatalRouteError(decision.message, code=decision.code)
+        if not native_called:
+            await native(pending)
+        if authorized_params is not None:
+            envelope.params = authorized_params
+        return authorized_identity
+
     async def _send_request_native(
         self, envelope: E2AEnvelope, *, timeout: float | None = None,
     ) -> AgentResponse:
         self._ensure_connected()
-        authorized_identity = await self._authorize(envelope)
+        authorized_identity = await self._authorize_business(envelope)
         if envelope.method == "acp.tool_response":
             params = envelope.params or {}
             key = (
@@ -724,7 +846,7 @@ class DelegatedRouter(SouthboundAgentClient):
     ) -> AsyncIterator[AgentResponseChunk]:
         self._ensure_connected()
         try:
-            authorized_identity = await self._authorize(envelope)
+            authorized_identity = await self._authorize_business(envelope)
         except asyncio.CancelledError as exc:
             _mark_undispatched(envelope, exc)
             raise
