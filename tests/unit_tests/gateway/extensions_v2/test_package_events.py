@@ -539,9 +539,12 @@ async def test_gateway_member_install_skips_core_dependency_wait(tmp_path: Path)
 
 
 @pytest.mark.asyncio
-async def test_sync_does_not_load_a_member_of_an_inactive_bundle(tmp_path: Path) -> None:
+@pytest.mark.parametrize("prepared", [False, True])
+async def test_sync_does_not_load_a_member_of_an_inactive_bundle(tmp_path: Path, prepared: bool) -> None:
     install_dir = tmp_path / "extension_pkgs"
     store = ExtensionInstallState.for_install_dir(install_dir)
+    if prepared:
+        store.shared.update(lambda data: data.update(schema_version=2, packages=[]))
     manager = FakeManager()
     manager.install_dir = install_dir
     root = _bundle_member(store, install_dir, "demo.gw")
@@ -551,8 +554,70 @@ async def test_sync_does_not_load_a_member_of_an_inactive_bundle(tmp_path: Path)
 
     assert ("install", "demo.gw") not in manager.calls
     member = store.get_bundle_member("demo.bundle", "2.0.0", "demo.gw")
-    assert member is not None and member.active is False and member.status == "standby"
+    assert member is not None and member.enabled and not member.active
+    assert member.status == ("disabled" if prepared else "standby")
+    assert store.active_instance("demo.gw") is None
     assert root.is_dir()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "enabled"), [("pending", True), ("active", False)])
+async def test_sync_clears_unclaimed_runtime_state_of_a_stopped_bundle(
+    tmp_path: Path, status: str, enabled: bool,
+) -> None:
+    from agent_gateway.extensions_v2.runtime import _has_pending_gateway_work
+
+    install_dir = tmp_path / "extension_pkgs"
+    store = ExtensionInstallState.for_install_dir(install_dir)
+    store.shared.update(lambda data: data.update(schema_version=2, packages=[]))
+    _bundle_member(store, install_dir, "demo.gw", status=status, enabled=enabled, active=False)
+    store.deactivate_bundle("demo.bundle", "2.0.0")
+    manager = FakeManager()
+    manager.install_dir = install_dir
+
+    await containers.sync_members(manager, store, _trigger(manager, store))
+
+    member = store.get_bundle_member("demo.bundle", "2.0.0", "demo.gw")
+    assert member is not None and not member.active and member.status == "disabled"
+    assert member.enabled is enabled
+    assert ("install", "demo.gw") not in manager.calls
+    assert not _has_pending_gateway_work(store)
+    assert containers.frontend_status(store, store.get_bundle("demo.bundle")) == "disabled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent_active", [False, True])
+async def test_member_release_does_not_overwrite_a_concurrent_bundle_enable(
+    tmp_path: Path, parent_active: bool,
+) -> None:
+    install_dir = tmp_path / "extension_pkgs"
+    state = ExtensionInstallState.for_install_dir(install_dir)
+    state.shared.update(lambda data: data.update(schema_version=2, packages=[]))
+    root = _bundle_member(state, install_dir, "demo.gw", active=False, status="pending")
+    state.deactivate_bundle("demo.bundle", "2.0.0")
+    bundle = state.get_bundle("demo.bundle", "2.0.0")
+    assert bundle is not None and not bundle.active and not bundle.member_records[0].active
+
+    class ReopeningManager(FakeManager):
+        async def disable_version(self, package_id: str, version: str) -> SimpleNamespace:
+            result = await super().disable_version(package_id, version)
+            # A second host publishes a new claim while the old handlers are being released.
+            peer = ExtensionInstallState.for_install_dir(install_dir)
+            peer.upsert_bundle(replace(bundle, active=parent_active, status="partial" if parent_active else "pending"))
+            peer.mark_bundle_member(bundle.bundle_id, bundle.version, package_id, active=True, status="pending")
+            return result
+
+    manager = ReopeningManager()
+    manager.install_dir = install_dir
+    manager.active.append(SimpleNamespace(package_id="demo.gw", version="1.0.0", root=root))
+    await containers.sync_members(manager, state, _trigger(manager, state))
+
+    assert ("disable_version", "demo.gw", "1.0.0") in manager.calls
+    member = state.get_bundle_member(bundle.bundle_id, bundle.version, "demo.gw")
+    assert member.active and member.enabled and member.status == "pending"
+    await containers.sync_members(manager, state, _trigger(manager, state))
+    assert ("install", "demo.gw") in manager.calls
+    assert state.get_bundle_member(bundle.bundle_id, bundle.version, "demo.gw").status == "active"
 
 
 @pytest.mark.asyncio

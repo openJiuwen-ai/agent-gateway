@@ -864,8 +864,14 @@ class GatewayPackageManager:
             self._runtime.unpublish(package_id)
             return _success(package_id, "disable", active=None)
         manifest = self._store.read_manifest(root, require_domain=True)
+        # Releasing a managed version is not an individual switch change. The peer
+        # owns the bundle choice, including members disabled by conflict resolution.
+        keep_switch = self.prepared_packages.prepared and self._store.is_managed_root(root)
         if self._report is not None:
-            return await _run_to_end(self._set_enabled_reported(root, manifest, False))
+            return await _run_to_end(self._set_enabled_reported(root, manifest, False, keep_switch=keep_switch))
+        if keep_switch:
+            self._release_handlers(package_id)
+            return _success(package_id, "disable", active=None)
         return await self._disable(root, manifest)
 
     async def _restore_version(
@@ -1477,7 +1483,7 @@ class GatewayPackageManager:
 
     async def _set_enabled_reported(
         self, root: Path, manifest: Manifest, enabled: bool, *,
-        skip_dependencies: bool = False,
+        skip_dependencies: bool = False, keep_switch: bool = False,
     ) -> ActivationReport:
         assert self._report is not None
         service = self._report
@@ -1502,7 +1508,7 @@ class GatewayPackageManager:
             await service.validate_operation(token, target, admission)
             # Legacy loaders read the file. Migrated loaders can wait for a successful activation.
             deferred = enabled and self.prepared_packages.prepared
-            if not deferred:
+            if not deferred and not keep_switch:
                 with service.operation_scope(token):
                     await run_file_operation(
                         lambda: self._store.set_enabled(package_id, manifest.version, enabled)
