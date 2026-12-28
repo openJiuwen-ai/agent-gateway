@@ -367,6 +367,20 @@ class BrowserBridge:
                 if include_disabled or preferences.enabled(package_id)]
 
     @staticmethod
+    def is_presentation_mount(method: str, params: Mapping[str, Any]) -> bool:
+        """Route the browser's unqualified presentation ready through normal request policy."""
+        if method != WEBUI_DISPATCH_METHOD or params.get("event") != WebUIEvent.READY.value:
+            return False
+        target = params.get("target")
+        if not isinstance(target, Mapping):
+            return False
+        return (
+            target.get("scope") == "application"
+            and target.get("slot_id") == PRESENTATION_SLOT
+            and target.get("package_id", "") == ""
+        )
+
+    @staticmethod
     def is_platform_frame(method: str, params: Any) -> bool:
         """Whether a frame is a host lifecycle frame that bypasses request policy."""
         if method == SPLASH_PROVIDERS_METHOD:
@@ -748,7 +762,7 @@ class BrowserBridge:
             if (not isinstance(request, GatewayRequestInput)
                     or request.transport != "websocket" or request.method != WEBUI_DISPATCH_METHOD):
                 return await next_handler(event)
-            if not self.application_enabled:
+            if not self.application_enabled and not self.is_presentation_mount(request.method, request.params):
                 stale = self._inactive_gateway_target(request.params)
                 if stale is not None:
                     return GatewayRequestOutput(handled=True, route="consume", response=stale)
