@@ -189,7 +189,7 @@ def test_bind_channel_runtime_registers_event_sink_and_snapshot_rules() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unbound_managed_router_does_not_sync_channel_snapshot() -> None:
+async def test_unbound_managed_client_does_not_sync_channel_snapshot() -> None:
     router = _router()
     router._select_channel_snapshot = None
     router._merge_channel_snapshots = None

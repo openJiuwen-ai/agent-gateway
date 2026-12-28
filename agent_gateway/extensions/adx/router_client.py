@@ -36,11 +36,15 @@ from agent_gateway.southbound.orchestration.managed.agent_manager import (
     classify_failure,
     format_failure,
 )
-from agent_gateway.southbound.orchestration.managed.router import ManagedRouter, resolve_agent_workspace, sandbox_name
+from agent_gateway.southbound.orchestration.managed.client import (
+    ManagedAgentClient,
+    resolve_agent_workspace,
+    sandbox_name,
+)
 from agent_gateway.trace_context import outbound_trace_headers
 
 
-class AdxRouterClient(AdxFileMixin, ManagedRouter):
+class AdxRouterClient(AdxFileMixin, ManagedAgentClient):
     """Managed client with ADX-specific sandbox, file and health-check behavior."""
 
     agent_client_mode = "adx_router"

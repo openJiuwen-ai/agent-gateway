@@ -20,7 +20,7 @@ from agent_gateway.extensions.agentos.agentos_router.config import (
     load_router_config,
 )
 from agent_gateway.southbound.orchestration.managed.agent_manager import AgentManager
-from agent_gateway.southbound.orchestration.managed.router import AgentOSRouterClient
+from agent_gateway.southbound.orchestration.managed.client import AgentOSRouterClient
 
 ROOT = Path(__file__).resolve().parents[3]
 RESOURCES = ROOT / "agent_gateway" / "resources"

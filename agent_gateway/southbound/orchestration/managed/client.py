@@ -716,7 +716,7 @@ def _validate_agent_workspace(workspace: Path) -> None:
         raise ValueError(f"agent workspace is not a directory: {workspace}")
 
 
-class ManagedRouter(SouthboundAgentClient):
+class ManagedAgentClient(SouthboundAgentClient):
     """Request and lifecycle coordination for managed AgentServer instances."""
 
     managed_routing = True
@@ -5847,7 +5847,7 @@ class ManagedRouter(SouthboundAgentClient):
     @staticmethod
     def _nothing_to_clean_response(envelope: E2AEnvelope) -> AgentResponse:
         payload: dict[str, Any] = {"status": "closed"}
-        if ManagedRouter._is_cron_sessions_delete(envelope):
+        if ManagedAgentClient._is_cron_sessions_delete(envelope):
             # What the scheduler reads from it: no session was listed, none failed.
             payload = {"status": "noop", "results": [], "failed_count": 0}
         return AgentResponse(
@@ -5895,8 +5895,8 @@ class ManagedRouter(SouthboundAgentClient):
         )
 
 
-class AgentOSRouterClient(ManagedRouter):
-    """AgentOS compatibility entry point for the shared managed router."""
+class AgentOSRouterClient(ManagedAgentClient):
+    """AgentOS compatibility entry point for the shared managed client."""
 
     agent_client_mode = "agentos_router"
 

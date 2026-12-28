@@ -149,10 +149,14 @@ client = build_static_client(uri, prepare_envelope=resolve_envelope_preparer())
 
 ### 一体机的 ADX 南向客户端
 
-在 ADX 部署中，`agentos_router` 扩展返回的 `AdxRouterClient` 直接复用 `ManagedRouter` 的实例管理和请求编排。
-[`ManagedRouter._resolve_agent`](../../../agent_gateway/southbound/orchestration/managed/router.py) 取得新建或复用的实例后，
+扩展或测试若直接引用旧的内部类 `managed.router.ManagedRouter`，请改为从
+`agent_gateway.southbound.orchestration.managed.client` 导入 `ManagedAgentClient`。
+`AdxRouterClient` 和 `AgentOSRouterClient` 的扩展导入路径保持不变。
+
+在 ADX 部署中，`agentos_router` 扩展返回的 `AdxRouterClient` 直接复用 `ManagedAgentClient` 的实例管理和请求编排。
+[`ManagedAgentClient._resolve_agent`](../../../agent_gateway/southbound/orchestration/managed/client.py) 取得新建或复用的实例后，
 调用 [`AdxRouterClient._prepare_runtime`](../../../agent_gateway/extensions/adx/router_client.py) 按需更新内置实例的网络配置。
-准备失败或被取消时，`ManagedRouter` 释放本次已取得的活动引用。准备成功后，调用方在请求或会话结束时释放引用。
+准备失败或被取消时，`ManagedAgentClient` 释放本次已取得的活动引用。准备成功后，调用方在请求或会话结束时释放引用。
 
 业务请求、文件操作和 SSH 中继共用同一份实例记录。V2 业务扩展通过 `ops.targets()` 可以只读查询当前已验证用户的已有实例，
 每条记录只含实例 ID、Agent 类型和状态。查询不会创建或唤醒实例。
