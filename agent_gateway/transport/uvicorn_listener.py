@@ -8,7 +8,6 @@ import socket
 import ssl
 from collections.abc import Iterator
 from contextlib import contextmanager
-from functools import partial
 
 import uvicorn
 from starlette.types import ASGIApp
@@ -31,10 +30,9 @@ def _fixed_ssl_context(context: ssl.SSLContext | None):
 class _EmbeddedServer(uvicorn.Server):
     """Leave process signals with the Gateway and publish actual readiness."""
 
-    def __init__(self, config: uvicorn.Config, ready: asyncio.Event, plaintext_host: str) -> None:
+    def __init__(self, config: uvicorn.Config, ready: asyncio.Event) -> None:
         super().__init__(config)
         self.ready = ready
-        self.plaintext_host = plaintext_host
         self.shutdown_started = False
         self.bound_addresses: tuple[tuple[str, int], ...] = ()
 
@@ -44,25 +42,6 @@ class _EmbeddedServer(uvicorn.Server):
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         await super().startup(sockets=sockets)
-        if self.plaintext_host and self.started and not self.should_exit:
-            # Uvicorn applies the same TLS context to all sockets passed to startup().
-            # Add a plain transport to the same server so lifespan, connections and
-            # graceful shutdown are shared, and publish readiness only after both bind.
-            port = self.servers[0].sockets[0].getsockname()[1]
-            protocol = partial(
-                self.config.http_protocol_class,
-                config=self.config,
-                server_state=self.server_state,
-                app_state=self.lifespan.state,
-            )
-            plain = await asyncio.get_running_loop().create_server(
-                protocol, self.plaintext_host, port, ssl=None, backlog=self.config.backlog,
-            )
-            self.servers.append(plain)
-            _logger.warning(
-                "Additional HTTP/WS endpoint on %s:%s has no TLS or client certificate checks",
-                self.plaintext_host, port,
-            )
         self.bound_addresses = collect_bound_addresses(
             sock
             for server in self.servers
@@ -91,7 +70,6 @@ class UvicornListener:
         ssl_context: ssl.SSLContext | None = None,
         http_protocol: type[asyncio.Protocol] | None = None,
         ws_enabled: bool = True,
-        plaintext_host: str = "",
     ) -> None:
         self._app = app
         self._host = host
@@ -100,7 +78,6 @@ class UvicornListener:
         self._ssl_context = ssl_context
         self._http_protocol = http_protocol
         self._ws_enabled = ws_enabled
-        self._plaintext_host = plaintext_host
         self._ready = asyncio.Event()
         self._server: _EmbeddedServer | None = None
         self._task: asyncio.Task[None] | None = None
@@ -187,7 +164,7 @@ class UvicornListener:
     async def _serve(self) -> None:
         try:
             config = self._make_config()
-            self._server = _EmbeddedServer(config, self._ready, self._plaintext_host)
+            self._server = _EmbeddedServer(config, self._ready)
             self._server.should_exit = self._stop_requested
             await self._server.serve()
         except SystemExit as error:
