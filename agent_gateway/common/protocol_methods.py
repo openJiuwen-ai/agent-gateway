@@ -113,3 +113,6 @@ _ensure_req_method("MCP_SOURCES_PROVIDERS", "mcp.sources.providers")
 # /compact 异步任务状态查询：与 Agent 侧 message.py 的 COMMAND_COMPACT_STATUS 对齐。
 # 缺失时 command.compact.status 在转发门禁被 METHOD_NOT_FOUND，前端轮询拿不到结果。
 _ensure_req_method("COMMAND_COMPACT_STATUS", "command.compact.status")
+# 专家团编辑：与 Agent 侧 message.py 的 AGENT_GROUPS_UPDATE 对齐（协议包尚未发布）。
+# 缺失时 agent_groups.update 在转发门禁被 METHOD_NOT_FOUND，企业 web/TUI 无法保存团编辑。
+_ensure_req_method("AGENT_GROUPS_UPDATE", "agent_groups.update")

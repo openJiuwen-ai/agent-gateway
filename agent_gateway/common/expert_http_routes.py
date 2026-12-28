@@ -53,6 +53,7 @@ EXPERT_TEMPLATE_HTTP_ROUTES: tuple[ExpertHttpRoute, ...] = (
 EXPERT_GROUP_HTTP_ROUTES: tuple[ExpertHttpRoute, ...] = (
     ExpertHttpRoute("agent_groups.list", "GET", "/agent-groups"),
     ExpertHttpRoute("agent_groups.create", "POST", "/agent-groups"),
+    ExpertHttpRoute("agent_groups.update", "PATCH", "/agent-groups/{id}"),
     ExpertHttpRoute("agent_groups.show", "GET", "/agent-groups/{id}"),
     ExpertHttpRoute("agent_groups.file.list", "GET", "/agent-groups/{id}/files"),
     ExpertHttpRoute(
