@@ -739,6 +739,7 @@ generated: true
 |---|---|---|---|---|
 | [F_20261219_1726_yaml-write-snapshot](features/F_20261219_1726_yaml-write-snapshot.md) | F | 文件后端在单次写锁内复用 YAML 文档 | mingo007 | 无独立 D：仅调整文件后端持锁读写的内部数据传递，不改存储协议和文件格式。 |
 | [F_20261222_1444_file-partition-scan](features/F_20261222_1444_file-partition-scan.md) | F | 文件后端逐分区扫描，减少分页和写前定位的内存占用 | mingo007 | 无独立 D：单模块内部优化，不改变存储协议、文件格式或写锁语义。 |
+| [F_20261222_2124_json-map-lookup](features/F_20261222_2124_json-map-lookup.md) | F | 文件后端按 JSON 映射键缩小查询范围 | mingo007 | 无独立 D：仅减少文件后端只读查询的记录构造，不改存储接口、锁或文件格式。 |
 
 <a id="module-storage-backends-db"></a>
 

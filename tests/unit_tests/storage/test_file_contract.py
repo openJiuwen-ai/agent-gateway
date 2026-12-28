@@ -136,6 +136,42 @@ async def test_filter_sort_and_page_across_partitioned_files(tmp_path):
     assert await store.get("records", {"scope": "first", "id": "same"}) == rows[0]
 
 
+async def test_json_map_lookup_keeps_outer_key_and_other_filters(tmp_path):
+    path = tmp_path / "records.json"
+    path.write_text(json.dumps({"": None, "7": "legacy", "alpha": {"id": "old", "rank": 2}}), encoding="utf-8")
+    store = backend(FileLayout(path=str(path), shape="map", key_fields=("id",)))
+
+    assert await store.get("records", {"id": ""}) == {"id": "", "value": None}
+    assert await store.get("records", {"id": "7"}) == {"id": "7", "value": "legacy"}
+    assert await store.get("records", {"id": 7}) is None
+    assert await store.get("records", {"id": "alpha", "rank": 3}) is None
+    assert await store.get("records", {"id": "alpha"}) == {"id": "alpha", "rank": 2}
+    assert await store.get("records", {"id": "old"}) is None
+
+
+async def test_json_map_lookup_pages_across_mapping_and_legacy_array(tmp_path):
+    store = backend(FileLayout(path=str(tmp_path / "{scope}.json"), shape="map", key_fields=("id",)))
+    (tmp_path / "a.json").write_text('{"same": {"rank": 1}, "other": {"rank": 3}}', encoding="utf-8")
+    (tmp_path / "b.json").write_text('[{"id": "same", "rank": 2}]', encoding="utf-8")
+
+    assert await store.list(
+        "records", filters={"id": "same"}, order_by="rank DESC", limit=1,
+    ) == [{"id": "same", "rank": 2}]
+    assert await store.list(
+        "records", filters={"id": "same"}, order_by="rank DESC", offset=1,
+    ) == [{"id": "same", "rank": 1}]
+
+    (tmp_path / "c.json").write_text("{", encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        await store.get("records", {"id": "same"})
+
+
+async def test_json_map_path_field_does_not_filter_the_outer_key(tmp_path):
+    store = backend(FileLayout(path=str(tmp_path / "{id}.json"), shape="map", key_fields=("id",)))
+    (tmp_path / "a.json").write_text('{"other": {"rank": 1}}', encoding="utf-8")
+    assert await store.get("records", {"id": "a"}) == {"id": "other", "rank": 1}
+
+
 @pytest.mark.parametrize(("offset", "limit", "expected"), [
     (1, 2, [2, 3]),
     (2, None, [3, 4]),
