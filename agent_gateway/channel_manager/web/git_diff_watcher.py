@@ -71,6 +71,20 @@ class GitDiffWatch:
     # 连续推送失败计数:ws 已断开但 cleanup_ws 未覆盖(如断连与 add_watch 竞态
     # 产生的孤儿 watcher)时,达到阈值后自动回收,避免 watcher 泄漏
     push_failures: int = 0
+    # 首响未完成时不参加对应层的轮询；完成后只接收此后发起的查询结果。
+    _summary_pending: bool = field(default=False, init=False, repr=False, compare=False)
+    _files_from_poll: int | None = field(default=0, init=False, repr=False, compare=False)
+    _detail_from_poll: int | None = field(default=0, init=False, repr=False, compare=False)
+
+    def _files_for_poll(self, poll: int) -> str | None:
+        if self._files_from_poll is None or poll < self._files_from_poll:
+            return None
+        return self.files_source
+
+    def _detail_for_poll(self, poll: int) -> str | None:
+        if self._detail_from_poll is None or poll < self._detail_from_poll:
+            return None
+        return self.detail_source
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +225,7 @@ class GitDiffWatcherRegistry:
         self._ws_watches: dict[int, set[str]] = {}
         self._project_watches: dict[str, set[str]] = {}
         self._polls: dict[str, _ProjectPoll] = {}
+        self._next_poll = 0
         self._lock = asyncio.Lock()
         # 可选 diff 状态提供方：由 Gateway 注入（经 E2A 转发到目标 AgentServer）。
         # 未注入时回落到本地计算（仅测试 / 无 AgentServer 的上下文中使用）。
@@ -272,6 +287,7 @@ class GitDiffWatcherRegistry:
             scope=scope,
             include_last_turn=effective_include_last_turn,
         )
+        watch._summary_pending = on_initial is not None
         async with self._lock:
             self._watches[watch_id] = watch
             ws_id = id(ws)
@@ -284,12 +300,13 @@ class GitDiffWatcherRegistry:
 
         try:
             status_dict = await on_initial(watch)
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             # 回调失败:原子移除 watcher,避免泄漏。
             # 不吞异常,向上抛让 handler 发送错误响应。
             await self.remove_watch(watch_id, scope="all", expected_ws=ws)
             raise
         # 成功:seed fingerprint + mark_dirty(Registry 内部完成)
+        watch._summary_pending = False
         self.commit_initial_summary(watch_id, status_dict)
         return watch
 
@@ -364,6 +381,7 @@ class GitDiffWatcherRegistry:
                 return None
             watch.files_source = source
             watch.last_files_fingerprint = ""
+            watch._files_from_poll = self._next_poll
         # 不在此处 mark_dirty:handler 会在 seed_files_fingerprint + send_response
         # 之后调 mark_dirty,避免轮询首轮 "" → 非空 必然触发冗余 diff_files_changed
         # (与 add_watch 的 seed_summary_fingerprint 模式一致)
@@ -404,6 +422,7 @@ class GitDiffWatcherRegistry:
                 return
             watch.files_source = state.files_source
             watch.last_files_fingerprint = state.last_files_fingerprint
+            watch._files_from_poll = self._next_poll
 
     async def update_files_with_restore(
         self,
@@ -445,14 +464,16 @@ class GitDiffWatcherRegistry:
             return None
         if on_snapshot is None:
             return watch
+        watch._files_from_poll = None
         try:
             await on_snapshot(watch)
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             if previous_state is not None:
                 await self.restore_files_state(
                     watch_id, previous_state, expected_ws=expected_ws,
                 )
             raise
+        watch._files_from_poll = self._next_poll
         return watch
 
     async def update_detail(
@@ -479,6 +500,7 @@ class GitDiffWatcherRegistry:
             watch.detail_source = source
             watch.detail_files = set(files)
             watch.last_detail_fingerprint = ""
+            watch._detail_from_poll = self._next_poll
         # 不在此处 mark_dirty:handler 会在 seed_detail_fingerprint + send_response
         # 之后调 mark_dirty,避免轮询首轮 "" → 非空 必然触发冗余 diff_detail_changed
         return watch
@@ -520,6 +542,7 @@ class GitDiffWatcherRegistry:
             watch.detail_source = state.detail_source
             watch.detail_files = set(state.detail_files)
             watch.last_detail_fingerprint = state.last_detail_fingerprint
+            watch._detail_from_poll = self._next_poll
 
     async def update_detail_with_restore(
         self,
@@ -553,14 +576,16 @@ class GitDiffWatcherRegistry:
             return None
         if on_snapshot is None:
             return watch
+        watch._detail_from_poll = None
         try:
             await on_snapshot(watch)
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             if previous_state is not None:
                 await self.restore_detail_state(
                     watch_id, previous_state, expected_ws=expected_ws,
                 )
             raise
+        watch._detail_from_poll = self._next_poll
         return watch
 
     def mark_dirty(self, project_id: str, *, watch_id: str | None = None) -> None:
@@ -735,7 +760,7 @@ class GitDiffWatcherRegistry:
         result: list[GitDiffWatch] = []
         for wid in list(watch_ids):
             watch = self._watches.get(wid)
-            if watch is not None:
+            if watch is not None and not watch._summary_pending:
                 result.append(watch)
         return result
 
@@ -873,16 +898,15 @@ class GitDiffWatcherRegistry:
         状态计算与工作目录访问全部发生在目标 AgentServer 的注入目录；本进程
         只做指纹比对与事件推送（方案 §10.6 C 类：桥接请求经 E2A 转发）。
         """
-        current_need_files = any(
-            w.files_source == "current"
-            or (w.detail_source == "current" and w.detail_files)
-            for w in watches
-        )
+        # 在首次请求前固定轮次。等待 E2A 或出站投递期间，同一 watch 可以切换订阅。
+        poll = self._next_poll
+        self._next_poll += 1
         current_detail_files: set[str] = set()
         for watch in watches:
-            if watch.detail_source == "current" and watch.detail_files:
+            if watch._detail_for_poll(poll) == "current" and watch.detail_files:
                 current_detail_files.update(watch.detail_files)
         current_need_hunks = bool(current_detail_files)
+        current_need_files = current_need_hunks or any(w._files_for_poll(poll) == "current" for w in watches)
 
         user_id = self._resolve_watch_user_id(watches)
         ok, current_status = await self._diff_status_fetcher(
@@ -937,20 +961,15 @@ class GitDiffWatcherRegistry:
             group_watches = [watch for watch in group if self._is_active(watch)]
             if not group_watches:
                 continue
-            last_turn_need_files = any(
-                w.files_source == "last_turn"
-                or (w.detail_source == "last_turn" and w.detail_files)
-                for w in group_watches
-            )
             last_turn_need_hunks = any(
-                w.detail_source == "last_turn" and w.detail_files
+                w._detail_for_poll(poll) == "last_turn" and w.detail_files
                 for w in group_watches
             )
-            group_needs_last_turn = any(
-                w.include_last_turn
-                or w.files_source == "last_turn"
-                or w.detail_source == "last_turn"
-                for w in group_watches
+            last_turn_need_files = last_turn_need_hunks or any(
+                w._files_for_poll(poll) == "last_turn" for w in group_watches
+            )
+            group_needs_last_turn = last_turn_need_files or any(
+                w.include_last_turn or w._detail_for_poll(poll) == "last_turn" for w in group_watches
             )
 
             status_dict = current_status
@@ -986,7 +1005,7 @@ class GitDiffWatcherRegistry:
                     if not self._is_active(watch):
                         continue
 
-                source = watch.files_source
+                source = watch._files_for_poll(poll)
                 if source:
                     files_dict = extract_files_from_status(status_dict, source)
                     if source not in file_fingerprints:
@@ -1000,19 +1019,18 @@ class GitDiffWatcherRegistry:
                         if not self._is_active(watch):
                             continue
 
-                if watch.detail_source and watch.detail_files:
-                    files_dict = extract_files_from_status(
-                        status_dict, watch.detail_source
-                    )
+                detail_source = watch._detail_for_poll(poll)
+                if detail_source and watch.detail_files:
+                    files_dict = extract_files_from_status(status_dict, detail_source)
                     detail_fp = _detail_fingerprint(files_dict, watch.detail_files)
                     if detail_fp != watch.last_detail_fingerprint:
                         watch.last_detail_fingerprint = detail_fp
-                        if watch.detail_source == "current" and len(session_groups) > 1 and files_dict:
+                        if detail_source == "current" and len(session_groups) > 1 and files_dict:
                             # 只隔离实际推送的条目，避免出站改写影响共享项目快照的其他会话。
                             files_dict = {path: deepcopy(files_dict.get(path)) for path in watch.detail_files}
                         else:
                             # 直接传递原始条目时，出站处理后不能再假定条目未变。
-                            file_fingerprints.pop(watch.detail_source, None)
+                            file_fingerprints.pop(detail_source, None)
                         await self._push_detail_changed(
                             watch, status_dict, files_dict, detail_fp, revision,
                         )

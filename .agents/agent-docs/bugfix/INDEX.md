@@ -140,6 +140,7 @@ generated: true
 | [B_20261228_2218_git-watch-live-delivery](channel_manager/web/B_20261228_2218_git-watch-live-delivery.md) | B | Git 共享轮询在退订后仍向旧订阅推送 | mingo007 | 无独立 D：修正注册表内部对已清理订阅的使用，不改变 /ws/git 协议或轮询策略。 |
 | [B_20261228_2225_git-watch-snapshot-sources](channel_manager/web/B_20261228_2225_git-watch-snapshot-sources.md) | B | 会话摘要覆盖工作区文件导致 Git 轮询推空并漏报 | mingo007 | 无独立 D：仅纠正轮询内部选取状态的来源，保留首次快照、失败降级和事件契约。 |
 | [B_20261228_2243_web-test-runtime-isolation](channel_manager/web/B_20261228_2243_web-test-runtime-isolation.md) | B | 原生 Web 单测意外启动扩展与本机 CLI，影响 ping 与后续 WSS 停机 | mingo007 | 无独立 D：测试夹具限定原生协议场景，不改变通道启动或请求排空策略。 |
+| [B_20261228_2302_git-watch-snapshot-order](channel_manager/web/B_20261228_2302_git-watch-snapshot-order.md) | B | Git 旧轮询覆盖切换后的首个文件快照 | mingo007 | 无独立 D：修复注册表内首响和共享轮询交错时错误发布数据的问题，沿用原协议和按层回滚语义。 |
 | [B_20261228_2321_web-config-finite-numbers](channel_manager/web/B_20261228_2321_web-config-finite-numbers.md) | B | Web 配置转换接受非有限间隔或抛出溢出异常 | mingo007 | 无独立 D：修复现有 Web 配置入口的数值转换，不改变渠道业务规则。 |
 | [B_20261229_2309_web-cron-live-response](channel_manager/web/B_20261229_2309_web-cron-live-response.md) | B | Web Cron 直播发送中断后残留订阅和 Redis 桥接 | mingo007 | [D-20261229-2304-web-cron-live-response](../designs/active/D-20261229-2304-web-cron-live-response/design.md) |
 | [B_20261230_0946_web-outbound-send-sync](channel_manager/web/B_20261230_0946_web-outbound-send-sync.md) | B | 出站隔离用例在快连接记录最终帧前误报丢帧 | mingo007 | 无独立 D：测试等待开始信号却断言完成状态，不涉及生产契约。 |
