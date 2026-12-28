@@ -7,6 +7,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Coroutine
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -201,14 +202,6 @@ class DingTalkHandler(CallbackHandler):
         conversation_type = chatbot_msg.conversation_type or "1"  # 1: 单聊；2：群聊
         return conversation_id, conversation_type
 
-    def _create_message_task(self, message: DingTalkInboundMessage) -> None:
-        """创建异步任务处理消息"""
-        task = asyncio.create_task(
-            self.channel.handle_incoming_message(message)
-        )
-        self.channel._background_tasks.add(task)
-        task.add_done_callback(self.channel._background_tasks.discard)
-
     async def process(self, message: CallbackMessage):
         """处理传入的流消息"""
         try:
@@ -275,17 +268,16 @@ class DingTalkHandler(CallbackHandler):
             )
 
             # 转发到通道（非阻塞）
-            self._create_message_task(
-                DingTalkInboundMessage(
-                    content=content,
-                    sender_id=sender_id,
-                    sender_name=sender_name,
-                    conversation_id=conversation_id,
-                    conversation_type=conversation_type,
-                    files=files,
-                    message_id=str(raw_data.get("msgId") or ""),
-                )
+            inbound = DingTalkInboundMessage(
+                content=content,
+                sender_id=sender_id,
+                sender_name=sender_name,
+                conversation_id=conversation_id,
+                conversation_type=conversation_type,
+                files=files,
+                message_id=str(raw_data.get("msgId") or ""),
             )
+            self.channel._spawn_inbound_task(self.channel.handle_incoming_message(inbound))
 
             return AckMessage.STATUS_OK, "OK"
 
@@ -403,6 +395,12 @@ class DingTalkChannel(BaseChannel):
         """Install an async host callback returning an InboundDisposition."""
         self._persistent_inbound_callback = callback
 
+    def _spawn_inbound_task(self, coro: Coroutine[Any, Any, None]) -> None:
+        """Keep both inbound paths owned by the channel until completion or stop()."""
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
     def enqueue_persistent_event(self, raw_data: dict) -> None:
         """Schedule the claimed JM path; failures can never enter personal mode."""
         from agent_gateway.channel_manager.persistent_events import DingTalkInboundEvent
@@ -422,9 +420,7 @@ class DingTalkChannel(BaseChannel):
         if self._persistent_inbound_callback is None:
             logger.warning("[DingTalk] bound JM route is unavailable")
             return
-        task = asyncio.create_task(self._dispatch_persistent_event(event))
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        self._spawn_inbound_task(self._dispatch_persistent_event(event))
 
     async def _dispatch_persistent_event(self, event) -> None:
         try:
