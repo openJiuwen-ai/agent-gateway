@@ -74,6 +74,7 @@ async def test_extension_https(monkeypatch, pki, caplog):
     await web.TCPSite(runner, "127.0.0.1", 0, ssl_context=context).start()
     origin = f"https://127.0.0.1:{runner.addresses[0][1]}"
     monkeypatch.setenv("GATEWAY_RUNTIME_ADX_INGRESS_URL", origin)
+    # Only the mock serves a direct AgentServer at the same origin as the ingress.
     monkeypatch.setenv("GATEWAY_RUNTIME_DEFAULT_HTTP_BASE", origin)
 
     monkeypatch.setenv("GATEWAY_RUNTIME_MANAGER_URL", origin)

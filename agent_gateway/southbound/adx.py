@@ -19,7 +19,7 @@ class AdxIngress:
     @classmethod
     def from_env(cls) -> "AdxIngress | None":
         enabled = os.getenv("GATEWAY_RUNTIME_ADX_ENABLED", "false").strip().lower()
-        if enabled in {"false", "0"}:
+        if enabled in {"", "false", "0"}:
             return None
         if enabled not in {"true", "1"}:
             raise ValueError("invalid GATEWAY_RUNTIME_ADX_ENABLED")

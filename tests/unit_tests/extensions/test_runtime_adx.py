@@ -43,6 +43,22 @@ def test_invalid_config(monkeypatch, policy, name, value):
         AdxIngress.from_env()
 
 
+@pytest.mark.parametrize("value", ["", "  ", "0", "false"])
+def test_disabled_adx_skips_ingress_configuration(monkeypatch, value):
+    monkeypatch.setenv("GATEWAY_RUNTIME_ADX_ENABLED", value)
+    monkeypatch.delenv("GATEWAY_RUNTIME_ADX_INGRESS_URL", raising=False)
+    assert AdxIngress.from_env() is None
+
+
+def test_adx_rejects_link_mtls(policy, monkeypatch):
+    profile = object()
+    monkeypatch.setattr(runtime, "load_gateway_link_profile", lambda: profile)
+    with pytest.raises(ValueError, match="without link mTLS"):
+        runtime.RuntimeRoutedAgentClient()
+    with pytest.raises(ValueError, match="dedicated HTTPS client"):
+        http_sse.HttpSseConnection(adx=policy, link_profile=profile)
+
+
 def test_runtime_only_and_rpc_token(policy, monkeypatch):
     monkeypatch.setenv("JIUWENSWARM_AGENT_RPC_TOKEN", "ab" * 32)
     extra = {"x-agent-rpc-token": "spoof"}
