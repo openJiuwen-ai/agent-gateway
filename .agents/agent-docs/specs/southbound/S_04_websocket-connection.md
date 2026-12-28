@@ -21,4 +21,5 @@ files: [agent_gateway/southbound/data/websocket.py]
 ## 验证入口
 
 - `tests/unit_tests/gateway/test_agent_client.py` 覆盖断开等待通知、通知内重入断开以及取消外层等待。
+- 同一测试文件覆盖同轮推送排序、尾帧尚未启动时收尾、处理器自行退订和同键恢复，见 [推送任务收尾回归](../../bugfix/southbound/B_20261226_1931_websocket-push-task-owner.md)。
 - `tests/unit_tests/gateway/test_managed_websocket_pool.py`、`test_agent_preparation_trace.py` 覆盖托管连接复用与生命周期回归。
