@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import mimetypes
 import re
 from collections.abc import Mapping
@@ -41,6 +42,8 @@ from agent_gateway.extensions_v2.business_models import (
 )
 from agent_gateway.extensions_v2.business_runtime import invoke_business
 from agent_gateway.extensions_v2.business_streams import ManagedStream, wrap_stream
+
+logger = logging.getLogger(__name__)
 
 _READ_OPTION_KEYS = frozenset({"range"})
 _ALLOWED_RESULT_HEADERS = frozenset({
@@ -236,10 +239,10 @@ async def _enterprise_read_content(
                     headers["content-length"] = "0"
                 return Response(status_code=status, headers=headers, media_type=media_type)
             if status == 416:
-                headers["content-length"] = (
-                    _content_length_header(external_length, content)
-                    if isinstance(content, bytes) else "0"
-                )
+                if isinstance(content, bytes):
+                    headers["content-length"] = _content_length_header(external_length, content)
+                    return Response(content, status_code=status, headers=headers, media_type=media_type)
+                headers["content-length"] = "0"
                 return Response(status_code=status, headers=headers, media_type=media_type)
             if isinstance(content, bytes):
                 headers["content-length"] = _content_length_header(external_length, content)
@@ -261,8 +264,11 @@ async def _enterprise_read_content(
             return JSONResponse({"error": "invalid file result", "code": "INTERNAL_ERROR"}, status_code=502)
     finally:
         if isinstance(content, ManagedStream) and not streaming:
-            with anyio.CancelScope(shield=True):
-                await content.aclose()
+            try:
+                with anyio.CancelScope(shield=True):
+                    await content.aclose()
+            except Exception:
+                logger.warning("Failed to close enterprise file result stream", exc_info=True)
 
 
 async def _enterprise_read_result(
