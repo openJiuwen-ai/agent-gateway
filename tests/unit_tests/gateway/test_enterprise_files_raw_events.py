@@ -94,6 +94,7 @@ async def test_enterprise_raw_takeover_and_reject_have_no_io(monkeypatch, reject
     {"options": "invalid"},
     {"path": 123},
     {"options": {"range": 123}},
+    {"options": {"range": "bytes=0-1\u2603"}},
 ])
 async def test_enterprise_raw_native_revalidates_rewritten_input(monkeypatch, changes):
     rpc = _read_rpc(monkeypatch)

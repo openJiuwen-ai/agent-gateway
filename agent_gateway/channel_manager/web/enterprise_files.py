@@ -436,7 +436,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             if _file_options_error(value.options, _READ_OPTION_KEYS) is not None:
                 return Rejected("INVALID_ARGUMENT")
             range_header = value.options.get("range", "")
-            if not isinstance(range_header, str):
+            if not isinstance(range_header, str) or not range_header.isascii():
                 return Rejected("INVALID_ARGUMENT")
 
             async def read_chunk(offset: int, limit: int):
