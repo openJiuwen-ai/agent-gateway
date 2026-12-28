@@ -299,7 +299,6 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
     failure_body: str | None = None
     failure_status = 502
     display_name = ""
-    disposition = "attachment"
     native_called = False
     native_error: BaseException | None = None
     native_file_read: FileRead | None = None
@@ -384,10 +383,10 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
             safe_inline = ((mime.startswith(("image/", "audio/", "video/")) and mime != "image/svg+xml")
                            or is_document)
             decided_disposition = "inline" if inline and safe_inline else "attachment"
-            nonlocal display_name, disposition
-            display_name, disposition = displayed_name, decided_disposition
+            nonlocal display_name
+            display_name = displayed_name
             response_headers = {
-                "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(display_name, safe='')}",
+                "Content-Disposition": f"{decided_disposition}; filename*=UTF-8''{quote(display_name, safe='')}",
                 "Accept-Ranges": "bytes", "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
                 "Content-Security-Policy": _DOCUMENT_INLINE_CSP if inline and is_document else "sandbox",
@@ -471,7 +470,9 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
     disposition_header = response.headers.get("content-disposition", "")
     audit_name = display_name
     if "filename*=UTF-8''" in disposition_header:
-        audit_name = unquote(disposition_header.split("filename*=UTF-8''", 1)[1])
+        audit_name = safe_upload_filename(
+            unquote(disposition_header.split("filename*=UTF-8''", 1)[1]), fallback="download",
+        )
     _audit_file_download(
         request, success=True, filename=audit_name, message="file_download",
         preview=disposition_header.startswith("inline"),

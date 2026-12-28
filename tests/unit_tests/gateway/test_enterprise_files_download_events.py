@@ -251,6 +251,21 @@ async def test_enterprise_obs_valid_result_still_audits_success(monkeypatch):
     assert response.status_code == 206
     assert [kind for kind, _ in audits] == ["success"]
 
+    audits.clear()
+
+    async def sanitized_handler(event, ops, next_handler):
+        from agent_gateway.extensions_v2.business_models import FileRead
+
+        return FileRead(b"owned", {
+            "headers": {"Content-Disposition": "attachment; filename*=UTF-8''bad%0Aname.txt"},
+        })
+
+    await _file_runtime(monkeypatch, sanitized_handler)
+    response = await _read_request(params={"url": "http://obs/allowed"})
+    assert response.status_code == 200
+    assert audits[-1][0] == "success"
+    assert audits[-1][1]["filename"] == "bad_name.txt"
+
 
 @pytest.mark.asyncio
 async def test_enterprise_obs_reentry_is_forbidden_and_opens_once(monkeypatch):
