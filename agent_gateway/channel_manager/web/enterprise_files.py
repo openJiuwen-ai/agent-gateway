@@ -171,8 +171,11 @@ class _EnterpriseFileResponse(StreamingResponse):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            with anyio.CancelScope(shield=True):
-                await self.body_iterator.aclose()
+            try:
+                with anyio.CancelScope(shield=True):
+                    await self.body_iterator.aclose()
+            except Exception:
+                logger.warning("Failed to close enterprise file response stream", exc_info=True)
 
 
 async def _enterprise_read_content(
@@ -227,13 +230,24 @@ async def _enterprise_read_content(
             ):
                 raise ValueError("invalid content length")
             if request.method == "HEAD":
-                if isinstance(content, bytes) and content:
-                    headers["content-length"] = _content_length_header(external_length, content)
-                elif external_length is not None:
-                    headers["content-length"] = external_length
-                elif isinstance(content, bytes):
-                    headers["content-length"] = "0"
-                return Response(status_code=status, headers=headers, media_type=media_type)
+                if isinstance(content, bytes):
+                    if content:
+                        headers["content-length"] = _content_length_header(external_length, content)
+                    else:
+                        headers["content-length"] = external_length if external_length is not None else "0"
+                    return Response(status_code=status, headers=headers, media_type=media_type)
+                if trusted_stream_length is not None:
+                    if (
+                        not trusted_stream_length.isascii()
+                        or not trusted_stream_length.isdigit()
+                        or (external_length is not None and external_length != trusted_stream_length)
+                    ):
+                        raise ValueError("invalid content length")
+                    headers["content-length"] = trusted_stream_length
+                response = Response(status_code=status, headers=headers, media_type=media_type)
+                if "content-length" not in headers:
+                    del response.headers["content-length"]
+                return response
             if status == 416:
                 if isinstance(content, bytes):
                     headers["content-length"] = _content_length_header(external_length, content)
@@ -257,6 +271,7 @@ async def _enterprise_read_content(
             streaming = True
             return response
         except (TypeError, ValueError, AttributeError, OverflowError):
+            logger.warning("Invalid enterprise file result", exc_info=True)
             return JSONResponse({"error": "invalid file result", "code": "INTERNAL_ERROR"}, status_code=502)
     finally:
         if isinstance(content, ManagedStream) and not streaming:
