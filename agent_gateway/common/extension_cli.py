@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 METHODS = frozenset({"install", "query", "reload", "uninstall"})
 MAX_FRAME = 8 * 1024 * 1024
 ENV_PREFIX = "JIUWENSWARM_EXTENSION_CLI_"
+_DRAIN_SECONDS = 5
 Handler = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
@@ -123,7 +124,7 @@ class LocalControl:
         self._handler = handler
         self._methods = methods
         self._server: asyncio.Server | None = None
-        self._tasks: set[asyncio.Task[Any]] = set()
+        self._tasks: dict[asyncio.Task[Any], asyncio.StreamWriter] = {}
         self._slots = asyncio.Semaphore(16)
         self._context: dict[str, Any] = {}
         self._record: Path | None = None
@@ -158,15 +159,20 @@ class LocalControl:
 
     async def close(self) -> None:
         """Stop accepting operations, drain handlers and revoke published context."""
-        if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
-            self._server = None
+        server = self._server
+        if server is not None:
+            server.close()
+        # Server.wait_closed() can itself wait for these clients to disconnect.
         if self._tasks:
-            _, pending = await asyncio.wait(self._tasks, timeout=5)
+            _, pending = await asyncio.wait(self._tasks, timeout=_DRAIN_SECONDS)
             for task in pending:
                 task.cancel()
+                # A non-reading peer can otherwise keep writer.wait_closed() blocked.
+                self._tasks[task].transport.abort()
             await asyncio.gather(*pending, return_exceptions=True)
+        if server is not None:
+            await server.wait_closed()
+            self._server = None
         key = ENV_PREFIX + self.domain.upper()
         if os.environ.get(key) == self._published:
             os.environ.pop(key, None)
@@ -180,9 +186,11 @@ class LocalControl:
     async def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         task = asyncio.current_task()
         if task is not None:
-            self._tasks.add(task)
+            self._tasks[task] = writer
         request_id = ""
         try:
+            if self._server is None or not self._server.is_serving():
+                return
             async with self._slots:
                 async with asyncio.timeout(10):
                     raw = await reader.readline()
@@ -219,10 +227,11 @@ class LocalControl:
             except OSError:
                 pass
         finally:
-            writer.close()
             try:
+                writer.close()
                 await writer.wait_closed()
             except OSError:
                 pass
-            if task is not None:
-                self._tasks.discard(task)
+            finally:
+                if task is not None:
+                    self._tasks.pop(task, None)
