@@ -182,6 +182,7 @@ class WebSocketConnection:
         # AgentServer send_push：旁路投递，勿进入与 request_id 绑定的 RPC 等待队列
         self._on_server_push: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         self._server_push_tails: dict[str, asyncio.Task] = {}
+        self._server_push_tasks: set[asyncio.Task[None]] = set()
         self._cleanup_tasks: set[asyncio.Task] = set()
         # receiver 致命错误（连接断开 / ping 超时 / 发送失败）后的断连通知回调
         self._on_disconnect: Callable[[BaseException], Awaitable[None]] | None = None
@@ -525,7 +526,8 @@ class WebSocketConnection:
         async def deliver() -> None:
             try:
                 if previous is not None:
-                    await previous
+                    # Ordering must not propagate cancellation back to a handler unsubscribing itself.
+                    await asyncio.shield(previous)
                 if handler is not None:
                     await handler(data)
             except Exception:
@@ -537,7 +539,10 @@ class WebSocketConnection:
                 if self._server_push_tails.get(order_key) is asyncio.current_task():
                     self._server_push_tails.pop(order_key, None)
 
-        self._server_push_tails[order_key] = asyncio.create_task(deliver())
+        task = asyncio.create_task(deliver())
+        self._server_push_tails[order_key] = task
+        self._server_push_tasks.add(task)
+        task.add_done_callback(self._server_push_tasks.discard)
 
     async def _stop_receiver_after_fatal_error(self, exc: BaseException) -> None:
         detail = format_ws_diagnostics(
@@ -650,8 +655,10 @@ class WebSocketConnection:
             )
 
     async def _clear_push_tasks(self) -> None:
-        tasks = [task for task in self._server_push_tails.values()
-                 if task is not asyncio.current_task()]
+        # A queued tail may not have started yet. It cannot own earlier deliveries.
+        current = asyncio.current_task()
+        tasks = [task for task in self._server_push_tasks if task is not current]
+        self._server_push_tails.clear()
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
