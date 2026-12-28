@@ -461,6 +461,10 @@ class AdxControlClient:
             body['mounts'].extend(copy.deepcopy(launch.get('mounts', [])))
             body['env'] = {**copy.deepcopy(launch.get('image_env', {})), **body['env'],
                            **copy.deepcopy(launch.get('env', {}))}
+        ca_cert = self.config.ca_cert_path
+        if ca_cert and not any(mount.get('target') == ca_cert for mount in body['mounts']):
+            body['mounts'].append({'type': 'bind', 'host_path': ca_cert, 'target': ca_cert,
+                                   'options': ['rbind', 'ro']})
         if builtin:
             from agent_gateway.extensions.adx.runtime_config import (
                 managed_sandbox_settings, runtime_environment_settings,
