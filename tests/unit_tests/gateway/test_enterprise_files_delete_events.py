@@ -168,9 +168,7 @@ async def test_delete_next_cannot_cross_tenant_scope(monkeypatch):
     foreign = f"http://obs/bucket/{object_prefix('g', 'b', 'other')}{'a' * 32}/x.txt"
 
     async def handler(event, ops, next_handler):
-        return await next_handler(replace(event, event_input=replace(
-            event.event_input, path=foreign, options={"prefix": object_prefix("g", "b", "other")},
-        )))
+        return await next_handler(replace(event, event_input=replace(event.event_input, path=foreign)))
 
     await _file_runtime(monkeypatch, handler)
     response = await _file_request("original")
@@ -229,6 +227,24 @@ async def test_file_delete_rejected_codes_do_not_mask_server_failures(monkeypatc
     assert "must-not-leak" not in response.text
     factory.assert_not_called()
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_file_delete_boundary_exception_maps_to_upload_failed(monkeypatch):
+    from agent_gateway.channel_manager.web import enterprise_files
+
+    factory = Mock()
+    monkeypatch.setattr(AttachmentStore, "from_env", factory)
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("OBS_SECRET_KEY=must-not-leak")
+
+    monkeypatch.setattr(enterprise_files, "invoke_business", boom)
+    response = await _file_request("original")
+    assert response.status_code == 502
+    assert response.json() == {"ok": False, "error": "upload_failed"}
+    assert "must-not-leak" not in response.text
+    factory.assert_not_called()
 
 
 @pytest.mark.asyncio

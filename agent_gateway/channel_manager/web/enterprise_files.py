@@ -551,6 +551,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             except (ValueError, TypeError):
                 return Rejected("INVALID_ARGUMENT", "invalid upload URL")
             except Exception:
+                logger.exception("Enterprise file deletion failed in object store")
                 return Rejected("SERVICE_UNAVAILABLE", "object store unavailable")
             return FileMutation(value.path, FileOperation.DELETE)
 
@@ -587,9 +588,10 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
                 native,
             )
         except Exception:
+            logger.exception("Enterprise file deletion business boundary failed")
             if not isinstance(native_result, FileMutation) or native_result.operation != FileOperation.DELETE:
                 return JSONResponse(
-                    {"ok": False, "error": "object_store_unavailable"}, status_code=503
+                    {"ok": False, "error": "upload_failed"}, status_code=502
                 )
         if isinstance(native_result, FileMutation) and native_result.operation == FileOperation.DELETE:
             # Removal already committed; a later handler failure cannot undo it.
