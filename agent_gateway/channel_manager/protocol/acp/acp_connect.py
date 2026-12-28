@@ -535,42 +535,39 @@ class AcpGatewayBridge:
                     await self._send_business_rejection(ws, rpc_id, binding)
                     return True
                 session_id = binding.session_id
-                params = deepcopy(params)
-                params["sessionId"] = session_id
+                prompt_params = deepcopy(params)
+                prompt_params["sessionId"] = session_id
                 if prompt_parts:
-                    attachments = params.get("attachments")
-                    params["attachments"] = (
+                    # extract_prompt_content already copied each part independently of prompt.
+                    attachments = prompt_params.get("attachments")
+                    prompt_params["attachments"] = (
                         attachments if isinstance(attachments, list) else []
-                    ) + deepcopy(prompt_parts)
+                    ) + prompt_parts
                 self._request_ctx_by_request_id[request_id] = AcpGatewayRequestContext(
                     jsonrpc_id=rpc_id,
                     session_id=session_id,
-                    user_message_id=str(params.get("messageId") or "").strip() or None,
+                    user_message_id=str(prompt_params.get("messageId") or "").strip() or None,
                     client_ws=ws,
                 )
                 self._active_prompt_request_by_session[session_id] = request_id
-                prompt_params = deepcopy(params)
+                principal_id = self._business_context(ws, "dispatch", prompt_params).principal_id
+                prompt_params.update(content=text, query=text, session_id=session_id)
                 await self._dispatch_message(
                     Message(
                         id=request_id,
                         type="req",
                         channel_id=self._channel_id,
                         session_id=session_id,
-                        params={
-                            **prompt_params,
-                            "content": text,
-                            "query": text,
-                            "session_id": session_id,
-                        },
+                        params=prompt_params,
                         timestamp=time.time(),
                         ok=True,
                         req_method=ReqMethod.CHAT_SEND,
                         mode=Mode.AGENT,
                         # 进程内 AcpGatewayBridge 与其它交互入口共用投影出口；
                         # ACP 无主体身份时不得补空 user_id / routing / agent_identity。
-                        user_id=self._business_context(ws, "dispatch", params).principal_id,
+                        user_id=principal_id,
                         metadata=build_message_metadata(
-                            user_id=self._business_context(ws, "dispatch", params).principal_id,
+                            user_id=principal_id,
                             extra={"acp": {"jsonrpc_id": rpc_id, "method": method}}
                         ),
                     )

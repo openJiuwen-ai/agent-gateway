@@ -603,26 +603,39 @@ async def test_disabled_boundaries_do_not_schedule_tasks(boundary, monkeypatch):
     assert len(b.messages) == 1
 
 
-@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("mode", ["disabled", "native", "rewrite"])
 @pytest.mark.parametrize("attachments", [None, [], [{"type": "file", "data": {"path": "original"}}], "invalid"])
-async def test_prompt_merges_attachments_and_isolates_nested_input(boundary, enabled, attachments):
+async def test_prompt_merges_attachments_and_isolates_nested_input(boundary, mode, attachments):
     b = boundary
-    b.runtime.config.enabled = enabled
+    b.runtime.config.enabled = mode != "disabled"
     params = {
         "sessionId": "s1", "attachments": attachments,
+        "_meta": {"labels": ["original"]},
         "prompt": [{"type": "text", "text": "describe"},
                    {"type": "image", "data": {"url": "original"}}],
     }
     original = deepcopy(params)
+    routed = {**deepcopy(params), "sessionId": "routed"}
+
+    async def route(event, ops, next_handler):
+        return SouthboundRoute("session/prompt", routed)
+
+    if mode == "rewrite":
+        b.bus.register_event_handler("gateway.method_route", route, {})
     await b.request(params=params)
     dispatched = b.messages[0].params
+    assert dispatched["sessionId"] == ("routed" if mode == "rewrite" else "s1")
     expected = (attachments if isinstance(attachments, list) else []) + [original["prompt"][1]]
     assert dispatched["attachments"] == expected
     dispatched["attachments"][-1]["data"]["url"] = "changed"
     if isinstance(attachments, list) and attachments:
         dispatched["attachments"][0]["data"]["path"] = "changed"
-    assert params == original
     assert dispatched["prompt"] == original["prompt"]
+    dispatched["prompt"][1]["data"]["url"] = "changed-prompt"
+    dispatched["_meta"]["labels"].append("new")
+    assert dispatched["attachments"][-1]["data"]["url"] == "changed"
+    assert params == original
+    assert routed == {**original, "sessionId": "routed"}
 
 
 @pytest.mark.parametrize("result", [
