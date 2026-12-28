@@ -121,6 +121,7 @@ generated: true
 | [B_20261215_1553_parallel-swarmflow-round](cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
 | [B_20261217_0823_duplicate-processing-status](message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [B_20261222_1718_harmonyos-startup](startup/B_20261222_1718_harmonyos-startup.md) | B | 鸿蒙沙箱中 Gateway 配置初始化失败和单实例锁超时 | zhuyutong | 无独立 D：修复 #471 的启动故障，沿用原有配置和锁标记格式。 |
+| [B_20261228_2205_cli-control-drain](common/B_20261228_2205_cli-control-drain.md) | B | 本机管理关停等待连接导致排空超时失效 | mingo007 | 无独立 D：修复内部监听与连接清理顺序，保留现有宽限期和授权边界。 |
 
 <a id="module-config-enterprise-tables"></a>
 
