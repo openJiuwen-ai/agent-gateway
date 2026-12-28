@@ -25,11 +25,26 @@ files:
   - tests/integration/gateway/test_link_tls_clients.py
   - tests/unit_tests/gateway/test_application_assembly_contract.py
   - tests/unit_tests/gateway/test_static_southbound_client.py
+  - agent_gateway/southbound/orchestration/managed/channel_sync.py
+  - tests/unit_tests/gateway/test_channel_sync.py
 designs: []
 design_note: 沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。
 ---
 
 # 南向请求链路与客户端选择的可读性重构
+
+## P06　托管客户端的渠道同步
+
+2026-12-28。单次与流式发送方法相邻，两处均在业务发包前调用 `ManagedChannelSync.ensure_current`。
+客户端负责避免递归、准备信封、复用或获取连接和实际发包。同步组件管理快照、配置代次和每个沙箱的同步结果。
+通用管理广播仍在客户端，渠道筛选与合并规则仍由应用装配注入。行为边界见[托管客户端规约](../specs/southbound/S_02_adx-managed-client.md)。
+
+以 `develop@7d2f7fbed` 为基线，独立于 [!1369](https://gitcode.com/openJiuwen/agent-gateway/pull/1369) 的客户端改名。
+使用 macOS、Python 3.11.18 和 `uv sync --frozen --extra test` 验证。
+
+- 基线、本次提取和与 !1369 的试合并版本分别运行相同的 52 个文件，各 1380 项通过，覆盖渠道配置、托管请求、ADX、AgentOS、V2、回环网络、TLS 和定时任务投递。既有同步用例改用组件及真实的配置保存入口，未增加用例。
+- 与 !1369 的 `da8463975` 双向试合并，结果树相同，发送逻辑落在 `managed/client.py`。用临时脚本在三个版本对照 14 个场景，含首发和复用、防递归、取消释放、退役、失败上限、广播增量及旧代回写。
+- 独立安装候选 wheel，确认同步组件和 ADX、AgentOS 两个扩展入口可导入。未运行全仓测试或部署真实服务。
 
 ## P02　让数据面独立判断流式分片是否失败
 
