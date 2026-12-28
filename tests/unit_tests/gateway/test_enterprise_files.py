@@ -561,3 +561,46 @@ async def test_enterprise_read_content_trusted_stream_length():
     )
     assert invalid.status_code == 502
     assert bad_length._closed is True
+
+
+@pytest.mark.asyncio
+async def test_enterprise_read_content_416_body_and_close_failure():
+    from agent_gateway.channel_manager.web.enterprise_files import _enterprise_read_content
+    from agent_gateway.extensions_v2.business_models import FileRead
+    from agent_gateway.extensions_v2.business_streams import wrap_stream
+
+    response = await _enterprise_read_content(
+        _read_result_request(),
+        FileRead(b"detail", {"status_code": 416}),
+    )
+    assert response.status_code == 416
+    assert response.headers["content-length"] == "6"
+    assert response.body == b"detail"
+
+    class FailingCloseSource:
+        def __aiter__(self):
+            async def generate():
+                yield b"owned"
+
+            return generate()
+
+        async def aclose(self):
+            raise RuntimeError("close failed")
+
+    stream = wrap_stream(FailingCloseSource())
+    closed = await _enterprise_read_content(
+        _read_result_request(), FileRead(stream, {"status_code": 416}),
+    )
+    assert closed.status_code == 416
+    assert closed.headers["content-length"] == "0"
+    assert closed.body == b""
+
+    failed = await _enterprise_read_content(
+        _read_result_request(), FileRead(wrap_stream(FailingCloseSource()), {"headers": "invalid"}),
+    )
+    assert failed.status_code == 502
+
+    head = await _enterprise_read_content(
+        _read_result_request("HEAD"), FileRead(wrap_stream(FailingCloseSource())),
+    )
+    assert head.status_code == 200
