@@ -14,7 +14,6 @@ import httpx
 
 from agent_gateway.enterprise.plane import require_gateway_link_profile
 from agent_gateway.southbound.contracts import ConnectionTarget, TransportKind
-from agent_gateway.southbound.control.interfaces import DelegatedControl, ResolvedTarget, TargetRequest
 
 if TYPE_CHECKING:
     from openjiuwen_runtime.foundation.security.link_profile import LinkProfile
@@ -70,35 +69,22 @@ class AgentAdmissionError(FatalRouteError):
     """Agent authorization stopped the request before any host dispatch."""
 
 
-class RuntimeTargetControl:
-    """Adapt the Runtime session API to the shared target contract."""
+def connection_target_from_route(result: RouteResult) -> ConnectionTarget:
+    """Convert the Runtime SSE URL to a Pod base URL and preserve its link identity."""
+    parsed = urlsplit((result.pod_sse_url or "").strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise FatalRouteError("invalid pod_sse_url", code="VALIDATION")
+    binding = None
+    if result.mtls_deployment_id and result.mtls_binding_id and result.mtls_binding_epoch > 0:
+        from openjiuwen_runtime.foundation.security.link_mtls_config import MTLSDeploymentIdentity
 
-    def __init__(self, client: DelegatedControl[RouteResult]) -> None:
-        self._client = client
-
-    async def resolve_target(self, request: TargetRequest) -> ResolvedTarget:
-        result = await self._client.route(
-            session_id=request.session_id,
-            group_id=request.group_id,
-            bot_id=request.bot_id,
-            request_id=request.request_id,
-            user_id=request.user_id,
+        binding = MTLSDeploymentIdentity(
+            result.mtls_deployment_id, result.mtls_binding_id, result.mtls_binding_epoch,
         )
-        parsed = urlsplit((result.pod_sse_url or "").strip())
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise FatalRouteError("invalid pod_sse_url", code="VALIDATION")
-        binding = None
-        if result.mtls_deployment_id and result.mtls_binding_id and result.mtls_binding_epoch > 0:
-            from openjiuwen_runtime.foundation.security.link_mtls_config import MTLSDeploymentIdentity
-
-            binding = MTLSDeploymentIdentity(
-                result.mtls_deployment_id, result.mtls_binding_id, result.mtls_binding_epoch,
-            )
-        target = ConnectionTarget(
-            TransportKind.HTTP_SSE, f"{parsed.scheme}://{parsed.netloc}",
-            instance_id=result.pod_id, binding=binding,
-        )
-        return ResolvedTarget(target, result.request_id)
+    return ConnectionTarget(
+        TransportKind.HTTP_SSE, f"{parsed.scheme}://{parsed.netloc}",
+        instance_id=result.pod_id, binding=binding,
+    )
 
 
 class RuntimeSessionRouteClient:
