@@ -314,6 +314,7 @@ generated: true
 | [F_20261226_1601_cron-scheduler-reload-planning](F_20261226_1601_cron-scheduler-reload-planning.md) | F | Cron 调度排期纯函数与重载职责拆分实施记录 | d-0771 | 无独立 D：按已确认的调度排期与重载内部职责收敛方案实施，未在仓内另建独立设计提案。 |
 | [F_20261228_1047_cron-event-admission](F_20261228_1047_cron-event-admission.md) | F | Cron 事件公共准入与归属重试收敛实施记录 | d-0771 | 无独立 D：按已确认的调度器事件准入收敛方案实施，未在仓内另建独立设计提案。 |
 | [F_20261228_1053_cron-schedule-following](F_20261228_1053_cron-schedule-following.md) | F | Cron 统一续排入口与事件分派收尾拆分实施记录 | d-0771 | 无独立 D：按已确认的调度器续排收敛与事件分派拆分方案实施，未在仓内另建独立设计提案。 |
+| [F_20261229_1823_cron-cancel-notification](F_20261229_1823_cron-cancel-notification.md) | F | Cron 取消收尾与可选 Web 提示分离 | mingo007 | 无独立 D：调度器内部还原既有取消语义，不改变通知开关、公开接口、事件或存储契约。 |
 | [F_20261229_2315_cron-replay-ownership](F_20261229_2315_cron-replay-ownership.md) | F | Cron 直播按订阅队列持有 Redis 回放查询 | mingo007 | 无独立 D：仅在总线内部配对现有回放读取与退订，不改调用方式、回放范围或帧格式。 |
 
 <a id="module-enterprise"></a>
