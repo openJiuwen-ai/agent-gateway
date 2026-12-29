@@ -29,7 +29,8 @@ files:
 
 - `WebSocketConnection` 只承担传输职责，不继承客户端契约，不提供业务预处理钩子。排队写入前和取得写锁后均校验连接状态，避免在新连接上发送上一代尚未发出的请求。
 - `StaticAgentClient` 与 Managed、Delegated 一样继承 `SouthboundAgentClient`，必须提供单次和流式两个原生发送方法。直接实现 `AgentServerClient` 的扩展不受该约束。
-- `StaticAgentClient` 依赖 `RoutePolicy[RouteRequest, RouteSelection]`。`StaticRouter` 显式继承该协议，只选择配置的固定目标，不创建实例。请求指定的来源目标与固定目标不一致时拒绝请求。单次发送和流式迭代均在 `resolve` 返回的异步上下文中完成。
+- `build_static_client` 按配置的 URI 创建一份不可变的 `ConnectionTarget`，由 `StaticRouter` 和 `StaticWebSocketTransport` 共用。`StaticAgentClient` 在连接和装配个人版恢复组件时读取只读属性 `StaticRouter.target`，不单独保存目标。`connect` 拒绝与配置不一致的 URL。
+- `StaticRouter` 显式继承 `RoutePolicy[RouteRequest, RouteSelection]`。业务请求通过 `resolve` 取得固定目标，保留会话 ID，不查询控制面或创建实例。请求指定的来源目标与固定目标不一致时拒绝请求。单次发送和流式迭代均在 `resolve` 返回的异步上下文中完成。
 
 ## 个人版进程恢复
 

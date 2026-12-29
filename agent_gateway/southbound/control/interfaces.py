@@ -17,7 +17,7 @@ QueryResult = TypeVar("QueryResult", covariant=True)
 
 @dataclass(frozen=True)
 class TargetRequest:
-    """Correlation and routing scope; fixed targets do not require a scope."""
+    """Correlation and routing scope for a target lookup."""
 
     session_id: str = ""
     request_id: str = ""
@@ -35,12 +35,6 @@ class ResolvedTarget:
 class TargetControl(Protocol):
     async def resolve_target(self, request: TargetRequest) -> ResolvedTarget:
         """Select a connection target without asserting transport or execution readiness."""
-        ...
-
-
-class StaticControl(TargetControl, Protocol):
-    def get_target(self) -> ConnectionTarget:
-        """Read fixed configuration; never create or delete an agent."""
         ...
 
 

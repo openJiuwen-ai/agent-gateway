@@ -27,7 +27,6 @@ from agent_gateway.southbound.contracts import (
     TransportError,
     TransportKind,
 )
-from agent_gateway.southbound.control.local import FixedTargetControl
 from agent_gateway.southbound.data.websocket import (
     AgentServerUnaryTimeout,
     DuplicateRequestIdError,
@@ -310,9 +309,16 @@ async def test_connect_retry_after_failed_handshake(monkeypatch, sockets):
     await client.disconnect()
 
 
+async def test_static_route_returns_original_snapshot():
+    target = ConnectionTarget(TransportKind.WEBSOCKET, URL)
+    request = RouteRequest(E2AEnvelope(method="session.list"), allow_create=False)
+    async with StaticRouter(target).resolve(request) as selection:
+        assert selection.targets[0] is target
+
+
 async def test_static_route_preserves_origin_and_never_allocates():
     target = ConnectionTarget(TransportKind.WEBSOCKET, URL)
-    router = StaticRouter(FixedTargetControl(target))
+    router = StaticRouter(target)
     envelope = E2AEnvelope(method="session.list", session_id="session")
     async with router.resolve(RouteRequest(envelope, allow_create=False, origin=Source(target))) as selection:
         assert selection.targets == (target,)
@@ -364,8 +370,7 @@ async def test_request_errors_cancellation_and_shutdown_are_compatible(sockets):
 @pytest.mark.parametrize("with_cause", [True, False])
 async def test_static_client_unwraps_transport_error_for_unary_and_stream(with_cause: bool):
     target = ConnectionTarget(TransportKind.WEBSOCKET, URL)
-    control = FixedTargetControl(target)
-    router = StaticRouter(control)
+    router = StaticRouter(target)
     envelope = E2AEnvelope(method="chat.send", request_id="err", channel="web")
 
     def build_error() -> TransportError:
@@ -392,7 +397,7 @@ async def test_static_client_unwraps_transport_error_for_unary_and_stream(with_c
                 yield None
             raise build_error()
 
-    client = StaticAgentClient(control, router, FailingTransport())  # type: ignore[arg-type]
+    client = StaticAgentClient(router, FailingTransport())  # type: ignore[arg-type]
     expected_exc = ValueError if with_cause else TransportError
     expected_match = "underlying cause" if with_cause else "request transport failed"
 

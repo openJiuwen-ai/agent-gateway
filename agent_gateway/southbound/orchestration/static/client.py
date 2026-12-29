@@ -16,22 +16,15 @@ from agent_gateway.southbound.contracts import (
     TransportError,
     TransportKind,
 )
-from agent_gateway.southbound.control.interfaces import StaticControl
 from agent_gateway.southbound.control.local import (
-    FixedTargetControl,
     PersonalRecoveryControl,
     RestartAgentServer,
 )
 from agent_gateway.southbound.data.transport import StaticWebSocketTransport
 from agent_gateway.southbound.data.websocket import RequestNotSentError
 from agent_gateway.southbound.client import SouthboundAgentClient
-from agent_gateway.southbound.orchestration.route_policy import RoutePolicy
 from agent_gateway.southbound.orchestration.static.recovery import _PersonalRecovery
-from agent_gateway.southbound.orchestration.static.router import (
-    RouteRequest,
-    RouteSelection,
-    StaticRouter,
-)
+from agent_gateway.southbound.orchestration.static.router import RouteRequest, StaticRouter
 
 
 class StaticAgentClient(SouthboundAgentClient):
@@ -42,21 +35,19 @@ class StaticAgentClient(SouthboundAgentClient):
 
     def __init__(
         self,
-        control: StaticControl,
-        router: RoutePolicy[RouteRequest, RouteSelection],
+        router: StaticRouter,
         transport: StaticWebSocketTransport,
         *,
         shared_directory_layout: bool = False,
         restart_agentserver: RestartAgentServer | None = None,
         prepare_envelope: Callable[[E2AEnvelope], Awaitable[None]] | None = None,
     ) -> None:
-        self._control = control
         self._router = router
         self._transport = transport
         self._prepare_envelope = prepare_envelope
         self.shared_directory_layout = shared_directory_layout
         self._lifecycle = (
-            _PersonalRecovery(transport, control.get_target(), PersonalRecoveryControl(restart_agentserver))
+            _PersonalRecovery(transport, router.target, PersonalRecoveryControl(restart_agentserver))
             if restart_agentserver is not None else None
         )
 
@@ -103,7 +94,7 @@ class StaticAgentClient(SouthboundAgentClient):
         return self._lifecycle_available and self._transport.can_reconnect
 
     async def connect(self, uri: str) -> None:
-        target = self._control.get_target()
+        target = self._router.target
         if uri != target.endpoint:
             raise ValueError("connection URL does not match the configured AgentServer")
         await self._transport.start()
@@ -157,9 +148,8 @@ def build_static_client(
     prepare_envelope: Callable[[E2AEnvelope], Awaitable[None]] | None = None,
 ) -> SouthboundAgentClient:
     target = ConnectionTarget(TransportKind.WEBSOCKET, uri)
-    control = FixedTargetControl(target)
     return StaticAgentClient(
-        control, StaticRouter(control), StaticWebSocketTransport(target, ssl_context=ssl_context),
+        StaticRouter(target), StaticWebSocketTransport(target, ssl_context=ssl_context),
         shared_directory_layout=shared_directory_layout, restart_agentserver=restart_agentserver,
         prepare_envelope=prepare_envelope,
     )
