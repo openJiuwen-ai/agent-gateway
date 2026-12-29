@@ -290,6 +290,9 @@ USER handler 返回 `deny` 或 `consume` 时，内层 UI 分派器及 CORE 均�
 ## 9. 不变量
 
 1. 每个进程只有一个 `GatewayAssembly`；`shutdown_gateway_extensions` 之后可重新装配。
+   初始化未返回时，由装配层负责回滚。运行时启动或渠道钩子注册失败、装配被取消时，撤下本次实例并等待其关闭操作结束后才允许重新装配。
+   普通装配失败返回 `None`，取消仍向调用方传播；可选 CLI 启动的普通异常不影响运行时。
+   见[装配中断记录](../../../../.agents/agent-docs/bugfix/extensions_v2/B_20261228_2133_extension-install-rollback.md)。
 2. `ops.build` 只在 `runtime.start()` 内执行一次，先于任何包发布。
 3. `runtime.active` 只统计 USER handler。
 4. 帧拦截超时 5 秒；超时或异常按 `forward` 继续。
@@ -333,7 +336,7 @@ USER handler 返回 `deny` 或 `consume` 时，内层 UI 分派器及 CORE 均�
 
 | 契约 | 用例 |
 | --- | --- |
-| 入口幂等与降级 | `test_gateway_request.py` |
+| 入口幂等、降级与装配中断后的清理和重试 | `test_gateway_request.py`、`test_gateway_extension_runtime_lifecycle.py` |
 | 握手挂点、V1/V2 合并与连接身份绑定 | `test_gateway_auth_points.py` |
 | `entry`/`routing`、HTTP 业务分发合成帧与 verified 身份覆盖、演示包端到端 | `test_gateway_auth_points.py`、`test_auth_demo_packages.py` |
 | 渠道断线钩子（WebChannel 与 GatewayServer 的调用方式）释放连接状态 | `test_gateway_request.py` |
