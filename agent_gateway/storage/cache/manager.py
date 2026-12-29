@@ -9,7 +9,6 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
-from threading import RLock
 from typing import Generic, TypeVar
 
 from .budget import MemoryBudget, Usage
@@ -55,6 +54,7 @@ class ManagedCache(Generic[K, V]):
     def __init__(self, owner: CacheManager, policy: CachePolicy, weigh: Callable[[K, V], int]):
         self._owner = owner
         self._lock = owner._lock
+        self._closed = False
         self._clock = owner._clock
         self._budget = MemoryBudget(policy.max_bytes, policy.max_entries, parent=owner._budget)
         self._ttl = policy.idle_ttl_seconds
@@ -84,46 +84,55 @@ class ManagedCache(Generic[K, V]):
             self._hits += 1
             return entry.value
 
-    def put(self, key: K, value: V, *, touch: bool = True) -> bool:
-        """Return False to bypass caching; callers must retain a recoverable source."""
+    def _measure(self, key: K, value: V) -> int:
         if value is None:
             raise ValueError("None is reserved for misses")
         size = self._weigh(key, value)
         if type(size) is not int or size <= 0:
             raise ValueError("entry weight must be a positive integer")
+        return size
+
+    def put(self, key: K, value: V, *, touch: bool = True) -> bool:
+        """Return False to bypass caching; callers must retain a recoverable source."""
+        size = self._measure(key, value)
         with self._lock:
-            old = self._data.get(key)
-            if not touch and old is not None:
-                delta = size - old.size
-                if self._expired(old, self._clock()) or (delta > 0 and not self._budget.try_reserve(delta, 0)):
-                    self.delete(key)
-                    self._rejected += 1
-                    return False
-                if delta < 0:
-                    self._budget.release(-delta, 0)
-                self._data[key] = _Entry(value, size, old.accessed)
-                return True
-            # A refused replacement must never expose a stale clean copy.
-            self.delete(key)
-            if size > min(self._budget.max_bytes, self._owner._budget.max_bytes):
+            return self._put_locked(key, value, size, touch=touch)
+
+    def _put_locked(self, key: K, value: V, size: int, *, touch: bool) -> bool:
+        if self._closed:
+            raise RuntimeError("Cache domain is closed")
+        old = self._data.get(key)
+        if not touch and old is not None:
+            delta = size - old.size
+            if self._expired(old, self._clock()) or (delta > 0 and not self._budget.try_reserve(delta, 0)):
+                self.delete(key)
                 self._rejected += 1
                 return False
-            # A large miss must not drain thousands of entries on the request thread.
-            remaining = _INLINE_EVICTIONS
-            while not self._budget.try_reserve(size):
-                if not remaining:
-                    self._rejected += 1
-                    self._owner._request_sweep()
-                    return False
-                remaining -= 1
-                usage = self._budget.usage()
-                if usage.entries >= self._budget.max_entries or usage.bytes + size > self._budget.max_bytes:
-                    self._drop(next(iter(self._data)))
-                elif not self._owner._evict_one():
-                    self._rejected += 1
-                    return False
-            self._data[key] = _Entry(value, size, self._clock())
+            if delta < 0:
+                self._budget.release(-delta, 0)
+            self._data[key] = _Entry(value, size, old.accessed)
             return True
+        # A refused replacement must never expose a stale clean copy.
+        self.delete(key)
+        if size > min(self._budget.max_bytes, self._owner._budget.max_bytes):
+            self._rejected += 1
+            return False
+        # A large miss must not drain thousands of entries on the request thread.
+        remaining = _INLINE_EVICTIONS
+        while not self._budget.try_reserve(size):
+            if not remaining:
+                self._rejected += 1
+                self._owner._request_sweep()
+                return False
+            remaining -= 1
+            usage = self._budget.usage()
+            if usage.entries >= self._budget.max_entries or usage.bytes + size > self._budget.max_bytes:
+                self._drop(next(iter(self._data)))
+            elif not self._owner._evict_one():
+                self._rejected += 1
+                return False
+        self._data[key] = _Entry(value, size, self._clock())
+        return True
 
     def replace_if_same(self, key: K, expected: V, value: V) -> bool:
         """Refresh a still-current object without renewing its idle lifetime."""
@@ -131,7 +140,13 @@ class ManagedCache(Generic[K, V]):
             old = self._data.get(key)
             if old is None or old.value is not expected:
                 return False
-            return self.put(key, value, touch=False)
+        # Weigh outside the lock. The same value may have been reinserted
+        # in a different entry while the refresh was in flight.
+        size = self._measure(key, value)
+        with self._lock:
+            if self._data.get(key) is not old:
+                return False
+            return self._put_locked(key, value, size, touch=False)
 
     def _drop(self, key: K) -> None:
         self.delete(key)
@@ -178,7 +193,8 @@ class CacheManager:
             raise ValueError("expected 0 < low < high <= 1")
         self._budget = MemoryBudget(max_bytes, max_entries)
         self._clock = clock
-        self._lock = RLock()
+        # Domains and their budget tree share one reentrant metadata lock.
+        self._lock = self._budget._lock
         self._domains: dict[str, ManagedCache] = {}
         self._high = high
         self._low = low
@@ -189,10 +205,15 @@ class CacheManager:
 
     def start(self) -> None:
         """Schedule bounded maintenance on the owning event loop, once."""
+        loop = asyncio.get_running_loop()
         with self._lock:
-            if self._loop is None:
-                self._loop = asyncio.get_running_loop()
-                self._timer = self._loop.call_later(30, self._tick)
+            if self._loop is loop and self._timer is not None and not self._timer.cancelled():
+                return
+            if self._loop is not None and self._loop is not loop and not self._loop.is_closed():
+                raise RuntimeError("Cache manager is active on another event loop")
+            self._cancel_callbacks()
+            self._loop = loop
+            self._timer = loop.call_later(30, self._tick)
 
     def _request_sweep(self) -> None:
         # Called under the manager lock, potentially from a non-loop thread.
@@ -217,11 +238,14 @@ class CacheManager:
             self._wake = None
 
     def stop(self) -> None:
+        """Cancel maintenance and retire all handles. Register fresh domains on restart."""
         with self._lock:
             self._loop = None
             self._cancel_callbacks()
             for cache in self._domains.values():
+                cache._closed = True
                 cache.clear()
+            self._domains.clear()
             self._reclaiming = False
 
     def register(self, name: str, policy: CachePolicy, weigh: Callable[[K, V], int]) -> ManagedCache[K, V]:

@@ -3,10 +3,11 @@
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 
-from agent_gateway.storage.cache import CacheManager, CachePolicy, MemoryBudget, Usage
+from agent_gateway.storage.cache import CacheManager, CachePolicy, CacheStats, MemoryBudget, Usage
 
 
 def test_budget_rejects_without_partial_charge():
@@ -142,3 +143,77 @@ async def test_restart_drops_clean_copies_and_cancels_timer():
     manager.start()
     assert manager._timer is not handle and cache.get(1) is None
     manager.stop()
+
+
+def test_refresh_rechecks_entry_after_unlocked_weigh():
+    started, resume = Event(), Event()
+    manager = CacheManager()
+    policy = CachePolicy(3, 10)
+    old, refreshed = object(), object()
+
+    def weigh(key, value):
+        if value is refreshed:
+            started.set()
+            assert resume.wait(5)
+        return 1
+
+    a = manager.register('a', policy, weigh)
+    b = manager.register('b', policy, weigh)
+    a.put(1, old)
+    b.put(2, old)
+    with ThreadPoolExecutor(2) as pool:
+        refresh = pool.submit(a.replace_if_same, 1, old, refreshed)
+        try:
+            assert started.wait(2)
+            assert pool.submit(b.get, 2).result(timeout=2) is old
+            # Reinsert the very same value under a new entry identity.
+            assert pool.submit(a.put, 1, old).result(timeout=2)
+        finally:
+            resume.set()
+        assert not refresh.result(timeout=2)
+    assert a.get(1) is old
+    assert manager.usage() == Usage(2, 2)
+
+
+def test_stop_retires_old_handles_and_allows_name_reuse():
+    manager = CacheManager(2, 1)
+    policy = CachePolicy(1, 2)
+    old = manager.register('a', policy, lambda k, v: 1)
+    assert old.put(1, 'old')
+    manager.stop()
+    manager.stop()
+    assert manager.stats() == {}
+    new = manager.register('a', policy, lambda k, v: 2)
+    assert new.put(1, 'new')
+    with pytest.raises(RuntimeError, match='closed'):
+        old.put(2, 'stale')
+    assert not old.replace_if_same(1, 'old', 'stale')
+    assert new.get(1) == 'new'
+    assert manager.usage() == Usage(2, 1)
+    assert isinstance(new.stats(), CacheStats)
+
+
+def test_domains_and_budget_tree_share_lock_under_concurrent_eviction():
+    manager = CacheManager(8, 8)
+    domains = [manager.register(str(i), CachePolicy(4, 4), lambda k, v: 1) for i in range(4)]
+    assert all(c._budget._lock is manager._lock is manager._budget._lock for c in domains)
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda i: domains[i % 4].put(i, i), range(200)))
+    assert manager.usage() == Usage(8, 8)
+    assert sum(c.stats().usage.entries for c in domains) == 8
+    manager.stop()
+    assert manager.usage() == Usage(0, 0)
+
+
+def test_start_replaces_timer_from_closed_loop():
+    manager = CacheManager()
+
+    async def start():
+        manager.start()
+        return manager._timer
+
+    first = asyncio.run(start())
+    second = asyncio.run(start())
+    assert first.cancelled() and first is not second
+    manager.stop()
+    assert second.cancelled()

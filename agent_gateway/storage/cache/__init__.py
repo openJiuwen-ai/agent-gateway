@@ -2,6 +2,6 @@
 """Bounded process-local cache primitives."""
 
 from .budget import MemoryBudget, Usage
-from .manager import CacheManager, CachePolicy, ManagedCache
+from .manager import CacheManager, CachePolicy, CacheStats, ManagedCache
 
-__all__ = ["CacheManager", "CachePolicy", "ManagedCache", "MemoryBudget", "Usage"]
+__all__ = ["CacheManager", "CachePolicy", "CacheStats", "ManagedCache", "MemoryBudget", "Usage"]
