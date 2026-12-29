@@ -39,6 +39,7 @@ def _web_channel(auth_result: AuthResult) -> WebChannel:
     return channel
 
 
+@pytest.mark.usefixtures("native_web_transport")
 async def test_web_chat_uses_existing_auth_without_workspace_ticket(affinity_on: None) -> None:
     channel = _web_channel(_auth_result())
     websocket = MagicMock()
@@ -57,6 +58,7 @@ async def test_web_chat_uses_existing_auth_without_workspace_ticket(affinity_on:
     channel.handle_connection.assert_awaited_once()
 
 
+@pytest.mark.usefixtures("native_web_transport")
 async def test_web_chat_still_rejects_failed_existing_auth_without_ticket(affinity_on: None) -> None:
     channel = _web_channel(_auth_result(success=False))
     websocket = MagicMock()

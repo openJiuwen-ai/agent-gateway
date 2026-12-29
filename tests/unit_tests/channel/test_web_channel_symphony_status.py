@@ -561,6 +561,7 @@ async def test_web_channel_preserves_symphony_status_payload():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("native_web_transport")
 async def test_web_channel_preserves_client_is_stream_on_command_goal():
     """Web must not drop top-level is_stream (needed for streaming command.goal set)."""
     channel = make_web_channel()
@@ -596,6 +597,7 @@ async def test_web_channel_preserves_client_is_stream_on_command_goal():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("native_web_transport")
 async def test_web_channel_chat_send_ack_before_forward_callback_finishes():
     channel = make_web_channel()
     client = _FakeClient()
