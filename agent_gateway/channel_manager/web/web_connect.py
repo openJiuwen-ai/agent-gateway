@@ -679,30 +679,27 @@ class WebChannel(BaseWsChannel):
         event = str(data.get("event") or "")
         if not sensitive_mask.is_web_mask_event(event):
             return [], data
+        tails = []
         try:
-            patterns = sensitive_mask.active_web_mask_patterns()
-            if not patterns:
-                return [], data
-            request_id = str(payload.get("request_id") or "")
             scope = self._mask_scope(ws)
+            request_id = str(payload.get("request_id") or "")
+            if event in {"chat.final", "chat.error"}:
+                tails = sensitive_mask.pop_final_tail_frames(payload, request_id, scope)
+            options = None
+            if not sensitive_mask.has_mask_stream(payload, event, scope):
+                options = sensitive_mask.active_web_mask_options()
+                if not options:
+                    return tails, data
             masked_frame: dict[str, Any] = {**data, "payload": dict(payload)}
-            masked_payload = masked_frame["payload"]
-            tails = (
-                sensitive_mask.pop_final_tail_frames(
-                    masked_payload, request_id, scope, patterns=patterns,
-                )
-                if event == "chat.final"
-                else []
-            )
             sensitive_mask.apply_web_event_mask(
-                event, masked_payload, request_id, scope, patterns=patterns,
+                event, masked_frame["payload"], request_id, scope, options=options,
             )
         except Exception:  # noqa: BLE001 - 脱敏失败不能阻断消息投递
             logger.warning(
                 "[WebChannel] content masking failed; sending original frame",
                 exc_info=True,
             )
-            return [], data
+            return tails, data
         return tails, masked_frame
 
     def _enqueue_projected(self, ws: Any, data: Any) -> None:
@@ -3456,6 +3453,7 @@ class WebChannel(BaseWsChannel):
             gate_uuid = getattr(ws, _WEB_REVOKATION_UUID_ATTR, None) if gate is not None else None
             if gate is not None and gate_uuid:
                 gate.unregister(gate_uuid, ws)
+            sensitive_mask.drop_connection_streams(self._mask_scope(ws))
             await self.unregister_ws(ws)
 
             # 上报断连事件

@@ -238,7 +238,10 @@ class _HttpOutboundBase:
     async def close(self) -> None:
         if self.closed:
             return
+        from agent_gateway.channel_manager.web.sensitive_mask import drop_connection_streams
+
         self.closed = True
+        drop_connection_streams(self.outbound_id)
         try:
             self._frames.put_nowait(None)
         except asyncio.QueueFull:
