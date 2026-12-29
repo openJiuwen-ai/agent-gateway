@@ -170,16 +170,19 @@ client = build_static_client(uri, prepare_envelope=resolve_envelope_preparer())
 
 ### 一体机的 ADX 南向客户端
 
-[`managed.router.ManagedRouter`](../../../agent_gateway/southbound/orchestration/managed/router.py) 现在只负责选实例。
+[`managed.router.ManagedRouter`](../../../agent_gateway/southbound/orchestration/managed/router.py) 负责选择实例，并为流式请求持有本次实例引用。
 扩展或测试若需要原来的托管客户端，请从
 `agent_gateway.southbound.orchestration.managed.client` 导入 `ManagedAgentClient`。
 `AdxRouterClient` 和 `AgentOSRouterClient` 的扩展导入路径保持不变。
 
 在 ADX 部署中，`agentos_router` 扩展返回的 `AdxRouterClient` 直接复用 `ManagedAgentClient` 的实例管理和请求编排。
 客户端与它持有的 `ManagedRouter` 共用同一个 `AgentManager`。停止对话和清理会话走 `resolve_existing`，只查就绪实例，避免为清理请求新建沙箱。
-普通聊天走 [`ManagedAgentClient._resolve_agent`](../../../agent_gateway/southbound/orchestration/managed/client.py)，通过 `resolve_or_create` 复用或新建实例后，
-调用 [`AdxRouterClient._prepare_runtime`](../../../agent_gateway/extensions/adx/router_client.py) 按需更新内置实例的网络配置。
-准备失败或被取消时，`ManagedAgentClient` 释放本次已取得的活动引用。准备成功后，调用方在请求或会话结束时释放引用。
+排查流式聊天，从 [`ManagedAgentClient._send_request_stream_native`](../../../agent_gateway/southbound/orchestration/managed/client.py)
+跟到 `ManagedRouter.resolve`。路由器按 [RoutePolicy](../../../agent_gateway/southbound/orchestration/route_policy.py) 的约定取得实例，
+直到响应流结束、出错、取消或提前关闭才释放本次引用。普通单次请求和 SSH 仍由 `_resolve_agent` 取得实例，调用方负责释放。
+
+客户端在取得实例后调用 [`AdxRouterClient._prepare_runtime`](../../../agent_gateway/extensions/adx/router_client.py) 按需更新网络配置。
+准备失败时先释放本次引用，再返回错误，业务消息不会发出。
 
 业务请求、文件操作和 SSH 中继共用同一份实例记录。V2 业务扩展通过 `ops.targets()` 可以只读查询当前已验证用户的已有实例，
 每条记录只含实例 ID、Agent 类型和状态。查询不会创建或唤醒实例。

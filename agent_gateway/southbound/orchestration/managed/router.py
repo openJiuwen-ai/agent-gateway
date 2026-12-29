@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from e2a.models import E2AEnvelope
@@ -13,6 +15,7 @@ from agent_gateway.southbound.orchestration.managed.agent_manager import (
     AgentManager,
     AgentRuntime,
 )
+from agent_gateway.southbound.orchestration.route_policy import RoutePolicy
 
 
 class UnsupportedAgentType(ValueError):
@@ -45,11 +48,31 @@ class InstanceRequest:
         return cls(user_id, extract_agent_type(envelope), envelope.session_id)
 
 
-class ManagedRouter:
-    """Select instances using the client's manager. The caller releases activity holds."""
+@dataclass(frozen=True)
+class ManagedRouteRequest:
+    """Instance identity and creation inputs for a request that can start an agent."""
+
+    instance: InstanceRequest
+    creator: AgentCreator
+    trace_id: str | None = None
+
+
+class ManagedRouter(RoutePolicy[ManagedRouteRequest, AgentRuntime]):
+    """Select instances and scope activity holds for managed sends."""
 
     def __init__(self, agent_manager: AgentManager) -> None:
         self._agent_manager = agent_manager
+
+    @asynccontextmanager
+    async def resolve(self, request: ManagedRouteRequest) -> AsyncIterator[AgentRuntime]:
+        """Hold this generation until the caller finishes using the selected instance."""
+        runtime = await self.resolve_or_create(
+            request.instance, creator=request.creator, acquire=True, trace_id=request.trace_id,
+        )
+        try:
+            yield runtime
+        finally:
+            await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
 
     async def resolve_or_create(
         self,

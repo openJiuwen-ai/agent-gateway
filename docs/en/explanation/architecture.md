@@ -182,7 +182,7 @@ The streaming method returns an asynchronous iterator. Incomplete subclasses can
 
 ### ADX southbound client on appliances
 
-[`managed.router.ManagedRouter`](../../../agent_gateway/southbound/orchestration/managed/router.py) now only selects instances.
+[`managed.router.ManagedRouter`](../../../agent_gateway/southbound/orchestration/managed/router.py) selects instances and holds a reference for each streaming request.
 Extensions and tests that need the former client should import `ManagedAgentClient` from
 `agent_gateway.southbound.orchestration.managed.client`.
 The extension import paths for `AdxRouterClient` and `AgentOSRouterClient` are unchanged.
@@ -191,12 +191,14 @@ In ADX deployments, the `agentos_router` extension returns an `AdxRouterClient` 
 instance management and request orchestration from `ManagedAgentClient`.
 The client and its `ManagedRouter` share one `AgentManager`. Interrupts and session cleanup use
 `resolve_existing` to find a ready instance without starting a sandbox.
-For ordinary chat, [`ManagedAgentClient._resolve_agent`](../../../agent_gateway/southbound/orchestration/managed/client.py)
-uses `resolve_or_create` to reuse or create an instance, then calls
-[`AdxRouterClient._prepare_runtime`](../../../agent_gateway/extensions/adx/router_client.py)
-to update the built-in instance's network configuration when needed. If preparation fails or is cancelled,
-`ManagedAgentClient` releases any activity hold acquired by this call. On success, the caller releases the hold
-when the request or session ends.
+For streaming chat, follow [`ManagedAgentClient._send_request_stream_native`](../../../agent_gateway/southbound/orchestration/managed/client.py)
+to `ManagedRouter.resolve`. The router follows [RoutePolicy](../../../agent_gateway/southbound/orchestration/route_policy.py)
+and holds the instance until the stream finishes, fails, is cancelled or closes early.
+For ordinary unary requests and SSH, `_resolve_agent` still returns the instance to the caller, which releases it after use.
+
+After selection, the client calls [`AdxRouterClient._prepare_runtime`](../../../agent_gateway/extensions/adx/router_client.py)
+to update the network configuration when needed. If preparation fails, the client releases the hold before returning
+the error and sends no business request.
 
 Business requests, file operations and SSH relays share the same instance records. V2 business extensions can call
 `ops.targets()` to list the verified caller's existing instances. Each entry contains only the
