@@ -208,12 +208,42 @@ class TeamStoreActor:
                 name="team-store",
                 daemon=True,
             )
-            self._loop = loop
-            self._thread = thread
-            thread.start()
-            fut = asyncio.run_coroutine_threadsafe(self._init(), loop)
-            fut.result(timeout=_START_TIMEOUT_SEC)
+            try:
+                thread.start()
+            except BaseException:
+                loop.close()
+                raise
+
+            handler, timeout = self._start_on_loop(loop)
+            self._loop, self._thread = loop, thread
+            self._handler, self._call_timeout = handler, timeout
             self._ready = True
+
+    def _start_on_loop(self, loop: asyncio.AbstractEventLoop) -> tuple[Any, float]:
+        # 两个协程按提交顺序进入本轮循环。只取消跨线程 Future 会丢失迟到的连接。
+        initializing: asyncio.Task | None = None
+
+        async def initialize() -> tuple[Any, float]:
+            nonlocal initializing
+            initializing = asyncio.current_task()
+            return await self._init()
+
+        async def rollback() -> None:
+            try:
+                if initializing is not None:
+                    initializing.cancel()
+                    (result,) = await asyncio.gather(initializing, return_exceptions=True)
+                    if not isinstance(result, BaseException):
+                        await self._disconnect(result[0])
+            finally:
+                loop.stop()
+
+        try:
+            fut = asyncio.run_coroutine_threadsafe(initialize(), loop)
+            return fut.result(timeout=_START_TIMEOUT_SEC)
+        except BaseException:
+            asyncio.run_coroutine_threadsafe(rollback(), loop)
+            raise
 
     def call(self, coro_fn: Callable[[], Awaitable[Any]]) -> Any:
         """在连接线程上执行协程并等结果。"""
@@ -297,23 +327,29 @@ class TeamStoreActor:
         old = self._handler
         self._handler = None
         if old is not None:
+            await self._disconnect(old)
+        self._handler, self._call_timeout = await self._init()
+
+    @staticmethod
+    async def _disconnect(handler: Any) -> None:
+        try:
+            await handler.disconnect()
+        except Exception:
+            logger.exception("[TeamStore] disconnect abandoned handler failed")
+            engine = getattr(handler, "engine", None)
+            if engine is None:
+                return
             try:
-                await old.disconnect()
+                await engine.dispose()
             except Exception:
-                logger.exception("[TeamStore] disconnect abandoned handler failed")
-                engine = getattr(old, "engine", None)
-                if engine is not None:
-                    try:
-                        await engine.dispose()
-                    except Exception:
-                        logger.exception("[TeamStore] dispose abandoned engine failed")
-        await self._init()
+                logger.exception("[TeamStore] dispose abandoned engine failed")
 
     def _run_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         asyncio.set_event_loop(loop)
-        loop.run_forever()
+        with asyncio.Runner(loop_factory=lambda: loop):
+            loop.run_forever()
 
-    async def _init(self) -> None:
+    async def _init(self) -> tuple[Any, float]:
         from openjiuwen_runtime.foundation.db.engine_options import get_command_timeout
 
         from agent_gateway.config.enterprise.tables.team_control_models import (
@@ -328,7 +364,7 @@ class TeamStoreActor:
         from agent_gateway.enterprise.db.settings import get_settings
 
         cfg = get_settings()
-        self._call_timeout = float(get_command_timeout()) + 5.0
+        call_timeout = float(get_command_timeout()) + 5.0
         db_type = team_store_db_type()
         if db_type == "postgres":
             from openjiuwen_runtime.foundation.db.postgresql_handler import (
@@ -353,17 +389,26 @@ class TeamStoreActor:
                 password=str(cfg.gateway_db_password),
                 database=str(cfg.gateway_db_name).strip(),
             )
-        await handler.init_database()
-        await handler.connect()
-        for table_def in (*TEAM_CONTROL_TABLES, *TEAM_QUOTA_TABLES, *TEAM_SWARMFLOW_TABLES):
-            await handler.init_table(table_def)
-        self._handler = handler
-        logger.info(
-            "[TeamStore] connected %s:%s/%s",
-            cfg.gateway_db_host,
-            cfg.gateway_db_port,
-            cfg.gateway_db_name,
-        )
+        try:
+            await handler.init_database()
+            await handler.connect()
+            for table_def in (*TEAM_CONTROL_TABLES, *TEAM_QUOTA_TABLES, *TEAM_SWARMFLOW_TABLES):
+                await handler.init_table(table_def)
+            logger.info(
+                "[TeamStore] connected %s:%s/%s",
+                cfg.gateway_db_host,
+                cfg.gateway_db_port,
+                cfg.gateway_db_name,
+            )
+            return handler, call_timeout
+        except BaseException:
+            # 等待方也可能在建表失败后的断开过程中超时。让回滚等到清理结束。
+            closing = asyncio.create_task(self._disconnect(handler))
+            try:
+                await asyncio.shield(closing)
+            except asyncio.CancelledError:
+                await closing
+            raise
 
     @property
     def handler(self) -> Any:

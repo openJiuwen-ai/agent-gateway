@@ -526,10 +526,13 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [D-20261229-2336-team-store-startup-rollback](designs/active/D-20261229-2336-team-store-startup-rollback/design.md) | D | 团队共享库启动失败时按尝试回收连接线程 | mingo007 | — |
 | [D-20261229-2350-team-store-call-deadline](designs/active/D-20261229-2350-team-store-call-deadline/design.md) | D | 区分团队共享库的操作超时和跨线程等待超时 | mingo007 | — |
 | [D-20261229-2359-team-store-reconnect-owner](designs/active/D-20261229-2359-team-store-reconnect-owner/design.md) | D | 团队库按超时操作所属连接合并重连 | mingo007 | — |
+| [F_20261229_2344_team-store-startup-rollback](features/F_20261229_2344_team-store-startup-rollback.md) | F | 团队共享库启动成功后再发布连接和工作线程 | mingo007 | [D-20261229-2336-team-store-startup-rollback](designs/active/D-20261229-2336-team-store-startup-rollback/design.md) |
 | [F_20261229_2354_team-store-call-deadline](features/F_20261229_2354_team-store-call-deadline.md) | F | 团队共享库按跨线程等待结果决定取消与重连 | mingo007 | [D-20261229-2350-team-store-call-deadline](designs/active/D-20261229-2350-team-store-call-deadline/design.md) |
 | [F_20261230_0002_team-store-reconnect-owner](features/F_20261230_0002_team-store-reconnect-owner.md) | F | 共享团队库按原连接身份登记唯一重连任务 | mingo007 | [D-20261229-2359-team-store-reconnect-owner](designs/active/D-20261229-2359-team-store-reconnect-owner/design.md) |
+| [B_20261229_2344_team-store-startup-rollback](bugfix/enterprise/db/B_20261229_2344_team-store-startup-rollback.md) | B | 团队共享库初始化失败后遗留工作线程和候选连接 | mingo007 | [D-20261229-2336-team-store-startup-rollback](designs/active/D-20261229-2336-team-store-startup-rollback/design.md) |
 | [B_20261229_2354_team-store-call-deadline](bugfix/enterprise/db/B_20261229_2354_team-store-call-deadline.md) | B | 团队库已结束的超时查询误触发断开和重连 | mingo007 | [D-20261229-2350-team-store-call-deadline](designs/active/D-20261229-2350-team-store-call-deadline/design.md) |
 | [B_20261230_0002_team-store-reconnect-owner](bugfix/enterprise/db/B_20261230_0002_team-store-reconnect-owner.md) | B | 共享团队库并发超时导致重复建连并遗留未接管连接 | mingo007 | [D-20261229-2359-team-store-reconnect-owner](designs/active/D-20261229-2359-team-store-reconnect-owner/design.md) |
 

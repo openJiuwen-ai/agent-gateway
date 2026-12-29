@@ -381,6 +381,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [F_20261229_2344_team-store-startup-rollback](F_20261229_2344_team-store-startup-rollback.md) | F | 团队共享库启动成功后再发布连接和工作线程 | mingo007 | [D-20261229-2336-team-store-startup-rollback](../designs/active/D-20261229-2336-team-store-startup-rollback/design.md) |
 | [F_20261229_2354_team-store-call-deadline](F_20261229_2354_team-store-call-deadline.md) | F | 团队共享库按跨线程等待结果决定取消与重连 | mingo007 | [D-20261229-2350-team-store-call-deadline](../designs/active/D-20261229-2350-team-store-call-deadline/design.md) |
 | [F_20261230_0002_team-store-reconnect-owner](F_20261230_0002_team-store-reconnect-owner.md) | F | 共享团队库按原连接身份登记唯一重连任务 | mingo007 | [D-20261229-2359-team-store-reconnect-owner](../designs/active/D-20261229-2359-team-store-reconnect-owner/design.md) |
 
