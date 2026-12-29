@@ -275,6 +275,64 @@ def test_redis_backlog_also_marks_replayed_frames(monkeypatch) -> None:
     asyncio.run(_run())
 
 
+def test_unsubscribe_cancels_only_its_own_inflight_redis_replay(monkeypatch) -> None:
+    from agent_gateway.cron.delivery.live_bus import _encode_wire
+
+    async def _run() -> None:
+        reading = asyncio.Queue()
+        release = asyncio.Event()
+        frame = {"event": "chat.final", "payload": {"live_seq": 1}}
+
+        async def backlog(*args):
+            reading.put_nowait(asyncio.current_task())
+            await release.wait()
+            return [_encode_wire(origin="other-pod", frame=frame)]
+
+        client = SimpleNamespace(lrange=backlog)
+        monkeypatch.setattr("agent_gateway.cron.delivery.live_bus._redis_client", lambda: client)
+        bus = CronLiveBus()
+        monkeypatch.setattr(bus, "_ensure_redis_bridge", AsyncMock())
+        first = bus.subscribe("shared")
+        first_read = await asyncio.wait_for(reading.get(), timeout=1)
+        second = bus.subscribe("shared")
+        second_read = await asyncio.wait_for(reading.get(), timeout=1)
+        try:
+            bus.unsubscribe("shared", first)
+            bus.unsubscribe("shared", first)
+            assert first_read.cancelling() == 1
+            assert not second_read.cancelling()
+            release.set()
+            await asyncio.gather(first_read, second_read, return_exceptions=True)
+            assert first_read.cancelled() and first.empty()
+            assert second.get_nowait() == {**frame, "replay": True}
+            assert second.empty()
+            assert not bus._pending_replays
+        finally:
+            release.set()
+            bus.unsubscribe("shared", second)
+            await asyncio.gather(first_read, second_read, return_exceptions=True)
+
+    asyncio.run(_run())
+
+
+def test_immediate_unsubscribe_skips_unstarted_redis_read(monkeypatch) -> None:
+    async def _run() -> None:
+        client = AsyncMock()
+        client.lrange.return_value = []
+        monkeypatch.setattr("agent_gateway.cron.delivery.live_bus._redis_client", lambda: client)
+        bus = CronLiveBus()
+        monkeypatch.setattr(bus, "_ensure_redis_bridge", AsyncMock())
+        queue = bus.subscribe("run")
+        bus.unsubscribe("run", queue)
+        turn = asyncio.Event()
+        asyncio.get_running_loop().call_soon(turn.set)
+        await turn.wait()
+        client.lrange.assert_not_awaited()
+        assert not bus._pending_replays
+
+    asyncio.run(_run())
+
+
 def test_late_redis_replay_cannot_mark_a_replacement_viewers_frame_seen(monkeypatch) -> None:
     from agent_gateway.cron.delivery.live_bus import _encode_wire
 
@@ -286,7 +344,11 @@ def test_late_redis_replay_cannot_mark_a_replacement_viewers_frame_seen(monkeypa
 
         async def backlog(*args):
             reading.set_result(asyncio.current_task())
-            await release.wait()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                # Even a client that returns a result despite cancellation must be fenced.
+                await release.wait()
             return [wire]
 
         client = SimpleNamespace(lrange=backlog)
@@ -364,7 +426,7 @@ def test_redis_replay_skips_frames_already_live_delivered(monkeypatch) -> None:
             assert await asyncio.wait_for(queue.get(), timeout=1) == {**remote, "replay": True}
             assert queue.empty()
             await asyncio.sleep(0)  # Let the replay task's completion callback run.
-            assert queue not in bus._queue_seen
+            assert queue not in bus._pending_replays
         finally:
             bus.unsubscribe(sid, queue)
 
