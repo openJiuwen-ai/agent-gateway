@@ -35,6 +35,7 @@ generated: true
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions/redis](#module-extensions-redis) |
 | [extensions_v2](#module-extensions_v2) |
+| [extensions_v2/management](#module-extensions_v2-management) |
 | [extensions_v2/webui](#module-extensions_v2-webui) |
 | [hooks](#module-hooks) |
 | [message_handler](#module-message_handler) |
@@ -264,6 +265,14 @@ generated: true
 | [B_20261228_2139_cli-install-forwarding](extensions_v2/B_20261228_2139_cli-install-forwarding.md) | B | 本机 CLI 安装处理器取消后转发任务仍在运行 | mingo007 | 无独立 D：落实 S_01 已有的组合包转发任务清理规则，不改安装协议。 |
 | [B_20261229_2217_extension-symlink-fixtures](extensions_v2/B_20261229_2217_extension-symlink-fixtures.md) | B | Windows 无创建链接权限时扩展测试未到达业务断言 | mingo007 | 无独立 D：单个测试目录的环境依赖隔离，不修改扩展运行时。 |
 | [B_20261230_1057_browser-bridge-test-data](extensions_v2/B_20261230_1057_browser-bridge-test-data.md) | B | 浏览器桥单测向工作目录的宿主外观记录追加测试包 | mingo007 | 无独立 D：单个测试模块漏传已有数据目录参数，不改变运行时契约。 |
+
+<a id="module-extensions_v2-management"></a>
+
+## extensions_v2/management
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261229_2235_extension-conflict-retry-stop](extensions_v2/B_20261229_2235_extension-conflict-retry-stop.md) | B | 冲突重试在处理器释放后仍可刷新共享诊断 | mingo007 | 无独立 D：修正同一管理器的后台任务关闭时点，不新增跨宿主契约。 |
 
 <a id="module-extensions_v2-webui"></a>
 

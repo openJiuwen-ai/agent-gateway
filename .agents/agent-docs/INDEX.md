@@ -620,6 +620,8 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261223_1804_extension-record-updates](features/F_20261223_1804_extension-record-updates.md) | F | 扩展安装状态更新只声明变化字段 | mingo007 | 无独立 D：仅在扩展管理内部复用冻结记录，不改变共享文件格式、持锁范围或激活规则。 |
+| [F_20261229_2235_extension-conflict-retry-stop](features/F_20261229_2235_extension-conflict-retry-stop.md) | F | 在释放处理器之前回收包管理器的冲突重试 | mingo007 | 无独立 D：单个包管理器落实已有停机职责，不改变冲突处理策略、共享报告格式或对外接口。 |
+| [B_20261229_2235_extension-conflict-retry-stop](bugfix/extensions_v2/B_20261229_2235_extension-conflict-retry-stop.md) | B | 冲突重试在处理器释放后仍可刷新共享诊断 | mingo007 | 无独立 D：修正同一管理器的后台任务关闭时点，不新增跨宿主契约。 |
 
 <a id="module-extensions_v2-webui"></a>
 
