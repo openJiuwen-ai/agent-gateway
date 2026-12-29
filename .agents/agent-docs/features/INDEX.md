@@ -39,6 +39,7 @@ generated: true
 | [enterprise/config/effective](#module-enterprise-config-effective) |
 | [enterprise/config/manager_config](#module-enterprise-config-manager_config) |
 | [enterprise/config/manager_config/core/quota](#module-enterprise-config-manager_config-core-quota) |
+| [enterprise/db](#module-enterprise-db) |
 | [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
 | [extensions](#module-extensions) |
 | [extensions/adx](#module-extensions-adx) |
@@ -350,6 +351,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261219_1703_workspace-quota-topk](F_20261219_1703_workspace-quota-topk.md) | F | 工作区用量按页保留排名后再匹配配额策略 | mingo007 | 无独立 D：仅调整查询内部计算顺序，接口与用量存储契约不变。 |
+
+<a id="module-enterprise-db"></a>
+
+## enterprise/db
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261230_0002_team-store-reconnect-owner](F_20261230_0002_team-store-reconnect-owner.md) | F | 共享团队库按原连接身份登记唯一重连任务 | mingo007 | [D-20261229-2359-team-store-reconnect-owner](../designs/active/D-20261229-2359-team-store-reconnect-owner/design.md) |
 
 <a id="module-enterprise-user_plane_auth"></a>
 

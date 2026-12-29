@@ -23,6 +23,7 @@ generated: true
 | [config/enterprise/tables](#module-config-enterprise-tables) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
+| [enterprise/db](#module-enterprise-db) |
 | [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
 | [extensions](#module-extensions) |
 | [extensions/adx](#module-extensions-adx) |
@@ -138,6 +139,16 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261205-1646-enterprise-user-plane-auth](active/D-20261205-1646-enterprise-user-plane-auth/design.md) | 企业版用户面认证与准入收进 Gateway 设计方案 | in-development | yechenzhen | security | 2026-12-09 |
+
+<a id="module-enterprise-db"></a>
+
+## enterprise/db
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261229-2359-team-store-reconnect-owner](active/D-20261229-2359-team-store-reconnect-owner/design.md) | 团队库按超时操作所属连接合并重连 | in-development | mingo007 | enterprise | 2026-12-30 |
 
 <a id="module-enterprise-user_plane_auth"></a>
 

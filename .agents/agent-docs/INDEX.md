@@ -43,6 +43,7 @@ generated: true
 | [enterprise/config/manager_config](#module-enterprise-config-manager_config) |
 | [enterprise/config/manager_config/core/quota](#module-enterprise-config-manager_config-core-quota) |
 | [enterprise/config/manager_config/routers](#module-enterprise-config-manager_config-routers) |
+| [enterprise/db](#module-enterprise-db) |
 | [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
 | [extensions](#module-extensions) |
 | [extensions/adx](#module-extensions-adx) |
@@ -459,6 +460,16 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_02_runtime-config-notify](specs/enterprise/S_02_runtime-config-notify.md) | S | 企业运行时配置刷新通知规约 | mingo007 | — |
+
+<a id="module-enterprise-db"></a>
+
+## enterprise/db
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [D-20261229-2359-team-store-reconnect-owner](designs/active/D-20261229-2359-team-store-reconnect-owner/design.md) | D | 团队库按超时操作所属连接合并重连 | mingo007 | — |
+| [F_20261230_0002_team-store-reconnect-owner](features/F_20261230_0002_team-store-reconnect-owner.md) | F | 共享团队库按原连接身份登记唯一重连任务 | mingo007 | [D-20261229-2359-team-store-reconnect-owner](designs/active/D-20261229-2359-team-store-reconnect-owner/design.md) |
+| [B_20261230_0002_team-store-reconnect-owner](bugfix/enterprise/db/B_20261230_0002_team-store-reconnect-owner.md) | B | 共享团队库并发超时导致重复建连并遗留未接管连接 | mingo007 | [D-20261229-2359-team-store-reconnect-owner](designs/active/D-20261229-2359-team-store-reconnect-owner/design.md) |
 
 <a id="module-enterprise-user_plane_auth"></a>
 
