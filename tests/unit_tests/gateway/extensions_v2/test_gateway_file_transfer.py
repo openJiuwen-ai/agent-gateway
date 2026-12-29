@@ -32,6 +32,7 @@ from tests.unit_tests.gateway.extensions_v2._channel_stub import channel as _cha
 from tests.unit_tests.gateway.extensions_v2._settings_contributions import (
     settings_items as _settings_items,
 )
+from tests.unit_tests.gateway.extensions_v2._symlinks import create_symlink_or_skip
 
 PACKAGE = "test.theme"
 SLOT = "application.settings"
@@ -626,7 +627,8 @@ async def test_download_refuses_paths_outside_the_data_directory(tmp_path, expor
         (data / "exports").mkdir(parents=True)
         (data / "exports" / "backup.zip").write_bytes(b"x")
         (tmp_path / "outside.zip").write_bytes(b"secret")
-        (data / "link").symlink_to(data / "exports", target_is_directory=True)
+        if export == "link/backup.zip":
+            create_symlink_or_skip(data / "link", data / "exports", target_is_directory=True)
         await _call(runtime, "webui.dispatch", _event("ui.click", revision, "0.1", "export", {}))
         assert len(package.offers) == 1 and isinstance(package.offers[0], str)
         assert not any(event == "webui.download" for _, event, _ in runtime.channel.events)

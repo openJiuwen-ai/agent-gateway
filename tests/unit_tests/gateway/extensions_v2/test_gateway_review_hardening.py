@@ -18,6 +18,7 @@ from agent_gateway.extensions_v2.webui.http import attach_browser_routes
 from agent_gateway.extensions_v2.webui.models import RenderNode, RenderTarget, UiRenderInput
 from agent_gateway.extensions_v2.webui.schema import validate_request
 from tests.unit_tests.gateway.extensions_v2._channel_stub import channel as _channel
+from tests.unit_tests.gateway.extensions_v2._symlinks import create_symlink_or_skip
 
 PACKAGE = "test.theme"
 SLOT = "application.settings"
@@ -89,10 +90,7 @@ async def test_symlinked_upload_directory_is_rejected(tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     upload_root = data_dir / transfers_module.UPLOAD_DIR
-    try:
-        upload_root.symlink_to(outside, target_is_directory=True)
-    except (OSError, NotImplementedError):
-        pytest.skip("directory symlinks are not available in this environment")
+    create_symlink_or_skip(upload_root, outside, target_is_directory=True)
     manager = transfers_module.TransferManager(SimpleNamespace(package_data_dir=lambda package_id: data_dir))
     target = RenderTarget(session_id="", slot_id=SLOT, package_id=PACKAGE, instance_key="main",
                           scope="application", connection_id="browser-1")

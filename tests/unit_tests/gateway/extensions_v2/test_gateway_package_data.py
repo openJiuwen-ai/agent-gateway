@@ -31,6 +31,7 @@ from agent_gateway.extensions_v2.registry import HandlerDeclaration
 from agent_gateway.extensions_v2.runtime import GatewayRuntime
 from agent_gateway.extensions_v2.webui.http import attach_browser_routes
 from agent_gateway.extensions_v2.webui.models import UiActionOutput
+from tests.unit_tests.gateway.extensions_v2._symlinks import create_symlink_or_skip
 
 UI = {"apiVersion": 1, "items": [{"type": "web.slot.contribution", "slot": "application.sidebar.footer"}]}
 
@@ -120,10 +121,9 @@ async def test_store_is_per_package_and_survives_reload_and_restart(tmp_path):
         await restarted.shutdown()
 
 
-async def test_data_root_and_data_assets(tmp_path):
+@pytest.mark.parametrize("with_link", [False, True], ids=["plain", "symlink"])
+async def test_data_root_and_data_assets(tmp_path, with_link):
     results = {}
-    outside = tmp_path / "outside.bin"
-    outside.write_bytes(b"outside")
 
     async def ready(event, ops, next_handler):
         root = await ops.data.root()
@@ -132,16 +132,24 @@ async def test_data_root_and_data_assets(tmp_path):
         media.mkdir(parents=True)
         (media / "poster.bin").write_bytes(b"poster-bytes")
         (root / "private.json").write_text("{}")
-        (root / "public" / "escape.bin").symlink_to(outside)
-        results["url"] = await ops.ui.asset_url("themes/hive/1.0.0/poster.bin", source="data")
-        for bad, source in (("../private.json", "data"), ("escape.bin", "data"),
+        if with_link:
+            with pytest.raises(ValueError):
+                await ops.ui.asset_url("escape.bin", source="data")
+        for bad, source in (("../private.json", "data"),
                             ("themes/hive/1.0.0/poster.bin", "package"), ("x", "elsewhere")):
             with pytest.raises(ValueError):
                 await ops.ui.asset_url(bad, source=source)
+        results["url"] = await ops.ui.asset_url("themes/hive/1.0.0/poster.bin", source="data")
         return UiActionOutput(accepted=True, status="ready")
 
     runtime = await _runtime(tmp_path)
     try:
+        if with_link:
+            outside = tmp_path / "outside.bin"
+            outside.write_bytes(b"outside")
+            public = runtime.package_data_dir("test.surface") / "public"
+            public.mkdir(parents=True)
+            create_symlink_or_skip(public / "escape.bin", outside)
         package_root = tmp_path / "pkg"
         (package_root / "assets").mkdir(parents=True)
         runtime.publish(LoadedPackage(
@@ -179,9 +187,16 @@ async def test_symlinked_package_data_directory_is_refused(tmp_path):
         target.mkdir()
         packages = tmp_path / "gateway-data" / "packages"
         packages.mkdir(parents=True)
-        (packages / "test.linked").symlink_to(target, target_is_directory=True)
+        create_symlink_or_skip(packages / "test.linked", target, target_is_directory=True)
         with pytest.raises(ValueError):
             runtime.package_data_dir("test.linked")
+    finally:
+        await runtime.shutdown()
+
+
+async def test_invalid_package_data_id_is_refused(tmp_path):
+    runtime = await _runtime(tmp_path)
+    try:
         with pytest.raises(ValueError):
             runtime.package_data_dir("../escape")
     finally:
