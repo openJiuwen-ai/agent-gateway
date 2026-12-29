@@ -42,6 +42,26 @@ def test_busy_aggregates_owner_and_all_expert_requests(owner_running):
     assert channel.is_session_busy("session") is False
 
 
+def test_owner_idle_drops_only_owner_flag_without_closing_session():
+    channel = make_web_channel()
+    closed = []
+    observed = []
+    channel.set_session_close_hook(closed.append)
+    channel.add_session_event_listener(lambda event, sid, payload: observed.append(payload["is_processing"]))
+    channel._track_session_busy(status("owner", True))
+    channel._track_session_busy(status("a", True, "expert"))
+    assert channel._session_busy == {"session": True}
+
+    channel._track_session_busy(status("owner", False))
+    channel._track_session_busy(status("owner", False))
+    assert channel._session_busy == {}
+    assert channel.is_session_busy("session") is True
+    assert observed == [True, False, False]
+    channel._track_session_busy(status("a", False, "expert"))
+    assert channel.is_session_busy("session") is False
+    assert closed == []
+
+
 def test_missing_request_id_never_uses_message_frame_id():
     channel = make_web_channel()
     message = status("frame-1", True, "expert")
@@ -196,7 +216,7 @@ def test_organization_stop_uses_payload_session_and_preserves_uncancelled_reques
         "cancelled_requests": [{"team_id": "expert", "request_id": "first"}],
     })
     channel._track_session_busy(response)
-    assert channel._session_busy["session"] is not success
+    assert channel._session_busy == ({} if success else {"session": True})
     requests = channel._expert_processing_requests["session"]
     assert (("expert", "first") in requests) is not success
     assert ("expert", "second") in requests

@@ -174,6 +174,19 @@ async def _ping_roundtrip(channel: WebChannel, path: str) -> None:
 
 
 @pytest.mark.asyncio
+async def test_disconnect_drops_socket_ownership_but_keeps_running_session_busy() -> None:
+    channel = _make_channel()
+    ws = _QueueWebSocket("/ws?user_id=alice&session_id=sess-1", [])
+    channel._ws_sessions[id(ws)] = {"sess-1"}
+    channel._session_busy["sess-1"] = True
+
+    await channel.handle_connection(ws, path=ws.path)
+
+    assert id(ws) not in channel._ws_sessions
+    assert channel.is_session_busy("sess-1") is True
+
+
+@pytest.mark.asyncio
 async def test_dual_protocol_ws_jsonrpc_roundtrip() -> None:
     await _ping_roundtrip(_make_channel(), "/ws")
 
