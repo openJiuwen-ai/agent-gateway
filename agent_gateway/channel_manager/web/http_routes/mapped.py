@@ -923,8 +923,8 @@ WORKSPACE_FILE_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     ),
     WebHttpMappedRoute(
         "GET", "/workspace/tree", "workspace.tree", "workspace",
-        "列工作区目录（相对租户根；含 zone / deletable）",
-        query_keys=("relative_path",) + _TENANT_QUERY,
+        "列工作区目录（相对租户根；含 zone / deletable；deletable_only 时按仅可删除规则过滤）",
+        query_keys=("relative_path", "deletable_only", "offset", "limit") + _TENANT_QUERY,
     ),
     WebHttpMappedRoute(
         "GET", "/workspace/usage", "workspace.usage", "workspace",

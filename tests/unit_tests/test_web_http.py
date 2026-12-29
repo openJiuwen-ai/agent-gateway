@@ -1463,6 +1463,37 @@ def test_web_http_catalog_lists_settings_and_workspace(app_with_mock):
     assert "/api/v1/workspace/download" not in paths
 
 
+def test_workspace_tree_http_forwards_deletable_paging_query(app_with_mock):
+    """HTTP query whitelist must keep deletable_only/offset/limit and coerce types."""
+    app, dispatch = app_with_mock
+
+    async def _disp(*args, **kwargs):
+        rid = kwargs.get("request_id") or "r"
+        peer = _FakePeer([
+            {"type": "res", "id": rid, "ok": True, "payload": {"relative_path": "agent/sessions", "entries": []}},
+        ])
+        return peer, rid, "s"
+
+    dispatch.side_effect = _disp
+    client = TestClient(app)
+    response = client.get(
+        "/api/v1/workspace/tree",
+        params={
+            "relative_path": "agent/sessions",
+            "deletable_only": "true",
+            "offset": "5",
+            "limit": "10",
+        },
+    )
+    assert response.status_code == 200
+    assert dispatch.await_args.kwargs["method"] == "workspace.tree"
+    params = dispatch.await_args.kwargs["params"]
+    assert params["relative_path"] == "agent/sessions"
+    assert params["deletable_only"] is True
+    assert params["offset"] == 5
+    assert params["limit"] == 10
+
+
 def test_permissions_tools_get(app_with_mock):
     app, dispatch = app_with_mock
 
