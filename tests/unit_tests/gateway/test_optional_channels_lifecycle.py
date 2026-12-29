@@ -193,6 +193,41 @@ async def test_configuration_enable_unchanged_update_disable_owns_one_instance(m
         await _close(owner)
 
 
+async def test_failed_channel_save_does_not_drop_another_active_channel(monkeypatch):
+    from agent_gateway.application import optional_channels
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def fail_discord(section):
+        entered.set()
+        await release.wait()
+        raise ValueError('discord unavailable')
+
+    monkeypatch.setattr(optional_channels, '_create_discord', fail_discord)
+    instances = _telegram(monkeypatch)
+    owner, manager = _owner()
+    conf = {'enabled': True, 'bot_token': 'test-token'}
+    saving = asyncio.create_task(manager.set_conf('discord', conf))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        await asyncio.wait_for(manager.set_conf('telegram', conf), timeout=2)
+        await asyncio.wait_for(instances[0].started.wait(), timeout=2)
+        release.set()
+        with pytest.raises(ValueError, match='discord unavailable'):
+            await saving
+        assert manager.get_conf_section('discord') is None
+        assert manager.get_conf_section('telegram') == conf
+        assert ChannelKey('discord', 'default') in owner._runtimes
+        await manager.set_conf('slack', {'enabled': False})
+        assert manager.get_channel('telegram') is instances[0]
+        instances[0].stop.assert_not_awaited()
+        assert ChannelKey('discord', 'default') not in owner._runtimes
+    finally:
+        release.set()
+        await asyncio.gather(saving, return_exceptions=True)
+        await _close(owner)
+
+
 async def test_initial_configuration_waits_for_homepage_and_preserves_delay(monkeypatch):
     from agent_gateway.application import optional_channels as module
 

@@ -62,6 +62,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_processing-status-dedup](message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
+| [S_02_channel-config-rollback](channel_manager/S_02_channel-config-rollback.md) | S | 渠道内存配置写入与回滚规约 | mingo007 | — |
 | [S_03_web_tls_listeners](agentos/S_03_web_tls_listeners.md) | S | AgentOS Web TLS 监听规约 | gcw_3GcDk5mt | — |
 
 <a id="module-channel_manager-im_platforms-wecom"></a>

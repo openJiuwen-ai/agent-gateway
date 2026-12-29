@@ -130,6 +130,12 @@ revision-aware retries. Shutdown has three boundaries: configuration/retry work,
 A2A, then other channels after TUI/Web. Background cancellation waiters are
 joined. `WebChannel.stop` owns Web Proxy cleanup.
 
+`ChannelManager` publishes configuration before notifying the channel callback.
+If the callback fails, rollback preserves other channels and later successful writes
+to the same channel, including snapshots committed during startup or retry.
+Revisions count write attempts and never decrease. Rollback covers in-memory
+configuration only; it cannot undo channel starts, stops or persistent writes.
+
 The single-process host creates one `application/single.py::AgentPrewarmSync` per run.
 Initial configuration, channel changes and local configuration reloads share a debounce
 task. A separate task syncs every 60 seconds. Before sending, the synchronizer checks
