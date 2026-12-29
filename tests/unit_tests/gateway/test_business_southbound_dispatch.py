@@ -377,7 +377,11 @@ async def test_delegated_retry_dispatches_once(monkeypatch):
     monkeypatch.setattr(client_module, "invoke_business", invoke)
     await client.send_request(envelope())
     assert len(calls) == 1
+    first, retry = client._pod_router.resolve.call_args_list
+    assert first.args[0].request_id == "request"
+    assert retry.args[0].request_id and retry.args[0].request_id != first.args[0].request_id
     assert client._http.send_request.await_count == 2
+    assert [call.args[0].request_id for call in client._http.send_request.await_args_list] == ["request", "request"]
     assert all(call.args[0].params == {"native": True} for call in client._http.send_request.call_args_list)
 
 

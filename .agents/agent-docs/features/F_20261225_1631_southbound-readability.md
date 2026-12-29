@@ -259,7 +259,12 @@ WebSocket 就绪，因此普通路径先解析再调用 `resolve_or_create`。�
   同会话共享的周期保活和团队后台任务的额外引用沿用 `_stream_with_touch` 的管理方式。
 - macOS、Python 3.11.18。[!1438](https://gitcode.com/openJiuwen/agent-gateway/pull/1438) 基线 `651120bc7`、
   R5、`develop@dfc4d6d76` 叠加 [!1435](https://gitcode.com/openJiuwen/agent-gateway/pull/1435) 与 R4、R5 的版本
-  各跑相同的 78 个测试文件，均为 2387 项通过，覆盖固定直连、托管和委托场景。此步未改测试。
+  各跑相同的 78 个测试文件，均为 2387 项通过，覆盖固定直连、托管和委托场景。R5 首次提交未改测试。
 - 仓外对照三版和独立安装的 wheel。19 组流式场景核对分片、派发标记、取消、重发、续租、共享保活和
   OpenTelemetry 上下文。HTTP/SSE 回环每版 12 次查询、13 次业务请求、9 次续租和 2 次改绑，时序一致。
   另对照 !1435 和合并版的托管 WSS 创建与复用，实例引用均归零，追踪关系一致。未跑全仓或连接真实企业 Runtime。
+- [!1439](https://gitcode.com/openJiuwen/agent-gateway/pull/1439) 检视后补充 3 个流式用例。保留真实 Router 和
+  HTTP/SSE 处理，模拟 Runtime 与 Pod，验证重选前清理取消标记、重选成功只续租新路由、失败仍续租原路由，
+  以及交付分片后断流不重发。单次和流式均检查重发更换路由请求 ID、保留业务请求 ID。
+- 同一组 6 个相关测试文件在 R4 和 R5 各通过 177 项。临时副本中分别引入 11 种错误，均触发对应测试失败，
+  其中反转未派发判断触发 7 项既有 AG-UI 用例失败。补测后在 R5 复跑上述 78 个文件，2390 项通过。
