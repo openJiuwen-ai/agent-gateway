@@ -475,14 +475,50 @@ async def test_cancelled_import_preparation_finishes_its_directory_cleanup_befor
         await runtime.shutdown()
 
 
-@pytest.mark.parametrize("change", ["reload", "rerender", "disconnect"])
+async def test_upload_receives_only_after_preparation(tmp_path, monkeypatch):
+    runtime = await _start(tmp_path)
+    transfers = runtime.browser.transfers
+    run_file_operation = transfers_module.run_file_operation
+    created, resume = asyncio.Event(), asyncio.Event()
+    call = None
+
+    async def pause_after_mkdir(operation):
+        result = await run_file_operation(operation)
+        created.set()
+        await resume.wait()
+        return result
+
+    async def content():
+        yield b"x"
+
+    try:
+        revision = await _mount(runtime, ThemePackage(), tmp_path)
+        with monkeypatch.context() as patch:
+            patch.setattr(transfers_module, "run_file_operation", pause_after_mkdir)
+            call = asyncio.create_task(transfers.begin_upload(SimpleNamespace(
+                params=_begin(revision, [{"path": "one.zip", "size": 1}]), connection_id="browser-1")))
+            await asyncio.wait_for(created.wait(), 2)
+        upload_id, = transfers.uploads
+        assert await transfers.receive(upload_id, "one.zip", content()) == 404
+        resume.set()
+        assert (await call)["upload_id"] == upload_id
+        assert await transfers.receive(upload_id, "one.zip", content()) == 204
+    finally:
+        resume.set()
+        if call is not None:
+            await asyncio.gather(call, return_exceptions=True)
+        await runtime.shutdown()
+
+
+@pytest.mark.parametrize("change", ["reload", "rerender", "disconnect", "expire"])
 async def test_import_preparation_refuses_a_target_changed_while_waiting(tmp_path, monkeypatch, change):
     """Creating the ticket directory is the only await; a target that changes meanwhile is refused."""
     package = ThemePackage()
     runtime = await _start(tmp_path)
     transfers = runtime.browser.transfers
     ws = SimpleNamespace(closed=False)
-    to_thread = asyncio.to_thread
+    run_file_operation = transfers_module.run_file_operation
+    removed = []
 
     async def change_target():
         if change == "reload":
@@ -491,20 +527,31 @@ async def test_import_preparation_refuses_a_target_changed_while_waiting(tmp_pat
             package.picker = {"label": "Images only", "accept": [".png"]}
             await _call(runtime, "webui.dispatch", {"event": "ui.ready", "payload": {}, "target": {
                 "scope": "application", "slot_id": SLOT, "package_id": PACKAGE, "instance_key": "main"}}, ws)
-        else:
+        elif change == "disconnect":
             await runtime.on_disconnect(ws)
+        else:
+            now = transfers._clock()
+            monkeypatch.setattr(transfers, "_clock", lambda: now + transfers_module.UPLOAD_TTL_S + 1)
+            transfers.expire()
 
-    async def make_directory_then_change(operation, *args, **kwargs):
-        result = await to_thread(operation, *args, **kwargs)
+    async def make_directory_then_change(operation):
+        result = await run_file_operation(operation)
         method = operation.func if isinstance(operation, partial) else operation
         path = getattr(method, "__self__", None)
         if getattr(method, "__name__", "") == "mkdir" and isinstance(path, Path) and path.parent.name == ".uploads":
             await change_target()
+            # Drain any background work before the preparing request can recheck its ticket.
+            await runtime.browser.settle()
+            if change != "rerender":
+                assert transfers.uploads == {}
+            assert path.is_dir(), "only the preparing request may remove its directory"
+        elif method is shutil.rmtree:
+            removed.append(operation.args[0])
         return result
 
     try:
         revision = await _mount(runtime, package, tmp_path, ws)
-        monkeypatch.setattr(asyncio, "to_thread", make_directory_then_change)
+        monkeypatch.setattr(transfers_module, "run_file_operation", make_directory_then_change)
         with pytest.raises(transfers_module.HostRequestError) as caught:
             await transfers.begin_upload(SimpleNamespace(
                 params=_begin(revision, [{"path": "old.zip", "size": 1}]), connection_id="browser-1"))
@@ -512,9 +559,10 @@ async def test_import_preparation_refuses_a_target_changed_while_waiting(tmp_pat
         assert transfers.uploads == {}
         await runtime.browser.settle()
         directory = runtime.package_data_dir(PACKAGE) / ".uploads"
+        assert len(removed) == 1 and removed[0].parent == directory
         assert not directory.exists() or list(directory.iterdir()) == []
-        if change != "disconnect":
-            monkeypatch.setattr(asyncio, "to_thread", to_thread)
+        if change in ("reload", "rerender"):
+            monkeypatch.setattr(transfers_module, "run_file_operation", run_file_operation)
             current = runtime.registry.get(TARGET)
             fresh = await transfers.begin_upload(SimpleNamespace(
                 params=_begin(current.revision, [{"path": "new.png", "size": 1}]), connection_id="browser-1"))

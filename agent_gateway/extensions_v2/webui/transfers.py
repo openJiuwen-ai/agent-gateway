@@ -125,6 +125,7 @@ class Upload:
     created: float
     received: set[str] = field(default_factory=set)
     receiving: set[str] = field(default_factory=set)
+    preparing: bool = True
 
     def descriptor(self) -> dict[str, Any]:
         return {
@@ -227,18 +228,15 @@ class TransferManager:
             self.discard_later(item)
         try:
             await run_file_operation(partial(directory.mkdir, parents=True))
+            if upload_root.is_symlink() or not directory.resolve().is_relative_to(data_dir.resolve()):
+                raise HostRequestError(CODE_BAD_REQUEST, "package data directory is not usable")
+            if self.uploads.get(upload_id) is not upload or not target_is_current():
+                raise HostRequestError(CODE_TARGET_INACTIVE, "the import was withdrawn before it was ready")
         except BaseException:
             self._forget(upload)
             await self._discard(upload)
             raise
-        unusable = upload_root.is_symlink() or not directory.resolve().is_relative_to(data_dir.resolve())
-        if unusable or self.uploads.get(upload_id) is not upload or not target_is_current():
-            # The original target may change while directories are prepared; never adopt its replacement.
-            self._forget(upload)
-            await self._discard(upload)
-            if unusable:
-                raise HostRequestError(CODE_BAD_REQUEST, "package data directory is not usable")
-            raise HostRequestError(CODE_TARGET_INACTIVE, "the import was withdrawn before it was ready")
+        upload.preparing = False
         return {"upload_id": upload_id, "url": f"{UPLOAD_PREFIX}{upload_id}/"}
 
     async def receive(self, upload_id: str, relative: str, chunks: AsyncIterator[bytes]) -> int:
@@ -248,7 +246,7 @@ class TransferManager:
         """
         self.expire()
         upload = self.uploads.get(upload_id) if TOKEN.fullmatch(upload_id or "") else None
-        if upload is None or relative not in upload.files:
+        if upload is None or upload.preparing or relative not in upload.files:
             return 404
         if relative in upload.received or relative in upload.receiving:
             return 409
@@ -412,6 +410,9 @@ class TransferManager:
 
     def discard_later(self, upload: Upload) -> None:
         """Delete a ticket's directory in the background, tracked per package for uninstall."""
+        # Withdrawal removes the record immediately, but the creator still owns the directory until issue.
+        if upload.preparing:
+            return
         task = self.runtime.browser.spawn(self._discard(upload))
         if task is None:
             return

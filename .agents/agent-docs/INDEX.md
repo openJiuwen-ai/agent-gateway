@@ -52,6 +52,7 @@ generated: true
 | [extensions_v2](#module-extensions_v2) |
 | [extensions_v2/handler_ops](#module-extensions_v2-handler_ops) |
 | [extensions_v2/management](#module-extensions_v2-management) |
+| [extensions_v2/webui](#module-extensions_v2-webui) |
 | [heartbeat](#module-heartbeat) |
 | [hooks](#module-hooks) |
 | [message_handler](#module-message_handler) |
@@ -563,6 +564,15 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261223_1804_extension-record-updates](features/F_20261223_1804_extension-record-updates.md) | F | 扩展安装状态更新只声明变化字段 | mingo007 | 无独立 D：仅在扩展管理内部复用冻结记录，不改变共享文件格式、持锁范围或激活规则。 |
+
+<a id="module-extensions_v2-webui"></a>
+
+## extensions_v2/webui
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261229_2208_upload-preparation-owner](features/F_20261229_2208_upload-preparation-owner.md) | F | 由上传准备请求负责签发前的目录清理 | mingo007 | 无独立 D：TransferManager 的单模块资源归属修复，沿用既有上传协议及 S_10 不变量。 |
+| [B_20261229_2208_upload-preparation-owner](bugfix/extensions_v2/B_20261229_2208_upload-preparation-owner.md) | B | 上传准备与后台撤销重复删除同一目录 | mingo007 | 无独立 D：落实 S_10 第 6 节既有错误码、并发限额与目录清理职责，单模块修复。 |
 
 <a id="module-heartbeat"></a>
 
