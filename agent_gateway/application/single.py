@@ -144,6 +144,8 @@ class AgentPrewarmSync:
         self._channel_manager = channel_manager
         self._periodic_task: asyncio.Task[None] | None = None
         self._debounce_tasks: set[asyncio.Task[None]] = set()
+        # Web saves may arrive before periodic startup. Only stop closes admission.
+        self._drain: asyncio.Future[list[object]] | None = None
 
     async def _sync(self) -> None:
         if not _agent_prewarm_enabled():
@@ -169,18 +171,22 @@ class AgentPrewarmSync:
             logger.warning("[App] agent.prewarm.sync failed (non-fatal): %s", exc)
 
     async def _periodic(self) -> None:
-        while True:
+        while self._drain is None:
             await asyncio.sleep(60)
             await self._sync()
 
     def start(self) -> None:
+        if self._drain is not None:
+            if not self._drain.done():
+                return
+            self._drain = None
         if self._periodic_task is None and _agent_prewarm_enabled():
             self._periodic_task = asyncio.create_task(
                 self._periodic(), name="agent-prewarm-periodic-sync",
             )
 
     def schedule(self, name: str, *, delay_seconds: float = 1.0) -> None:
-        if not _agent_prewarm_enabled():
+        if self._drain is not None or not _agent_prewarm_enabled():
             return
         for task in tuple(self._debounce_tasks):
             task.cancel()
@@ -194,14 +200,18 @@ class AgentPrewarmSync:
             await self._sync()
 
     async def stop(self) -> None:
-        tasks = [*self._debounce_tasks]
-        if self._periodic_task is not None:
-            tasks.append(self._periodic_task)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        self._debounce_tasks.clear()
-        self._periodic_task = None
+        if self._drain is None:
+            tasks = [*self._debounce_tasks]
+            if self._periodic_task is not None:
+                tasks.append(self._periodic_task)
+            # A reload can complete while an earlier send is unwinding. Retire
+            # this batch before yielding; only an explicit restart can reopen it.
+            self._drain = asyncio.gather(*tasks, return_exceptions=True)
+            self._debounce_tasks.clear()
+            self._periodic_task = None
+            for task in tasks:
+                task.cancel()
+        await asyncio.shield(self._drain)
 
 
 def _web_tls_contexts(ctx: StartupContext) -> tuple[Any, Any]:

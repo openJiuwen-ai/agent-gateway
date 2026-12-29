@@ -395,6 +395,117 @@ class TestAgentPrewarmSync:
             await sync.stop()
         assert not _prewarm_tasks()
 
+    async def test_late_reload_and_channel_callbacks_cannot_reopen_prewarm(self, host):
+        from agent_gateway.application.config_saved_effects import ConfigSavedEffectCoordinator
+
+        reloading, release = asyncio.Event(), asyncio.Event()
+        save = None
+        late = []
+
+        async def send(request):
+            assert request.method == "agent.reload_config"
+            reloading.set()
+            await release.wait()
+            return SimpleNamespace(ok=True)
+
+        async def ready():
+            nonlocal save
+            callback = ConfigSavedEffectCoordinator(
+                client=host.services.client,
+                schedule_prewarm=host.saved.call_args.kwargs["schedule_agent_prewarm_sync"],
+                sync_proactive_tick=AsyncMock(), schedule_channel_snapshot=Mock(),
+                schedule_restart=Mock(), spawn_background=Mock(),
+            )
+            save = asyncio.create_task(callback())
+            await asyncio.wait_for(reloading.wait(), timeout=2)
+
+        async def after_prewarm_stop():
+            release.set()
+            assert await save
+            late.extend(_prewarm_tasks().values())
+            _schedule_prewarm(host.channels, "agent-prewarm-late", delay_seconds=0)
+            late.extend(_prewarm_tasks().values())
+
+        host.services.client.send_request.side_effect = send
+        host.runtime.start.side_effect = ready
+        host.stop_a2a.side_effect = after_prewarm_stop
+        try:
+            await host.single.run_single(host.ctx)
+            host.stop_a2a.assert_awaited_once()
+            assert not late
+            host.services.client.send_request.assert_awaited_once()
+        finally:
+            release.set()
+            if save is not None:
+                await asyncio.gather(save, return_exceptions=True)
+            for task in late:
+                task.cancel()
+            await asyncio.gather(*late, return_exceptions=True)
+
+    async def test_stop_rejects_debounce_during_drain_until_explicit_restart(self, host):
+        sync = host.single.AgentPrewarmSync(host.services.client, host.services.channel_manager)
+        sending, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def send(request):
+            sending.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                draining.set()
+                await release.wait()
+
+        host.services.client.send_request.side_effect = send
+        sync.schedule("agent-prewarm-inflight", delay_seconds=0)
+        await asyncio.wait_for(sending.wait(), timeout=2)
+        _prewarm_tasks()["agent-prewarm-inflight"].add_done_callback(lambda _: sync.start())
+        stopping = asyncio.create_task(sync.stop())
+        try:
+            await asyncio.wait_for(draining.wait(), timeout=2)
+            sync.start()
+            sync.schedule("agent-prewarm-late", delay_seconds=30)
+            assert set(_prewarm_tasks()) == {"agent-prewarm-inflight"}
+            stopping.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await stopping
+            assert "agent-prewarm-inflight" in _prewarm_tasks()
+            release.set()
+            await sync.stop()
+            assert not _prewarm_tasks()
+            host.services.client.send_request.side_effect = None
+            sync.start()
+            sync.schedule("agent-prewarm-restarted", delay_seconds=0)
+            await asyncio.wait_for(_prewarm_tasks()["agent-prewarm-restarted"], timeout=2)
+            assert host.services.client.send_request.await_count == 2
+        finally:
+            release.set()
+            await asyncio.gather(stopping, return_exceptions=True)
+            await sync.stop()
+
+    async def test_periodic_stops_when_client_returns_normally_on_cancel(self, host, monkeypatch):
+        sync = host.single.AgentPrewarmSync(host.services.client, host.services.channel_manager)
+        sleep = asyncio.sleep
+        sending = asyncio.Event()
+
+        async def tick(delay):
+            if delay == 60 and not sending.is_set():
+                return
+            await sleep(delay)
+
+        async def send(request):
+            sending.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return SimpleNamespace(ok=True)
+
+        monkeypatch.setattr(asyncio, "sleep", tick)
+        host.services.client.send_request.side_effect = send
+        sync.start()
+        await asyncio.wait_for(sending.wait(), timeout=2)
+        await asyncio.wait_for(sync.stop(), timeout=1)
+        host.services.client.send_request.assert_awaited_once()
+        assert not _prewarm_tasks()
+
     async def test_stop_drains_replaced_debounce_during_cancellation(self, host):
         sync = host.single.AgentPrewarmSync(host.services.client, host.services.channel_manager)
         sending = asyncio.Event()

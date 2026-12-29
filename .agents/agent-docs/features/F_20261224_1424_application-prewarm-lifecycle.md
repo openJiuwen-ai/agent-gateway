@@ -70,3 +70,28 @@ Windows，仓库 `.venv` Python 3.14.0，`PYTHONPATH` 优先加载当前工作�
 
 上述 Windows 环境下，装配等 6 个单测文件及可选渠道配置和启停顺序共 156 项通过，生命周期集成测试
 3 项通过，开启预热的可选渠道进程测试 1 项通过。未运行全仓或连接外部 AgentServer。
+
+## 2026-12-29 停止期间及停止后的预热请求
+
+补充原有任务归属决定。只取消当时可见的任务不足以阻止配置重载或渠道回调再次登记工作，
+且客户端若处理取消后正常返回，周期循环还会继续。见[故障记录](../bugfix/application/B_20261229_1833_prewarm-stop-admission.md)。
+
+`AgentPrewarmSync.stop()` 在让出事件循环前登记一次共享清理，取消本批任务。`schedule()` 在清理期间及之后
+不再接收工作。周期循环也据此退出。取消单个等待者不取消清理，重复停止可以继续等待。只有清理完成后的
+显式 `start()` 会重新接收请求。任务集合可能先于清理完成而变空，因此不以集合为空判断能否重启。
+首次周期启动前仍可接收配置保存，原开关、渠道过滤、请求格式和宿主顺序不变。同步中英文单进程开发说明。
+
+Windows、Python 3.14.0、pytest 9.1.1，基线 `69a7830fe` 与本次候选。Runtime Foundation `a359e1eac`、
+E2A `3d70ab8a9` 与锁文件一致；agent-core `4b98e7482`、security-mask `ea2aea1b2` 与锁定的
+`386ec4188`、`40cc6de26` 不同。未修改告警过滤规则。
+
+| 验证入口 | 实际结果 |
+| --- | --- |
+| `test_application_assembly_contract.py::TestAgentPrewarmSync`，两侧执行同一组测试，核对加载路径 | 基线 7 通过、3 失败；候选 10 通过。覆盖迟到回调、清理过程中重启、等待者取消、显式重启和客户端捕获取消后返回 |
+| 真实 `ConfigSavedEffectCoordinator` 与预热同步器、替身客户端，先阻塞重载，停止同步器再放行重载，等 3.25 秒 | 两侧均发 `agent.reload_config`，基线再发一次 `agent.prewarm.sync`，候选不再发送 |
+| 冷启动 `pytest --no-cov`，装配、保存副作用、旧版保存 worker、部署模式、停机、可选渠道及 `test_gateway_lifecycle_trace.py` | 基线 195 通过、候选 198 通过；均有 11 项因 `dingtalk-stream 0.24.3` 的 `stream.py:195` 在 `finally` 中返回而导入失败。常规缓存环境单独运行 `test_optional_channels_lifecycle.py`，两侧各 101 通过 |
+| `JIUWENSWARM_AGENT_PREWARM=1`，`st_test/testcases_gateway/test_gateway_optional_channels_lifecycle.py` | 候选 1 通过，真实 Gateway 进程和本机 AgentServer 替身，核对阶段顺序和退出码 |
+| `scripts/check_no_jiuwenswarm_import.py --include-tests` | 两侧同样 6 处：Web `workspace.py` 五处反向依赖、`test_channel_manager_file_fanout.py` 一处解析错误 |
+
+未跑全仓或外部 AgentServer、IM 服务。客户端始终不返回时仍可能阻塞停止；本次不改变等待时限。
+如变更配置重载顺序、开关、周期或客户端取消语义，需重验上述场景。
