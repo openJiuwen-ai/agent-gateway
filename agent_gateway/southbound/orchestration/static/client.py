@@ -25,7 +25,7 @@ from agent_gateway.southbound.control.local import (
 from agent_gateway.southbound.data.transport import StaticWebSocketTransport
 from agent_gateway.southbound.data.websocket import RequestNotSentError
 from agent_gateway.southbound.client import SouthboundAgentClient
-from agent_gateway.southbound.orchestration.routing import RoutePolicy
+from agent_gateway.southbound.orchestration.route_policy import RoutePolicy
 from agent_gateway.southbound.orchestration.static.recovery import _PersonalRecovery
 from agent_gateway.southbound.orchestration.static.router import (
     RouteRequest,

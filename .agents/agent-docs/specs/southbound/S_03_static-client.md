@@ -8,7 +8,7 @@ modules: [southbound/orchestration, southbound/orchestration/static]
 files:
   - agent_gateway/southbound/orchestration/mode.py
   - agent_gateway/southbound/orchestration/assembly.py
-  - agent_gateway/southbound/orchestration/routing.py
+  - agent_gateway/southbound/orchestration/route_policy.py
   - agent_gateway/southbound/orchestration/static/client.py
   - agent_gateway/southbound/orchestration/static/router.py
   - agent_gateway/southbound/orchestration/static/recovery.py
