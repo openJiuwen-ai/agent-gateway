@@ -22,6 +22,9 @@ from agent_gateway.channel_manager.web.web_method_register.workspace import (
     _PREVIEW_HARD_MAX_BYTES,
     _bind_trusted_identity,
     _identity_for_forward,
+    _local_list_tree,
+    normalize_workspace_tree_params,
+    parse_deletable_only,
     parse_preview_max_bytes,
     register_workspace_web_methods,
 )
@@ -468,5 +471,119 @@ def test_local_download_payload_uses_token_near_e2a_limit(monkeypatch, tmp_path)
     edge = ws_mod._local_download_payload({}, "edge.bin")
     assert "content_b64" in edge
     assert len(base64.b64decode(edge["content_b64"])) == E2A_PAYLOAD_MAX_BYTES
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (True, True),
+        (1, True),
+        ("true", True),
+        ("YES", True),
+        ("on", True),
+        (False, False),
+        (0, False),
+        ("false", False),
+        ("off", False),
+        ("0", False),
+    ],
+)
+def test_parse_deletable_only_ok(raw, expected):
+    assert parse_deletable_only(raw) is expected
+
+
+@pytest.mark.parametrize("raw", ["abc", "maybe", 2, [], {}])
+def test_parse_deletable_only_rejects_illegal(raw):
+    with pytest.raises(ValueError):
+        parse_deletable_only(raw)
+
+
+def test_normalize_workspace_tree_params_omits_missing_and_empty():
+    assert normalize_workspace_tree_params({"relative_path": "agent"}) == {
+        "relative_path": "agent"
+    }
+    assert normalize_workspace_tree_params(
+        {"relative_path": "agent", "deletable_only": None, "offset": "", "limit": None}
+    ) == {"relative_path": "agent"}
+
+
+def test_normalize_workspace_tree_params_coerces_values():
+    assert normalize_workspace_tree_params(
+        {
+            "relative_path": "agent/sessions",
+            "deletable_only": "true",
+            "offset": "20",
+            "limit": "10",
+        }
+    ) == {
+        "relative_path": "agent/sessions",
+        "deletable_only": True,
+        "offset": 20,
+        "limit": 10,
+    }
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"deletable_only": "maybe"},
+        {"offset": "abc"},
+        {"offset": -1},
+        {"limit": 0},
+        {"limit": 101},
+        {"limit": True},
+    ],
+)
+def test_normalize_workspace_tree_params_rejects_illegal(params):
+    with pytest.raises(ValueError):
+        normalize_workspace_tree_params(params)
+
+
+def test_local_list_tree_omits_unset_filter_kwargs(monkeypatch):
+    seen: dict[str, Any] = {}
+
+    class _Svc:
+        def list_tree(self, relative_path, **kwargs):
+            seen["relative_path"] = relative_path
+            seen["kwargs"] = kwargs
+            return {"relative_path": relative_path or "", "entries": []}
+
+    monkeypatch.setattr(ws_mod, "_local_service", lambda _p: _Svc())
+    _local_list_tree({"relative_path": "agent"}, "agent")
+    assert seen["kwargs"] == {}
+    _local_list_tree(
+        {"relative_path": "agent/sessions", "deletable_only": True, "offset": 0, "limit": 20},
+        "agent/sessions",
+    )
+    assert seen["kwargs"] == {"deletable_only": True, "offset": 0, "limit": 20}
+
+
+@pytest.mark.asyncio
+async def test_tree_rejects_illegal_limit(monkeypatch):
+    monkeypatch.setattr(ws_mod, "is_enterprise", lambda: False)
+    monkeypatch.setattr(ws_mod, "_use_local_workspace", lambda: True)
+
+    channel = MagicMock()
+    channel.send_response = AsyncMock()
+    registered: dict[str, object] = {}
+    channel.register_method.side_effect = lambda name, handler: registered.update(
+        {name: handler}
+    )
+    register_workspace_web_methods(channel, agent_client=lambda: None)
+
+    handler = registered[ReqMethod.WORKSPACE_TREE.value]
+    await handler(
+        SimpleNamespace(_web_routing={}),
+        "req-tree",
+        {"relative_path": "agent/sessions", "deletable_only": True, "limit": "abc"},
+        "sess-1",
+        user_id="u1",
+    )
+
+    channel.send_response.assert_awaited_once()
+    kwargs = channel.send_response.await_args.kwargs
+    assert kwargs["ok"] is False
+    assert kwargs["code"] == "BAD_REQUEST"
+    assert "limit" in kwargs["error"]
 
 
