@@ -391,6 +391,30 @@ async def test_new_push_does_not_wait_on_already_cancelled_handler(push_receiver
 
 
 @pytest.mark.asyncio
+async def test_queued_pushes_survive_cancelled_predecessor_in_wire_order(push_receiver):
+    client, ws = push_receiver
+    handled = []
+    finished = asyncio.Event()
+
+    async def on_push(frame):
+        if frame["index"] == 1:
+            await ws.read_both.wait()
+            await asyncio.sleep(0)  # Let the queued deliveries start waiting.
+            raise asyncio.CancelledError
+        if frame["index"] == 2:
+            await asyncio.sleep(0)
+        handled.append(frame["index"])
+        if frame["index"] == 3:
+            finished.set()
+
+    client.set_server_push_handler(on_push)
+    for index in (1, 2, 3):
+        ws.enqueue_push(index)
+    await asyncio.wait_for(finished.wait(), _OUTER_WAIT_TIMEOUT)
+    assert handled == [2, 3]
+
+
+@pytest.mark.asyncio
 async def test_push_handler_can_unsubscribe_with_a_successor_waiting(push_receiver):
     client, ws = push_receiver
     stopped = asyncio.Event()
