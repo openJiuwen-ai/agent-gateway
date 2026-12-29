@@ -524,9 +524,9 @@ class WebSocketConnection:
 
         async def deliver() -> None:
             try:
-                if previous is not None:
-                    # Ordering must not propagate cancellation back to a handler unsubscribing itself.
-                    await asyncio.shield(previous)
+                if previous is not None and not previous.done():
+                    # Ordering needs completion only. Cancellation belongs to each delivery.
+                    await asyncio.wait((previous,))
                 if handler is not None:
                     await handler(data)
             except Exception:
