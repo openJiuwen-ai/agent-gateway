@@ -21,7 +21,9 @@ from weakref import WeakValueDictionary
 
 import httpx
 
-from agent_gateway.extensions.adx.config import AdxRouterConfig, validate_local_rootfs
+from agent_gateway.extensions.adx.config import (
+    AdxRouterConfig, SANDBOX_CA_CERT_PATH, validate_local_rootfs,
+)
 from agent_gateway.extensions.agentos.agentos_router.backend import (
     SandboxInfo, AgentApiError, AgentTimeoutError,
     AGENT_GENERATION_ENV, AgentNotFoundError, AgentNotVisibleError,
@@ -454,6 +456,10 @@ class AdxControlClient:
             body['mounts'].extend(copy.deepcopy(launch.get('mounts', [])))
             body['env'] = {**copy.deepcopy(launch.get('image_env', {})), **body['env'],
                            **copy.deepcopy(launch.get('env', {}))}
+        ca_cert = self.config.ca_cert_path
+        if ca_cert and not any(mount.get('target') == SANDBOX_CA_CERT_PATH for mount in body['mounts']):
+            body['mounts'].append({'type': 'bind', 'host_path': ca_cert, 'target': SANDBOX_CA_CERT_PATH,
+                                   'options': ['rbind', 'ro']})
         if builtin:
             from agent_gateway.extensions.adx.config import (
                 managed_sandbox_settings, runtime_environment_settings,

@@ -20,6 +20,7 @@ from agent_gateway.extensions.agentos.agentos_router.config import (
 
 MIGRATION_ERROR_FILE = 'adx-migration-error.json'
 DEFAULT_RESTART_POLICY = {'maxAttempts': 3, 'initialBackoffSeconds': 1, 'maxBackoffSeconds': 30}
+SANDBOX_CA_CERT_PATH = '/run/agentos/certs/ca.crt'
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,7 @@ class AdxRouterConfig:
     builtin_image: str | None = None
     runtime_class: str = 'runc'
     workspace_target: str = '/home/agentos'
+    ca_cert_path: str = ''
     ssh_user: str = 'agentos'
     ssh_known_hosts: str = ''
     restart_policy: dict[str, int] | None = field(default_factory=lambda: dict(DEFAULT_RESTART_POLICY))
@@ -91,7 +93,7 @@ def load_router_config(config: dict) -> AdxRouterConfig:
     settings = (config.get('gateway') or {}).get('adx') or {}
     if not isinstance(settings, dict) or settings.keys() - {
         'ingress_url', 'allow_loopback_http', 'tenant', 'token_env', 'builtin_image', 'runtime_class', 'workspace_target',
-        'connect_timeout_seconds', 'ssh_user', 'ssh_known_hosts', 'restart_policy',
+        'ca_cert_path', 'connect_timeout_seconds', 'ssh_user', 'ssh_known_hosts', 'restart_policy',
         'builtin_process_from_image', 'builtin_launch', 'local_images',
         # Accepted for upgrades; initialization is owned by Enterprise.
         'workspace_config_template',
@@ -155,6 +157,16 @@ def load_router_config(config: dict) -> AdxRouterConfig:
     workspace_target = _text_setting(settings, 'workspace_target', '/home/agentos')
     if not workspace_target.startswith('/') or any(part in ('.', '..') for part in workspace_target.split('/')):
         raise ValueError('gateway.adx.workspace_target must be an absolute canonical path')
+    ca_cert_path = settings.get('ca_cert_path', '')
+    if ca_cert_path is None:
+        ca_cert_path = ''
+    if not isinstance(ca_cert_path, str) or (
+            ca_cert_path != ca_cert_path.strip()
+            or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in ca_cert_path)):
+        raise ValueError('gateway.adx.ca_cert_path must be a local certificate path')
+    if ca_cert_path and (not ca_cert_path.startswith('/')
+                         or any(part in ('.', '..') for part in ca_cert_path.split('/'))):
+        raise ValueError('gateway.adx.ca_cert_path must be an absolute canonical path')
     ssh_user = _text_setting(settings, 'ssh_user', 'agentos')
     if not ssh_user.isascii() or any(not (char.isalnum() or char in '_-.') for char in ssh_user):
         raise ValueError('gateway.adx.ssh_user must be a valid username')
@@ -169,7 +181,8 @@ def load_router_config(config: dict) -> AdxRouterConfig:
         router=load_agentos_config(config, tool_sandbox_defaults=tool_defaults),
         builtin_image=builtin_image, runtime_class=runtime_class,
         builtin_process_from_image=builtin_process_from_image, builtin_launch=builtin_launch,
-        workspace_target=workspace_target, connect_timeout_seconds=timeout, ssh_user=ssh_user,
+        workspace_target=workspace_target, ca_cert_path=ca_cert_path,
+        connect_timeout_seconds=timeout, ssh_user=ssh_user,
         ssh_known_hosts=ssh_known_hosts, restart_policy=restart_policy,
     )
 
