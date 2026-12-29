@@ -4,7 +4,7 @@
 
 The Gateway mirrors AgentServer's assembly: one process-wide object is built
 from the resolved configuration, a startup failure disables the feature
-instead of the Gateway, and shutdown releases every handler it registered.
+instead of the Gateway, and shutdown unregisters mutable handlers.
 """
 
 from __future__ import annotations

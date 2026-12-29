@@ -293,6 +293,7 @@ generated: true
 | [B_20261228_2133_extension-install-rollback](extensions_v2/B_20261228_2133_extension-install-rollback.md) | B | 扩展初始化中断后遗留运行时或包存储绑定 | mingo007 | 无独立 D：修复既有装配失败降级与单例释放流程，不改公开接口。 |
 | [B_20261228_2139_cli-install-forwarding](extensions_v2/B_20261228_2139_cli-install-forwarding.md) | B | 本机 CLI 安装处理器取消后转发任务仍在运行 | mingo007 | 无独立 D：落实 S_01 已有的组合包转发任务清理规则，不改安装协议。 |
 | [B_20261229_2145_extension-shutdown-drain](extensions_v2/B_20261229_2145_extension-shutdown-drain.md) | B | 关闭本机 CLI 失败或停机被取消后丢失扩展运行时 | mingo007 | [D-20261229-2144-extension-shutdown-drain](../designs/active/D-20261229-2144-extension-shutdown-drain/design.md) |
+| [B_20261229_2158_extension-build-lifetime](extensions_v2/B_20261229_2158_extension-build-lifetime.md) | B | 正常停机误注销冻结处理器，注册中断却漏回滚 | mingo007 | [D-20261229-2156-extension-build-lifetime](../designs/active/D-20261229-2156-extension-build-lifetime/design.md) |
 | [B_20261229_2217_extension-symlink-fixtures](extensions_v2/B_20261229_2217_extension-symlink-fixtures.md) | B | Windows 无创建链接权限时扩展测试未到达业务断言 | mingo007 | 无独立 D：单个测试目录的环境依赖隔离，不修改扩展运行时。 |
 | [B_20261230_1057_browser-bridge-test-data](extensions_v2/B_20261230_1057_browser-bridge-test-data.md) | B | 浏览器桥单测向工作目录的宿主外观记录追加测试包 | mingo007 | 无独立 D：单个测试模块漏传已有数据目录参数，不改变运行时契约。 |
 

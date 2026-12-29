@@ -5,7 +5,7 @@
 | 项 | 说明 |
 | --- | --- |
 | 类型 | 设计基线；Gateway 装配、`gateway.request`、扩展鉴权接入、本地路由、`ops.http.fetch` 已实现；`ui.render`、entry/footer 浏览器交互与 auth_login_demo 示例包已实现；`ui.store` 尚未接入浏览器 |
-| 最近一次修订日期 | 2026-11-04 |
+| 最近一次修订日期 | 2026-12-29 |
 | 维护责任 | Gateway Extensions V2 模块维护者；与 AgentServer `extensions_v2` 的契约差异由两侧维护者共同确认 |
 | 所属模块 | `jiuwenswarm/gateway/extensions_v2/` |
 | 详细设计 | [详细架构](extensions-v2-architecture.md)、[特性开发计划](extensions-v2-development-plan.md) |
@@ -109,8 +109,8 @@ flowchart TB
 
 1. `assembly.install_gateway_extensions` 读取 `extensions.gateway` 配置；`enabled=false` 时返回 `None`，能力整体不可用。
 2. 创建 `GatewayRuntime`（总线 + 存储 + 路由 + 传输 + 渲染登记）。
-3. `bootstrap.register_event_types` 注册事件类型与 CORE Handler；`bootstrap.register_handlers` 注册 BUILTIN Handler 并返回 id 供停机注销。
-4. 触发一次 `ops.build`，冻结能力目录。
+3. `bootstrap.register_event_types` 注册事件类型与 CORE Handler；运行时依次迭代 `bootstrap.register_build_handlers` 和 `bootstrap.register_request_handlers`，逐项记录 ID。
+4. 触发一次 `ops.build`，成功后冻结能力目录和构建处理器，停机时只注销普通内置处理器和用户处理器。
 5. `loader.load_gateway_packages` 扫描安装目录，逐包发布 USER handler。
 6. 订阅渠道断线回调；任一步异常则 `runtime.shutdown()` 并降级为不可用，Gateway 继续启动。
 
