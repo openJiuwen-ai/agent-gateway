@@ -35,6 +35,9 @@ _USAGE_REFRESH_ATTEMPT_TTL_SECONDS = 3600.0
 # preview 契约：缺省 512KiB，硬顶 1MiB（本地与转发必须一致）。
 _PREVIEW_DEFAULT_MAX_BYTES = 512 * 1024
 _PREVIEW_HARD_MAX_BYTES = 1024 * 1024
+# 与 Agent ``workspace.tree`` 会话分页契约一致。
+_TREE_MAX_OFFSET = 100_000
+_TREE_MAX_LIMIT = 100
 
 
 def parse_preview_max_bytes(raw: Any) -> int:
@@ -64,6 +67,67 @@ def parse_preview_max_bytes(raw: Any) -> int:
     if n <= 0:
         raise ValueError("max_bytes must be a positive integer")
     return min(n, _PREVIEW_HARD_MAX_BYTES)
+
+
+def parse_deletable_only(raw: Any) -> bool:
+    """解析 ``deletable_only``：显式真/假值；其余非法值拒绝。"""
+    if raw is True or raw == 1:
+        return True
+    if raw is False or raw == 0:
+        return False
+    if isinstance(raw, str):
+        lowered = raw.strip().lower()
+        if lowered in {"1", "true", "yes", "on"}:
+            return True
+        if lowered in {"0", "false", "no", "off", ""}:
+            return False
+    raise ValueError("deletable_only must be a boolean")
+
+
+def _parse_tree_page_int(raw: Any, *, minimum: int, maximum: int, name: str) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"{name} must be an integer")
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if text[0:1] in {"+", "-"}:
+            digits = text[1:]
+        else:
+            digits = text
+        if not digits.isdigit():
+            raise ValueError(f"{name} must be an integer")
+        value = int(text)
+    else:
+        raise ValueError(f"{name} must be an integer")
+    if value < minimum or value > maximum:
+        raise ValueError(f"{name} out of range")
+    return value
+
+
+def normalize_workspace_tree_params(params: dict[str, Any]) -> dict[str, Any]:
+    """归一化 tree 筛选参数；未传或空值保持不下发。"""
+    out = dict(params)
+    raw_flag = out.get("deletable_only")
+    if raw_flag is None or raw_flag == "":
+        out.pop("deletable_only", None)
+    else:
+        out["deletable_only"] = parse_deletable_only(raw_flag)
+    raw_offset = out.get("offset")
+    if raw_offset is None or raw_offset == "":
+        out.pop("offset", None)
+    else:
+        out["offset"] = _parse_tree_page_int(
+            raw_offset, minimum=0, maximum=_TREE_MAX_OFFSET, name="offset"
+        )
+    raw_limit = out.get("limit")
+    if raw_limit is None or raw_limit == "":
+        out.pop("limit", None)
+    else:
+        out["limit"] = _parse_tree_page_int(
+            raw_limit, minimum=1, maximum=_TREE_MAX_LIMIT, name="limit"
+        )
+    return out
 
 
 def is_workspace_quota_enabled() -> bool:
@@ -340,7 +404,11 @@ def _workspace_error_type() -> type[BaseException]:
 
 def _local_list_tree(params: dict[str, Any], relative_path: Any) -> Any:
     """同步扫盘；须在 worker 线程调用，避免阻塞 asyncio 事件循环。"""
-    return _local_service(params).list_tree(relative_path)
+    kwargs: dict[str, Any] = {}
+    for key in ("deletable_only", "offset", "limit"):
+        if key in params and params[key] is not None:
+            kwargs[key] = params[key]
+    return _local_service(params).list_tree(relative_path, **kwargs)
 
 
 def _local_preview_file(
@@ -686,6 +754,13 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
             await _reject_identity(channel, ws, req_id, exc)
             return
         relative_path = p.get("relative_path")
+        try:
+            p = normalize_workspace_tree_params(p)
+        except ValueError as exc:
+            await channel.send_response(
+                ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST"
+            )
+            return
         try:
             if not _use_local_workspace():
                 payload = await _forward_payload(

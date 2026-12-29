@@ -7489,7 +7489,7 @@
     },
     "/api/v1/workspace/tree": {
       "get": {
-        "description": "列工作区目录（相对租户根；含 zone / deletable）",
+        "description": "列工作区目录（相对租户根；含 zone / deletable；deletable_only 时按仅可删除规则过滤）",
         "operationId": "webhttp_workspace_tree_GET__workspace_tree_api_v1_workspace_tree_get",
         "responses": {
           "200": {
@@ -7501,7 +7501,7 @@
             "description": "Successful Response"
           }
         },
-        "summary": "列工作区目录（相对租户根；含 zone / deletable）",
+        "summary": "列工作区目录（相对租户根；含 zone / deletable；deletable_only 时按仅可删除规则过滤）",
         "tags": [
           "workspace"
         ]
