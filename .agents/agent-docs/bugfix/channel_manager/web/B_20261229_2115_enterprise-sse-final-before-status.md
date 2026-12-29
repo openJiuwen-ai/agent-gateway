@@ -12,6 +12,7 @@ files:
   - agent_gateway/channel_manager/web/web_connect.py
   - agent_gateway/message_handler/message_handler.py
   - tests/unit_tests/test_web_http.py
+  - tests/unit_tests/gateway/test_enterprise_http_sse_stream_ended.py
 designs: []
 design_note: 按问题日志中已确认的 9263 修改方案修复企业版 HTTP SSE 收束顺序，不新增独立设计编号。
 ---
@@ -43,6 +44,7 @@ GitCode #9263 中，企业版单 Agent 问候在并发压测下偶发已经收�
 本地企业版环境下：
 
 - `tests/unit_tests/test_web_http.py` 中新增/更新的 outbound 用例通过，覆盖倒序、正常顺序、无正文收尾、idle、session.live、awaiting_user_input、流结束放行。
+- `tests/unit_tests/gateway/test_enterprise_http_sse_stream_ended.py` 覆盖请求流结束后发布内部标记、`chat.final` 之后才发标记、WebChannel 拦截标记且不转发给客户端，以及暂停路径由标记放行仍被扣住的停止状态。
 - 个人版下去掉 `JIUWENSWARM_EDITION` 后，`chat.final` 仍结束 SSE。
 - 回放脚本 `_replay_outbound_current.py`：倒序输入现在送出 `chat.final` 然后 `chat.processing_status`，队列剩余 0。
 
