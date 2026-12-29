@@ -13,6 +13,7 @@ files:
   - tests/unit_tests/gateway/test_gateway_lazy_exports.py
   - agent_gateway/southbound/orchestration/mode.py
   - agent_gateway/southbound/orchestration/assembly.py
+  - agent_gateway/southbound/orchestration/route_policy.py
   - agent_gateway/southbound/orchestration/static/client.py
   - agent_gateway/southbound/orchestration/static/recovery.py
   - tests/unit_tests/gateway/test_agent_client_mode.py
@@ -166,6 +167,21 @@ WebSocket 就绪，因此普通路径先解析再调用 `resolve_or_create`。�
 - 基线、P06a、与 [!1370](https://gitcode.com/openJiuwen/agent-gateway/pull/1370) 的 `8aa494d52` 试合并版本分别运行相同的 64 个测试文件，各 1804 项通过。两种合入顺序得到相同文件树。
 - 仓外对照 34 个场景，实例选择、响应或异常、准备、发包和按代次释放行为一致。对照 96 组字段顺序、会话和实例类型，所得实例键或参数错误一致。
 - 本地 WSS 和 OTel SDK 验证单次、流式、实例复用、首次同步和广播的追踪上下文。独立安装 wheel，验证四种导入顺序、扩展入口和选址类边界。未跑全仓或部署真实一体机。
+
+## R2　流式请求由 ManagedRouter 持有实例引用
+
+2026-12-29。以往准备失败时由 `_resolve_agent` 释放实例，准备成功后改由流式发送端释放。
+现在 `ManagedRouter` 显式继承 `RoutePolicy[ManagedRouteRequest, AgentRuntime]`。一次 `resolve` 取得一次引用，
+退出时按实例键和 `expected_agent_id` 归还。创建回调仍在请求时传入，取实例与准备工作仍在请求任务内执行。
+
+客户端用 `AsyncExitStack.enter_async_context` 进入选址上下文。取到实例即恢复就绪追踪上下文，
+实例引用持续到响应流关闭。准备失败时提前关闭选址上下文，避免在错误分片交给调用方后继续占用实例。
+单次请求与 SSH 复用取实例时的追踪、异常映射和准备失败保护，仍由原调用方在成功后释放。
+见[托管客户端规约](../specs/southbound/S_02_adx-managed-client.md)。
+
+- macOS、Python 3.11.18。基线 `develop@f9384dd1a`、R2 及与 [!1425](https://gitcode.com/openJiuwen/agent-gateway/pull/1425) 的 `f4f90cf52` 试合并版分别运行相同的 54 个测试文件，各 1836 项通过。
+- 仓外对照上述三版和独立安装的 wheel。34 组已有场景与 19 组流式场景结果一致，覆盖并发复用、按代次释放、提前关闭、准备时二次取消、释放失败与业务异常透传。
+- 本地 WSS 回环首次创建、再次复用，共一次握手、两次业务发包，每次三个分片。OpenTelemetry 记录的父子关系和报文追踪上下文一致。未跑全仓或部署真实一体机。
 
 ## P10　提取委托客户端的反向 RPC 来源表
 

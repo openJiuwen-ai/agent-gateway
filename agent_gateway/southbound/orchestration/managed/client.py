@@ -13,9 +13,9 @@ import stat
 import time
 import uuid
 import urllib.parse
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, nullcontext
-from functools import lru_cache
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Coroutine, Mapping
 from uuid import UUID
@@ -139,6 +139,7 @@ from agent_gateway.southbound.data.managed_websocket import ManagedWebSocketPool
 from agent_gateway.southbound.data.websocket import WebSocketConnection
 from agent_gateway.southbound.orchestration.managed.router import (
     InstanceRequest,
+    ManagedRouteRequest,
     ManagedRouter,
     UnsupportedAgentType as UnsupportedAgentType,
     extract_agent_type,
@@ -2278,13 +2279,19 @@ class ManagedAgentClient(SouthboundAgentClient):
         self, envelope: E2AEnvelope
     ) -> AsyncIterator[AgentResponseChunk]:
         await self._inject_external_cli_agents(envelope)
-        try:
-            runtime = await self._resolve_agent(envelope, acquire=True, ws_ready=True)
-        except (ValueError, AgentCreatingTimeout, AgentCreateFailed) as exc:
-            self._log_route("route.error", envelope, level=logging.WARNING, error=str(exc))
-            yield self._routing_error_chunk(envelope, str(exc))
-            return
-        try:
+        async with AsyncExitStack() as route:
+            # Only acquisition needs the readiness context. Keep the hold through the last chunk.
+            try:
+                with self._selecting_instance(envelope, ws_ready=True) as instance:
+                    request = ManagedRouteRequest(instance, creator=self._create_agent)
+                    runtime = await route.enter_async_context(self._instance_router.resolve(request))
+                # Close before yielding a preparation error. aclose consumes the exit callback exactly once.
+                await self._prepare_or_release(runtime, route.aclose)
+            except (ValueError, AgentCreatingTimeout, AgentCreateFailed) as exc:
+                self._log_route("route.error", envelope, level=logging.WARNING, error=str(exc))
+                yield self._routing_error_chunk(envelope, str(exc))
+                return
+
             runtime.attach_to_envelope(envelope)
             if not self._uses_websocket(runtime.info.agent_type):
                 yield self._routing_error_chunk(
@@ -2347,8 +2354,6 @@ class ManagedAgentClient(SouthboundAgentClient):
                 )
                 yield self._routing_error_chunk(envelope, error)
                 return
-        finally:
-            await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
 
     async def broadcast_request(
         self,
@@ -2989,40 +2994,37 @@ class ManagedAgentClient(SouthboundAgentClient):
         trace_id: str | None = None,
     ) -> AgentRuntime:
         """Hand off the activity hold to the caller only after platform preparation."""
-        try:
-            runtime = await self._get_or_create_runtime(
-                envelope, acquire=acquire, ws_ready=ws_ready, trace_id=trace_id,
+        with self._selecting_instance(envelope, ws_ready=ws_ready) as request:
+            runtime = await self._instance_router.resolve_or_create(
+                request, creator=self._create_agent, acquire=acquire, trace_id=trace_id,
             )
+        if acquire:
+            release = partial(self._agent_manager.release, runtime.key, expected_agent_id=runtime.info.agent_id)
+            await self._prepare_or_release(runtime, release)
+        else:
+            await self._prepare_runtime(runtime)
+        return runtime
+
+    @contextmanager
+    def _selecting_instance(
+        self,
+        envelope: E2AEnvelope,
+        *,
+        ws_ready: bool,
+    ) -> Iterator[InstanceRequest]:
+        """Limit readiness tracing and platform error mapping to instance acquisition."""
+        try:
+            instance = InstanceRequest.from_envelope(envelope)
+            token = _ws_readiness_required.set(ws_ready and self._uses_websocket(instance.agent_type))
+            try:
+                yield instance
+            finally:
+                _ws_readiness_required.reset(token)
         except Exception as exc:
             mapped = self._map_resolve_error(exc)
             if mapped is None:
                 raise
             raise mapped from exc
-
-        try:
-            await self._prepare_runtime(runtime)
-        except (Exception, asyncio.CancelledError):
-            if acquire:
-                await asyncio.shield(self._release_after_prepare_failure(runtime))
-            raise
-        return runtime
-
-    async def _get_or_create_runtime(
-        self,
-        envelope: E2AEnvelope,
-        *,
-        acquire: bool,
-        ws_ready: bool,
-        trace_id: str | None,
-    ) -> AgentRuntime:
-        request = InstanceRequest.from_envelope(envelope)
-        token = _ws_readiness_required.set(ws_ready and self._uses_websocket(request.agent_type))
-        try:
-            return await self._instance_router.resolve_or_create(
-                request, creator=self._create_agent, acquire=acquire, trace_id=trace_id,
-            )
-        finally:
-            _ws_readiness_required.reset(token)
 
     def _map_resolve_error(self, exc: Exception) -> AgentCreateFailed | None:
         """Return a platform-specific creation error, or None to propagate the original."""
@@ -3031,9 +3033,17 @@ class ManagedAgentClient(SouthboundAgentClient):
     async def _prepare_runtime(self, runtime: AgentRuntime) -> None:
         """Apply optional platform setup to both new and reused instances."""
 
-    async def _release_after_prepare_failure(self, runtime: AgentRuntime) -> None:
+    async def _prepare_or_release(self, runtime: AgentRuntime, release: Callable[[], Awaitable[None]]) -> None:
         try:
-            await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
+            await self._prepare_runtime(runtime)
+        except (Exception, asyncio.CancelledError):
+            await asyncio.shield(self._release_after_prepare_failure(release))
+            raise
+
+    @staticmethod
+    async def _release_after_prepare_failure(release: Callable[[], Awaitable[None]]) -> None:
+        try:
+            await release()
         except Exception:
             logger.exception("Failed to release AgentServer activity after runtime preparation failed")
 
