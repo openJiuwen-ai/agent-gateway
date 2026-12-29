@@ -2943,13 +2943,20 @@ class WebChannel(BaseWsChannel):
             self._a4p_rebound_ws.pop(sid, None)
         return ws
 
+    def _set_owner_busy(self, sid: str, busy: bool) -> None:
+        """Keep only active owners. Going idle is not a session close."""
+        if busy:
+            self._session_busy[sid] = True
+        else:
+            self._session_busy.pop(sid, None)
+
     def _track_session_busy(self, msg: Message) -> None:
         """在所有路由分支之前维护 session busy 映射(供 /ws/git 写操作查询)。
 
         与路由路径解耦:集群模式下 chat.processing_status 事件携带
         fan_out_targets,经 SessionDispatcher 以 routing_target 调用 send(),
         走 V2 精确路由提前 return。若只在旧路径维护 busy,该类事件的
-        is_processing=false 永远不会写入映射,任务结束后 busy 残留 True。
+        is_processing=false 无法清除映射中的记录,任务结束后 busy 残留 True。
 
         事件语义:
           - chat.processing_status: 直接取 payload.is_processing,
@@ -2973,7 +2980,7 @@ class WebChannel(BaseWsChannel):
         if payload is not None and payload.get("source") == "org_stop":
             sid = payload.get("session_id") or msg.session_id
             if sid and payload.get("success") is True:
-                self._session_busy[sid] = False
+                self._set_owner_busy(sid, False)
                 requests = self._expert_processing_requests.get(sid, set())
                 items = payload.get("cancelled_requests")
                 if isinstance(items, list):
@@ -3010,7 +3017,7 @@ class WebChannel(BaseWsChannel):
         if event_name == "chat.processing_status" and payload is not None:
             sid = payload.get("session_id") or msg.session_id
             if sid:
-                self._session_busy[sid] = bool(payload.get("is_processing", False))
+                self._set_owner_busy(sid, bool(payload.get("is_processing", False)))
         elif event_name == "chat.interrupt_result":
             intent = payload.get("intent", "cancel") if payload is not None else "cancel"
             sid = msg.session_id
@@ -3018,17 +3025,17 @@ class WebChannel(BaseWsChannel):
                 # Structured pause result: follow the backend-confirmed state,
                 # including Team mode before the legacy team-mode short-circuit.
                 if payload.get("work_stopped") is True:
-                    self._session_busy[sid] = False
+                    self._set_owner_busy(sid, False)
                 elif payload.get("success") is False:
                     # A failed pause must keep the session busy.
                     pass
                 else:
-                    self._session_busy[sid] = True
+                    self._set_owner_busy(sid, True)
             elif intent == "pause" and is_team_mode((msg.metadata or {}).get("mode")):
                 return
             elif sid:
                 # Legacy protocol without structured work_stopped fields.
-                self._session_busy[sid] = intent in ("pause", "supplement", "resume")
+                self._set_owner_busy(sid, intent in ("pause", "supplement", "resume"))
 
         if event_name in {"chat.processing_status", "chat.ask_user_question"} and payload is not None:
             sid = payload.get("session_id") or msg.session_id
