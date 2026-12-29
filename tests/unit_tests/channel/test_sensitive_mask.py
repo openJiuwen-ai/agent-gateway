@@ -180,7 +180,7 @@ def test_apply_content_masking_frame_skips_copy_and_reload_when_disabled(monkeyp
 def test_apply_content_masking_frame_skips_unwatched_event_without_reading_config(monkeypatch):
     channel = make_web_channel()
     lookup_patterns = Mock(return_value=None)
-    monkeypatch.setattr(sensitive_mask, "active_web_mask_patterns", lookup_patterns)
+    monkeypatch.setattr(sensitive_mask, "active_web_mask_options", lookup_patterns)
     ws = SimpleNamespace(outbound_id="ws-1")
     frame = {"type": "event", "event": "chat.processing_status", "payload": {"session_id": "s1"}}
 
@@ -248,7 +248,7 @@ def test_apply_content_masking_frame_fails_open_when_config_load_raises(monkeypa
     assert result is frame
 
 
-def test_disabling_mask_clears_pending_stream_state(monkeypatch, tmp_path):
+def test_disabling_mask_flushes_pending_stream_once(monkeypatch, tmp_path):
     path = tmp_path / "config-gateway.yaml"
     _replace_file(path, "revision: 1\n")
     section = _section("SECRET")
@@ -277,6 +277,7 @@ def test_disabling_mask_clears_pending_stream_state(monkeypatch, tmp_path):
     final = {"type": "event", "event": "chat.final", "payload": {"session_id": "s1", "request_id": "r1", "content": ""}}
 
     tails, result = channel._apply_content_masking_frame(ws, final)
-    assert tails == []
+    assert [tail["payload"]["content"] for tail in tails] == ["SEC"]
+    assert not sensitive_mask.pop_final_tail_frames(final["payload"], "r1", "ws-1")
     assert result is final
     assert len(config_calls) == 2
