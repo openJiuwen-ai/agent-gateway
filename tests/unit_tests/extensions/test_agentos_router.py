@@ -475,8 +475,7 @@ async def test_broadcast_request_prepares_outbound_envelope() -> None:
 
 @pytest.mark.asyncio
 async def test_swarm_request_creates_builtin_supervisor_runtime() -> None:
-    """jiuwenswarm (builtin) now goes through _resolve_agent/_create_agent,
-    using an inline supervisor+code_path runtime_spec (no registry image lookup)."""
+    """The builtin agent uses an inline supervisor runtime without a registry image lookup."""
     backend = FakeAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
