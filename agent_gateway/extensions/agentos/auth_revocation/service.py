@@ -35,6 +35,7 @@ progress closes the gate, and ``stop`` closes it before anything else.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
@@ -189,6 +190,22 @@ class _ArmBarrier:
 _ARM_BARRIER = _ArmBarrier()
 
 
+@dataclass
+class _WatchRound:
+    """One snapshot and its watch. A worker can outlive this round's cleanup deadline."""
+
+    queue: asyncio.Queue[WatchMessage | _StreamEnded | _ArmBarrier] = field(default_factory=asyncio.Queue)
+    pending_arrivals: deque[float] = field(default_factory=deque)
+    created: asyncio.Event = field(default_factory=asyncio.Event)
+    barrier_passed: asyncio.Event = field(default_factory=asyncio.Event)
+    barrier_armed: bool = False
+    watch_id: int | None = None
+    last_verified_at: float = 0.0
+    last_progress_request: float = 0.0
+    served: bool = False
+    ended: bool = False
+
+
 class RevocationSubscription:
     """Follow the deletion records and keep a current set of revoked accounts.
 
@@ -251,16 +268,7 @@ class RevocationSubscription:
         self._unready_since: float | None = clock()
         self._ready = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
-        self._served = False
-        # Updated only by the subscription's own tasks while a round is running.
-        self._watch_id: int | None = None
-        self._last_verified_at = 0.0
-        self._last_progress_request = 0.0
-        #: Arrival stamps of every message that has arrived but is not applied yet.
-        self._pending_arrivals: list[float] = []
-        self._created = asyncio.Event()
-        self._barrier_armed = False
-        self._barrier_passed = asyncio.Event()
+        self._stopping = False
         self._observers: set[asyncio.Future[Any]] = set()
 
     @property
@@ -310,9 +318,10 @@ class RevocationSubscription:
 
     async def start(self) -> None:
         """Begin subscribing in the background; the gate stays closed until the first round completes."""
-        # A task that is still running holds the round's state, so it must end first.
+        # Only one main task may publish subscription state.
         if self._task is not None and not self._task.done():
             return
+        self._stopping = False
         self._task = asyncio.create_task(self._run(), name="agentos-auth-revocation")
 
     async def stop(self) -> None:
@@ -320,6 +329,7 @@ class RevocationSubscription:
         task = self._task
         if task is None:
             return
+        self._stopping = True
         task.cancel()
         # The gate closes here, not when the background task gets to it: a
         # caller's callback that ignores cancellation can keep that task running.
@@ -330,9 +340,8 @@ class RevocationSubscription:
             if self._task is task:
                 self._task = None
             return
-        # Nothing can end a coroutine that ignores cancellation, such as a
-        # caller's ``calibrate``. Report it instead of holding up shutdown; the
-        # subscription cannot start again until that callback has returned.
+        # A store may ignore cancellation. Report it instead of holding up
+        # shutdown; the main task must exit before another one can start.
         # The round's own cleanup may have set another paused reason while this
         # stop was waiting; the caller learns why it stopped from this reason.
         self._enter(SubscriptionState.PAUSED, _STOPPED)
@@ -354,15 +363,19 @@ class RevocationSubscription:
         try:
             while True:
                 self._epoch += 1
-                self._served = False
+                watch = _WatchRound()
                 self._enter(SubscriptionState.SYNCING, "subscribing")
                 try:
-                    await self._subscribe()
+                    await self._subscribe(watch)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - every failure pauses, none stops the loop
+                    if self._stopping:
+                        raise asyncio.CancelledError from exc
                     self._enter(SubscriptionState.PAUSED, _describe(exc))
-                failures = 0 if self._served else failures + 1
+                if self._stopping:  # The watch context manager may have suppressed cancellation.
+                    return
+                failures = 0 if watch.served else failures + 1
                 await asyncio.sleep(self._reconnect_delay(failures))
         finally:
             # Only the owner may clear the slot and publish the final state.
@@ -375,20 +388,20 @@ class RevocationSubscription:
         step = min(max(1, failures), len(self._reconnect_delays))
         return self._reconnect_delays[step - 1]
 
-    async def _subscribe(self) -> None:
+    def _check_active(self, watch: _WatchRound) -> None:
+        # stop() closes the gate immediately; ended stays true even after a restart.
+        if self._stopping or watch.ended:
+            raise asyncio.CancelledError
+
+    async def _subscribe(self, watch: _WatchRound) -> None:
         """One round: snapshot, watch from the next revision, confirm, then serve until something fails."""
         snapshot = await self._store.snapshot(self._prefix)
+        self._check_active(watch)
         snapshot_revision = int(snapshot.revision or 0)
         if snapshot_revision <= 0:
             raise EtcdError("etcd snapshot did not report a revision")
         self._applied_revision = snapshot_revision
-        self._watch_id = None
-        self._last_verified_at = self._clock()
-        self._last_progress_request = self._last_verified_at
-        self._created.clear()
-        self._barrier_armed = False
-        self._barrier_passed.clear()
-        self._pending_arrivals = []
+        watch.last_verified_at = watch.last_progress_request = self._clock()
         live_keys = {kv.key for kv in snapshot.kvs}
         self._accounts.forget_absent_notifications(
             snapshot_revision, live_keys, self._clock()
@@ -415,31 +428,35 @@ class RevocationSubscription:
         async with self._store.open_watch(
             self._prefix, start_revision=snapshot_revision + 1
         ) as stream:
-            queue: asyncio.Queue[WatchMessage | _StreamEnded | _ArmBarrier] = asyncio.Queue()
+            self._check_active(watch)
             applier = asyncio.create_task(
-                self._apply_snapshot_then_loop(snapshot.kvs, stream, queue),
+                self._apply_snapshot_then_loop(snapshot.kvs, stream, watch),
                 name="agentos-revocation-apply",
             )
-            reader = asyncio.create_task(self._read_loop(stream, queue), name="agentos-revocation-read")
-            watchdog = asyncio.create_task(self._watch_loop(stream), name="agentos-revocation-liveness")
+            reader = asyncio.create_task(self._read_loop(stream, watch), name="agentos-revocation-read")
+            watchdog = asyncio.create_task(self._watch_loop(stream, watch), name="agentos-revocation-liveness")
             workers = (applier, reader, watchdog)
             try:
                 # The watchdog times each of these steps; none of them has a timeout of its own.
-                await self._race(workers, self._created.wait())
-                await self._race(workers, self._pass_barrier(queue))
+                await self._race(workers, watch.created.wait())
+                await self._race(workers, self._pass_barrier(watch))
+                self._check_active(watch)
                 self._enter(SubscriptionState.READY, "watch confirmed")
-                self._served = True
+                watch.served = True
                 await self._race(workers, asyncio.get_running_loop().create_future())
             finally:
                 # Close the gate before the cleanup that follows: a callback
                 # that swallows cancellation must not keep the round's READY
                 # state in place while its stream is already dead.
+                watch.ended = True
                 self._enter(SubscriptionState.PAUSED, "round ended")
                 await self._end_workers(workers)
 
     async def _end_workers(self, workers: Sequence[asyncio.Task[None]]) -> None:
         """Cancel and collect the round's workers within a bounded wait."""
         for worker in workers:
+            if not worker.done():
+                worker.add_done_callback(_collect_cancelled_worker)
             worker.cancel()
         done, lingering = await asyncio.wait(set(workers), timeout=_STOP_TIMEOUT_SECONDS)
         if lingering:
@@ -449,7 +466,7 @@ class RevocationSubscription:
             )
 
     async def _apply_snapshot_then_loop(
-        self, snapshot: Sequence[Any], stream: RevocationWatchStream, queue: asyncio.Queue[Any]
+        self, snapshot: Sequence[Any], stream: RevocationWatchStream, watch: _WatchRound
     ) -> None:
         """Apply the snapshot's marks, then keep applying messages in stream order."""
         # Arrival stamps make the watchdog's message-timeout check cover this
@@ -457,12 +474,14 @@ class RevocationSubscription:
         # each one is spent as it is applied. One left behind would go on
         # counting as a message that waits, and a snapshot of many records
         # would look stalled long after it was applied.
-        self._pending_arrivals = [self._clock()] * len(list(snapshot))
+        self._check_active(watch)
+        watch.pending_arrivals.extend([self._clock()] * len(snapshot))
         for kv in snapshot:
             await self._apply(kv.key, kv.value, kv.mod_revision)
+            self._check_active(watch)
             self._applied_revision = max(self._applied_revision, kv.mod_revision)
-            self._pop_pending()
-        await self._apply_loop(stream, queue)
+            watch.pending_arrivals.popleft()
+        await self._apply_loop(stream, watch)
 
     async def _race(self, workers: Sequence[asyncio.Task[None]], step: Awaitable[Any]) -> Any:
         """Await *step* while the round's *workers* run; the first failure among them wins.
@@ -490,83 +509,77 @@ class RevocationSubscription:
                 side.cancel()
             await asyncio.gather(side, return_exceptions=True)
 
-    async def _pass_barrier(self, queue: asyncio.Queue[Any]) -> None:
+    async def _pass_barrier(self, watch: _WatchRound) -> None:
         """Request progress and return once it has been applied.
 
         The request is issued by the applier, in stream order after every
         message received before it, so the progress notification that follows
         reports a revision etcd had already reached when the request was made.
         """
-        await queue.put(_ARM_BARRIER)
-        await self._barrier_passed.wait()
+        await watch.queue.put(_ARM_BARRIER)
+        await watch.barrier_passed.wait()
 
     async def _read_loop(
-        self, stream: RevocationWatchStream, queue: asyncio.Queue[Any]
+        self, stream: RevocationWatchStream, watch: _WatchRound
     ) -> None:
         """Move messages from the stream to the queue and stamp each as evidence of life.
 
         The loop does no application work, so a slow ``on_revoke`` can neither
         delay the stamps nor be mistaken for a silent stream.
         """
+        self._check_active(watch)
         try:
             async for message in stream.messages():
+                self._check_active(watch)
                 # A message proves the stream is alive as soon as it arrives,
                 # whether or not the applier has got to it yet.
                 now = self._clock()
-                self._last_verified_at = now
-                self._pending_arrivals.append(now)
-                await queue.put(message)
+                watch.last_verified_at = now
+                watch.pending_arrivals.append(now)
+                await watch.queue.put(message)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - reported to the applier, which ends the round
             ended = _StreamEnded(exc)
         else:
             ended = _StreamEnded(EtcdWatchClosed("etcd ended the watch stream"))
-        await queue.put(ended)
+        self._check_active(watch)
+        await watch.queue.put(ended)
 
-    async def _apply_loop(self, stream: RevocationWatchStream, queue: asyncio.Queue[Any]) -> None:
+    async def _apply_loop(self, stream: RevocationWatchStream, watch: _WatchRound) -> None:
         """Apply messages in stream order; a failure here ends the round."""
         # A plain wait: on Python 3.11 ``asyncio.wait_for`` can return a result
         # instead of raising when the task is cancelled at the same instant, and
         # a worker that misses its cancellation keeps the round from ending.
         while True:
-            item = await queue.get()
+            item = await watch.queue.get()
+            self._check_active(watch)
             if isinstance(item, _StreamEnded):
-                self._pop_pending()
                 raise item.error
             if isinstance(item, _ArmBarrier):
                 stream.request_progress()
-                self._barrier_armed = True
+                watch.barrier_armed = True
                 continue
             if isinstance(item, WatchCreated):
-                self._watch_id = item.watch_id
-                self._created.set()
+                watch.watch_id = item.watch_id
+                watch.created.set()
             elif isinstance(item, WatchProgress):
                 self._applied_revision = max(self._applied_revision, item.revision)
-                if self._barrier_armed:
-                    self._barrier_armed = False
-                    self._barrier_passed.set()
+                if watch.barrier_armed:
+                    watch.barrier_armed = False
+                    watch.barrier_passed.set()
             elif isinstance(item, WatchPut):
                 self._applied_revision = max(self._applied_revision, item.revision)
                 await self._apply(item.key, item.value, item.mod_revision)
+                self._check_active(watch)
             elif isinstance(item, WatchDeleted):
                 # The record was cleaned up; the account stays revoked.
                 self._applied_revision = max(self._applied_revision, item.revision)
                 self._accounts.notification_deleted(item.key)
                 self._applied_sandbox.pop(item.key, None)
-            self._pop_pending()
+            watch.pending_arrivals.popleft()
 
-    def _pop_pending(self) -> None:
-        """Record that one arrived item has been dealt with.
-
-        Watch messages carry one arrival stamp each, so the wait of the oldest
-        unapplied message is what the watchdog sees: a queue that keeps busy
-        does not look stalled, and one that stalls behind ``on_revoke`` does.
-        """
-        if self._pending_arrivals:
-            self._pending_arrivals.pop(0)
-
-    async def _watch_loop(self, stream: RevocationWatchStream) -> None:
+    async def _watch_loop(self, stream: RevocationWatchStream, watch: _WatchRound) -> None:
         """Ask for progress at a fixed interval; fail when the stream stays silent or its messages pile up.
 
         Silence is measured from the last message etcd sent, every one of which
@@ -575,21 +588,22 @@ class RevocationSubscription:
         needs no traffic to run.
 
         This is the only place that times the round. Event application may be
-        busy in ``on_revoke`` and the gate may be waiting on ``calibrate``; a
+        busy in ``on_revoke`` and the gate may be waiting on progress; a
         silent stream must be noticed whatever they are doing.
         """
         while True:
+            self._check_active(watch)
             now = self._clock()
             self._accounts.prune(now)
-            silent_for = now - self._last_verified_at
+            silent_for = now - watch.last_verified_at
             if silent_for > self._progress_timeout_seconds:
-                if self._watch_id is None:
+                if watch.watch_id is None:
                     raise EtcdWatchStalled(f"etcd did not confirm the watch within {silent_for:.1f}s")
                 raise EtcdWatchStalled(
                     f"no verifiable progress on the watch stream for {silent_for:.1f}s"
                 )
-            if self._pending_arrivals:
-                waiting = self._pending_arrivals[0]
+            if watch.pending_arrivals:
+                waiting = watch.pending_arrivals[0]
                 if now - waiting > self._progress_timeout_seconds:
                     # The stream is alive, but ``on_revoke`` has stopped returning:
                     # the accounts named by the messages behind it are still served.
@@ -597,9 +611,9 @@ class RevocationSubscription:
                         f"watch messages have waited {now - waiting:.1f}s to be applied"
                     )
             # etcd answers a progress request only for a watcher it has created.
-            due = now - self._last_progress_request >= self._progress_interval_seconds
-            if self._watch_id is not None and due:
-                self._last_progress_request = now
+            due = now - watch.last_progress_request >= self._progress_interval_seconds
+            if watch.watch_id is not None and due:
+                watch.last_progress_request = now
                 stream.request_progress()
             await asyncio.sleep(self._tick_seconds)
 
@@ -705,6 +719,12 @@ class RevocationSubscription:
         self._observers.discard(observer)
         if not observer.cancelled() and observer.exception() is not None:
             logger.error("[Revocation] state change observer failed", exc_info=observer.exception())
+
+
+def _collect_cancelled_worker(worker: asyncio.Task[None]) -> None:
+    """A callback may fail after the round has stopped waiting for it."""
+    if not worker.cancelled() and (error := worker.exception()) is not None:
+        logger.warning("[Revocation] %s failed during shutdown: %s", worker.get_name(), type(error).__name__)
 
 
 def _describe(error: BaseException) -> str:

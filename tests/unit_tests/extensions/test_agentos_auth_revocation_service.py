@@ -958,6 +958,222 @@ async def test_restart_waits_for_the_stopping_subscription_to_exit(
     assert subscription.epoch == 2
 
 
+async def _hold_past_cancel(release: asyncio.Event) -> None:
+    try:
+        await release.wait()
+    except asyncio.CancelledError:
+        await release.wait()
+
+
+async def _clean_up_workers(workers: Sequence[asyncio.Task[None]]) -> None:
+    for task in workers:
+        task.cancel()
+    await asyncio.gather(*workers, return_exceptions=True)
+
+
+async def test_late_watch_callback_cannot_apply_old_queue_or_hide_a_new_stall(
+    make_subscription: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(service_module, "_STOP_TIMEOUT_SECONDS", 0.02)
+    now = 0.0
+    store = FakeStore()
+    release_old, release_new = asyncio.Event(), asyncio.Event()
+    new_entered = asyncio.Event()
+    revoked: list[str] = []
+
+    async def revoke(mark: DeletionMark) -> None:
+        revoked.append(mark.user_id)
+        await _hold_past_cancel(release_old)
+
+    async def delete(mark: DeletionMark) -> None:
+        new_entered.set()
+        await release_new.wait()
+
+    states, observe = _states()
+    subscription = make_subscription(
+        store, clock=lambda: now, on_revoke=revoke, on_sandbox_delete=delete, on_state_change=observe,
+    )
+    await subscription.start()
+    first = await _bring_ready(subscription, store)
+    workers = _round_tasks()
+    try:
+        first.push(_put(), _put("bob", BOB, revision=7))
+        await _until(lambda: revoked and first._items.empty())
+        await subscription.stop()
+        await _until(lambda: first.closed and subscription._task is None)
+        assert any(not task.done() for task in workers)
+
+        store.revision = 8
+        await subscription.start()
+        second = await _bring_ready(subscription, store, 2)
+        second.push(_sandbox_put("new", "team", revision=9))
+        await asyncio.wait_for(new_entered.wait(), 1)
+        release_old.set()
+        _, pending = await asyncio.wait(workers, timeout=0.5)
+        assert revoked == [ALICE]
+        assert not subscription.is_revoked(BOB)
+        assert subscription.applied_revision == 9
+        assert not pending
+
+        # Only the original arrival is old enough to time out. The stream is alive.
+        now = 1.0
+        second.push(WatchProgress(revision=10))
+        await _until(lambda: second._items.empty())
+        now = 2.0
+        await _until(lambda: any(epoch == 2 and "waited" in reason for _, epoch, reason in states))
+    finally:
+        release_old.set()
+        release_new.set()
+        await _clean_up_workers(workers)
+
+
+@pytest.mark.parametrize("late_error", [False, True])
+async def test_late_snapshot_callback_cannot_resume_after_automatic_reconnect(
+    make_subscription: Any, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture, late_error: bool,
+) -> None:
+    monkeypatch.setattr(service_module, "_STOP_TIMEOUT_SECONDS", 0.02)
+    now = 0.0
+    release = asyncio.Event()
+    sandbox = (_inst_key("i1"), _mark_value(scope="sandbox", agent_type="team"), 3)
+    store = FakeStore(records=[sandbox, (_user_key(BOB), _mark_value(BOB, "bob"), 4)])
+    deleted: list[bytes] = []
+
+    async def delete(mark: DeletionMark) -> None:
+        deleted.append(mark.key)
+        await _hold_past_cancel(release)
+        if late_error:
+            raise EtcdError("late callback failure")
+
+    subscription = make_subscription(store, clock=lambda: now, on_sandbox_delete=delete)
+    await subscription.start()
+    await _until(lambda: deleted)
+    workers = _round_tasks()
+    try:
+        store.records = [sandbox]
+        store.revision = 8
+        now = 2.0  # The watchdog ends the first round while the snapshot is being applied.
+        await _bring_ready(subscription, store, 2)
+        assert store.streams[0].closed
+        assert any(not task.done() for task in workers)
+        release.set()
+        _, pending = await asyncio.wait(workers, timeout=0.5)
+        assert not subscription.is_revoked(BOB)
+        assert deleted == [_inst_key("i1")]
+        assert subscription.is_ready and subscription.epoch == 2
+        assert not pending
+        if late_error:
+            assert "agentos-revocation-apply failed during shutdown: EtcdError" in caplog.text
+    finally:
+        release.set()
+        await _clean_up_workers(workers)
+
+
+async def test_late_reader_stops_after_the_first_message_returned_after_cancel(
+    make_subscription: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(service_module, "_STOP_TIMEOUT_SECONDS", 0.02)
+    release = asyncio.Event()
+    pulled_again = asyncio.Event()
+    messages = FakeStream.messages
+    store = FakeStore()
+
+    async def late_messages(stream: FakeStream) -> AsyncIterator[WatchMessage]:
+        try:
+            async for item in messages(stream):
+                yield item
+        except asyncio.CancelledError:
+            await release.wait()
+            yield WatchProgress(revision=42)
+            pulled_again.set()
+
+    monkeypatch.setattr(FakeStream, "messages", late_messages)
+    subscription = make_subscription(store)
+    await subscription.start()
+    first = await _bring_ready(subscription, store)
+    workers = _round_tasks()
+    try:
+        await subscription.stop()
+        await _until(lambda: first.closed and subscription._task is None)
+        assert any(not task.done() for task in workers)
+        monkeypatch.setattr(FakeStream, "messages", messages)
+        await subscription.start()
+        await _bring_ready(subscription, store, 2)
+        release.set()
+        _, pending = await asyncio.wait(workers, timeout=0.5)
+        assert not pending
+        assert not pulled_again.is_set()
+        assert subscription.applied_revision == store.revision
+    finally:
+        release.set()
+        await _clean_up_workers(workers)
+
+
+@pytest.mark.parametrize("phase", ["snapshot", "snapshot_error", "open_watch"])
+async def test_stop_wins_when_store_swallows_cancellation(
+    make_subscription: Any, monkeypatch: pytest.MonkeyPatch, phase: str,
+) -> None:
+    entered = asyncio.Event()
+
+    async def wait_for_stop() -> None:
+        entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            if phase == "snapshot_error":
+                raise EtcdError("late failure") from None
+
+    class SlowStore(FakeStore):
+        async def snapshot(self, prefix: bytes) -> EtcdRangeResult:
+            if phase != "open_watch" and not entered.is_set():
+                await wait_for_stop()
+            return await super().snapshot(prefix)
+
+    async def open_stream(stream: FakeStream) -> FakeStream:
+        await wait_for_stop()
+        return stream
+
+    if phase == "open_watch":
+        monkeypatch.setattr(FakeStream, "__aenter__", open_stream)
+    monkeypatch.setattr(service_module, "_STOP_TIMEOUT_SECONDS", 0.1)
+    store = SlowStore(notifications=[_mark_value()])
+    subscription = make_subscription(store)
+    await subscription.start()
+    await asyncio.wait_for(entered.wait(), 1)
+    await subscription.stop()
+
+    assert not subscription.is_revoked(ALICE)
+    assert subscription.epoch == 1
+    assert subscription.reason == "stopped"
+    assert subscription._task is None
+    if phase == "open_watch":
+        assert store.streams[0].closed
+    else:
+        assert not store.streams
+        assert subscription.applied_revision == 0
+
+
+async def test_stop_does_not_retry_when_watch_exit_suppresses_cancellation(
+    make_subscription: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def suppress_cancel(stream: FakeStream, *_exc: object) -> bool:
+        stream.closed = True
+        return stream is store.streams[0]
+
+    monkeypatch.setattr(FakeStream, "__aexit__", suppress_cancel)
+    monkeypatch.setattr(service_module, "_STOP_TIMEOUT_SECONDS", 0.1)
+    store = FakeStore()
+    subscription = make_subscription(store)
+    await subscription.start()
+    first = await _bring_ready(subscription, store)
+    await subscription.stop()
+
+    assert first.closed
+    assert subscription.epoch == 1
+    assert subscription._task is None
+    assert subscription.reason == "stopped"
+
+
 async def test_wait_until_ready_times_out_while_the_gate_is_closed(make_subscription: Any) -> None:
     subscription = make_subscription(FakeStore())
     await subscription.start()

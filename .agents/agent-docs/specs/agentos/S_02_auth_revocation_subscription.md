@@ -17,9 +17,9 @@ files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gate
 | 类型 | spec |
 | 编号 / slug | S_02 / auth_revocation_subscription |
 | 关联模块 | `agent_gateway/extensions/agentos/auth_revocation` |
-| 最近一次修订日期 | 2026-12-24 |
-| 关联 feature | [F_20261210_1341_agentos_auth_revocation_subscription](../../features/F_20261210_1341_agentos_auth_revocation_subscription.md) |
-| 设计依据 | [D-20261210-1341-agentos-auth-revocation](../../designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
+| 最近一次修订日期 | 2026-12-29 |
+| 关联 feature | [订阅与装配](../../features/F_20261210_1341_agentos_auth_revocation_subscription.md)、[轮次隔离](../../features/F_20261229_1435_revocation-round-isolation.md) |
+| 设计依据 | [D-20261210-1341-agentos-auth-revocation](../../designs/active/D-20261210-1341-agentos-auth-revocation/design.md)、[D-20261229-1429-revocation-round-isolation](../../designs/active/D-20261229-1429-revocation-round-isolation/design.md) |
 
 本规约定义删除记录的格式、Gateway 订阅记录时的行为，订阅向调用方提供的判断依据，以及订阅在 Gateway 进程里的装配。订阅、两个入口的接线、关闭连接和清理定时任务的执行器、停止实例的处理器和分发器都已在仓库中，并由装配（4.2h）接到一起：在一体机运行时下，进程读完删除记录后才开始监听，收到记录后关闭连接、清理定时任务、停止实例；订阅中断超过 30 秒时停止处理请求，直到恢复。还没有验证或仍有限制的地方在第 6 章列出。
 
@@ -54,13 +54,14 @@ files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gate
 | 记录 | 租约尚未到期的每次删除（用户，或用户的一种沙箱），每次删除一条 | etcd | 管理面创建，每次删除一个键；租约到期后由 etcd 删除。Gateway 不创建、不删除、不续期 |
 | 失效标记 | 本进程内的一个账户 | 订阅对象（仅内存） | 由 `user` 记录创建，内容不可逆；满足不变量 I-3 的条件后删除 |
 | 订阅状态 | 本进程的订阅 | 订阅对象（仅内存） | 由订阅在状态转移时更新；进程重启后不保留 |
+| Watch 进度 | 单轮快照和 Watch | 本轮工作任务共享的内存状态 | 确认事件、进度屏障、消息队列、待应用时间及活性计时每轮独立，结束后不得复用 |
 
 | 字段 | 类型与默认值 | 语义 | 约束 |
 | --- | --- | --- | --- |
 | `state` | `SubscriptionState`，初始为 `paused` | 订阅当前所处的状态 | 取值为 `syncing`、`ready`、`paused`，见第 5 章 |
 | `epoch` | 整数，初始为 0 | 已经开始的订阅轮数 | 只增不减 |
 | `reason` | 字符串，初始为 `not started` | 进入当前状态的原因 | 供日志和排障使用，不是稳定的错误码 |
-| `applied_revision` | 整数，初始为 0 | 本轮已经处理到的 etcd 修订号 | 就绪之前表示快照或最近一条消息的修订号 |
+| `applied_revision` | 整数，初始为 0 | 订阅最近公布的 etcd 修订号 | 有效快照到达前保留上次值；快照重设后仅由本轮推进，不表示清理任务已完成 |
 | `unready_since` | 单调时钟读数或 `None`，初始为创建时刻 | 闸门最近一次关闭的时刻 | 就绪时为 `None` |
 
 ## 3. 不变量
@@ -307,10 +308,15 @@ etcd 只在订阅已经跟上存储时才回答进度请求，否则不回答。
 每一轮的步骤：
 
 1. 读取快照。用快照核对已有的失效标记：快照里已经没有的记录，视为已经离开 etcd。
-2. 应用快照里的全部记录（已经应用过的不再触发回调），然后从快照修订号加一开始订阅。
-3. 等待 etcd 确认订阅。这期间到达的记录照常处理。
+2. 从快照修订号加一打开 Watch。读取消息和监测停滞可以与应用快照并行，应用任务先处理快照里的全部记录（已应用过的不再触发回调）。
+3. 按序处理排队的消息，等待本轮 etcd 确认订阅。
 4. 请求进度，等进度确认被处理。
 5. 进入 `ready`。之后每隔 `progress_interval_seconds` 请求一次进度。
+
+一轮结束时先使该轮失效并关闸，再取消读取、应用和监测任务，最多等待它们 5 秒。
+仍未退出的任务不能阻止后续轮次恢复；重新取得执行权时必须退出，不得继续拉取或应用旧记录、
+改变失效标记与沙箱去重、推进修订号或替新轮确认进度。此前已生效的标记与已登记的清理不回滚。
+显式停止后，迟到的快照、Watch 打开结果或清理结果都不能触发就绪或自动重试；再次启动仍按 4.2 等待主任务退出。
 
 重连间隔从 0.5 秒开始逐次加长：第一个没有达到 `ready` 的轮已经等待最短间隔，之后每个未服务的轮取下一个更长的值，最长为 `reconnect_delays` 的最后一个值。一轮曾经达到 `ready` 时，下一轮从最短的间隔开始。
 
@@ -352,5 +358,5 @@ etcd 只在订阅已经跟上存储时才回答进度请求，否则不回答。
 - 4.2b 在不可用期间的行为：握手在被接受之前回 503；直接交给入口的连接以 1013 关闭且不登记；WebSocket 和 HTTP 入口的请求回 `SERVICE_UNAVAILABLE`，不论连接是否带有身份：`tests/unit_tests/channel/test_web_revocation_gate.py`。
 - 4.2e 在不可用期间的行为：HTTP 请求回 503 且不解析沙箱；等待上游应答和流式应答开始之前的复核改回 503；流式应答和隧道在不可用后停止交付；新隧道在握手被接受之前以拒绝应答回 503：`tests/unit_tests/channel/test_web_proxy_revocation_gate.py`。
 - 4.2h 的三处接线（服务装配在一体机之外得到 `None`；Web 通道拿到的是装配对象的连接索引，没有装配时为 `None`；进程读完删除记录之后才装配 Web 通道并监听，读不到时不监听、启动失败）：`tests/unit_tests/gateway/test_application_assembly_contract.py`。
-- 3 的不变量、4.2 的接口、第 5 章的状态转移，以及按 `scope` 分派、不合法记录的跳过、多条记录的快照和 `sandbox` 记录的按键去重：`tests/unit_tests/extensions/test_agentos_auth_revocation_service.py`。
+- 3 的不变量、4.2 的接口、第 5 章的状态转移及[迟到任务隔离](../../bugfix/agentos/B_20261229_1435_revocation-round-isolation.md)，以及按 `scope` 分派、不合法记录的跳过、多条记录的快照和 `sandbox` 记录的按键去重：`tests/unit_tests/extensions/test_agentos_auth_revocation_service.py`。
 - 4.3 在真实 HTTP 栈上的行为：`tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py`。它面对的是回环服务器上的替身，不是真实的 etcd。
