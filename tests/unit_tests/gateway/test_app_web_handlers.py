@@ -1001,6 +1001,52 @@ async def test_web_disconnect_unregisters_physical_subscriptions() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "every"),
+    [
+        ("health_check.set_conf", "30"),
+        ("heartbeat.set_conf", "2.5"),
+        ("health_check.set_conf", float("nan")),
+        ("heartbeat.set_conf", float("inf")),
+        ("health_check.set_conf", True),
+        ("heartbeat.set_conf", []),
+        pytest.param("health_check.set_conf", 10**400, id="integer-overflow"),
+    ],
+)
+async def test_probe_rejects_invalid_interval_before_config_side_effects(monkeypatch, method, every):
+    service = FakeHeartbeatService()
+    write = Mock()
+    reload_config = AsyncMock()
+    monkeypatch.setattr(app_web_handlers, "update_health_check_in_config", write)
+    monkeypatch.setattr(app_web_handlers, "_clear_agent_config_cache", reload_config)
+    channel = _bind(heartbeat_service=service)
+
+    await channel.methods[method](object(), "bad", {"every": every, "target": "other"}, "session")
+
+    assert len(channel.responses) == 1
+    assert channel.responses[0]["ok"] is False
+    assert channel.responses[0]["code"] == "BAD_REQUEST"
+    assert service.config == {"every": 60.0, "target": "web"}
+    write.assert_not_called()
+    reload_config.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_probe_persists_fractional_interval(monkeypatch):
+    service = FakeHeartbeatService()
+    write = Mock()
+    monkeypatch.setattr(app_web_handlers, "update_health_check_in_config", write)
+    monkeypatch.setattr(app_web_handlers, "_clear_agent_config_cache", AsyncMock())
+    channel = _bind(heartbeat_service=service)
+
+    await channel.methods["heartbeat.set_conf"](object(), "ok", {"every": 2.5}, "session")
+
+    assert channel.responses[0]["ok"] is True
+    assert channel.responses[0]["payload"] == {"every": 2.5, "target": "web"}
+    write.assert_called_once_with({"every": 2.5, "target": "web"})
+
+
+@pytest.mark.asyncio
 async def test_heartbeat_web_methods_preserve_health_check_aliases_and_session() -> None:
     channel = FakeWebChannel()
     controller = FakeHeartbeatController()
@@ -3856,11 +3902,12 @@ async def test_channel_slack_set_conf_still_schedules_on_persist_failure(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_channel_wechat_set_conf_rejects_invalid_numeric():
+@pytest.mark.parametrize("value", [-1, "2.5", pytest.param(10**400, id="integer-overflow")])
+async def test_channel_wechat_set_conf_rejects_invalid_numeric(value):
     cm = FakeChannelManager()
     channel = _bind(channel_manager=cm)
     await channel.methods["channel.wechat.set_conf"](
-        object(), "req-bad", {"enabled": True, "backoff_base_sec": -1}, "sess-1"
+        object(), "req-bad", {"enabled": True, "backoff_base_sec": value}, "sess-1"
     )
     assert channel.responses[-1]["ok"] is False
     assert channel.responses[-1]["code"] == "BAD_REQUEST"

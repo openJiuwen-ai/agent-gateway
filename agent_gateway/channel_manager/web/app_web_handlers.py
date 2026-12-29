@@ -791,6 +791,17 @@ _WECHAT_NUMERIC_BOUNDS: dict[str, tuple[float, float, bool]] = {
 }
 
 
+def _finite_config_number(value: object) -> float | None:
+    """仅接受能转换为有限浮点数的 JSON 数字。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _validate_wechat_numeric_params(params: dict) -> str | None:
     """校验微信通道四个数值参数。合法返回 None，非法返回中文错误描述。
 
@@ -799,17 +810,10 @@ def _validate_wechat_numeric_params(params: dict) -> str | None:
     ``backoff_base_sec``（两者同时出现时才校验此跨字段约束）。
     仅校验存在的键，缺省字段交由默认值处理。
     """
-    def _as_number(value: Any) -> float | None:
-        # bool 是 int 的子类，需显式排除，避免 True/False 被当作 1/0 通过。
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return None
-        val = float(value)
-        return val if math.isfinite(val) else None
-
     for key, (lo, hi, is_int) in _WECHAT_NUMERIC_BOUNDS.items():
         if key not in params:
             continue
-        val = _as_number(params[key])
+        val = _finite_config_number(params[key])
         if val is None:
             return f"{key} 需为有限数值"
         if is_int and val != int(val):
@@ -817,8 +821,8 @@ def _validate_wechat_numeric_params(params: dict) -> str | None:
         if not (lo <= val <= hi):
             return f"{key} 需在 {lo}–{hi} 之间"
 
-    base = _as_number(params.get("backoff_base_sec"))
-    mx = _as_number(params.get("backoff_max_sec"))
+    base = params.get("backoff_base_sec")
+    mx = params.get("backoff_max_sec")
     if base is not None and mx is not None and mx < base:
         return "backoff_max_sec 不得小于 backoff_base_sec"
     return None
@@ -3914,7 +3918,9 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             target = params.get("target")
             active_hours = params.get("active_hours")
             if every is not None:
-                every = float(every)
+                every = _finite_config_number(every)
+                if every is None:
+                    raise ValueError("health_check 'every' must be a finite number")
             if target is not None:
                 target = str(target)
             if active_hours is not None:
