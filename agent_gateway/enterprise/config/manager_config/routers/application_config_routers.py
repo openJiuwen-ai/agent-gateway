@@ -30,6 +30,7 @@ from ..schemas.application_config_schemas import (
     CronPolicyUpsertRequest,
     LoggingConfigUpsertRequest,
     LogMaskingRuleCreateRequest,
+    LogMaskingRuleReplaceRequest,
     LogMaskingRuleUpdateRequest,
     MemoryConfigUpsertRequest,
     TaskMemoryUpsertRequest,
@@ -65,6 +66,9 @@ ModelResponseLanguageDefaultSyncBody = make_sync_body(
 )
 LogMaskingCreateSyncBody = make_sync_body(
     "LogMaskingCreateSyncBody", LogMaskingRuleCreateRequest
+)
+LogMaskingReplaceSyncBody = make_sync_body(
+    "LogMaskingReplaceSyncBody", LogMaskingRuleReplaceRequest
 )
 LogMaskingUpdateSyncBody = make_sync_body(
     "LogMaskingUpdateSyncBody", LogMaskingRuleUpdateRequest
@@ -261,6 +265,18 @@ async def delete_content_masking(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return ResponseModel(code=200, message="success", data=sync_write_data(sync, None))
+
+
+@application_config_router.put("/log-masking-rules", response_model=ResponseModel)
+async def replace_log_masking_rules(
+    sync: Annotated[SyncContext, Depends(verify_sync(LogMaskingReplaceSyncBody))],
+):
+    try:
+        result = await LogMaskingRuleService().replace(sync.business)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    trigger_runtime_config_update()
+    return ResponseModel(code=200, message="success", data=sync_write_data(sync, result))
 
 
 @application_config_router.post("/log-masking-rules", response_model=ResponseModel)
