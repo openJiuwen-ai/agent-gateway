@@ -30,6 +30,7 @@ generated: true
 | [extensions_v2/handler_ops](#module-extensions_v2-handler_ops) |
 | [message_handler](#module-message_handler) |
 | [runtime/cron](#module-runtime-cron) |
+| [southbound](#module-southbound) |
 | [southbound/data](#module-southbound-data) |
 | [southbound/orchestration](#module-southbound-orchestration) |
 | [southbound/orchestration/managed](#module-southbound-orchestration-managed) |
@@ -148,6 +149,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_user_plane_auth](enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
+| [S_05_runtime-adx](southbound/S_05_runtime-adx.md) | S | Runtime 原生 ADX 数据面 | neatline | — |
 
 <a id="module-extensions_v2-handler_ops"></a>
 
@@ -172,6 +174,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_cron-store-capabilities](runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移判定 | mingo007 | — |
+
+<a id="module-southbound"></a>
+
+## southbound
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_05_runtime-adx](southbound/S_05_runtime-adx.md) | S | Runtime 原生 ADX 数据面 | neatline | — |
 
 <a id="module-southbound-data"></a>
 

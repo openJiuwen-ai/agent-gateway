@@ -318,6 +318,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
         self._authorize = authorize
         self._prepare_envelope = prepare_envelope
         self._http = http_client if http_client is not None else http_factory()
+        self._routeless_http = self._http
         self._owns_http = http_client is None
         self._touch_interval_seconds = max(0.0, float(touch_interval_seconds))
         self._connected = False
@@ -326,7 +327,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
         self._pod_clients = self._push_pool.clients  # compatibility with readiness observers
         self._rpc_origins = RpcOriginTable(logger)
         self._pod_router = DelegatedRouter(
-            RuntimeTargetControl(self._route), self._rpc_origins, route_attempts=route_attempts,
+            self._make_target_control(), self._rpc_origins, route_attempts=route_attempts,
         )
         self._last_rebind_warn = 0.0   # rebind 降级告警节流（滚动期旧 runtime 404 防刷屏）
         # session_id → active stream tokens and their AgentServer URLs.
@@ -340,6 +341,9 @@ class DelegatedAgentClient(SouthboundAgentClient):
         # the team round actually finishes. Personal / ordinary chat never set this.
         self._busy_holds: dict[str, _BusyHoldState] = {}
         self._busy_hold_max_seconds = float(_BUSY_HOLD_MAX_SECONDS)
+
+    def _make_target_control(self) -> RuntimeTargetControl:
+        return RuntimeTargetControl(self._route)
 
     def set_server_push_handler(
         self, handler: Callable[[dict[str, Any]], Awaitable[None]] | None
@@ -425,6 +429,11 @@ class DelegatedAgentClient(SouthboundAgentClient):
             await asyncio.gather(*keepalives, return_exceptions=True)
         await self._push_pool.close()
         self._rpc_origins.clear()
+        if self._routeless_http is not self._http:
+            try:
+                await self._routeless_http.disconnect()
+            except Exception as exc:
+                logger.warning("Failed to disconnect routeless client: %s", exc)
         if self._owns_http:
             try:
                 await self._http.disconnect()
@@ -469,7 +478,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
             if base_url is None:
                 raise RoutelessTargetMissing(envelope.method)
             try:
-                return await self._http.send_request(
+                return await self._routeless_http.send_request(
                     envelope, base_url=base_url, timeout=timeout,
                 )
             except Exception as exc:  # noqa: BLE001
@@ -639,7 +648,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
             base_url = default_http_base()
             if base_url is None:
                 raise RoutelessTargetMissing(str(envelope.method or ""))
-            async for chunk in self._http.send_request_stream(
+            async for chunk in self._routeless_http.send_request_stream(
                 envelope, base_url=base_url
             ):
                 yield chunk
@@ -943,8 +952,11 @@ class DelegatedAgentClient(SouthboundAgentClient):
     async def _interrupt_target_bases(self, session_id: str, routed_base: str) -> list[str]:
         # Snapshot this session before waiting for the pool lock. Streams can finish while we wait.
         streaming = tuple(self._session_stream_bases.get(session_id, {}).values())
-        connected = await self._push_pool.endpoints()
+        connected = await self._interrupt_fallbacks()
         return self._pod_router.interrupt_targets(streaming, routed_base, connected)
+
+    async def _interrupt_fallbacks(self) -> list[str]:
+        return await self._push_pool.endpoints()
 
     async def _send_interrupt_fanout(
         self,
@@ -1044,17 +1056,16 @@ class DelegatedAgentClient(SouthboundAgentClient):
             _add(default_http_base())
         except Exception:  # noqa: BLE001
             logger.debug("[RuntimeRouted] default http base unavailable", exc_info=True)
-        for endpoint in await self._push_pool.endpoints():
+        for endpoint in await self._known_endpoints():
             _add(endpoint)
-        for streams in self._session_stream_bases.values():
-            if isinstance(streams, dict):
-                for value in streams.values():
-                    _add(value)
-            else:
-                _add(streams)
-        for base_url in self._rpc_origins.active_base_urls():
-            _add(base_url)
         return sorted(bases)
+
+    async def _known_endpoints(self) -> set[str]:
+        endpoints = set(await self._push_pool.endpoints())
+        for streams in self._session_stream_bases.values():
+            endpoints.update(streams.values() if isinstance(streams, dict) else [streams])
+        endpoints.update(self._rpc_origins.active_base_urls())
+        return endpoints
 
     async def broadcast_request(
         self,

@@ -84,6 +84,9 @@ class RuntimeTargetControl:
             request_id=request.request_id,
             user_id=request.user_id,
         )
+        return self._resolve_route(result)
+
+    def _resolve_route(self, result: RouteResult) -> ResolvedTarget:
         parsed = urlsplit((result.pod_sse_url or "").strip())
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise FatalRouteError("invalid pod_sse_url", code="VALIDATION")
@@ -203,10 +206,8 @@ class RuntimeSessionRouteClient:
                 code="VALIDATION",
             )
         logger.debug(
-            "[SessionRoute] routed: session=%s pod=%s url=%s request_id=%s",
+            "[SessionRoute] routed: session=%s request_id=%s",
             session_id,
-            pod_id,
-            pod_sse_url,
             request_id,
         )
         result = RouteResult(

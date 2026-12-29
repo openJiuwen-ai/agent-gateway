@@ -376,6 +376,7 @@ generated: true
 |---|---|---|---|---|
 | [F_20261205_1754_enterprise_user_plane_auth](F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
 | [F_20261218_1455_ag-ui-shared-thread-store](F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+| [F_20261228_1645_runtime-adx](F_20261228_1645_runtime-adx.md) | F | Runtime 委托路由接入 ADX | neatline | 无独立 D：按 AIDC 首轮已确认的单租户接口任务实施，沿用 HTTP/SSE 协议。 |
 
 <a id="module-extensions-sdk"></a>
 
@@ -491,6 +492,7 @@ generated: true
 |---|---|---|---|---|
 | [F_20261224_1535_retire-websocket-client](F_20261224_1535_retire-websocket-client.md) | F | 退役 WebSocket 兼容客户端并明确南向发送契约 | zhuyutong | 无独立 D：沿用 GitCode 议题 477 已确认的第三阶段，未另建独立设计。 |
 | [F_20261225_1631_southbound-readability](F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
+| [F_20261228_1645_runtime-adx](F_20261228_1645_runtime-adx.md) | F | Runtime 委托路由接入 ADX | neatline | 无独立 D：按 AIDC 首轮已确认的单租户接口任务实施，沿用 HTTP/SSE 协议。 |
 
 <a id="module-southbound-control"></a>
 

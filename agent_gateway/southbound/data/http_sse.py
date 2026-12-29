@@ -282,6 +282,12 @@ class HttpSseConnection:
                 merged["X-Agent-RPC-Token"] = token
         return merged
 
+    def _outbound_headers(
+        self, headers: dict[str, str], base_url: str | None, url: str,
+    ) -> dict[str, str]:
+        """Allow a transport to bind headers to the final request destination."""
+        return self._request_headers(headers)
+
     def set_or_update_server_config(
         self,
         *,
@@ -373,7 +379,7 @@ class HttpSseConnection:
         logger.info("[HttpSseAgentServerClient] 正在连接: %s", health_url)
         response = await self._http.get(
             health_url,
-            headers=self._request_headers({"Accept": "application/json"}),
+            headers=self._outbound_headers({"Accept": "application/json"}, uri, health_url),
         )
         payload: dict[str, Any] = {}
         try:
@@ -499,7 +505,7 @@ class HttpSseConnection:
             response = await http.request(
                 assembled.verb,
                 assembled.url,
-                headers=self._request_headers(assembled.headers),
+                headers=self._outbound_headers(assembled.headers, base_url, assembled.url),
                 json=assembled.json_body,
                 params=assembled.query,
                 **(
@@ -585,7 +591,7 @@ class HttpSseConnection:
             async with http.stream(
                 assembled.verb,
                 assembled.url,
-                headers=self._request_headers(assembled.headers),
+                headers=self._outbound_headers(assembled.headers, base_url, assembled.url),
                 json=assembled.json_body,
                 params=assembled.query,
                 timeout=timeout,
@@ -725,8 +731,8 @@ class HttpSseConnection:
                 async with http.stream(
                     "GET",
                     url,
-                    headers=self._request_headers(
-                        {"X-Jiuwen-Push-Consumer": "gateway"}
+                    headers=self._outbound_headers(
+                        {"X-Jiuwen-Push-Consumer": "gateway"}, None, url
                     ),
                     timeout=timeout,
                 ) as response:
