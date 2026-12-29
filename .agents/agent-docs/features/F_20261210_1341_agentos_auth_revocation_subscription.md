@@ -179,6 +179,25 @@ PR1–PR7 没有改变 Gateway 的对外行为（订阅组件与连接索引没�
 - 已更新：spec `S_02_auth_revocation_subscription` 随 12-15 与 12-21 两次契约修订同步；设计文档 5.2、6.1 与验证表同步到定稿契约和两层键方案；PR5 增加 4.2e（web_proxy 入口接线）；PR6 增加 4.2f（关闭执行器与后台任务）；PR7 增加 4.2g（定时任务清理）；PR9 增加 4.2h（装配），并在 1.3 和 4.3 补上 gRPC 优先的传输选择（12-22 起这样实现，此前规格只写了 JSON 网关）；订阅暂停期间的入口行为增加 4.2i，并在 4.2a、4.2b、4.2e 补上不可用期间的接口与行为。
 - 明确排除：按记录停止实例已随 !951 合入。写出屏障与 TUI 入口的检查（原 PR4）已关闭，不再实施；“取消尚未交给下游的请求”由关闭连接代替。
 
+### 2026-12-29 订阅主任务的停止与再启动
+
+沿用[订阅规约](../specs/agentos/S_02_auth_revocation_subscription.md) I-7 和 4.2。`_run` 结束时用同一条
+任务身份判断清空槽位并发布停止状态，避免在 `finally` 中提前返回。`stop` 仍负责同步关闸，
+未开始执行就被取消的任务仍由 `stop` 回收。未改超时、重连、记录处理或装配条件。
+Python 3.14 的冷导入复现及原因见[故障记录](../bugfix/agentos/B_20261229_1050_revocation-task-finalization.md)。
+
+Windows、Python 3.14.0、pytest 9.1.1，`c958d3aaa` 与本次候选，隔离字节码缓存。
+`python -m pytest --no-cov` 选择 `tests/unit_tests/extensions/test_agentos_auth_revocation_*.py`、
+渠道的 `test_web_revocation_gate.py`、`test_web_proxy_revocation_gate.py` 和集成的
+`test_agentos_auth_revocation_watch_wire.py`。基线仅放宽上述 `SyntaxWarning` 后 275 项通过，
+候选按仓库严格策略 276 项通过；另跑 `test_application_assembly_contract.py -k revocation`，候选 2 项通过。
+新增测试用事件控制旧任务延迟结束，核对停止、取消结果和新一轮就绪。回环 HTTP 不等于真实 etcd。
+
+两侧均从上述计数中排除 `test_agentos_auth_revocation_jobs.py` 及
+`test_a_record_that_arrives_again_closes_the_account_once_more`，合计 12 项。
+后者两侧单独运行 8 秒后栈均停在 `BackgroundJobs.drain`；后台任务的完成回调调度不由本次订阅收尾修改。
+反向导入守卫含测试两侧同报 6 处，新增 0 处。
+
 ## 已知遗留
 
 | 遗留项 | 未处理原因 / 性质 | 影响与现有处置 | 后续入口 / 条件及所需验证 |
