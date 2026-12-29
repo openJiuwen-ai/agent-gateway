@@ -16,8 +16,9 @@ from agent_gateway.extensions_v2.business_models import (
     IdentityInput, IdentityVerifyInput, MethodRouteInput, Rejected, ResolvedPrincipal, VerifiedEvidence,
 )
 from agent_gateway.extensions_v2.business_runtime import (
-    Invocation, current_invocation, execute_operation, execute_service, invoke_business,
-    make_identity_verify, make_native_admission, register_business_events, run_business_handler, validate_result,
+    Invocation, current_invocation, execute_operation, execute_service, has_active_user_handler,
+    invoke_business, make_identity_verify, make_native_admission, register_business_events,
+    run_business_handler, validate_result,
 )
 
 
@@ -543,3 +544,34 @@ async def test_identity_resolve_forbids_cross_boundary_operations_and_services()
         services={"notify": notify},
     )
     assert result == ResolvedPrincipal("user-1")
+
+
+def test_has_active_user_handler_checks_runtime_state_and_event(monkeypatch):
+    from agent_gateway.extensions_v2 import assembly
+
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: None)
+    assert has_active_user_handler("gateway.event_project") is False
+
+    def runtime(**overrides):
+        values = {
+            "config": SimpleNamespace(enabled=True),
+            "_started": True,
+            "active": True,
+            "has_user_handler": lambda event_type: True,
+        }
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    assert has_active_user_handler("gateway.event_project", runtime=runtime()) is True
+    assert has_active_user_handler(
+        "gateway.event_project", runtime=runtime(config=SimpleNamespace(enabled=False)),
+    ) is False
+    assert has_active_user_handler("gateway.event_project", runtime=runtime(_started=False)) is False
+    assert has_active_user_handler("gateway.event_project", runtime=runtime(active=False)) is False
+    assert has_active_user_handler(
+        "gateway.event_project",
+        runtime=runtime(has_user_handler=lambda event_type: event_type != "gateway.event_project"),
+    ) is False
+
+    fake_runtime = SimpleNamespace(config=SimpleNamespace(enabled=True), _started=True)
+    assert has_active_user_handler("gateway.event_project", runtime=fake_runtime) is True

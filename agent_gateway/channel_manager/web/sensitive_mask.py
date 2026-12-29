@@ -12,10 +12,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from agent_gateway.common.config import get_config
+from agent_gateway.common.config import get_config, get_config_raw
+from agent_gateway.common.paths import get_bundled_resources_dir, get_config_file
 from agent_gateway.enterprise.edition import is_enterprise
 from agent_gateway.storage.revision import revision_of
 
@@ -30,14 +34,32 @@ _MAX_WALK_DEPTH = 8
 _USER_ROLES = frozenset({"user", "human"})
 _STREAM_EVENTS = frozenset({"chat.delta", "chat.reasoning"})
 _COMPLETE_EVENTS = frozenset({"chat.final", "chat.tool_result", "chat.tool_update"})
+_WATCHED_EVENTS = _STREAM_EVENTS | _COMPLETE_EVENTS | {"history.message"}
 _UNSAFE_PATTERN = re.compile(r"\(\.[*+]\)[*+{]")
 _QUANTIFIER_CHARS = frozenset("*+?{")
+_ENV_VAR_PATTERN = re.compile(r"\$\{([^:}]+)(?::-([^}]*))?\}")
 _STREAMS: dict[tuple[str, str, str], Any] = {}
 _COMPILED: tuple[tuple[str, ...], list[str]] | None = None
 _IMPORT_WARNED = False
 # 企业版：管理端下发的整段配置。None 表示无下发配置，回退 config.yaml。
 _ENTERPRISE_CONFIG: dict[str, Any] | None = None
 _ENTERPRISE_AUTHORITATIVE = False
+
+
+@dataclass(frozen=True)
+class _MaskState:
+    key: tuple[Any, ...]
+    env_values: tuple[tuple[str, str | None], ...]
+    section: dict[str, Any]
+    enabled: bool
+    fingerprint: tuple[str, ...]
+    usable_patterns: list[str] | None
+    configured_path: Path | None = None
+    fallback_path: Path | None = None
+
+
+_STATE_CACHE: _MaskState | None = None
+_STATE_GENERATION = 0
 
 
 def _has_nested_quantifier(pattern: str) -> bool:
@@ -151,6 +173,136 @@ def _rules_from_section(section: dict[str, Any]) -> list[dict[str, str]]:
     return _coerce_rules(section.get("rules"))
 
 
+def _config_paths() -> tuple[Path, Path]:
+    return get_config_file(), get_bundled_resources_dir() / "config.yaml"
+
+
+def _config_file_stamp(configured_path: Path, fallback_path: Path) -> tuple[Any, ...] | None:
+    for path in (configured_path, fallback_path):
+        try:
+            stat_result = os.stat(path)
+        except OSError:
+            continue
+        if not stat_result.st_ino:
+            return None
+        return (path, stat_result.st_dev, stat_result.st_ino, stat_result.st_mtime_ns, stat_result.st_size)
+    return None
+
+
+def _collect_env_names(value: Any, names: set[str]) -> None:
+    if isinstance(value, str):
+        for match in _ENV_VAR_PATTERN.finditer(value):
+            names.add(match.group(1))
+    elif isinstance(value, dict):
+        for item in value.values():
+            _collect_env_names(item, names)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_env_names(item, names)
+
+
+def _env_values_match(state: _MaskState) -> bool:
+    return all(os.getenv(name) == value for name, value in state.env_values)
+
+
+def _compile_usable_patterns(rules: list[dict[str, str]]) -> list[str]:
+    usable: list[str] = []
+    for item in rules:
+        pattern = item["pattern"]
+        if len(pattern) > _MAX_PATTERN or _UNSAFE_PATTERN.search(pattern):
+            logger.warning("[sensitive_mask] 跳过非法正则 title=%s", item["title"])
+            continue
+        try:
+            re.compile(pattern)
+        except re.error:
+            logger.warning("[sensitive_mask] 跳过无法编译的正则 title=%s", item["title"])
+            continue
+        usable.append(pattern)
+    return usable
+
+
+def _build_state(
+    key: tuple[Any, ...],
+    section: dict[str, Any],
+    env_values: tuple[tuple[str, str | None], ...],
+    configured_path: Path | None = None,
+    fallback_path: Path | None = None,
+) -> _MaskState:
+    enabled = bool(section.get("enabled"))
+    fingerprint: tuple[str, ...] = ()
+    usable: list[str] | None = None
+    if enabled:
+        rules = _rules_from_section(section)
+        fingerprint = tuple(item["pattern"] for item in rules)
+        if _COMPILED is not None and _COMPILED[0] == fingerprint:
+            usable = _COMPILED[1]
+        else:
+            usable = _compile_usable_patterns(rules)
+    return _MaskState(
+        key=key,
+        env_values=env_values,
+        section=section,
+        enabled=enabled,
+        fingerprint=fingerprint,
+        usable_patterns=usable,
+        configured_path=configured_path,
+        fallback_path=fallback_path,
+    )
+
+
+def _get_mask_state() -> _MaskState:
+    global _STATE_CACHE
+    if is_enterprise() and _ENTERPRISE_AUTHORITATIVE:
+        key: tuple[Any, ...] = ("enterprise", _STATE_GENERATION)
+        cached = _STATE_CACHE
+        if cached is not None and cached.key == key:
+            return cached
+        section = _ENTERPRISE_CONFIG or {"enabled": False, "rules": []}
+        state = _build_state(key, section, ())
+        _STATE_CACHE = state
+        return state
+
+    cached = _STATE_CACHE
+    if cached is not None and cached.configured_path is not None and cached.fallback_path is not None:
+        configured_path = cached.configured_path
+        fallback_path = cached.fallback_path
+    else:
+        configured_path, fallback_path = _config_paths()
+    stamp = _config_file_stamp(configured_path, fallback_path)
+    key = (
+        "config",
+        _STATE_GENERATION,
+        is_enterprise(),
+        get_config,
+        get_config_raw,
+        get_config_file,
+        stamp,
+    )
+    if (
+        stamp is not None
+        and cached is not None
+        and cached.key == key
+        and _env_values_match(cached)
+    ):
+        return cached
+
+    raw = get_config_raw()
+    raw_section = raw.get("sensitive_mask") if isinstance(raw, dict) else None
+    env_names: set[str] = set()
+    _collect_env_names(raw_section, env_names)
+    # The shared config resolver can resolve these values differently after
+    # a provider change, even when the raw value in the environment is stable.
+    has_provider_dependent_env = any(
+        "api_key" in name.lower() or "token" in name.lower() for name in env_names
+    )
+    env_values = tuple((name, os.getenv(name)) for name in sorted(env_names))
+    state = _build_state(
+        key, _section(), env_values, configured_path, fallback_path,
+    )
+    _STATE_CACHE = state if stamp is not None and not has_provider_dependent_env else None
+    return state
+
+
 def apply_content_masking_row(row: dict[str, Any] | None) -> None:
     """企业版：应用管理端下发的内容脱敏配置；``None`` 表示回退 config.yaml。"""
     global _ENTERPRISE_CONFIG, _ENTERPRISE_AUTHORITATIVE
@@ -221,9 +373,8 @@ async def reload_content_masking_from_db() -> None:
 
 
 def get_sensitive_mask_config() -> dict[str, Any]:
-    section = _section()
-    enabled = bool(section.get("enabled"))
-    return {"enabled": enabled, "rules": _rules_from_section(section)}
+    state = _get_mask_state()
+    return {"enabled": state.enabled, "rules": _rules_from_section(state.section)}
 
 
 def validate_sensitive_mask_rules(
@@ -258,7 +409,9 @@ def validate_sensitive_mask_rules(
 
 
 def reset_sensitive_mask_state() -> None:
-    global _COMPILED
+    global _COMPILED, _STATE_CACHE, _STATE_GENERATION
+    _STATE_GENERATION += 1
+    _STATE_CACHE = None
     _STREAMS.clear()
     _COMPILED = None
 
@@ -266,31 +419,26 @@ def reset_sensitive_mask_state() -> None:
 def _active_patterns() -> list[str] | None:
     """开关关闭时返回 None，调用方原文直出。"""
     global _COMPILED
-    section = _section()
-    if not section.get("enabled"):
+    state = _get_mask_state()
+    if not state.enabled:
         if _STREAMS or _COMPILED is not None:
             _STREAMS.clear()
             _COMPILED = None
         return None
-    rules = _rules_from_section(section)
-    fingerprint = tuple(item["pattern"] for item in rules)
-    if _COMPILED is not None and _COMPILED[0] == fingerprint:
+    if _COMPILED is not None and _COMPILED[0] == state.fingerprint:
         return _COMPILED[1]
-    usable: list[str] = []
-    for item in rules:
-        pattern = item["pattern"]
-        if len(pattern) > _MAX_PATTERN or _UNSAFE_PATTERN.search(pattern):
-            logger.warning("[sensitive_mask] 跳过非法正则 title=%s", item["title"])
-            continue
-        try:
-            re.compile(pattern)
-        except re.error:
-            logger.warning("[sensitive_mask] 跳过无法编译的正则 title=%s", item["title"])
-            continue
-        usable.append(pattern)
+    usable = state.usable_patterns or []
     _STREAMS.clear()
-    _COMPILED = (fingerprint, usable)
+    _COMPILED = (state.fingerprint, usable)
     return usable
+
+
+def is_web_mask_event(event_name: str) -> bool:
+    return event_name in _WATCHED_EVENTS
+
+
+def active_web_mask_patterns() -> list[str] | None:
+    return _active_patterns()
 
 
 def _mask_string(text: str, patterns: list[str], mask_complete: Any) -> str:
@@ -371,6 +519,8 @@ def pop_final_tail_frames(
     payload: dict[str, Any],
     request_id: str = "",
     stream_scope: str = "",
+    *,
+    patterns: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """流式收尾时把待匹配段吐成先于 chat.final 发送的帧。
 
@@ -378,7 +528,9 @@ def pop_final_tail_frames(
     若不在这里把尾巴发出去，末尾没有分割字符的敏感内容会一直留在缓冲里。
     ``stream_scope`` 区分同一请求分发到的不同连接，各自收各自的尾巴。
     """
-    if not _active_patterns():
+    if patterns is None:
+        patterns = _active_patterns()
+    if not patterns:
         return []
     session_id = str(payload.get("session_id") or "")
     rid = str(payload.get("request_id") or request_id or session_id)
@@ -419,16 +571,18 @@ def apply_web_event_mask(
     payload: dict[str, Any],
     request_id: str = "",
     stream_scope: str = "",
+    *,
+    patterns: list[str] | None = None,
 ) -> None:
     """就地替换网页帧里要展示的文本。开关关闭时什么都不做。
 
     调用方传入的 payload 必须是连接私有的副本：同一帧会分发给多个连接，
     共享 dict 会被反复脱敏。``stream_scope`` 用于隔离各连接的流式缓冲。
     """
-    watched = _STREAM_EVENTS | _COMPLETE_EVENTS | {"history.message"}
-    if event_name not in watched:
+    if event_name not in _WATCHED_EVENTS:
         return
-    patterns = _active_patterns()
+    if patterns is None:
+        patterns = _active_patterns()
     if not patterns:
         return
     loaded = _load_mask_types()
@@ -474,9 +628,11 @@ def apply_web_event_mask(
 
 
 __all__ = [
+    "active_web_mask_patterns",
     "apply_content_masking_row",
     "apply_web_event_mask",
     "get_sensitive_mask_config",
+    "is_web_mask_event",
     "mask_history_message",
     "pop_final_tail_frames",
     "reload_content_masking_from_db",
