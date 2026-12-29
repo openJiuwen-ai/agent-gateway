@@ -1136,6 +1136,78 @@ async def test_deferred_pause_completion_flushes_when_interrupt_fails(gateway):
 
 
 @pytest.mark.asyncio
+async def test_only_open_pause_windows_track_work(gateway):
+    handler, _client = gateway
+    for index in range(100):
+        handler._note_session_work_registered(f"ordinary-{index}")
+    assert not getattr(handler, "_session_work_seq", None)
+    assert not handler._pause_result_pending
+
+    handler._begin_pause_result_window(SESSION_ID, "first")
+    handler._note_session_work_registered(SESSION_ID)
+    handler._begin_pause_result_window(SESSION_ID, "second")
+    await handler._handle_agent_server_push(_pause_completion_wire())
+    handler._handle_agent_server_push_ordered = AsyncMock()
+    await handler._end_pause_result_window(SESSION_ID, "first")
+    assert SESSION_ID in handler._deferred_pause_pushes
+    await handler._end_pause_result_window(SESSION_ID, "second")
+    handler._handle_agent_server_push_ordered.assert_not_awaited()
+    assert not handler._pause_result_pending
+    assert not handler._deferred_pause_pushes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["work", "replace", "cancel", "other-session"])
+async def test_pause_window_during_async_flush(gateway, action):
+    handler, _client = gateway
+    handler._begin_pause_result_window(SESSION_ID, "old")
+    for _ in range(2):
+        await handler._handle_agent_server_push(_pause_completion_wire())
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def deliver(wire):
+        entered.set()
+        await resume.wait()
+
+    handler._handle_agent_server_push_ordered = AsyncMock(side_effect=deliver)
+    flush = asyncio.create_task(handler._end_pause_result_window(SESSION_ID, "old"))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    if action == "cancel":
+        flush.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await flush
+    else:
+        if action == "replace":
+            handler._begin_pause_result_window(SESSION_ID, "new")
+        else:
+            handler._note_session_work_registered(SESSION_ID if action == "work" else "other")
+        resume.set()
+        await flush
+    assert handler._handle_agent_server_push_ordered.await_count == (2 if action == "other-session" else 1)
+    if action == "replace":
+        assert SESSION_ID in handler._pause_result_pending
+        await handler._end_pause_result_window(SESSION_ID, "new")
+    assert not handler._pause_result_pending
+    assert not handler._deferred_pause_pushes
+
+
+@pytest.mark.asyncio
+async def test_pause_cancelled_while_waiting_for_push_lock(gateway):
+    handler, _client = gateway
+    handler._begin_pause_result_window(SESSION_ID, "pause")
+    await handler._handle_agent_server_push(_pause_completion_wire())
+    async with handler._server_push_lock:
+        flush = asyncio.create_task(handler._end_pause_result_window(SESSION_ID, "pause"))
+        await asyncio.sleep(0)  # Let the closer block on the held lock.
+        flush.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await flush
+    assert not handler._pause_result_pending
+    assert not handler._deferred_pause_pushes
+
+
+@pytest.mark.asyncio
 async def test_deferred_pause_completion_flushes_when_window_closes(gateway):
     handler, _client = gateway
     handler._begin_pause_result_window(SESSION_ID, "pause-req-window")
