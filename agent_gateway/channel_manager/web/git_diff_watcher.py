@@ -67,10 +67,15 @@ class GitDiffWatch:
     last_summary_fingerprint: str = ""
     last_files_fingerprint: str = ""
     last_detail_fingerprint: str = ""
-    wake_event: asyncio.Event = field(default_factory=asyncio.Event)
     # 连续推送失败计数:ws 已断开但 cleanup_ws 未覆盖(如断连与 add_watch 竞态
     # 产生的孤儿 watcher)时,达到阈值后自动回收,避免 watcher 泄漏
     push_failures: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _ProjectPoll:
+    task: asyncio.Task[None]
+    wake: asyncio.Event
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,7 +209,7 @@ class GitDiffWatcherRegistry:
         self._watches: dict[str, GitDiffWatch] = {}
         self._ws_watches: dict[int, set[str]] = {}
         self._project_watches: dict[str, set[str]] = {}
-        self._poll_tasks: dict[str, asyncio.Task] = {}
+        self._polls: dict[str, _ProjectPoll] = {}
         self._lock = asyncio.Lock()
         # 可选 diff 状态提供方：由 Gateway 注入（经 E2A 转发到目标 AgentServer）。
         # 未注入时回落到本地计算（仅测试 / 无 AgentServer 的上下文中使用）。
@@ -566,8 +571,16 @@ class GitDiffWatcherRegistry:
         """
         if not self._project_watches.get(project_id):
             return
-        self._ensure_poll_task(project_id)
-        self._wake_project(project_id)
+        poll = self._polls.get(project_id)
+        if poll is None or poll.task.done():
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            wake = asyncio.Event()
+            poll = _ProjectPoll(loop.create_task(self._poll_loop(project_id, wake)), wake)
+            self._polls[project_id] = poll
+        poll.wake.set()
 
     def seed_summary_fingerprint(
         self, watch_id: str, status_dict: dict[str, Any],
@@ -704,42 +717,16 @@ class GitDiffWatcherRegistry:
                 self._cancel_poll_task(pid)
         return watch
 
-    def _ensure_poll_task(self, project_id: str) -> None:
-        """确保该 project 的轮询任务已启动。"""
-        if project_id in self._poll_tasks:
-            existing = self._poll_tasks[project_id]
-            if not existing.done():
-                return
-            # 已完成的任务清理后重新创建
-            self._poll_tasks.pop(project_id, None)
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            # 没有运行中的事件循环(测试环境),跳过
-            return
-        task = loop.create_task(self._poll_loop(project_id))
-        self._poll_tasks[project_id] = task
-
     def _cancel_poll_task(self, project_id: str) -> None:
         """取消并移除该 project 的轮询任务。"""
-        task = self._poll_tasks.pop(project_id, None)
-        if task is not None and not task.done():
-            task.cancel()
+        poll = self._polls.pop(project_id, None)
+        if poll is not None and not poll.task.done():
+            poll.task.cancel()
 
     def shutdown(self) -> None:
         """取消所有轮询任务,释放后台资源(供单例重置/进程退出时调用)。"""
-        for project_id in list(self._poll_tasks.keys()):
+        for project_id in list(self._polls):
             self._cancel_poll_task(project_id)
-
-    def _wake_project(self, project_id: str) -> None:
-        """唤醒该 project 所有 watcher 的 wake_event。"""
-        watch_ids = self._project_watches.get(project_id, set())
-        if not watch_ids:
-            return
-        for wid in watch_ids:
-            watch = self._watches.get(wid)
-            if watch is not None:
-                watch.wake_event.set()
 
     def _get_watches_for_project(self, project_id: str) -> list[GitDiffWatch]:
         """获取该 project 的所有活跃 watcher(快照)。"""
@@ -755,17 +742,17 @@ class GitDiffWatcherRegistry:
         """共享轮询跨过等待点后，快照中的订阅可能已被退订或清理。"""
         return self._watches.get(watch.watch_id) is watch
 
-    async def _poll_loop(self, project_id: str) -> None:
+    async def _poll_loop(self, project_id: str, wake: asyncio.Event) -> None:
         """每个 project_id 一个轮询任务,共享 diff 计算。
 
         逻辑:
           1. 收集该 project 的所有 watcher;无 watcher 则退出
-          2. 调用 DiffStatusService 计算完整 diff(include_files=True, include_hunks=True)
+          2. 按订阅需求向 AgentServer 请求 diff
           3. 对每个 watcher:
              a. summary fingerprint 变化 → 推送 diff_changed
              b. files_source 存在且 files fingerprint 变化 → 推送 diff_files_changed
              c. detail_source 存在且 detail fingerprint 变化 → 推送 diff_detail_changed
-          4. 等待 wake_event 或 POLL_INTERVAL_SEC 超时
+          4. 等待项目唤醒或 POLL_INTERVAL_SEC 超时
         """
         logger.debug("[GitDiffWatcher] poll loop started for project=%s", project_id)
         consecutive_errors = 0
@@ -778,40 +765,18 @@ class GitDiffWatcherRegistry:
                         project_id,
                     )
                     return
-                wake_events = [w.wake_event for w in watches]
                 with unsampled_background_trace("gw.git.diff.poll", channel="web"):
                     await self._compute_and_push(project_id, watches)
                 consecutive_errors = 0
-                # 等待:任一 wake_event set 或超时(取消 pending 避免任务泄漏)
-                wake_tasks = [asyncio.ensure_future(e.wait()) for e in wake_events]
                 try:
-                    done, pending = await asyncio.wait(
-                        wake_tasks,
-                        timeout=POLL_INTERVAL_SEC,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for task in pending:
-                        task.cancel()
-                    if pending:
-                        # 等待取消完成,避免 "Task was destroyed but it is pending" 警告
-                        await asyncio.gather(*pending, return_exceptions=True)
-                    # debounce:被 wake_event 唤醒(非超时)时,短暂等待合并连续 mark_dirty。
-                    # 连续 switch_branch / 文件保存等场景下,上游可能短时间内多次 mark_dirty,
-                    # 直接重算会触发密集 Git 子进程。此处等待 DEBOUNCE_SEC 后 consume 所有
-                    # pending wake_event,确保下一轮只计算一次。超时(无唤醒)路径无需 debounce。
-                    if done:
-                        await asyncio.sleep(DEBOUNCE_SEC)
-                except asyncio.CancelledError:
-                    for task in wake_tasks:
-                        task.cancel()
-                    await asyncio.gather(*wake_tasks, return_exceptions=True)
-                    raise
-                except RuntimeError:
-                    for task in wake_tasks:
-                        task.cancel()
-                    await asyncio.gather(*wake_tasks, return_exceptions=True)
-                for w in watches:
-                    w.wake_event.clear()
+                    async with asyncio.timeout(POLL_INTERVAL_SEC):
+                        await wake.wait()
+                except TimeoutError:
+                    pass
+                else:
+                    await asyncio.sleep(DEBOUNCE_SEC)
+                # 下一轮覆盖此前全部唤醒，包括新订阅和与超时同时到达的标记。
+                wake.clear()
             except asyncio.CancelledError:
                 logger.debug(
                     "[GitDiffWatcher] poll loop cancelled for project=%s",

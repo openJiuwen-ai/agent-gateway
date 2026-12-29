@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_gateway.channel_manager.web import git_diff_watcher
 from agent_gateway.channel_manager.web.git_diff_watcher import GitDiffWatcherRegistry
 from agent_gateway.channel_manager.web.git_ws_handler import GitDiffWebSocketHandler
 
@@ -33,7 +34,8 @@ async def test_cleanup_releases_only_unreferenced_project_polls():
     registry.set_diff_status_fetcher(fetch)
     for project in started:
         registry.mark_dirty(project)
-    tasks = registry._poll_tasks.copy()
+    polls = registry._polls.copy()
+    tasks = {project: poll.task for project, poll in polls.items()}
     try:
         for event in started.values():
             await asyncio.wait_for(event.wait(), timeout=2)
@@ -43,7 +45,7 @@ async def test_cleanup_releases_only_unreferenced_project_polls():
         assert registry._ws_watches == {id(second): {shared.watch_id, other.watch_id}}
         assert registry._project_watches == {"shared": {shared.watch_id}, "other": {other.watch_id}}
         assert set(registry._watches) == {shared.watch_id, other.watch_id}
-        assert registry._poll_tasks == {"shared": tasks["shared"], "other": tasks["other"]}
+        assert registry._polls == {"shared": polls["shared"], "other": polls["other"]}
         assert not tasks["shared"].done()
         assert not tasks["other"].done()
 
@@ -53,7 +55,7 @@ async def test_cleanup_releases_only_unreferenced_project_polls():
         assert registry._ws_watches == {id(second): {other.watch_id}}
         assert registry._project_watches == {"other": {other.watch_id}}
         assert registry._watches == {other.watch_id: other}
-        assert registry._poll_tasks == {"other": tasks["other"]}
+        assert registry._polls == {"other": polls["other"]}
         assert not tasks["other"].done()
     finally:
         registry.shutdown()
@@ -134,3 +136,82 @@ async def test_error_broadcast_skips_watches_removed_during_first_send():
     await registry.add_watch(ws, "p", "b")
     await registry._push_error_event("p", RuntimeError("fetch failed"))
     assert sent == ["project.git.error"]
+
+
+async def test_project_wake_coalesces_new_watches_without_per_watch_tasks(monkeypatch):
+    monkeypatch.setattr(git_diff_watcher, "DEBOUNCE_SEC", 0)
+    monkeypatch.setattr(git_diff_watcher, "POLL_INTERVAL_SEC", 60)
+    registry = GitDiffWatcherRegistry()
+    fetched = asyncio.Queue()
+
+    async def fetch(params):
+        fetched.put_nowait(params["project_id"])
+        return True, {}
+
+    registry.set_diff_status_fetcher(fetch)
+    for _ in range(16):
+        await registry.add_watch(object(), "p", "")
+    before = asyncio.all_tasks()
+    registry.mark_dirty("p")
+    poll = registry._polls["p"]
+    try:
+        async with asyncio.timeout(2):
+            assert await fetched.get() == "p"
+            assert await fetched.get() == "p"  # Initial mark_dirty's debounced refresh.
+            assert asyncio.all_tasks() - before == {poll.task}
+            for _ in range(3):
+                watch = await registry.add_watch(object(), "p", "")
+                registry.commit_initial_summary(watch.watch_id, {})
+            assert await fetched.get() == "p"
+            assert fetched.empty()
+            assert not poll.wake.is_set()
+            assert asyncio.all_tasks() - before == {poll.task}
+    finally:
+        registry.shutdown()
+        await _assert_poll_stopped(poll.task)
+
+
+async def test_project_poll_restarts_after_structural_error_and_resubscribe(monkeypatch):
+    monkeypatch.setattr(git_diff_watcher, "DEBOUNCE_SEC", 0)
+    monkeypatch.setattr(git_diff_watcher, "POLL_INTERVAL_SEC", 0)
+    registry = GitDiffWatcherRegistry()
+    attempts = 0
+    periodic = asyncio.get_running_loop().create_future()
+
+    async def fetch(params):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return False, {"code": "NOT_GIT_REPOSITORY"}
+        if attempts == 3:
+            # Schedule a mark in the same loop turn as the zero-length poll timeout.
+            asyncio.get_running_loop().call_soon(registry.mark_dirty, "p")
+        if attempts == 4:
+            periodic.set_result(registry._polls["p"].wake.is_set())
+        return True, {}
+
+    registry.set_diff_status_fetcher(fetch)
+    registry.mark_dirty("p")
+    assert not registry._polls
+    watch = await registry.add_watch(object(), "p", "")
+    registry.mark_dirty("p")
+    paused = registry._polls["p"]
+    await _assert_poll_stopped(paused.task)
+    assert attempts == 1
+    registry.mark_dirty("p")
+    resumed = registry._polls["p"]
+    try:
+        assert await asyncio.wait_for(periodic, timeout=2) is False
+        assert resumed.wake is not paused.wake
+        await registry.remove_watch(watch.watch_id)
+        assert not registry._polls
+        await registry.add_watch(object(), "p", "")
+        registry.mark_dirty("p")
+        fresh = registry._polls["p"]
+        await _assert_poll_stopped(resumed.task)
+        assert fresh.wake is not resumed.wake
+        assert not fresh.task.done()
+    finally:
+        tasks = [poll.task for poll in registry._polls.values()]
+        registry.shutdown()
+        await asyncio.gather(*tasks, return_exceptions=True)
