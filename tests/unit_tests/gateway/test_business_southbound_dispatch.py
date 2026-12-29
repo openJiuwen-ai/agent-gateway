@@ -360,7 +360,9 @@ async def test_delegated_retry_dispatches_once(monkeypatch):
         return None
 
     client._prepare_envelope = prepare_envelope
-    client._route_with_retry = AsyncMock(side_effect=[("http://one", "r1"), ("http://two", "r2")])
+    client._pod_router = SimpleNamespace(
+        resolve=AsyncMock(side_effect=[("http://one", "r1"), ("http://two", "r2")]),
+    )
     client._ensure_pod_push = AsyncMock()
     client._touch_quiet = AsyncMock()
     client._rebind_after_create = AsyncMock()

@@ -20,7 +20,6 @@ from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 
 from agent_gateway.common.request_identity import web_routing_identity
-from agent_gateway.southbound.control.interfaces import TargetControl, TargetRequest
 from agent_gateway.southbound.control.runtime import (
     FatalRouteError,
     RetryableRouteError,
@@ -34,6 +33,11 @@ from agent_gateway.southbound.client import (
     clone_envelope,
 )
 from agent_gateway.southbound.data.push_hub import EndpointPushPool
+from agent_gateway.southbound.orchestration.delegated.router import (
+    DelegatedRouter,
+    RoutelessTargetMissing,
+    default_http_base,
+)
 from agent_gateway.southbound.orchestration.delegated.rpc_origins import RpcOriginTable, _RpcOrigin
 
 if TYPE_CHECKING:
@@ -48,12 +52,6 @@ _KEEPALIVE_MAX_BACKOFF_SHIFT = 3
 # leaked hold (interrupt/error/AS crash with no terminal frame) from touching
 # forever. Follow-up deferred frames refresh the deadline.
 _BUSY_HOLD_MAX_SECONDS = 6 * 60 * 60
-# 路由阶段总预算（含每次 route 请求本身的耗时）：覆盖 Runtime Manager 默认
-# 30s 分配队列后仍有重试余量。
-_ROUTE_BUDGET_SECONDS = 60.0
-# 单次重试前允许的最长等待。超过这个值的 Retry-After 不做等待，直接放弃重试并
-# 把原始可重试错误抛回 —— 提前重试会加重上游拥塞，照睡会挂住用户请求。
-_MAX_RETRY_DELAY_SECONDS = 5.0
 # 只有 chat.interrupt：协议枚举 ReqMethod.CHAT_CANCEL 的值本身就是
 # "chat.interrupt"，全仓没有真实发送 "chat.cancel" 字面量的调用方，
 # 留着会让人误以为存在第二条取消路径。
@@ -139,58 +137,6 @@ def _rebind_timeout() -> float:
     except (TypeError, ValueError):
         return 2.0
     return value if value > 0 else 2.0
-
-
-class RoutelessTargetMissing(FatalRouteError):
-    """routeless 管理请求没有可用的目标地址。
-
-    独立 Pod 部署下 Gateway 与 AgentServer 不在同一主机，回环地址必然连不上；
-    与其等到 HTTP 连接失败，不如在发请求前明确报错。
-    """
-
-    def __init__(self, method: str) -> None:
-        super().__init__(
-            f"routeless method {method!r} has no target: set "
-            "GATEWAY_RUNTIME_DEFAULT_HTTP_BASE (or AGENT_SERVER_HOST/AGENT_HTTP_PORT) "
-            "to the AgentServer HTTP endpoint; for a colocated AgentServer, "
-            "set GATEWAY_RUNTIME_COLOCATED_AGENT=1",
-            code="SERVICE_UNAVAILABLE",
-        )
-
-
-def _default_http_base() -> str | None:
-    """管理类请求（reload_config 等）的 Agent HTTP Base；无法确定时返回 ``None``。
-
-    解析顺序：
-    1. ``GATEWAY_RUNTIME_DEFAULT_HTTP_BASE`` —— 显式目标，最可靠；
-    2. ``AGENT_SERVER_HOST`` / ``AGENT_HTTP_PORT`` —— 显式主机端口；
-    3. 两者都没配时**不再默认回环地址**：只有 Gateway 与 AgentServer 同机
-       （``GATEWAY_RUNTIME_COLOCATED_AGENT=1``）才回落到 ``127.0.0.1:8766``。
-
-    须指向 Agent ``http_server``（默认 ``AGENT_HTTP_PORT=8766``），**不要**打 WS 口
-    ``AGENT_SERVER_PORT=18092``（对该口发 HTTP 会 426/400 且无 JSON）。
-    """
-    explicit = os.getenv("GATEWAY_RUNTIME_DEFAULT_HTTP_BASE", "").strip()
-    if explicit:
-        return explicit.rstrip("/")
-    host = os.getenv("AGENT_SERVER_HOST", "").strip()
-    port = os.getenv("AGENT_HTTP_PORT", "").strip()
-    if host or port:
-        return f"http://{host or '127.0.0.1'}:{port or '8766'}"
-    if os.getenv("GATEWAY_RUNTIME_COLOCATED_AGENT", "").strip().lower() in {
-        "1", "true", "yes", "on",
-    }:
-        # Gateway 与 AgentServer 同机的显式确认。
-        return "http://127.0.0.1:8766"
-    return None
-
-
-def _routeless_base_or_raise(method: str) -> str:
-    """解析 routeless 目标；缺失时抛 ``RoutelessTargetMissing``（fail-fast）。"""
-    base = _default_http_base()
-    if base is None:
-        raise RoutelessTargetMissing(method)
-    return base
 
 
 def _origin_http_base(raw: Any) -> str | None:
@@ -368,19 +314,20 @@ class DelegatedAgentClient(SouthboundAgentClient):
         route_attempts: int = _ROUTE_ATTEMPTS,
     ) -> None:
         self._route = route_client or RuntimeSessionRouteClient(link_profile=link_profile)
-        self._target_control: TargetControl = RuntimeTargetControl(self._route)
         self._owns_route = route_client is None
         self._authorize = authorize
         self._prepare_envelope = prepare_envelope
         self._http = http_client if http_client is not None else http_factory()
         self._owns_http = http_client is None
         self._touch_interval_seconds = max(0.0, float(touch_interval_seconds))
-        self._route_attempts = max(1, int(route_attempts))
         self._connected = False
         self._on_server_push: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         self._push_pool = EndpointPushPool(lambda: http_factory(retry_push_connect=False))
         self._pod_clients = self._push_pool.clients  # compatibility with readiness observers
         self._rpc_origins = RpcOriginTable(logger)
+        self._pod_router = DelegatedRouter(
+            RuntimeTargetControl(self._route), self._rpc_origins, route_attempts=route_attempts,
+        )
         self._last_rebind_warn = 0.0   # rebind 降级告警节流（滚动期旧 runtime 404 防刷屏）
         # session_id → active stream tokens and their AgentServer URLs.
         # 长工具无 chunk 时
@@ -508,20 +455,19 @@ class DelegatedAgentClient(SouthboundAgentClient):
         authorized_identity = await self._authorize(envelope)
         if envelope.method == "acp.tool_response":
             params = envelope.params or {}
-            key = (
-                _first_text(envelope.session_id, params.get("session_id")),
-                str(params["jsonrpc_id"]) if params.get("jsonrpc_id") is not None else "",
+            base_url = self._pod_router.resolve_reply(
+                session_id=_first_text(envelope.session_id, params.get("session_id")),
+                jsonrpc_id=params.get("jsonrpc_id"),
             )
-            origin = self._rpc_origins.consume(key)
-            return await self._http.send_request(
-                envelope, base_url=origin.base_url, timeout=timeout,
-            )
+            return await self._http.send_request(envelope, base_url=base_url, timeout=timeout)
         if _is_heartbeat_envelope(envelope):
             return self._heartbeat_response(envelope)
         # 对齐旧 RuntimeManagement：发 Agent 前补齐并 MD5 service/agent/workspace。
         self._prepare_envelope(envelope)
         if _is_routeless_envelope(envelope):
-            base_url = _routeless_base_or_raise(envelope.method)
+            base_url = default_http_base()
+            if base_url is None:
+                raise RoutelessTargetMissing(envelope.method)
             try:
                 return await self._http.send_request(
                     envelope, base_url=base_url, timeout=timeout,
@@ -554,7 +500,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
                 user_id=user_id,
                 timeout=timeout,
             )
-        base_url, route_id = await self._route_with_retry(
+        base_url, route_id = await self._pod_router.resolve(
             session_id=session_id,
             group_id=group_id,
             bot_id=bot_id,
@@ -588,7 +534,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
                 session_id,
                 exc,
             )
-            base_url, route_id = await self._route_with_retry(
+            base_url, route_id = await self._pod_router.resolve(
                 session_id=session_id,
                 group_id=group_id,
                 bot_id=bot_id,
@@ -690,7 +636,9 @@ class DelegatedAgentClient(SouthboundAgentClient):
         # 对齐旧 RuntimeManagement：发 Agent 前补齐并 MD5 service/agent/workspace。
         self._prepare_envelope(envelope)
         if _is_routeless_envelope(envelope):
-            base_url = _routeless_base_or_raise(str(envelope.method or ""))
+            base_url = default_http_base()
+            if base_url is None:
+                raise RoutelessTargetMissing(str(envelope.method or ""))
             async for chunk in self._http.send_request_stream(
                 envelope, base_url=base_url
             ):
@@ -700,7 +648,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
             envelope, authorized_identity=authorized_identity,
         )
         try:
-            base_url, route_id = await self._route_with_retry(
+            base_url, route_id = await self._pod_router.resolve(
                 session_id=session_id,
                 group_id=group_id,
                 bot_id=bot_id,
@@ -747,7 +695,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
             # 该 rid 标记「已取消」（TTL 2s），不清掉的话重试流的全部 chunk 会
             # 被 _should_drop_stream_chunk 当残余帧丢弃——前端只看到空完成。
             await self._http.clear_stream_cancelled(str(envelope.request_id or ""))
-            base_url, route_id = await self._route_with_retry(
+            base_url, route_id = await self._pod_router.resolve(
                 session_id=session_id,
                 group_id=group_id,
                 bot_id=bot_id,
@@ -961,7 +909,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
         返回可用于后续 touch 的 ``route_id``；失败返回 ``None``。
         """
         try:
-            new_base, new_route_id = await self._route_with_retry(
+            new_base, new_route_id = await self._pod_router.resolve(
                 session_id=session_id,
                 group_id=group_id,
                 bot_id=bot_id,
@@ -993,18 +941,10 @@ class DelegatedAgentClient(SouthboundAgentClient):
         return new_route_id
 
     async def _interrupt_target_bases(self, session_id: str, routed_base: str) -> list[str]:
-        """interrupt 目标顺序：推流中的 Pod → route 结果 → 本 GW 已连接的其它 Pod。"""
-        ordered: list[str] = []
-        streams = self._session_stream_bases.get(session_id, {})
-        for candidate in (*reversed(streams.values()), routed_base):
-            text = (candidate or "").strip()
-            if text and text not in ordered:
-                ordered.append(text)
-        pooled = await self._push_pool.endpoints()
-        for base in pooled:
-            if base and base not in ordered:
-                ordered.append(base)
-        return ordered
+        # Snapshot this session before waiting for the pool lock. Streams can finish while we wait.
+        streaming = tuple(self._session_stream_bases.get(session_id, {}).values())
+        connected = await self._push_pool.endpoints()
+        return self._pod_router.interrupt_targets(streaming, routed_base, connected)
 
     async def _send_interrupt_fanout(
         self,
@@ -1017,8 +957,8 @@ class DelegatedAgentClient(SouthboundAgentClient):
         user_id: str | None,
         timeout: float | None = None,
     ) -> AgentResponse:
-        """先按 session route 打一枪，再对其它已连接 AgentServer 多播（幂等 no-op）。"""
-        base_url, route_id = await self._route_with_retry(
+        """查询路由后优先中断活跃流，确认停止后不再尝试后续目标。"""
+        base_url, route_id = await self._pod_router.resolve(
             session_id=session_id,
             group_id=group_id,
             bot_id=bot_id,
@@ -1079,68 +1019,6 @@ class DelegatedAgentClient(SouthboundAgentClient):
             payload={"event_type": "chat.interrupt_result", "success": True},
         )
 
-    async def _route_with_retry(
-        self,
-        *,
-        session_id: str,
-        group_id: str,
-        bot_id: str,
-        request_id: str,
-        user_id: str | None,
-        budget_seconds: float = _ROUTE_BUDGET_SECONDS,
-    ) -> tuple[str, str]:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + budget_seconds
-        budget = asyncio.timeout_at(deadline)
-        last_error: RetryableRouteError | None = None
-        try:
-            async with budget:
-                for attempt in range(1, self._route_attempts + 1):
-                    try:
-                        result = await self._target_control.resolve_target(TargetRequest(
-                            session_id=session_id,
-                            group_id=group_id,
-                            bot_id=bot_id,
-                            request_id=request_id,
-                            user_id=user_id,
-                        ))
-                    except RetryableRouteError as exc:
-                        last_error = exc
-                        delay = exc.retry_after
-                        if delay is None or delay <= 0:
-                            delay = 1.0
-                        # Do not retry earlier than the server requested. Return the
-                        # original retryable error when we cannot afford the wait.
-                        if (
-                            attempt >= self._route_attempts
-                            or delay > _MAX_RETRY_DELAY_SECONDS
-                            or delay >= deadline - loop.time()
-                        ):
-                            raise
-                        logger.warning(
-                            "[RuntimeRouted] route retry: code=%s attempt=%s/%s sleep=%.1fs",
-                            exc.code, attempt, self._route_attempts, delay,
-                        )
-                        await asyncio.sleep(delay)
-                    else:
-                        return result.target.endpoint, result.route_request_id or request_id
-        except TimeoutError as exc:
-            if not budget.expired():
-                raise
-            if last_error is not None:
-                # 预算到点前服务端已经给过退避提示（retry_after），直接重抛原错误，
-                # 让调用方能按服务端建议的时长退避；换成通用错误会丢掉这个信息。
-                logger.warning(
-                    "[RuntimeRouted] route budget exhausted (%.1fs), "
-                    "re-raising last retryable error: code=%s retry_after=%s",
-                    budget_seconds,
-                    last_error.code,
-                    last_error.retry_after,
-                )
-                raise last_error from exc
-            raise RetryableRouteError("route deadline exceeded", code="TRANSPORT") from exc
-        raise RetryableRouteError("route failed", code="TRANSPORT")
-
     async def _touch_quiet(self, session_id: str, request_id: str) -> bool | None:
         try:
             return await self._route.touch(session_id=session_id, request_id=request_id)
@@ -1163,7 +1041,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
                 bases.add(origin)
 
         try:
-            _add(_default_http_base())
+            _add(default_http_base())
         except Exception:  # noqa: BLE001
             logger.debug("[RuntimeRouted] default http base unavailable", exc_info=True)
         for endpoint in await self._push_pool.endpoints():
