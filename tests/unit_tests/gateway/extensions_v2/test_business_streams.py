@@ -12,6 +12,7 @@ from agent_gateway.extensions_v2.business_models import (
     DispatchInput,
     EventStreamResult,
     FileInput,
+    FileOperation,
     FileRead,
     Rejected,
 )
@@ -101,7 +102,7 @@ def business_runtime(handler):
 async def test_invocation_transfers_dependency_closure_and_closes_discarded_wrappers(file_result):
     closed = []
     context = BusinessContext("http", "request")
-    value = FileInput(context, "read", "/file") if file_result else DispatchInput(context, "stream", {})
+    value = FileInput(context, FileOperation.READ, "/file") if file_result else DispatchInput(context, "stream", {})
     event_type = "gateway.southbound_file" if file_result else "gateway.southbound_dispatch"
     result_type = FileRead if file_result else EventStreamResult
     scopes = []
@@ -404,7 +405,7 @@ def create_extension():
     module.MODE = mode
     calls = []
     result_type = FileRead if file_result else EventStreamResult
-    value = FileInput(BusinessContext("http", "request"), "read", "/file") if file_result else DispatchInput(
+    value = FileInput(BusinessContext("http", "request"), FileOperation.READ, "/file") if file_result else DispatchInput(
         BusinessContext("http", "request"), "stream", {},
     )
 

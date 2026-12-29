@@ -8,6 +8,7 @@ import pytest
 from agent_gateway.extensions_v2.business_models import (
     EVENT_CONTRACTS,
     EVENT_MESSAGE_NORMALIZE,
+    EVENT_SOUTHBOUND_CONTROL,
     AdmissionInput,
     Admitted,
     AnonymousPrincipal,
@@ -29,6 +30,7 @@ from agent_gateway.extensions_v2.business_models import (
     Dropped,
     EventStreamResult,
     FileInput,
+    FileOperation,
     IdentityInput,
     LocalRoute,
     MethodRouteInput,
@@ -67,7 +69,7 @@ EXPECTED_EVENTS = {
     "gateway.southbound_dispatch",
     "gateway.southbound_cancel",
     "gateway.southbound_file",
-    "gateway.southbound_control",
+    EVENT_SOUTHBOUND_CONTROL,
     "gateway.event_project",
     "gateway.delivery_decide",
 }
@@ -86,6 +88,20 @@ def test_message_normalize_contract_is_unchanged():
     assert set(result_types) == {NormalizedMessages, DirectResponse, Dropped, Rejected}
 
 
+def test_southbound_control_uses_event_constant():
+    assert EVENT_SOUTHBOUND_CONTROL == "gateway.southbound_control"
+    assert EVENT_SOUTHBOUND_CONTROL in EVENT_CONTRACTS
+
+
+def test_file_operation_reuses_southbound_contract_enum():
+    from agent_gateway.southbound.contracts import FileOperation as SouthboundFileOperation
+
+    assert FileOperation is SouthboundFileOperation
+    assert {operation.value for operation in FileOperation} == {
+        "stat", "list", "upload", "download", "read", "write", "delete",
+    }
+
+
 @pytest.mark.parametrize(
     ("event_type", "input_model"),
     [
@@ -98,7 +114,7 @@ def test_message_normalize_contract_is_unchanged():
         ("gateway.southbound_dispatch", DispatchInput),
         ("gateway.southbound_cancel", CancelInput),
         ("gateway.southbound_file", FileInput),
-        ("gateway.southbound_control", ControlInput),
+        (EVENT_SOUTHBOUND_CONTROL, ControlInput),
         ("gateway.event_project", ProjectInput),
         ("gateway.delivery_decide", DeliveryInput),
     ],
@@ -120,7 +136,7 @@ def test_result_types_match_boundary_expectations():
         "gateway.southbound_file": {
             FileStat, FileEntries, FileRead, FileWritten, FileMutation, SignedAccess, Rejected,
         },
-        "gateway.southbound_control": {ControlValue, ControlApplied, Rejected},
+        EVENT_SOUTHBOUND_CONTROL: {ControlValue, ControlApplied, Rejected},
         "gateway.event_project": {ProjectedFrames, Dropped, Rejected},
         "gateway.delivery_decide": {DeliveryPlan, Dropped, Rejected},
     }

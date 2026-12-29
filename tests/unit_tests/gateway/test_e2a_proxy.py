@@ -29,6 +29,7 @@ from agent_gateway.routing.agent_request_timeout import (
 from agent_gateway.routing.e2a_proxy import (
     SERVICE_UNAVAILABLE_CODE,
     _new_fetch_request_id,
+    execute_unary_request,
     fetch_agent_unary,
     proxy_unary_request,
 )
@@ -299,6 +300,65 @@ async def test_proxy_agent_error_response_passthrough() -> None:
     assert resp["error"] == "boom"
     assert resp["code"] == "SESSION_LIST_FAILED"
     assert resp["payload"] is None
+
+
+@pytest.mark.asyncio
+async def test_execute_unary_request_returns_result_without_sending() -> None:
+    channel = FakeChannel()
+    agent = FakeAgentClient()
+
+    result = await execute_unary_request(
+        channel=channel,
+        agent_client=agent,
+        ws=object(),
+        req_id="req-1",
+        params={"limit": 5},
+        session_id="current-session",
+        user_id="user-42",
+        req_method=ReqMethod.SESSION_LIST,
+        label="session.list",
+    )
+
+    assert result.ok is True
+    assert result.payload == {"sessions": [], "total": 0}
+    assert result.error is None
+    assert result.code is None
+    assert channel.responses == []
+    assert agent.envelopes[0].request_id == "req-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("behavior", "code", "error", "payload"),
+    [
+        ("agent_error", "SESSION_LIST_FAILED", "boom", {"error": "boom", "code": "SESSION_LIST_FAILED"}),
+        ("timeout", AGENT_SERVER_TIMEOUT_CODE, AGENT_SERVER_TIMEOUT_ERROR, None),
+        ("unavailable", SERVICE_UNAVAILABLE_CODE, "AgentServer is unavailable", None),
+        ("error", SERVICE_UNAVAILABLE_CODE, "connection lost", None),
+    ],
+)
+async def test_execute_unary_request_returns_failure_without_sending(behavior, code, error, payload) -> None:
+    channel = FakeChannel()
+    agent = None if behavior == "unavailable" else FakeAgentClient()
+    if agent is not None:
+        agent.behavior = behavior
+
+    result = await execute_unary_request(
+        channel=channel,
+        agent_client=agent,
+        ws=object(),
+        req_id="req-1",
+        params={},
+        session_id=None,
+        user_id=None,
+        req_method=ReqMethod.SESSION_LIST,
+    )
+
+    assert result.ok is False
+    assert result.code == code
+    assert result.error == error
+    assert result.payload == payload
+    assert channel.responses == []
 
 
 def test_new_fetch_request_id_is_unique_in_process() -> None:
