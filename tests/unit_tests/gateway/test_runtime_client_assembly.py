@@ -7,15 +7,30 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from agent_gateway.agent_client_mode import (
+from agent_gateway.southbound.orchestration.assembly import resolve_agent_server_client
+from agent_gateway.southbound.orchestration.mode import (
     ROUTER_CLIENT_TYPES,
     AgentClientModeError,
     is_runtime_agent_client,
-    resolve_agent_server_client,
     validate_agent_client_configuration,
 )
 from agent_gateway.extensions.manager import ExtensionManager
 from agent_gateway.extensions.registry import ExtensionRegistry
+
+
+def _profile(*, enterprise: bool = False, client_mode: str = ""):
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
+
+    return DeploymentProfile(
+        edition="enterprise" if enterprise else "personal",
+        runtime_profile="",
+        client_mode=client_mode,
+        agent_client_type="websocket",
+        managed_routing=False,
+        shared_directory_layout=not enterprise,
+        requires_initial_connection=True,
+        agent_client_mode="websocket",
+    )
 
 
 @pytest.mark.parametrize("selected", ["agentos_router", "adx_router"])
@@ -69,26 +84,44 @@ def test_a_class_name_is_not_a_runtime_capability():
 @pytest.mark.parametrize("enterprise", [False, True])
 def test_fixed_assembly_declares_deployment_capabilities(enterprise):
     from agent_gateway.routing.e2a_proxy import is_agentos_routing_client, is_legacy_shared_directory_client
-    from agent_gateway.southbound.orchestration.client import assemble_client
-    from agent_gateway.southbound.orchestration.client import SouthboundAgentClient
+    from agent_gateway.southbound.orchestration.assembly import assemble_client
+    from agent_gateway.southbound.orchestration.static.client import StaticAgentClient
 
-    client = assemble_client(None, mode="websocket", enterprise=enterprise, uri="ws://agent:18092")
-    assert isinstance(client, SouthboundAgentClient)
+    client = assemble_client(
+        None, profile=_profile(enterprise=enterprise, client_mode="websocket"), uri="ws://agent:18092",
+        restart_agentserver=AsyncMock(),
+    )
+    assert isinstance(client, StaticAgentClient)
+    assert (client.lifecycle_status() is None) is enterprise
     assert client.requires_initial_connection is True
     assert is_legacy_shared_directory_client(client) is not enterprise
     assert not is_agentos_routing_client(client)
 
 
+def test_static_profile_fixed_assembly_uses_default_shared_layout(monkeypatch):
+    from agent_gateway.southbound.orchestration.assembly import assemble_client
+    from agent_gateway.startup.deployment_profile import resolve_deployment_profile
+
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    monkeypatch.setenv("GATEWAY_AGENT_CLIENT_MODE", "")
+    profile = resolve_deployment_profile({})
+    client = assemble_client(None, profile=profile, uri="ws://agent:18092")
+    assert profile.shared_directory_layout is False
+    assert client.shared_directory_layout is True
+
+
 @pytest.mark.parametrize("enterprise", [False, True])
 @pytest.mark.parametrize("shared_directory_layout", [False, True])
 def test_extension_static_client_preserves_declared_layout(enterprise, shared_directory_layout):
-    from agent_gateway.southbound.orchestration.client import assemble_client
+    from agent_gateway.southbound.orchestration.assembly import assemble_client
     from agent_gateway.southbound.orchestration.static.client import build_static_client
 
     uri = "ws://agent:18092"
     client = build_static_client(uri, shared_directory_layout=shared_directory_layout)
     extension = SimpleNamespace(get_client=lambda: client)
-    assembled = assemble_client(extension, mode="websocket", enterprise=enterprise, uri=uri)
+    assembled = assemble_client(
+        extension, profile=_profile(enterprise=enterprise, client_mode="websocket"), uri=uri,
+    )
 
     assert assembled is client
     assert assembled.requires_initial_connection is True
@@ -96,14 +129,16 @@ def test_extension_static_client_preserves_declared_layout(enterprise, shared_di
 
 
 @pytest.mark.parametrize("enterprise", [False, True])
-def test_extension_legacy_websocket_client_uses_remote_layout(enterprise):
-    from agent_gateway.routing.agent_client import WebSocketAgentServerClient
-    from agent_gateway.southbound.orchestration.client import assemble_client
+def test_extension_static_client_defaults_to_remote_layout(enterprise):
+    from agent_gateway.southbound.orchestration.static.client import build_static_client
+    from agent_gateway.southbound.orchestration.assembly import assemble_client
 
-    client = WebSocketAgentServerClient()
-    assert client.shared_directory_layout is True
+    uri = "ws://agent:18092"
+    client = build_static_client(uri)
     extension = SimpleNamespace(get_client=lambda: client)
-    assembled = assemble_client(extension, mode="websocket", enterprise=enterprise, uri="ws://agent:18092")
+    assembled = assemble_client(
+        extension, profile=_profile(enterprise=enterprise, client_mode="websocket"), uri=uri,
+    )
 
     assert assembled is client
     assert assembled.requires_initial_connection is True
@@ -114,10 +149,10 @@ def test_extension_legacy_websocket_client_uses_remote_layout(enterprise):
 def test_dynamic_assembly_reuses_the_extension_client(platform):
     from agent_gateway.extensions.adx.router_client import AdxRouterClient
     from agent_gateway.routing.e2a_proxy import is_agentos_routing_client, is_legacy_shared_directory_client
-    from agent_gateway.southbound.orchestration.client import assemble_client
-    from agent_gateway.southbound.orchestration.client import SouthboundAgentClient
+    from agent_gateway.southbound.orchestration.assembly import assemble_client
+    from agent_gateway.southbound.client import SouthboundAgentClient
     from agent_gateway.extensions.runtime_management_extension.runtime_routed_client import RuntimeRoutedAgentClient
-    from agent_gateway.southbound.orchestration.managed.router import AgentOSRouterClient
+    from agent_gateway.southbound.orchestration.managed.client import AgentOSRouterClient
 
     client_type = {
         "agentos_router": AgentOSRouterClient,
@@ -126,8 +161,11 @@ def test_dynamic_assembly_reuses_the_extension_client(platform):
     }[platform]
     client = object.__new__(client_type)
     extension = SimpleNamespace(get_client=lambda: client)
-    assembled = assemble_client(extension, mode="runtime" if platform == "runtime" else "", enterprise=True,
-                                uri="ws://unused")
+    assembled = assemble_client(
+        extension,
+        profile=_profile(enterprise=True, client_mode="runtime" if platform == "runtime" else ""),
+        uri="ws://unused",
+    )
     assert assembled is client
     assert isinstance(assembled, SouthboundAgentClient)
     assert assembled.agent_client_mode == platform
@@ -207,7 +245,7 @@ async def test_selected_runtime_import_failure_is_fatal(monkeypatch):
 async def test_app_runtime_load_failure_never_constructs_websocket(monkeypatch):
     from agent_gateway import app_gateway
     from agent_gateway.application import services
-    from agent_gateway.routing import agent_client
+    from agent_gateway.southbound.orchestration.static import client as static_client
 
     monkeypatch.setenv("GATEWAY_AGENT_CLIENT_MODE", "runtime")
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
@@ -225,8 +263,8 @@ async def test_app_runtime_load_failure_never_constructs_websocket(monkeypatch):
     monkeypatch.setattr(ExtensionManager, "list_extensions", lambda self: [])
     monkeypatch.setattr(services, "configure_gateway_telemetry", lambda *args, **kwargs: None)
     monkeypatch.setattr(
-        agent_client, "WebSocketAgentServerClient",
-        lambda **kwargs: pytest.fail("explicit runtime must not construct WebSocket"),
+        static_client, "build_static_client",
+        lambda *args, **kwargs: pytest.fail("explicit runtime must not construct a fixed client"),
     )
     with pytest.raises(AgentClientModeError, match="未加载"):
         await app_gateway._run("ws://unused", "127.0.0.1", 0, "/ws", asyncio.Event())

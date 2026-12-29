@@ -5,12 +5,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import ANY, AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock, Mock, call
 
 import pytest
 
@@ -29,23 +30,32 @@ def test_deployment_business_policies(mode, shared, managed, owns_config):
         select_harmonyos_local_execution,
         select_web_handler_policies,
     )
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
 
-    client = SimpleNamespace(
-        agent_client_mode=mode,
-        shared_directory_layout=shared,
+    profile = DeploymentProfile(
+        edition="personal",
+        runtime_profile="",
+        client_mode="",
+        agent_client_type="websocket",
         managed_routing=managed,
+        shared_directory_layout=shared,
+        requires_initial_connection=True,
+        agent_client_mode=mode,
     )
-    policies = select_web_handler_policies(client)
+    policies = select_web_handler_policies(profile)
     assert policies.gateway_owns_config is owns_config
     assert policies.native_file_picker is shared
     assert policies.personal_cron_browser is shared
     assert policies.inherit_cron_project is shared
     assert policies.install_external_cli is shared
     assert policies.restore_local_a4p_route is shared
-    assert select_harmonyos_local_execution(client) is shared
+    assert select_harmonyos_local_execution(profile) is shared
 
 
-@pytest.mark.parametrize('module', ['services', 'web', 'tui_acp', 'single', 'config_saved_effects'])
+@pytest.mark.parametrize('module', [
+    'services', 'web', 'tui_acp', 'single', 'config_saved_effects',
+    'channel_mount', 'web_proxy_mount',
+])
 def test_application_import_does_not_initialize_entrypoint(tmp_path: Path, module: str) -> None:
     env = os.environ.copy()
     for key, suffix in [('JIUWENSWARM_HOME', 'home'), ('JIUWENSWARM_DATA_DIR', 'data'), ('AGENTOS_GATEWAY_LOG_DIR', 'logs')]:
@@ -103,7 +113,7 @@ sys.meta_path.insert(0, WithoutFoundation())
 
 from agent_gateway import app_gateway
 from agent_gateway.application.preparation import preload_web_modules
-from agent_gateway.southbound.orchestration.client import assemble_client
+from agent_gateway.southbound.orchestration.assembly import assemble_client
 from agent_gateway.southbound.orchestration.static.client import StaticAgentClient
 from agent_gateway.extensions.runtime_management_extension.extension import register_extensions
 from agent_gateway.enterprise.team.abandoned_hold import (
@@ -135,14 +145,17 @@ async def verify_storage():
 
 preload_web_modules()
 asyncio.run(verify_storage())
+from agent_gateway.startup.deployment_profile import resolve_deployment_profile
+profile = resolve_deployment_profile()
 if os.environ["JIUWENSWARM_RUNTIME_PROFILE"] == "agentos":
     from agent_gateway.extensions.adx.router_client import AdxRouterClient
     client = object.__new__(AdxRouterClient)
     extension = SimpleNamespace(get_client=lambda: client)
-    assert assemble_client(extension, mode="", enterprise=False, uri="ws://unused") is client
+    assert assemble_client(extension, profile=profile, uri="ws://unused") is client
 else:
-    client = assemble_client(None, mode="", enterprise=False, uri="ws://localhost:19002")
+    client = assemble_client(None, profile=profile, uri="ws://localhost:19002")
     assert isinstance(client, StaticAgentClient)
+    assert client.shared_directory_layout is True
 
 assert asyncio.run(register_extensions(None)) == []
 release_abandoned_holds()
@@ -159,19 +172,25 @@ assert "agent_gateway.southbound.data.http_sse" not in sys.modules
 async def test_legacy_run_delegates_explicit_inputs_without_creating_services(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_gateway import app_gateway
     from agent_gateway.application import single
+    from agent_gateway.startup.startup_context import StartupContext
 
     run = AsyncMock()
     monkeypatch.setattr(single, 'run_single', run)
     shutdown = asyncio.Event()
     await app_gateway._run('ws://example/ws', '127.0.0.1', 0, '/ws', shutdown, True)
     run.assert_awaited_once()
-    inputs = run.await_args.kwargs
-    assert inputs['agent_server_url'] == 'ws://example/ws'
-    assert inputs['web_port'] == 0
-    assert inputs['web_ws_deflate'] is True
-    assert inputs['shutdown_event'] is shutdown
-    assert inputs['config_saved_factory'] is app_gateway._build_config_saved_callback
-    assert inputs['restart_gateway'] is app_gateway._exec_gateway_restart
+    ctx = run.await_args.args[0]
+    assert isinstance(ctx, StartupContext)
+    assert ctx.agent_server_url == 'ws://example/ws'
+    assert ctx.web_host == '127.0.0.1'
+    assert ctx.web_port == 0
+    assert ctx.web_path == '/ws'
+    assert ctx.web_ws_deflate is True
+    assert ctx.shutdown_event is shutdown
+    assert ctx.config_saved_factory is app_gateway._build_config_saved_callback
+    assert ctx.restart_gateway is app_gateway._exec_gateway_restart
+    assert ctx.process_start_t0 == app_gateway._PROCESS_START_T0
+    assert ctx.startup_import_phases is app_gateway._STARTUP_IMPORT_PHASES
 
 
 async def test_single_web_start_retains_original_stage_order() -> None:
@@ -193,14 +212,15 @@ async def test_single_web_start_retains_original_stage_order() -> None:
     async def dispatch():
         events.append('dispatch')
 
-    async def cron():
-        events.append('cron')
-
     async def update():
         events.append('updater')
 
     channel = SimpleNamespace(start=serve, wait_ready=ready, config=SimpleNamespace(host='127.0.0.1', port=0, path='/ws'))
-    task = await start_web_core(channel, SimpleNamespace(start_dispatch=dispatch), SimpleNamespace(start=cron), SimpleNamespace(start=update), events.append)
+    services = SimpleNamespace(
+        channel_manager=SimpleNamespace(start_dispatch=dispatch),
+        config_updater=SimpleNamespace(start=update),
+    )
+    task = await start_web_core(channel, services, events.append)
     try:
         assert events == ['web.start', 'web.ready', 'web_channel_listening', 'dispatch', 'message_dispatch_started', 'updater', 'web_core_ready']
     finally:
@@ -215,12 +235,11 @@ async def test_single_web_start_propagates_bind_failure_without_starting_service
         raise OSError('bind failed')
 
     manager = SimpleNamespace(start_dispatch=AsyncMock())
-    scheduler = SimpleNamespace(set_credential_access=Mock(), start=AsyncMock())
+    services = SimpleNamespace(channel_manager=manager, config_updater=None)
     channel = SimpleNamespace(start=fail, wait_ready=asyncio.Event().wait, stop=AsyncMock())
     with pytest.raises(OSError, match='bind failed'):
-        await start_web_core(channel, manager, scheduler, None, Mock())
+        await start_web_core(channel, services, Mock())
     manager.start_dispatch.assert_not_awaited()
-    scheduler.start.assert_not_awaited()
     channel.stop.assert_awaited_once()
 
 
@@ -274,6 +293,211 @@ assert app._AGENT_PREWARM_EXCLUDED_CHANNELS is single._AGENT_PREWARM_EXCLUDED_CH
     assert result.returncode == 0, result.stderr
 
 
+def _prewarm_tasks():
+    return {task.get_name(): task for task in asyncio.all_tasks() if task.get_name().startswith("agent-prewarm-")}
+
+
+def _schedule_prewarm(factory, name, *, delay_seconds=1.0):
+    schedule = factory.call_args.kwargs["schedule_agent_prewarm_sync"]
+    schedule(name, delay_seconds=delay_seconds)
+
+
+class TestAgentPrewarmSync:
+    """Exercise the host's prewarm triggers, requests and task lifetime together."""
+
+    @pytest.fixture
+    def host(self, monkeypatch):
+        from agent_gateway.application import single
+        from agent_gateway.application.channel_runtime import ChannelSpec, constant_factory
+        from agent_gateway.routing.keys import ChannelKey
+        from agent_gateway.startup.startup_context import StartupContext
+
+        monkeypatch.setenv("JIUWENSWARM_AGENT_PREWARM", "1")
+        monkeypatch.setattr("agent_gateway.common.config.get_config", lambda: {})
+        monkeypatch.setattr("agent_gateway.cron.proactive_cron_sync.sync_proactive_tick_job", AsyncMock())
+        # Revocation is not assembled here: Mock would otherwise stand in for it.
+        services = Mock(config_updater=None, stop=AsyncMock(), revocation=None)
+        services.channel_manager.enabled_channels = ["web"]
+        services.client.send_request = AsyncMock(return_value=SimpleNamespace(ok=True))
+        monkeypatch.setattr(single, "assemble_services", AsyncMock(return_value=services))
+        web = Mock(start=asyncio.Event().wait, wait_ready=AsyncMock(), stop=AsyncMock())
+        web.mount_spec = ChannelSpec(
+            key=ChannelKey("web", "default"), config={}, factory=constant_factory(web), on_message=AsyncMock(),
+        )
+        monkeypatch.setattr(single, "assemble_web", Mock(return_value=(web, asyncio.Event())))
+        services.channel_manager.start_dispatch = AsyncMock()
+        runtime = Mock(start=AsyncMock(), wait_until_closed=asyncio.Event().wait)
+        tui = Mock(protocol_runtime=runtime, specs=(), stop=AsyncMock())
+        monkeypatch.setattr(single, "assemble_tui_acp", AsyncMock(return_value=tui))
+        stop_a2a = AsyncMock()
+        monkeypatch.setattr(single.OptionalChannels, "start_a2a", Mock())
+        monkeypatch.setattr(single.OptionalChannels, "stop_a2a", stop_a2a)
+        monkeypatch.setattr(single.OptionalChannels, "schedule_initial_configuration", Mock(return_value=None))
+        channels = Mock(wraps=single.OptionalChannels)
+        monkeypatch.setattr(single, "OptionalChannels", channels)
+        monkeypatch.setattr(single, "shutdown_gateway_telemetry", AsyncMock())
+        ctx = StartupContext(
+            agent_server_url="ws://example/ws", web_host="127.0.0.1", web_port=0, web_path="/ws",
+            shutdown_event=asyncio.Event(), config_saved_factory=Mock(), restart_gateway=Mock(),
+            process_start_t0=0.0, startup_import_phases=[], preprocessor=Mock(), connect_with_retry=AsyncMock(),
+        )
+        ctx.shutdown_event.set()
+        return SimpleNamespace(
+            single=single, ctx=ctx, services=services, runtime=runtime, channels=channels,
+            saved=ctx.config_saved_factory, stop_a2a=stop_a2a,
+        )
+
+    async def test_save_and_channel_changes_share_one_debounce_and_read_live_channels(self, host):
+        async def ready():
+            _schedule_prewarm(host.saved, "agent-prewarm-save", delay_seconds=30)
+            previous = _prewarm_tasks()["agent-prewarm-save"]
+            await asyncio.sleep(0)
+            _schedule_prewarm(host.channels, "agent-prewarm-change", delay_seconds=0)
+            host.services.channel_manager.enabled_channels = ["web", "ACP", "tui", "web", "a2a"]
+            await asyncio.wait_for(_prewarm_tasks()["agent-prewarm-change"], timeout=2)
+            assert previous.done()
+
+        host.runtime.start.side_effect = ready
+        await host.single.run_single(host.ctx)
+        send = host.services.client.send_request
+        send.assert_awaited_once()
+        request = send.await_args.args[0]
+        assert request.method == "agent.prewarm.sync" and request.channel == ""
+        assert request.request_id.startswith("agent-prewarm-sync-")
+        assert request.params == {"enabled_channels": ["tui", "web"]}
+        assert not _prewarm_tasks()
+
+    async def test_disabled_prewarm_creates_no_tasks(self, host, monkeypatch):
+        monkeypatch.delenv("JIUWENSWARM_AGENT_PREWARM")
+
+        async def ready():
+            _schedule_prewarm(host.saved, "agent-prewarm-save")
+            _schedule_prewarm(host.channels, "agent-prewarm-change")
+            assert not _prewarm_tasks()
+
+        host.runtime.start.side_effect = ready
+        await host.single.run_single(host.ctx)
+        host.services.client.send_request.assert_not_awaited()
+
+    async def test_repeated_start_keeps_one_periodic_task_until_stop(self, host):
+        sync = host.single.AgentPrewarmSync(host.services.client, host.services.channel_manager)
+        try:
+            sync.start()
+            first = _prewarm_tasks()["agent-prewarm-periodic-sync"]
+            sync.start()
+            await sync.stop()
+            assert first.done()
+            assert not _prewarm_tasks()
+
+            sync.start()
+            assert _prewarm_tasks()["agent-prewarm-periodic-sync"] is not first
+        finally:
+            await sync.stop()
+        assert not _prewarm_tasks()
+
+    async def test_stop_drains_replaced_debounce_during_cancellation(self, host):
+        sync = host.single.AgentPrewarmSync(host.services.client, host.services.channel_manager)
+        sending = asyncio.Event()
+        new_finished = asyncio.Event()
+
+        async def delayed_cancel_send(_request):
+            sending.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await new_finished.wait()
+            return SimpleNamespace(ok=True)
+
+        host.services.client.send_request.side_effect = delayed_cancel_send
+        sync.schedule("agent-prewarm-old", delay_seconds=0)
+        await asyncio.wait_for(sending.wait(), timeout=2)
+        old = _prewarm_tasks()["agent-prewarm-old"]
+
+        sync.schedule("agent-prewarm-new", delay_seconds=30)
+        new = _prewarm_tasks()["agent-prewarm-new"]
+        new.add_done_callback(lambda _task: new_finished.set())
+        try:
+            await sync.stop()
+            assert old.done()
+            assert not _prewarm_tasks()
+        finally:
+            new_finished.set()
+            await asyncio.gather(old, new, return_exceptions=True)
+
+    async def test_periodic_sync_survives_failure_and_rechecks_opt_in(self, host, monkeypatch):
+        sleep = asyncio.sleep
+        ticks = asyncio.Queue()
+        waiting = asyncio.Event()
+
+        async def step(delay):
+            if asyncio.current_task().get_name() == "agent-prewarm-periodic-sync":
+                assert delay == 60
+                waiting.set()
+                await ticks.get()
+            else:
+                await sleep(delay)
+
+        monkeypatch.setattr(asyncio, "sleep", step)
+        send = host.services.client.send_request
+        send.side_effect = [OSError("offline"), SimpleNamespace(ok=False), SimpleNamespace(ok=True)]
+
+        async def ready():
+            await asyncio.wait_for(waiting.wait(), timeout=2)
+            for enabled, count in [("1", 1), ("off", 1), ("1", 2), ("1", 3)]:
+                monkeypatch.setenv("JIUWENSWARM_AGENT_PREWARM", enabled)
+                waiting.clear()
+                ticks.put_nowait(None)
+                await asyncio.wait_for(waiting.wait(), timeout=2)
+                assert send.await_count == count
+
+        host.runtime.start.side_effect = ready
+        await host.single.run_single(host.ctx)
+        assert not _prewarm_tasks()
+
+    async def test_tui_assembly_failure_drains_inflight_save_before_periodic_start(self, host):
+        sending = asyncio.Event()
+        events = []
+
+        async def send(request):
+            sending.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                events.append("send.done")
+
+        async def fail_assembly(**kwargs):
+            _schedule_prewarm(host.saved, "agent-prewarm-save", delay_seconds=0)
+            await asyncio.wait_for(sending.wait(), timeout=2)
+            assert set(_prewarm_tasks()) == {"agent-prewarm-save"}
+            raise OSError("TUI assembly failed")
+
+        host.services.client.send_request.side_effect = send
+        host.services.stop.side_effect = lambda: events.append("services.stop")
+        host.single.assemble_tui_acp.side_effect = fail_assembly
+        with pytest.raises(OSError, match="TUI assembly failed"):
+            await host.single.run_single(host.ctx)
+        assert events == ["send.done", "services.stop"]
+        assert not _prewarm_tasks()
+
+    async def test_startup_failure_drains_both_tasks_before_a2a_stop(self, host):
+        async def fail_start():
+            _schedule_prewarm(host.saved, "agent-prewarm-save", delay_seconds=30)
+            await asyncio.sleep(0)
+            assert set(_prewarm_tasks()) == {"agent-prewarm-save", "agent-prewarm-periodic-sync"}
+            raise OSError("listener failed")
+
+        def check_stopped():
+            assert not _prewarm_tasks()
+
+        host.runtime.start.side_effect = fail_start
+        host.stop_a2a.side_effect = check_stopped
+        with pytest.raises(OSError, match="listener failed"):
+            await host.single.run_single(host.ctx)
+        host.stop_a2a.assert_awaited_once()
+        host.services.client.send_request.assert_not_awaited()
+        host.services.stop.assert_awaited_once()
+
+
 def test_entrypoint_installs_filelock_task_affinity_patch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -294,40 +518,177 @@ def test_entrypoint_installs_filelock_task_affinity_patch(
     assert installed == [True]
 
 
-async def test_tui_assembly_registers_channels_before_client_subscription(monkeypatch: pytest.MonkeyPatch) -> None:
+async def _protocol_mount_testbed(monkeypatch: pytest.MonkeyPatch, events: list):
     from agent_gateway.application import tui_acp
     from agent_gateway.application.inbound import MessagePreprocessor
-    from agent_gateway.channel_manager.base import RobotMessageRouter
+    from agent_gateway.application.optional_channels import OptionalChannels
+    from agent_gateway.channel_manager.channel_manager import ChannelManager
+    from agent_gateway.routing.keys import ChannelKey
 
-    events = []
-    channels = {}
-    manager = SimpleNamespace(
-        register_channel_with_inbound=lambda channel, callback: (channels.update({channel.channel_id: channel}), events.append('tui.register')),
-        register_external_channel=lambda channel_id, channel: channels.update({channel_id: channel}),
-        deliver_to_message_handler=AsyncMock(),
-    )
+    manager = ChannelManager(SimpleNamespace())
+    original_register = manager.register_channel_with_inbound
+
+    def record_register(channel, callback, *, key=None):
+        events.append(f'{key.channel_id}.register' if key else 'register')
+        original_register(channel, callback, key=key)
+
+    def record_external(key, channel):
+        events.append('acp.register')
+        manager.__class__.register_external_channel(manager, key, channel)
+
+    monkeypatch.setattr(manager, 'register_channel_with_inbound', record_register)
+    monkeypatch.setattr(manager, 'register_external_channel', record_external)
+    monkeypatch.setattr(manager, 'set_config_callback', Mock())
+
     def subscribe(value):
-        assert value is manager and 'web' in channels and 'tui' in channels
+        assert value is manager and manager.get_by_key(ChannelKey('tui', 'default')) is not None
         events.append('client.subscribe')
-    channels['web'] = object()
+
     client = SimpleNamespace(set_channel_manager=subscribe)
     from agent_gateway.channel_manager.tui import tui_connect
-    monkeypatch.setattr(tui_connect, 'build_cli_route_binding', lambda params: tui_acp.GatewayRouteBinding(path='/tui', channel_id='tui', ws_channel=params.ws_channel))
-    processor = MessagePreprocessor()
-    assembly = await tui_acp.assemble_tui_acp(
-        agent_client=client, message_handler=object(), channel_manager=manager, third_agent=object(),
-        on_config_saved=AsyncMock(), cron_controller=object(), heartbeat_controller=object(),
-        preprocessor=processor, log_stage=events.append,
+    monkeypatch.setattr(
+        tui_connect, 'build_cli_route_binding',
+        lambda params: tui_acp.GatewayRouteBinding(
+            path='/tui', channel_id='tui', ws_channel=params.ws_channel,
+            install=lambda rt: events.append('route.install'),
+        ),
     )
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
+    from agent_gateway.startup.startup_context import StartupContext
+    profile = DeploymentProfile("personal", "", "", "websocket", requires_initial_connection=True)
+    ctx = StartupContext(
+        agent_server_url="ws://example/ws", web_host="127.0.0.1", web_port=0, web_path="/ws",
+        shutdown_event=asyncio.Event(), config_saved_factory=Mock(), restart_gateway=Mock(),
+        process_start_t0=0.0, startup_import_phases=[], preprocessor=MessagePreprocessor(),
+        connect_with_retry=AsyncMock(), log_stage=events.append,
+    )
+    services = SimpleNamespace(
+        client=client, message_handler=object(), channel_manager=manager,
+        third_agent=object(), cron_controller=object(), heartbeat_controller=object(),
+    )
+    owner = OptionalChannels(
+        channel_manager=manager, message_handler=SimpleNamespace(),
+        im_inbound=None, im_outbound=None, agent_server_ext=SimpleNamespace(),
+        web_channel=SimpleNamespace(), initial_channels_conf={},
+        homepage_request_dispatched=asyncio.Event(), schedule_agent_prewarm_sync=Mock(),
+        log_stage=Mock(), deployment_profile=profile,
+    )
+    assembly = await tui_acp.assemble_tui_acp(
+        profile=profile, services=services, ctx=ctx, on_config_saved=AsyncMock(),
+    )
+    return owner, manager, assembly, services
+
+
+async def _mount_stub_web_core(monkeypatch: pytest.MonkeyPatch, plan, events: list) -> None:
+    from agent_gateway.application import single
+    from agent_gateway.application.channel_runtime import ChannelSpec, constant_factory
+    from agent_gateway.routing.keys import ChannelKey
+
+    web = SimpleNamespace(channel_id='web', stop=AsyncMock(), on_message=Mock())
+    web.mount_spec = ChannelSpec(
+        key=ChannelKey('web', 'default'), config={}, factory=constant_factory(web),
+        on_message=AsyncMock(),
+    )
+
+    async def fake_web_core(w, services, log):
+        events.append('web.ready')
+        return asyncio.create_task(asyncio.Event().wait())
+
+    monkeypatch.setattr(single, 'start_web_core', fake_web_core)
+    await plan.mount_web_core(web)
+
+
+async def test_tui_assembly_registers_channels_before_client_subscription(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_gateway.application.channel_mount import ChannelMountPlan
+    from agent_gateway.routing.keys import ChannelKey
+
+    events: list = []
+    owner, manager, assembly, services = await _protocol_mount_testbed(monkeypatch, events)
+    plan = ChannelMountPlan(owner=owner, services=services, log_stage=events.append)
+    assert manager.get_by_key(ChannelKey('tui', 'default')) is None
     try:
-        assert events[:2] == ['tui.register', 'client.subscribe']
-        assert channels['tui'] is assembly.tui_channel
-        assert channels['acp'] is assembly.protocol_runtime
+        # 未走公开 Web 挂载入口时前置条件不满足；先由公开入口完成 Web 挂载。
+        with pytest.raises(RuntimeError, match='web_registered'):
+            await plan.mount_protocol_channels(assembly)
+        await _mount_stub_web_core(monkeypatch, plan, events)
+        await plan.mount_protocol_channels(assembly)
+        ordered = [
+            e for e in events
+            if e in {'web.register', 'tui.register', 'client.subscribe', 'acp.register', 'route.install'}
+        ]
+        assert ordered == ['web.register', 'tui.register', 'client.subscribe', 'acp.register', 'route.install']
+        assert manager.get_by_key(ChannelKey('tui', 'default')) is assembly.tui_channel
+        assert manager.get_by_key(ChannelKey('acp', 'default')) is assembly.protocol_runtime
         assert assembly.protocol_runtime.message_handler_ref is not None
         assert assembly.protocol_runtime._listener is None
         assert assembly.protocol_runtime.config.routes['/tui'].ws_channel is assembly.tui_channel
     finally:
         await assembly.stop()
+        await plan.stop_web()
+    assert manager.get_by_key(ChannelKey('tui', 'default')) is None
+    assert manager.get_by_key(ChannelKey('acp', 'default')) is None
+
+
+async def test_partial_protocol_mount_failure_cleans_already_mounted_tui(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_gateway.application.channel_mount import ChannelMountPlan
+    from agent_gateway.routing.keys import ChannelKey
+
+    events: list = []
+    owner, manager, assembly, services = await _protocol_mount_testbed(monkeypatch, events)
+    plan = ChannelMountPlan(owner=owner, services=services, log_stage=events.append)
+    await _mount_stub_web_core(monkeypatch, plan, events)
+    real_mount = owner.mount_runtime
+
+    async def fail_acp(spec):
+        if spec.key.channel_id == 'acp':
+            raise RuntimeError('acp mount failed')
+        return await real_mount(spec)
+
+    monkeypatch.setattr(owner, 'mount_runtime', fail_acp)
+    with pytest.raises(RuntimeError, match='acp mount failed'):
+        await plan.mount_protocol_channels(assembly)
+    # 模拟宿主 finally：TuiAcpAssembly.stop 经统一 unmount 回收已挂载的 TUI。
+    await assembly.stop()
+    await plan.stop_web()
+    tui_key = ChannelKey('tui', 'default')
+    assert tui_key not in owner._runtimes
+    assert manager.get_by_key(tui_key) is None
+    assert ChannelKey('acp', 'default') not in owner._runtimes
+
+
+async def test_web_start_failure_stops_channel_only_once_and_unregisters() -> None:
+    from agent_gateway.application.channel_mount import ChannelMountPlan
+    from agent_gateway.application.channel_runtime import ChannelSpec, constant_factory
+    from agent_gateway.application.optional_channels import OptionalChannels
+    from agent_gateway.channel_manager.channel_manager import ChannelManager
+    from agent_gateway.routing.keys import ChannelKey
+
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
+
+    manager = ChannelManager(SimpleNamespace())
+    profile = DeploymentProfile('personal', '', '', 'websocket')
+    owner = OptionalChannels(
+        channel_manager=manager, message_handler=SimpleNamespace(),
+        im_inbound=None, im_outbound=None, agent_server_ext=SimpleNamespace(),
+        web_channel=SimpleNamespace(), initial_channels_conf={},
+        homepage_request_dispatched=asyncio.Event(), schedule_agent_prewarm_sync=Mock(),
+        log_stage=Mock(), deployment_profile=profile,
+    )
+    web = SimpleNamespace(
+        channel_id='web', on_message=Mock(), stop=AsyncMock(),
+        start=AsyncMock(side_effect=OSError('bind failed')),
+        wait_ready=AsyncMock(),
+    )
+    web.mount_spec = ChannelSpec(
+        key=ChannelKey('web', 'default'), config={}, factory=constant_factory(web),
+        on_message=AsyncMock(),
+    )
+    plan = ChannelMountPlan(owner=owner, services=SimpleNamespace(), log_stage=Mock())
+    with pytest.raises(OSError, match='bind failed'):
+        await plan.mount_web_core(web)
+    assert web.stop.await_count == 1
+    assert ChannelKey('web', 'default') not in owner._runtimes
+    assert manager.get_by_key(ChannelKey('web', 'default')) is None
 
 
 async def test_preprocessor_keeps_refresh_normalize_work_mode_and_local_dispatch_order(
@@ -419,18 +780,28 @@ def test_runtime_config_loading_does_not_call_removed_message_handler_api(
 
 
 @pytest.mark.parametrize('enterprise', [False, True])
-@pytest.mark.parametrize('extension_client', [False, True])
+@pytest.mark.parametrize('extension_client, etcd, reconcile', [
+    (False, False, None), (True, False, None), (False, True, None),
+    (True, True, None), (True, True, False), (True, True, True),
+])
 async def test_service_assembly_preserves_selection_storage_order_and_single_instances(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-    enterprise: bool, extension_client: bool,
+    enterprise: bool, extension_client: bool, etcd: bool, reconcile: bool | None,
 ) -> None:
+    # Lazy imports such as cron.factory keep their reference to is_enterprise.
+    edition = "enterprise" if enterprise else "personal"
+    monkeypatch.setenv("JIUWENSWARM_EDITION", edition)
+
     from agent_gateway.application import services
-    from agent_gateway.common import config, updater, external_providers
-    from agent_gateway import cron, enterprise as enterprise_module, health_check, heartbeat, cleanup
+    from agent_gateway.application import cron_startup
+    from agent_gateway.common import config, external_providers
+    from agent_gateway import cron, health_check, heartbeat, cleanup
+    from agent_gateway.cron import FileCronJobStore
+    from agent_gateway.cron.storage.db_store import GatewayDbCronJobStore
     from agent_gateway.extensions import registry, manager
     from agent_gateway.extensions import redis
     from agent_gateway.storage_assembly import setup
-    from agent_gateway.routing import agent_client, third_agent, session_metadata_remote, mcp_remote
+    from agent_gateway.routing import third_agent, session_metadata_remote, mcp_remote
     from agent_gateway.southbound.orchestration.static import client as static_client
     from agent_gateway.message_handler import message_handler
     from agent_gateway.channel_manager import channel_manager
@@ -441,8 +812,21 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
 
     events = []
     snapshots = {'channels': {'telegram': {'enabled': False}}, 'health_check': {'every': 60}}
+    if reconcile is not None:
+        snapshots['gateway'] = {'cron': {'reconcile_owner_on_login': reconcile}}
     monkeypatch.setattr(config, 'get_config', lambda: snapshots)
-    monkeypatch.setattr(enterprise_module, 'is_enterprise', lambda: enterprise)
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
+    from agent_gateway.startup.startup_context import StartupContext
+    profile = DeploymentProfile(
+        edition=edition,
+        runtime_profile="",
+        client_mode="",
+        agent_client_type="websocket",
+        managed_routing=False,
+        shared_directory_layout=not enterprise,
+        requires_initial_connection=True,
+        agent_client_mode="websocket",
+    )
     monkeypatch.setattr(services, 'configure_gateway_telemetry', lambda *args, **kwargs: events.append('telemetry'))
     storage = object()
     async def initialize_redis(value):
@@ -453,28 +837,27 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     monkeypatch.setattr(redis, 'init_gateway_redis_from_config', initialize_redis)
     monkeypatch.setattr(setup, 'start_gateway_storage', start_storage)
 
-    class Client:
-        requires_initial_connection = True
-
-        def __init__(self, *, ping_interval=20.0, ping_timeout=600.0, ssl_context=None):
-            assert ssl_context is None
-            events.append('client.created')
-            self.connect = AsyncMock(side_effect=lambda uri: events.append('client.connected'))
-            self.set_or_update_server_config = Mock()
-    monkeypatch.setattr(agent_client, 'WebSocketAgentServerClient', Client)
     class StaticClient:
         requires_initial_connection = True
 
-        def __init__(self, uri, *, shared_directory_layout=False, ssl_context=None, restart_agentserver=None):
+        def __init__(self, uri, *, shared_directory_layout=False, ssl_context=None,
+                     restart_agentserver=None, prepare_envelope=None):
             assert uri == 'ws://example/ws'
             assert restart_agentserver is None
+            assert (prepare_envelope is not None) is enterprise
             assert ssl_context is None
             events.append('client.created')
             self.connect = AsyncMock(side_effect=lambda uri: events.append('client.connected'))
+            self.disconnect = AsyncMock()
             self.set_or_update_server_config = Mock()
             self.shared_directory_layout = shared_directory_layout
     monkeypatch.setattr(static_client, 'build_static_client', StaticClient)
-    selected = SimpleNamespace(connect=AsyncMock(side_effect=lambda uri: events.append('extension.connected')), set_or_update_server_config=Mock())
+    selected = SimpleNamespace(
+        managed_routing=True, set_cron_owner_reconciler=Mock(),
+        connect=AsyncMock(side_effect=lambda uri: events.append('extension.connected')),
+        disconnect=AsyncMock(),
+        set_or_update_server_config=Mock(),
+    )
     config_updater = object()
     create_config_updater = Mock(return_value=config_updater)
     extension = SimpleNamespace(
@@ -488,36 +871,70 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     monkeypatch.setattr(third_agent, 'get_unsupported_third_agent', lambda: third)
     extensions = SimpleNamespace(get_agent_server_client_extension=lambda: extension, get_third_agent_extension=lambda: None)
     monkeypatch.setattr(registry.ExtensionRegistry, 'create_instance', Mock(return_value=extensions))
-    extension_manager = SimpleNamespace(load_all_extensions=AsyncMock(side_effect=lambda: events.append('extensions')), list_extensions=lambda: [])
+    extension_manager = SimpleNamespace(
+        load_all_extensions=AsyncMock(side_effect=lambda: events.append('extensions')),
+        list_extensions=lambda: [],
+        shutdown_all_extensions=AsyncMock(),
+    )
     monkeypatch.setattr(manager, 'ExtensionManager', Mock(return_value=extension_manager))
 
-    handler = SimpleNamespace(set_credential_access=Mock(side_effect=lambda value: events.append('credentials.bound')), start_forwarding=AsyncMock(side_effect=lambda: events.append('forwarding')), set_inbound_pipeline=Mock(), set_outbound_pipeline=Mock(), set_cron_controller=Mock(), set_channel_manager=Mock())
+    handler = SimpleNamespace(
+        set_credential_access=Mock(side_effect=lambda value: events.append('credentials.bound')),
+        start_forwarding=AsyncMock(side_effect=lambda: events.append('forwarding')),
+        stop_forwarding=AsyncMock(),
+        set_inbound_pipeline=Mock(),
+        set_outbound_pipeline=Mock(),
+        set_cron_controller=Mock(),
+        set_channel_manager=Mock(),
+    )
+    bindings_seen = []
     def create_handler(client, *, session_login_bindings):
         events.append('handler.created')
         if enterprise:
             assert events.index('storage') < events.index('handler.created')
         assert session_login_bindings is not None
+        bindings_seen.append(session_login_bindings)
         return handler
     handler_factory = Mock(side_effect=create_handler)
     monkeypatch.setattr(message_handler, 'MessageHandler', handler_factory)
     inbound, outbound = object(), object()
     monkeypatch.setattr(im_inbound, 'IMInboundPipeline', Mock(return_value=inbound))
     monkeypatch.setattr(im_outbound, 'IMOutboundPipeline', Mock(return_value=outbound))
-    store = object()
+    cron_startup_kwargs = []
+
+    class CapturedCronStartup:
+        def __init__(self, *args, **kwargs):
+            cron_startup_kwargs.append(kwargs)
+            self.wait_ready = AsyncMock()
+            self.stop = AsyncMock()
+
+    monkeypatch.setattr(cron_startup, 'CronStartup', CapturedCronStartup)
+    store = GatewayDbCronJobStore() if enterprise else FileCronJobStore(path=Path("cron_jobs.json"))
+    if etcd and not enterprise:
+        from agent_gateway.cron.storage.etcd_store import EtcdCronJobStore
+        store = Mock(spec=EtcdCronJobStore)
     monkeypatch.setattr(cron, 'create_gateway_cron_store', AsyncMock(return_value=store))
     monkeypatch.setattr(model_migration, 'migrate_legacy_cron_selections', AsyncMock())
-    scheduler = SimpleNamespace(set_credential_access=Mock(), start=AsyncMock())
+    scheduler = SimpleNamespace(
+        set_credential_access=Mock(),
+        start=AsyncMock(),
+        stop=AsyncMock(),
+    )
     scheduler_factory = Mock(return_value=scheduler)
     monkeypatch.setattr(cron, 'CronSchedulerService', scheduler_factory)
-    controller = SimpleNamespace(set_credential_access=Mock(), set_on_channels_changed=Mock(), bind_agent_client=Mock(), bind_startup_waiter=Mock())
+    controller = SimpleNamespace(reconcile_owner=AsyncMock(), set_credential_access=Mock(), set_on_channels_changed=Mock(), bind_agent_client=Mock(), bind_startup_waiter=Mock())
     monkeypatch.setattr(cron.CronController, 'get_instance', Mock(return_value=controller))
-    monkeypatch.setattr(external_providers, 'register', Mock())
+    provider_register = Mock()
+    monkeypatch.setattr(external_providers, 'register', provider_register)
     session_bind = Mock()
     mcp_bind = Mock()
     monkeypatch.setattr(session_metadata_remote, 'bind_agent_client', session_bind)
     monkeypatch.setattr(mcp_remote, 'bind_agent_client', mcp_bind)
     monkeypatch.setattr(heartbeat, 'HeartbeatControllerProxy', Mock(return_value=object()))
-    probe = SimpleNamespace(start=AsyncMock(side_effect=lambda: events.append('health')))
+    probe = SimpleNamespace(
+        start=AsyncMock(side_effect=lambda: events.append('health')),
+        stop=AsyncMock(),
+    )
     monkeypatch.setattr(health_check, 'GatewayHealthCheckService', Mock(return_value=probe))
     async def background():
         await asyncio.Event().wait()
@@ -526,36 +943,60 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     cm = SimpleNamespace(set_persistent_output_file_resolver=Mock(), start_dispatch=AsyncMock())
     cm_factory = Mock(return_value=cm)
     monkeypatch.setattr(channel_manager, 'ChannelManager', cm_factory)
-    monkeypatch.setattr(updater, 'UpdaterService', Mock(return_value=object()))
     retry = AsyncMock(side_effect=lambda *args, **kwargs: events.append('client.connected'))
-    value = await services.assemble_services('ws://example/ws', log_stage=events.append, startup_t0=0.0, connect_with_retry=retry)
+    ctx = StartupContext(
+        agent_server_url='ws://example/ws', web_host='127.0.0.1', web_port=0, web_path='/ws',
+        shutdown_event=asyncio.Event(), config_saved_factory=Mock(), restart_gateway=Mock(),
+        process_start_t0=0.0, startup_import_phases=[], preprocessor=Mock(),
+        connect_with_retry=retry, log_stage=events.append, startup_t0=0.0,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "agent_gateway.extensions.agentos.auth_revocation",
+        SimpleNamespace(assemble_revocation=lambda **_kwargs: None),
+    )
+    value = await services.assemble_services(profile, ctx)
     if extension_client:
         assert "AGENT_GATEWAY_AGENT_SERVER_TLS_* is ignored" in caplog.text
     try:
-        assert value.client is selected if extension_client else type(value.client) is (Client if enterprise else StaticClient)
+        assert value.client is selected if extension_client else type(value.client) is StaticClient
         assert getattr(value.client, 'shared_directory_layout', False) is (not enterprise and not extension_client)
         assert value.third_agent is third
         assert value.storage_ctx is storage if enterprise else value.storage_ctx is None
         assert value.message_handler is handler and value.channel_manager is cm
+        assert value.deployment_profile is not None
+        assert value.deployment_profile.edition == profile.edition
+        assert value.revocation is None  # Accounts are not deleted through etcd in these deployments.
+        assert call('cron_store_factory', cron.factory) in provider_register.call_args_list
         handler_factory.assert_called_once_with(
-            value.client, session_login_bindings=value.session_login_bindings,
+            value.client, session_login_bindings=bindings_seen[0],
         )
         cm_factory.assert_called_once_with(handler, config={}, im_attachment_guard=ANY)
-        cm_factory.call_args.kwargs["im_attachment_guard"]()
+        guard = cm_factory.call_args.kwargs["im_attachment_guard"]
+        if extension_client:
+            with pytest.raises(RuntimeError, match="authenticated AgentOS user_id"):
+                guard()
+        else:
+            guard()
         handler.set_channel_manager.assert_called_once_with(cm)
         handler.set_inbound_pipeline.assert_called_once_with(inbound)
         handler.set_outbound_pipeline.assert_called_once_with(outbound)
         handler.set_cron_controller.assert_called_once_with(controller)
         controller.bind_agent_client.assert_called_once_with(value.client)
+        if extension_client and etcd and not enterprise and reconcile is not False:
+            selected.set_cron_owner_reconciler.assert_called_once_with(controller.reconcile_owner)
+        else:
+            selected.set_cron_owner_reconciler.assert_not_called()
         cm.set_persistent_output_file_resolver.assert_called_once_with(resolve_output_file)
         scheduler_factory.assert_called_once_with(store=store, agent_client=value.client, message_handler=handler)
         session_bind.assert_called_once_with(value.client)
         mcp_bind.assert_called_once_with(value.client)
         assert events.index('credentials.bound') < events.index('forwarding')
-        assert value.session_login_bindings._auth_service_provider is value.auth_service_provider
+        assert bindings_seen[0]._auth_service_provider is value.auth_service_provider
         scheduler.set_credential_access.assert_called_once_with(value.credential_access)
         controller.set_credential_access.assert_called_once_with(value.credential_access)
         handler.set_credential_access.assert_called_once_with(value.credential_access)
+        assert cron_startup_kwargs == [{}]
         assert value.credential_update_sink._message_handler is handler
         scheduler.start.assert_not_awaited()
         cm.start_dispatch.assert_not_awaited()
@@ -575,6 +1016,257 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
         for task in (value._hold_release_task, value._cleanup_task):
             task.cancel()
         await asyncio.gather(value._hold_release_task, value._cleanup_task, return_exceptions=True)
+
+
+def _stub_service_assembly(
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[str],
+    *,
+    fail_health_start: bool = False,
+    fail_channel_manager: bool = False,
+    fail_forwarding_stop: bool = False,
+):
+    background_tasks: list[asyncio.Task] = []
+    from agent_gateway.application import services
+    from agent_gateway.common import config, external_providers
+    from agent_gateway import cron, health_check, heartbeat, cleanup
+    from agent_gateway.extensions import manager, registry
+    from agent_gateway.extensions import redis
+    from agent_gateway.storage_assembly import setup
+    from agent_gateway.routing import third_agent, session_metadata_remote, mcp_remote
+    from agent_gateway.southbound.orchestration import assembly as southbound_assembly
+    from agent_gateway.message_handler import message_handler
+    from agent_gateway.channel_manager import channel_manager
+    from agent_gateway.im_pipeline import inbound as im_inbound, outbound as im_outbound
+    from agent_gateway.enterprise.team import abandoned_hold
+    from agent_gateway.application import preparation
+    from agent_gateway.cron import factory as cron_factory
+    from agent_gateway.startup import deployment_profile
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
+    from agent_gateway.startup.startup_context import StartupContext
+
+    create_task = services.asyncio.create_task
+
+    def track_background_task(coro, **kwargs):
+        task = create_task(coro, **kwargs)
+        name = kwargs.get("name")
+        if name in {"abandoned-hold-release", "background-cleanup"}:
+            background_tasks.append(task)
+        return task
+
+    monkeypatch.setattr(services.asyncio, "create_task", track_background_task)
+    snapshots = {"channels": {}, "health_check": {"every": 60}}
+    monkeypatch.setattr(config, "get_config", lambda: snapshots)
+    monkeypatch.setattr(services, "_load_gateway_runtime_config", lambda _handler: (snapshots, snapshots["health_check"], {}))
+    monkeypatch.setattr(services, "configure_gateway_telemetry", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(deployment_profile, "finalize_deployment_profile", lambda profile, **_kwargs: profile)
+    monkeypatch.setattr(deployment_profile, "log_deployment_profile_drift", lambda *_args, **_kwargs: None)
+
+    registry_value = SimpleNamespace(
+        has_deferred_callbacks=False,
+        get_agent_server_client_extension=lambda: None,
+        get_third_agent_extension=lambda: None,
+        aclose=AsyncMock(side_effect=lambda: events.append("registry.close")),
+    )
+    monkeypatch.setattr(registry.ExtensionRegistry, "create_instance", Mock(return_value=registry_value))
+    monkeypatch.setattr(
+        registry.ExtensionRegistry,
+        "reset_instance",
+        Mock(side_effect=lambda: events.append("registry.reset")),
+    )
+    extension_manager = SimpleNamespace(
+        load_all_extensions=AsyncMock(),
+        list_extensions=lambda: [],
+        shutdown_all_extensions=AsyncMock(side_effect=lambda: events.append("extensions.shutdown")),
+    )
+    monkeypatch.setattr(manager, "ExtensionManager", Mock(return_value=extension_manager))
+
+    storage = object()
+    monkeypatch.setattr(redis, "init_gateway_redis_from_config", AsyncMock())
+    monkeypatch.setattr(setup, "start_gateway_storage", AsyncMock(return_value=storage))
+    monkeypatch.setattr(
+        setup,
+        "teardown_gateway_storage_repositories",
+        AsyncMock(side_effect=lambda _value: events.append("storage.teardown")),
+    )
+
+    client = SimpleNamespace(
+        connect=AsyncMock(),
+        disconnect=AsyncMock(side_effect=lambda: events.append("client.disconnect")),
+        set_or_update_server_config=Mock(),
+    )
+    monkeypatch.setattr(southbound_assembly, "assemble_client", lambda *_args, **_kwargs: client)
+    monkeypatch.setattr(southbound_assembly, "start_client", AsyncMock())
+    monkeypatch.setattr(third_agent, "get_unsupported_third_agent", lambda: object())
+    monkeypatch.setattr(preparation, "preload_web_modules", lambda: None)
+
+    async def stop_forwarding():
+        events.append("forwarding.stop")
+        if fail_forwarding_stop:
+            raise RuntimeError("forwarding stop failed")
+
+    handler = SimpleNamespace(
+        set_credential_access=Mock(),
+        start_forwarding=AsyncMock(side_effect=lambda: events.append("forwarding.start")),
+        stop_forwarding=AsyncMock(side_effect=stop_forwarding),
+        set_inbound_pipeline=Mock(),
+        set_outbound_pipeline=Mock(),
+        set_cron_controller=Mock(),
+        set_channel_manager=Mock(),
+    )
+    monkeypatch.setattr(message_handler, "MessageHandler", Mock(return_value=handler))
+    monkeypatch.setattr(im_inbound, "IMInboundPipeline", Mock(return_value=object()))
+    monkeypatch.setattr(im_outbound, "IMOutboundPipeline", Mock(return_value=object()))
+
+    scheduler = SimpleNamespace(
+        set_credential_access=Mock(),
+        start=AsyncMock(),
+        stop=AsyncMock(side_effect=lambda: events.append("cron.stop")),
+    )
+    monkeypatch.setattr(cron, "create_gateway_cron_store", AsyncMock(return_value=object()))
+    monkeypatch.setattr(cron, "CronSchedulerService", Mock(return_value=scheduler))
+    controller = SimpleNamespace(
+        set_credential_access=Mock(),
+        bind_agent_client=Mock(),
+        bind_startup_waiter=Mock(),
+    )
+    monkeypatch.setattr(cron.CronController, "get_instance", Mock(return_value=controller))
+    monkeypatch.setitem(
+        sys.modules,
+        "agent_gateway.extensions.agentos.auth_revocation",
+        SimpleNamespace(assemble_revocation=lambda **_kwargs: None),
+    )
+    monkeypatch.setattr(cron_factory, "load_cron_store_settings", lambda _config: SimpleNamespace(backend="file"))
+    monkeypatch.setattr(external_providers, "register", Mock())
+    monkeypatch.setattr(session_metadata_remote, "bind_agent_client", Mock())
+    monkeypatch.setattr(mcp_remote, "bind_agent_client", Mock())
+    monkeypatch.setattr(heartbeat, "HeartbeatControllerProxy", Mock(return_value=object()))
+
+    health = SimpleNamespace(
+        start=AsyncMock(side_effect=RuntimeError("health failed") if fail_health_start else None),
+        stop=AsyncMock(side_effect=lambda: events.append("health.stop")),
+    )
+    monkeypatch.setattr(health_check, "GatewayHealthCheckService", Mock(return_value=health))
+
+    async def hold_forever():
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(abandoned_hold, "run_abandoned_hold_release_loop", hold_forever)
+
+    def start_background_cleanup():
+        task = asyncio.create_task(hold_forever())
+        background_tasks.append(task)
+        return task
+
+    monkeypatch.setattr(cleanup, "start_background_cleanup", start_background_cleanup)
+
+    if fail_channel_manager:
+        monkeypatch.setattr(
+            channel_manager,
+            "ChannelManager",
+            Mock(side_effect=RuntimeError("channel manager failed")),
+        )
+    else:
+        monkeypatch.setattr(channel_manager, "ChannelManager", Mock(return_value=SimpleNamespace()))
+
+    profile = DeploymentProfile(
+        edition="enterprise",
+        runtime_profile="",
+        client_mode="",
+        agent_client_type="websocket",
+        managed_routing=False,
+        shared_directory_layout=False,
+        requires_initial_connection=True,
+        agent_client_mode="websocket",
+    )
+    ctx = StartupContext(
+        agent_server_url="ws://example/ws",
+        web_host="127.0.0.1",
+        web_port=0,
+        web_path="/ws",
+        shutdown_event=asyncio.Event(),
+        config_saved_factory=Mock(),
+        restart_gateway=Mock(),
+        process_start_t0=0.0,
+        startup_import_phases=[],
+        preprocessor=Mock(),
+        connect_with_retry=AsyncMock(),
+        log_stage=lambda _stage: None,
+        startup_t0=0.0,
+    )
+    return services, profile, ctx, background_tasks
+
+
+async def test_service_assembly_rolls_back_resources_when_health_start_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    services, profile, ctx, _background_tasks = _stub_service_assembly(
+        monkeypatch, events, fail_health_start=True,
+    )
+
+    with pytest.raises(RuntimeError, match="health failed"):
+        await services.assemble_services(profile, ctx)
+
+    assert events == [
+        "forwarding.start",
+        "cron.stop",
+        "health.stop",
+        "forwarding.stop",
+        "extensions.shutdown",
+        "registry.close",
+        "registry.reset",
+        "client.disconnect",
+        "storage.teardown",
+    ]
+
+
+async def test_service_assembly_cancels_background_tasks_when_final_service_creation_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    services, profile, ctx, background_tasks = _stub_service_assembly(
+        monkeypatch, events, fail_channel_manager=True,
+    )
+
+    with pytest.raises(RuntimeError, match="channel manager failed"):
+        await services.assemble_services(profile, ctx)
+
+    assert events[-8:] == [
+        "cron.stop",
+        "health.stop",
+        "forwarding.stop",
+        "extensions.shutdown",
+        "registry.close",
+        "registry.reset",
+        "client.disconnect",
+        "storage.teardown",
+    ]
+    assert len(background_tasks) == 2
+    assert all(task.cancelled() for task in background_tasks)
+
+
+async def test_service_assembly_rollback_preserves_original_error_when_cleanup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    services, profile, ctx, _background_tasks = _stub_service_assembly(
+        monkeypatch,
+        events,
+        fail_health_start=True,
+        fail_forwarding_stop=True,
+    )
+
+    with pytest.raises(RuntimeError, match="health failed"):
+        await services.assemble_services(profile, ctx)
+
+    assert events[-5:] == [
+        "extensions.shutdown",
+        "registry.close",
+        "registry.reset",
+        "client.disconnect",
+        "storage.teardown",
+    ]
 
 
 async def test_service_shutdown_retains_original_order_and_tolerates_storage_teardown_failure(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -615,7 +1307,6 @@ async def test_service_shutdown_retains_original_order_and_tolerates_storage_tea
 
 async def test_service_shutdown_closes_the_user_plane_gate_only_when_it_is_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_gateway.application.services import GatewayServices
-    from agent_gateway.enterprise.user_plane_auth import enabled as enabled_module
     from agent_gateway.enterprise.user_plane_auth import user_plane_gate as gate_module
     from dataclasses import fields
 
@@ -645,6 +1336,13 @@ async def test_service_shutdown_closes_the_user_plane_gate_only_when_it_is_enabl
     await services().stop()
     close.assert_not_awaited()
 
+    enabled_services = services()
+    enabled_services.deployment_profile = SimpleNamespace(user_plane_enabled=True)
+    await enabled_services.stop()
+    close.assert_awaited_once()
+
+    close.reset_mock()
+    from agent_gateway.enterprise.user_plane_auth import enabled as enabled_module
     monkeypatch.setattr(enabled_module, 'user_plane_enabled', lambda: True)
     await services().stop()
     close.assert_awaited_once()
@@ -657,6 +1355,9 @@ async def test_web_assembly_keeps_original_instances_and_first_request_gate(monk
     from agent_gateway.channel_manager.protocol.web_proxy import web_proxy_listen
     from e2a.message import PROMPT_SUGGESTION_READY_EVENT, TOPIC_STARTERS_READY_EVENT
 
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
+    from agent_gateway.startup.startup_context import StartupContext
+    profile = DeploymentProfile("personal", "", "", "websocket", requires_initial_connection=True)
     handler, client = SimpleNamespace(), object()
     auth_service_provider, credential_update_sink = Mock(return_value=object()), object()
     channel = SimpleNamespace(
@@ -676,9 +1377,21 @@ async def test_web_assembly_keeps_original_instances_and_first_request_gate(monk
     monkeypatch.setattr(app_web_handlers, '_register_web_handlers', bind)
     plugins = SimpleNamespace(bind_application_plugins=Mock())
     manager = SimpleNamespace(register_channel_with_inbound=Mock(), deliver_to_message_handler=AsyncMock())
-    save, health, cron, heartbeat, updater = AsyncMock(), object(), object(), object(), object()
+    save, health, cron, heartbeat = AsyncMock(), object(), object(), object()
     processor = MessagePreprocessor()
-    actual, gate = assemble_web(agent_client=client, message_handler=handler, channel_manager=manager, extension_registry=plugins, on_config_saved=save, heartbeat_service=health, cron_controller=cron, heartbeat_controller=heartbeat, updater_service=updater, host='127.0.0.1', port=0, path='/ws', ws_permessage_deflate=True, preprocessor=processor, log_stage=Mock(), auth_service_provider=auth_service_provider, credential_update_sink=credential_update_sink)
+    ctx = StartupContext(
+        agent_server_url="ws://example/ws", web_host="127.0.0.1", web_port=0, web_path="/ws",
+        shutdown_event=asyncio.Event(), config_saved_factory=Mock(), restart_gateway=Mock(),
+        process_start_t0=0.0, startup_import_phases=[], preprocessor=processor,
+        connect_with_retry=AsyncMock(), web_ws_deflate=True, log_stage=Mock(),
+    )
+    services = SimpleNamespace(
+        client=client, message_handler=handler, channel_manager=manager,
+        extension_registry=plugins, heartbeat_service=health, cron_controller=cron,
+        heartbeat_controller=heartbeat, revocation=None,
+        auth_service_provider=auth_service_provider, credential_update_sink=credential_update_sink,
+    )
+    actual, gate = assemble_web(profile=profile, services=services, ctx=ctx, on_config_saved=save)
     assert actual is channel and not gate.is_set()
     constructor.assert_called_once()
     assert constructor.call_args.kwargs['agent_client'] is client
@@ -688,18 +1401,126 @@ async def test_web_assembly_keeps_original_instances_and_first_request_gate(monk
     params = bind.call_args.args[0]
     assert params.channel is channel and params.message_handler is handler and params.channel_manager is manager
     assert params.on_config_saved is save and params.cron_controller is cron and params.heartbeat_service is health
-    assert params.heartbeat_controller is heartbeat and params.updater_service is updater
+    assert params.heartbeat_controller is heartbeat
     watchers.set_channel.assert_called_once_with(channel)
     assert channel.git_watcher_registry is watchers
-    manager.register_channel_with_inbound.assert_called_once()
-    inbound = manager.register_channel_with_inbound.call_args.args[1]
-    assert await inbound(SimpleNamespace(req_method=None)) is False
+    manager.register_channel_with_inbound.assert_not_called()
+    channel.wrap_message_callback.assert_not_called()
+    spec = actual.mount_spec
+    assert spec.mount.inbound_mode.value == 'custom'
+    assert spec.key.channel_id == 'web' and spec.key.app_id == 'default'
+    assert not gate.is_set()
+    assert await spec.on_message(SimpleNamespace(req_method=None)) is False
+    assert gate.is_set()
     plugins.bind_application_plugins.assert_called_once()
     await handler.on_prompt_suggestion('s', 'r', {'event_type': PROMPT_SUGGESTION_READY_EVENT, 'suggestion_id': 'p'})
     assert channel.send.await_args.args[0].session_id == 's'
     await handler.on_recommendation_event(TOPIC_STARTERS_READY_EVENT, {'ok': True})
     channel.broadcast_event.assert_awaited_once_with(TOPIC_STARTERS_READY_EVENT, {'ok': True})
-    callback = channel.wrap_message_callback.call_args.args[0]
-    original = AsyncMock(return_value=True)
-    assert await callback(original, object()) is True
-    assert gate.is_set()
+
+
+@pytest.mark.parametrize('assembled', [False, True])
+async def test_web_assembly_hands_the_channel_the_revocation_gate(monkeypatch: pytest.MonkeyPatch, assembled: bool) -> None:
+    # Both entries (the WebSocket entry and the web_proxy listener) use the one
+    # WebChannel, so the connection index it is given is what they all register with.
+    from agent_gateway.application.inbound import MessagePreprocessor
+    from agent_gateway.application.web import assemble_web
+    from agent_gateway.channel_manager.protocol.web_proxy import web_proxy_listen
+    from agent_gateway.channel_manager.web import (
+        app_web_handlers,
+        git_diff_watcher,
+        web_connect,
+    )
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
+    from agent_gateway.startup.startup_context import StartupContext
+
+    profile = DeploymentProfile('personal', '', '', 'websocket', requires_initial_connection=True)
+    gate = object()
+    built = []
+    def constructor(*args, **kwargs):
+        built.append(kwargs)
+        return SimpleNamespace(channel_id='web', registered_methods=lambda: set())
+    monkeypatch.setattr(web_connect, 'WebChannel', constructor)
+    monkeypatch.setattr(web_proxy_listen, 'register_3rdagent_web_method', Mock())
+    watchers = SimpleNamespace(set_channel=Mock(), set_diff_status_fetcher=Mock())
+    monkeypatch.setattr(git_diff_watcher, 'get_git_diff_watcher_registry', lambda: watchers)
+    monkeypatch.setattr(app_web_handlers, '_register_web_handlers', Mock())
+    ctx = StartupContext(
+        agent_server_url='ws://example/ws', web_host='127.0.0.1', web_port=0, web_path='/ws',
+        shutdown_event=asyncio.Event(), config_saved_factory=Mock(), restart_gateway=Mock(),
+        process_start_t0=0.0, startup_import_phases=[], preprocessor=MessagePreprocessor(),
+        connect_with_retry=AsyncMock(), log_stage=Mock(),
+    )
+    manager = SimpleNamespace(register_channel_with_inbound=Mock(), deliver_to_message_handler=AsyncMock())
+    services = SimpleNamespace(
+        client=object(), message_handler=SimpleNamespace(), channel_manager=manager,
+        extension_registry=SimpleNamespace(bind_application_plugins=Mock()),
+        heartbeat_service=None, cron_controller=None, heartbeat_controller=None,
+        auth_service_provider=None, credential_update_sink=None,
+        revocation=SimpleNamespace(gate=gate) if assembled else None,
+    )
+
+    assemble_web(profile=profile, services=services, ctx=ctx, on_config_saved=AsyncMock())
+
+    assert built[0]['revocation_gate'] is (gate if assembled else None)
+
+
+@pytest.mark.parametrize('records_read', [False, True])
+async def test_single_start_reads_deletion_records_before_listening(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, records_read: bool,
+) -> None:
+    # Nothing listens before the process knows which accounts are already
+    # deleted. When the records cannot be read, nothing listens at all.
+    from agent_gateway.application import single
+    from agent_gateway.application.channel_runtime import ChannelSpec, constant_factory
+    from agent_gateway.routing.keys import ChannelKey
+    from agent_gateway.startup.startup_context import StartupContext
+
+    events = []
+    async def start():
+        events.append('revocation.start')
+        if not records_read:
+            raise RuntimeError('revocation subscription is not ready: etcd is unreachable')
+    services = Mock(
+        config_updater=None, stop=AsyncMock(),
+        revocation=SimpleNamespace(start=start, stop=AsyncMock()),
+    )
+    services.channel_manager.start_dispatch = AsyncMock()
+    monkeypatch.setattr(single, 'assemble_services', AsyncMock(return_value=services))
+
+    def assemble_web(**kwargs):
+        events.append('web.assembled')
+        web = Mock(
+            start=asyncio.Event().wait, stop=AsyncMock(),
+            wait_ready=AsyncMock(side_effect=lambda: events.append('web.listening')),
+        )
+        web.mount_spec = ChannelSpec(
+            key=ChannelKey('web', 'default'), config={}, factory=constant_factory(web), on_message=AsyncMock(),
+        )
+        return web, asyncio.Event()
+    monkeypatch.setattr(single, 'assemble_web', assemble_web)
+    monkeypatch.setattr(single, 'assemble_tui_acp', AsyncMock(return_value=Mock(
+        protocol_runtime=Mock(start=AsyncMock(), wait_until_closed=lambda: asyncio.sleep(0)),
+        specs=(), stop=AsyncMock(),
+    )))
+    monkeypatch.setattr(single.OptionalChannels, 'start_a2a', Mock())
+    monkeypatch.setattr(single.OptionalChannels, 'schedule_initial_configuration', Mock(return_value=None))
+    monkeypatch.setattr('agent_gateway.cron.proactive_cron_sync.sync_proactive_tick_job', AsyncMock())
+    monkeypatch.setattr(single, 'shutdown_gateway_telemetry', AsyncMock())
+    ctx = StartupContext(
+        agent_server_url='ws://example/ws', web_host='127.0.0.1', web_port=0, web_path='/ws',
+        shutdown_event=asyncio.Event(), config_saved_factory=Mock(), restart_gateway=Mock(),
+        process_start_t0=0.0, startup_import_phases=[], preprocessor=Mock(), connect_with_retry=AsyncMock(),
+    )
+    ctx.shutdown_event.set()
+
+    if records_read:
+        with caplog.at_level(logging.INFO, logger='gateway'):
+            await single.run_single(ctx)
+        assert events[:3] == ['revocation.start', 'web.assembled', 'web.listening']
+        assert 'startup stage=revocation_ready' in caplog.text
+    else:
+        with pytest.raises(RuntimeError, match='revocation subscription is not ready'):
+            await single.run_single(ctx)
+        assert events == ['revocation.start']
+    services.stop.assert_awaited_once()

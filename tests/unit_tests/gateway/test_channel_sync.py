@@ -2,6 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -13,6 +14,7 @@ from agent_gateway.channel_manager.web.channel_sync import (
 )
 from agent_gateway.extensions.agentos.agentos_router.agent_manager import BUILTIN_AGENT_TYPE
 from agent_gateway.extensions.agentos.agentos_router.router_client import AgentOSRouterClient
+from agent_gateway.southbound.orchestration.managed.channel_sync import ManagedChannelSync
 
 
 def test_select_channel_snapshot_keeps_as_channels_and_minimal_other_channels() -> None:
@@ -154,26 +156,80 @@ class _Client:
 
 def _router() -> AgentOSRouterClient:
     router = object.__new__(AgentOSRouterClient)
-    router._server_config = {
+    router._envelope_preparer = None
+    router._managed_control = Mock()
+    router._channel_sync = ManagedChannelSync(router._send_channel_config)
+    router.set_or_update_server_config(config={
         "channels": {
             "feishu": {"apps": [{"app_id": "old"}]},
             "telegram": {"bot_token": "drop-me", "send_file_allowed": False},
             "discord": {"bot_token": "drop-me"},
         }
-    }
-    router._last_channel_snapshot = {"feishu": {"apps": []}}
-    router._channel_synced_sandboxes = set()
-    router._channel_sync_failures = {}
-    router._channel_sync_generation = 0
+    })
+    router._channel_sync._last_snapshot = {"feishu": {"apps": []}}
     return router
+
+
+def _bound_router() -> AgentOSRouterClient:
+    router = _router()
+    router.bind_channel_runtime(
+        subscribe_events=Mock(),
+        select_snapshot=select_channel_snapshot,
+        merge_snapshot=merge_channel_snapshots,
+    )
+    return router
+
+
+def test_bind_channel_runtime_registers_event_sink_and_snapshot_rules() -> None:
+    router = _router()
+    callbacks = []
+
+    router.bind_channel_runtime(
+        subscribe_events=callbacks.append,
+        select_snapshot=select_channel_snapshot,
+        merge_snapshot=merge_channel_snapshots,
+    )
+
+    assert callbacks == [router._on_channel_event]
+    assert router._channel_sync._select_snapshot is select_channel_snapshot
+    assert router._channel_sync._merge_snapshot is merge_channel_snapshots
+
+
+@pytest.mark.asyncio
+async def test_unbound_managed_client_does_not_sync_channel_snapshot() -> None:
+    router = _router()
+    router._agent_manager = _Manager([_Runtime()])
+
+    assert await router.sync_channel_config({"feishu": {"apps": []}}) is False
+
+
+@pytest.mark.asyncio
+async def test_managed_prepares_initial_and_fanout_snapshots_before_sending() -> None:
+    router = _bound_router()
+    runtime = _Runtime()
+    client = _Client()
+    router._agent_manager = _Manager([runtime])
+
+    async def prepare(envelope):
+        assert runtime.envelope is envelope
+        envelope.channel_context["prepared"] = len(client.envelopes)
+
+    async def get_client(_runtime):
+        return client
+
+    router._envelope_preparer = prepare
+    router._get_ws_client = get_client
+    await router._channel_sync.ensure_current(runtime, client)
+    assert await router.sync_channel_config({"feishu": {"apps": []}})
+    assert [env.channel_context["prepared"] for env in client.envelopes] == [0, 1]
 
 
 @pytest.mark.asyncio
 async def test_initial_sync_uses_merged_filtered_snapshot() -> None:
-    router = _router()
+    router = _bound_router()
     client = _Client()
 
-    await router._sync_channel_config_for_runtime(_Runtime(), client)
+    await router._channel_sync.ensure_current(_Runtime(), client)
 
     assert client.envelopes[0].params == {
         "channels": {
@@ -181,25 +237,25 @@ async def test_initial_sync_uses_merged_filtered_snapshot() -> None:
             "telegram": {"send_file_allowed": False},
         }
     }
-    assert router._channel_synced_sandboxes == {"sandbox-1"}
+    assert router._channel_sync._synced_sandboxes == {"sandbox-1"}
 
 
 @pytest.mark.asyncio
 async def test_initial_sync_stops_after_repeated_failures() -> None:
-    router = _router()
+    router = _bound_router()
     client = _Client(error=TimeoutError())
 
     for _ in range(4):
-        await router._sync_channel_config_for_runtime(_Runtime(), client)
+        await router._channel_sync.ensure_current(_Runtime(), client)
 
     assert len(client.envelopes) == 3
-    assert router._channel_sync_failures["sandbox-1"] == 3
+    assert router._channel_sync._failures["sandbox-1"] == 3
 
 
 @pytest.mark.asyncio
 async def test_fanout_partial_failure_keeps_last_snapshot() -> None:
-    router = _router()
-    router._last_channel_snapshot = {"feishu": {"apps": [{"app_id": "old"}]}}
+    router = _bound_router()
+    router._channel_sync._last_snapshot = {"feishu": {"apps": [{"app_id": "old"}]}}
     ok_client = _Client()
     reject_client = _Client(ok=False)
     clients = {"sandbox-ok": ok_client, "sandbox-bad": reject_client}
@@ -213,14 +269,14 @@ async def test_fanout_partial_failure_keeps_last_snapshot() -> None:
     accepted = await router.sync_channel_config({"feishu": {"apps": []}})
 
     assert accepted is False
-    assert router._last_channel_snapshot == {
+    assert router._channel_sync._last_snapshot == {
         "feishu": {"apps": [{"app_id": "old"}]}
     }
 
 
 @pytest.mark.asyncio
 async def test_fanout_does_not_mark_sandbox_when_config_changed_mid_flight() -> None:
-    router = _router()
+    router = _bound_router()
     started = asyncio.Event()
     release = asyncio.Event()
 
@@ -244,8 +300,8 @@ async def test_fanout_does_not_mark_sandbox_when_config_changed_mid_flight() -> 
     )
     await asyncio.wait_for(started.wait(), timeout=1.0)
 
-    router._channel_sync_generation += 1
+    router.set_or_update_server_config(config=router._server_config)
     release.set()
 
     assert await asyncio.wait_for(task, timeout=1.0) is False
-    assert router._channel_synced_sandboxes == set()
+    assert router._channel_sync._synced_sandboxes == set()

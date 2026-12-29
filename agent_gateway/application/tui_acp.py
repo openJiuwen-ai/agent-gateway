@@ -4,12 +4,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 import os
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
+from agent_gateway.application.channel_runtime import ChannelSpec, constant_factory
 from agent_gateway.application.inbound import InboundQueue, MessagePreprocessor
+from agent_gateway.routing.keys import ChannelKey
+
+if TYPE_CHECKING:
+    from agent_gateway.application.services import GatewayServices
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
+    from agent_gateway.startup.startup_context import StartupContext
 from agent_gateway.channel_manager.web.req_method_routing import UNKNOWN_METHOD_FORWARD
 from agent_gateway.routing.protocol_runtime import ProtocolRuntime, ProtocolRuntimeConfig, RouteConfig
 from agent_gateway.routing.route_binding import GatewayRouteBinding
@@ -57,29 +64,34 @@ class TuiAcpAssembly:
     tui_channel: Any
     inbound_queue: InboundQueue
     protocol_runtime: ProtocolRuntime
+    specs: tuple[ChannelSpec, ...] = ()
+    install_routes: Callable[[], None] | None = None
+    unmount_instances: Callable[[], Awaitable[None]] | None = None
 
     async def stop(self) -> None:
         await self.protocol_runtime.stop()
         await self.inbound_queue.stop()
-        await self.tui_channel.stop()
+        if self.unmount_instances is not None:
+            await self.unmount_instances()
 
 
 async def assemble_tui_acp(
     *,
-    agent_client: Any,
-    message_handler: Any,
-    channel_manager: Any,
-    third_agent: Any,
+    profile: DeploymentProfile,
+    services: GatewayServices,
+    ctx: StartupContext,
     on_config_saved: Callable[..., Any],
-    cron_controller: Any,
-    heartbeat_controller: Any,
-    preprocessor: MessagePreprocessor,
-    log_stage: Callable[[str], None],
 ) -> TuiAcpAssembly:
     from agent_gateway.channel_manager.web.app_web_handlers import (
         _FORWARD_REQ_METHODS, _FORWARD_NO_LOCAL_HANDLER_METHODS, _DummyBus,
     )
-    client = agent_client
+    preprocessor = ctx.preprocessor
+    client = services.client
+    message_handler = services.message_handler
+    channel_manager = services.channel_manager
+    third_agent = services.third_agent
+    cron_controller = services.cron_controller
+    heartbeat_controller = services.heartbeat_controller
     from agent_gateway.channel_manager.tui.tui_channel import (
         TuiChannel,
         TuiChannelConfig,
@@ -96,13 +108,6 @@ async def assemble_tui_acp(
         # -> InboundQueue -> preprocessor.forward。保留注册用于生命周期与出站接线，
         # 回调按「未知方法 = 透传」声明（forward 不做本地分类），与当前生效行为一致。
         await preprocessor.forward(msg, channel_manager)
-
-    channel_manager.register_channel_with_inbound(tui_channel, tui_inbound)
-
-    # Web/TUI 注册后再订阅连接钩子，否则 get_channel 拿不到 channel。
-    subscribe_fn = getattr(client, "set_channel_manager", None)
-    if callable(subscribe_fn):
-        subscribe_fn(channel_manager)
 
     acp_inbound_server = InboundQueue(
         lambda msg: preprocessor.forward(msg, channel_manager)
@@ -130,7 +135,7 @@ async def assemble_tui_acp(
                 cron_controller=cron_controller,
                 heartbeat_controller=heartbeat_controller,
                 ws_channel=tui_channel,
-                harmonyos_local_execution=select_harmonyos_local_execution(client),
+                harmonyos_local_execution=select_harmonyos_local_execution(profile),
             )
         ),
     ]
@@ -143,16 +148,27 @@ async def assemble_tui_acp(
     )
     protocol_runtime = ProtocolRuntime(protocol_runtime_config, _DummyBus())
     protocol_runtime.message_handler_ref = message_handler
-    for binding in route_bindings:
-        route_config = protocol_runtime_config.routes[binding.path]
-        # tui 出站已由 TuiChannel 接管（register_channel_with_inbound），
-        # 不再把 protocol_runtime 注册为 tui channel；acp 等仍走 protocol_runtime。
-        # 但 install（register_cli_handlers 注册 local handler 如 _chat_send）
-        # 仍须执行——local handler 依赖 protocol_runtime 上的 session/request 索引。
-        if route_config.channel_id != "tui":
-            channel_manager.register_external_channel(route_config.channel_id, protocol_runtime)
-        if binding.install is not None:
-            binding.install(protocol_runtime)
     protocol_runtime.on_message(acp_inbound_server.handle_message)
-    log_stage("gateway_routes_registered")
-    return TuiAcpAssembly(tui_channel, acp_inbound_server, protocol_runtime)
+
+    def _install_routes() -> None:
+        for binding in route_bindings:
+            if binding.install is not None:
+                binding.install(protocol_runtime)
+
+    specs = (
+        ChannelSpec(
+            key=ChannelKey("tui", "default"),
+            config={},
+            factory=constant_factory(tui_channel),
+            on_message=tui_inbound,
+        ),
+        ChannelSpec(
+            key=ChannelKey("acp", "default"),
+            config={},
+            factory=constant_factory(protocol_runtime),
+        ),
+    )
+    return TuiAcpAssembly(
+        tui_channel, acp_inbound_server, protocol_runtime,
+        specs=specs, install_routes=_install_routes,
+    )

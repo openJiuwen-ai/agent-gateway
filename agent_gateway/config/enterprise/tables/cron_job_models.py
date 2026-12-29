@@ -12,16 +12,12 @@ from openjiuwen_runtime.foundation.db.table_def import (
     with_reserve_columns,
 )
 
+from .columns import id_column
+
 CRON_JOB_TABLE_DEF = TableDefinition(
     table_name="cron_job",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("job_id", "string", length=64, nullable=False),
         ColumnDefinition("group_id", "string", length=256, nullable=True),
         ColumnDefinition("bot_id", "string", length=256, nullable=True),

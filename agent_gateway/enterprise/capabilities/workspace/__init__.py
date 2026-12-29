@@ -5,31 +5,39 @@
 from __future__ import annotations
 
 from agent_gateway.enterprise.capabilities.workspace.quota import (
+    CachedUsage,
     FALLBACK_POLICY_ID,
     QuotaSnapshot,
     coerce_policy_int,
     compute_quota_status,
     disabled_usage_payload,
     fallback_limit_bytes,
+    get_cached_usage,
     get_cached_used_bytes,
     list_enabled_policies,
     pick_policy,
     resolve_quota_snapshot,
     snapshot_to_dict,
     upsert_usage_cache,
+    usage_cache_is_stale,
+    usage_cache_ttl_seconds,
 )
 
 __all__ = [
+    "CachedUsage",
     "FALLBACK_POLICY_ID",
     "QuotaSnapshot",
     "coerce_policy_int",
     "compute_quota_status",
     "disabled_usage_payload",
     "fallback_limit_bytes",
+    "get_cached_usage",
     "get_cached_used_bytes",
     "list_enabled_policies",
     "pick_policy",
     "resolve_quota_snapshot",
     "snapshot_to_dict",
     "upsert_usage_cache",
+    "usage_cache_is_stale",
+    "usage_cache_ttl_seconds",
 ]

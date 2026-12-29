@@ -273,8 +273,8 @@ async def notify_gateway_disconnect(ws: Any, session_ids: Any = None) -> None:
         logger.warning("[GatewayExtensions] disconnect cleanup failed: %s", exc)
 
 
-async def apply_gateway_connect(ws: Any, **kwargs: Any) -> GatewayConnectOutput | None:
-    """Run one registered connection through ``gateway.connect``."""
+async def _run_gateway_hook(hook: str, fallback: str, target: Any, /, **kwargs: Any) -> Any:
+    """Run one ``gateway.<hook>`` trigger point; any failure fails open to the native path."""
 
     from agent_gateway.extensions_v2.assembly import get_gateway_runtime
 
@@ -282,25 +282,20 @@ async def apply_gateway_connect(ws: Any, **kwargs: Any) -> GatewayConnectOutput 
     if runtime is None:
         return None
     try:
-        return await runtime.connect(ws, **kwargs)
+        return await getattr(runtime, hook)(target, **kwargs)
     except Exception as exc:  # noqa: BLE001 - fail open to the native path
-        logger.warning("[GatewayExtensions] gateway.connect failed, allowing: %s", exc)
+        logger.warning("[GatewayExtensions] gateway.%s failed, %s: %s", hook, fallback, exc)
         return None
+
+
+async def apply_gateway_connect(ws: Any, **kwargs: Any) -> GatewayConnectOutput | None:
+    """Run one registered connection through ``gateway.connect``."""
+    return await _run_gateway_hook("connect", "allowing", ws, **kwargs)
 
 
 async def intercept_gateway_response(ws: Any, **kwargs: Any) -> GatewayResponseOutput | None:
     """Observe or rewrite one outbound ``res``/``event`` frame."""
-
-    from agent_gateway.extensions_v2.assembly import get_gateway_runtime
-
-    runtime = get_gateway_runtime()
-    if runtime is None:
-        return None
-    try:
-        return await runtime.response(ws, **kwargs)
-    except Exception as exc:  # noqa: BLE001 - fail open to the native path
-        logger.warning("[GatewayExtensions] gateway.response failed, forwarding: %s", exc)
-        return None
+    return await _run_gateway_hook("response", "forwarding", ws, **kwargs)
 
 
 async def filter_gateway_raw_frame(
@@ -311,47 +306,19 @@ async def filter_gateway_raw_frame(
     remote: str = "",
 ) -> GatewayFrameOutput | None:
     """Run one raw inbound frame through ``gateway.frame`` before JSON parsing."""
-
-    from agent_gateway.extensions_v2.assembly import get_gateway_runtime
-
-    runtime = get_gateway_runtime()
-    if runtime is None:
-        return None
-    try:
-        return await runtime.frame(ws, size_bytes=size_bytes, preview=preview, remote=remote)
-    except Exception as exc:  # noqa: BLE001 - fail open to the native path
-        logger.warning("[GatewayExtensions] gateway.frame failed, forwarding: %s", exc)
-        return None
+    return await _run_gateway_hook(
+        "frame", "forwarding", ws, size_bytes=size_bytes, preview=preview, remote=remote
+    )
 
 
 async def intercept_gateway_stream(connection_id: str, **kwargs: Any) -> GatewayStreamOutput | None:
     """Observe or rewrite one streamed chat chunk before fan-out."""
-
-    from agent_gateway.extensions_v2.assembly import get_gateway_runtime
-
-    runtime = get_gateway_runtime()
-    if runtime is None:
-        return None
-    try:
-        return await runtime.stream(connection_id, **kwargs)
-    except Exception as exc:  # noqa: BLE001 - fail open to the native path
-        logger.warning("[GatewayExtensions] gateway.stream failed, forwarding: %s", exc)
-        return None
+    return await _run_gateway_hook("stream", "forwarding", connection_id, **kwargs)
 
 
 async def intercept_gateway_reconnect(ws: Any, **kwargs: Any) -> GatewayReconnectOutput | None:
     """Run a rebinding connection through ``gateway.reconnect`` before registration."""
-
-    from agent_gateway.extensions_v2.assembly import get_gateway_runtime
-
-    runtime = get_gateway_runtime()
-    if runtime is None:
-        return None
-    try:
-        return await runtime.reconnect(ws, **kwargs)
-    except Exception as exc:  # noqa: BLE001 - fail open to the native path
-        logger.warning("[GatewayExtensions] gateway.reconnect failed, allowing: %s", exc)
-        return None
+    return await _run_gateway_hook("reconnect", "allowing", ws, **kwargs)
 
 
 async def observe_gateway_heartbeat(

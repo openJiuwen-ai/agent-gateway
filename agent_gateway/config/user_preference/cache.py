@@ -57,6 +57,13 @@ class UserPreferenceCache:
                 last_used_at=last_used,
             )
 
+    def fill_miss(self, user_id: str, language: str) -> None:
+        """仅回填仍为空的键，不替换或续期等待存储期间写入的条目。"""
+        key = str(user_id or "").strip()
+        with self._lock:
+            if key not in self._entries:
+                self.put(key, language)
+
     def evict_expired(self, *, now: float | None = None) -> list[str]:
         """删除使用超时的条目，返回被删的 user_id。"""
         ts = time.monotonic() if now is None else float(now)

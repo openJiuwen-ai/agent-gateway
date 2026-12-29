@@ -12,22 +12,30 @@ from agent_gateway.common.scheduled_task_policy import is_scheduled_task_support
 from agent_gateway.common.work_mode import (
     DEFAULT_PROJECT_ID_CODE,
     DEFAULT_PROJECT_ID_WORK,
+    DEFAULT_TUI_WORK_MODE,
+    DEFAULT_WEB_WORK_MODE,
     EXECUTION_WORK_MODES,
+    is_default_project_id,
+    resolve_default_project_id,
 )
 from agent_gateway.auth.credential_access import CredentialAccess
 from agent_gateway.enterprise import is_enterprise
 from agent_gateway.cron.proactive_cron_sync import PROACTIVE_JOB_ID
 from agent_gateway.cron.scheduler import CronSchedulerService, _cron_next_push_dt
-from agent_gateway.runtime.cron.cron_expr import (
+from agent_gateway.cron.domain.cron_expr import (
     clamp_wake_offset_for_delay_seconds,
     normalize_cron_expr,
 )
-from agent_gateway.runtime.cron.cron_job_mutations import strip_sticky_identity_fields
-from agent_gateway.runtime.cron.models import (
+from agent_gateway.cron.domain.cron_job_mutations import (
+    require_cron_enabled_bool,
+    strip_sticky_identity_fields,
+)
+from agent_gateway.cron.domain.models import (
     CRON_JOB_DESCRIPTION_MAX_LENGTH,
     CRON_JOB_NAME_MAX_LENGTH,
     CRON_MODEL_SOURCE_CONFIG,
     CRON_MODEL_SOURCE_LOGIN,
+    CronJob,
     CronTargetChannel,
     cron_job_metadata,
     is_valid_target_channel_id,
@@ -35,14 +43,41 @@ from agent_gateway.runtime.cron.models import (
     normalize_cron_job_mode,
     normalize_tenant_id,
     normalize_target_channel_id,
-    resolve_cron_model,
 )
-from agent_gateway.runtime.cron.store_base import CronJobStoreBackend
+from agent_gateway.cron.model_adapter import resolve_cron_model
+from agent_gateway.cron.storage.store_base import CronJobStoreBackend
+from agent_gateway.runtime.work_mode import resolve_request_work_mode
+from agent_gateway.telemetry import unsampled_background_trace
 
 logger = logging.getLogger(__name__)
 
 # 列表/调度等批量路径查询"项目准入"闸门时的最大并发数。
 _GATE_QUERY_CONCURRENCY = 8
+
+# 与 AgentServer 的定时任务绑定规则一致，显式默认编号优先于提交的工作模式。
+_DEFAULT_PROJECT_MODES = {
+    DEFAULT_PROJECT_ID_WORK: DEFAULT_WEB_WORK_MODE,
+    DEFAULT_PROJECT_ID_CODE: DEFAULT_TUI_WORK_MODE,
+}
+
+
+def _resolve_default_cron_patch(patch: dict[str, Any], existing_mode: str) -> tuple[str, str]:
+    """校验本地更新，清空绑定且未指定模式时沿用原任务模式。"""
+    project_id = patch.get("project_id")
+    project_dir = patch.get("project_dir")
+    if any(value is not None and not isinstance(value, str) for value in (project_id, project_dir)):
+        raise ValueError("project_id and project_dir must be strings or null")
+    project_id = (project_id or "").strip()
+    if not is_default_project_id(project_id) or (project_dir or "").strip():
+        raise ValueError("cron project binding must be resolved by the target AgentServer")
+
+    raw_mode = patch.get("work_mode")
+    if raw_mode is None or (isinstance(raw_mode, str) and not raw_mode.strip()):
+        raw_mode = existing_mode
+    mode, error = resolve_request_work_mode({"work_mode": raw_mode}, "web")
+    if error or mode not in EXECUTION_WORK_MODES:
+        raise ValueError(f"invalid cron work_mode: {raw_mode!r}")
+    return project_id or resolve_default_project_id(mode), mode
 
 
 def _login_credential_ref_from_session(auth_session: str) -> str:
@@ -59,6 +94,8 @@ def _login_credential_ref_from_session(auth_session: str) -> str:
     try:
         session = live_session(auth_session or None, allow_refresh=False)
     except ModelAuthRequired as exc:
+        if exc.reason == "login_unavailable":
+            raise ValueError("登录凭据正在续期或登录服务暂时不可用，请稍后重试") from exc
         raise ValueError(
             "该模型需要登录华为账号后使用（未登录或登录已过期），请登录后重试"
         ) from exc
@@ -161,6 +198,22 @@ class CronController:
         waiter = getattr(self, "_startup_waiter", None)
         if waiter is not None:
             await waiter()
+
+    @_serialize_mutation
+    async def reconcile_owner(self, username: str, iam_id: str) -> None:
+        """Finish the AgentOS account switch before admitting Web/TUI requests."""
+        from agent_gateway.cron.storage.etcd_store import EtcdCronJobStore
+
+        if not isinstance(self._store, EtcdCronJobStore):
+            raise RuntimeError("Cron owner reconciliation requires the shared etcd store")
+        if await self._store.reconcile_owner(username, iam_id):
+            # reload also discards queued pushes and cancels runs of deleted jobs.
+            # Other replicas receive the same deletes via the existing etcd watch.
+            await self._scheduler.reload()
+
+    async def owner_matches(self, username: str, iam_id: str) -> bool:
+        check = getattr(self._store, "owner_matches", None)
+        return await check(username, iam_id) if callable(check) else True
 
     async def _gate_allowed(
         self,
@@ -498,6 +551,30 @@ class CronController:
             job, user_id=user_id, group_id=group_id, bot_id=bot_id
         )
 
+    async def jobs_of_user(self, user_id: str) -> list[Any]:
+        """某个用户的全部任务，不核对归属，也不做项目准入。
+
+        供系统清理使用，例如账户被删除后清理它留下的任务；业务查询请用
+        ``list_jobs``。身份为空时返回空列表，不会列出“没有身份”的任务。
+
+        存储读不到时抛出异常，不返回空列表：etcd 存储和文件存储普通的
+        ``list_jobs`` 在读失败时也返回空列表，调用方会把“读失败”当成
+        “该用户没有任务”，清理就此结束。etcd 存储只把 etcd 不可达报成错误，
+        单条损坏的记录照旧跳过。
+        """
+        wanted = normalize_tenant_id(user_id)
+        if not wanted:
+            return []
+        list_unless_unreadable = getattr(self._store, "list_jobs_read_failure_safe", None)
+        if callable(list_unless_unreadable):
+            jobs = await list_unless_unreadable()
+        else:
+            jobs = await self._store.list_jobs(strict=True)
+        return [
+            job for job in jobs
+            if normalize_tenant_id(getattr(job, "user_id", None)) == wanted
+        ]
+
     async def list_jobs(
         self,
         *,
@@ -537,9 +614,10 @@ class CronController:
         ))
         if not keys:
             return []
-        verdicts = await asyncio.gather(
-            *(self._gate_allowed(pid, uid, group_id, bot_id) for pid, uid, group_id, bot_id in keys)
-        )
+        with unsampled_background_trace("gw.cron.list", channel="__cron__"):
+            verdicts = await asyncio.gather(
+                *(self._gate_allowed(pid, uid, group_id, bot_id) for pid, uid, group_id, bot_id in keys)
+            )
         allowed = dict(zip(keys, verdicts))
         # 仅企业版：HTTP 无常驻 WS，list 挂 active_session_id 供前端订 live。
         # 个人版仍走 WebSocket 推送，不挂这个字段。
@@ -576,6 +654,7 @@ class CronController:
         self._scheduler.close_project_admission(project_id)
         enabled_job_ids: list[str] = []
         commit_started = False
+        removed = False
         try:
             jobs = [job for job in await self._store.list_jobs() if job.project_id == project_id]
             enabled_job_ids = [job.id for job in jobs if job.enabled]
@@ -591,6 +670,7 @@ class CronController:
             if commit is not None:
                 commit_started = True
                 await commit()
+                removed = True
             return {"stopped_cron_jobs": len(jobs)}
         except (Exception, asyncio.CancelledError) as exc:
             # Once the remote commit starts, cancellation cannot tell us whether
@@ -630,7 +710,7 @@ class CronController:
                 raise cancelled
             raise
         finally:
-            self._scheduler.reopen_project_admission(project_id)
+            self._scheduler.reopen_project_admission(project_id, removed=removed)
 
     async def get_job(
         self,
@@ -667,8 +747,9 @@ class CronController:
     async def job_metadata() -> dict[str, Any]:
         """Return cron job client metadata, including advisory ``max_jobs_per_user``.
 
-        The quota is for Web CronPanel soft limits on **enterprise** only; personal
-        edition omits the field (unlimited). This controller does not reject
+        The quota is for Web CronPanel soft limits on **enterprise** only.
+        Personal edition, and enterprise clusters without a managed cron_policy
+        row, omit the field (unlimited). This controller does not reject
         create/enable when the count exceeds the limit (chat/TUI remain
         unrestricted by design).
         """
@@ -683,6 +764,18 @@ class CronController:
 
     @_serialize_mutation
     async def create_job(
+        self,
+        params: dict[str, Any],
+        *,
+        internal_proactive_sync: bool = False,
+    ) -> dict[str, Any]:
+        values = await self._prepare_create(
+            params, internal_proactive_sync=internal_proactive_sync
+        )
+        job = await self._store.create_job(**values)
+        return await self._reload_and_export(job)
+
+    async def _prepare_create(
         self,
         params: dict[str, Any],
         *,
@@ -707,7 +800,10 @@ class CronController:
         timezone = (
             str(params.get("timezone") or "Asia/Shanghai").strip() or "Asia/Shanghai"
         )
-        enabled = bool(params.get("enabled", True))
+        if "enabled" in params:
+            enabled = require_cron_enabled_bool(params.get("enabled"))
+        else:
+            enabled = True
         description = str(params.get("description") or "")
         wake_offset_seconds = params.get("wake_offset_seconds", None)
         raw_targets = params.get("targets")
@@ -732,13 +828,116 @@ class CronController:
                     f"{PROACTIVE_JOB_ID} 是系统内置主动推荐任务的保留 id，不能手动创建"
                 )
         if enterprise:
+            group_id = _required_enterprise_tenant_id(params.get("group_id"))
+            bot_id = _required_enterprise_tenant_id(params.get("bot_id"))
+            user_id = _required_enterprise_tenant_id(params.get("user_id"))
+        else:
+            group_id = normalize_tenant_id(params.get("group_id"))
+            bot_id = normalize_tenant_id(params.get("bot_id"))
+            user_id = normalize_tenant_id(params.get("user_id"))
+        model_name, model_selection, credential_ref = await self._prepare_create_model(
+            params,
+            enterprise=enterprise,
+            auth_session=auth_session,
+            user_id=user_id,
+            group_id=group_id,
+            bot_id=bot_id,
+        )
+        # mcp：会话级 MCP 选择，随 job 落库；调度执行时注入 chat.send 的
+        # ``mcp`` 字段走 AgentServer 的 reconcile_session_mcp。只做类型
+        # 规范化（strip/去空/去重），不校验存在性（断连后 job 应降级运行）。
+        # 企业版与个人版同样落库，保证定时任务执行会话能挂上创建时选中的连接器。
+        mcp = normalize_cron_job_mcp(params.get("mcp"))
+
+        targets = self._normalize_targets(raw_targets)
+
+        self._validate_schedule(cron_expr=cron_expr, timezone=timezone)
+        description = self._normalize_description(description, name)
+        wake_offset_seconds = self._clamp_wake_offset_for_upcoming_run(
+            wake_offset_seconds,
+            cron_expr=cron_expr,
+            timezone=timezone,
+        )
+
+        routing_sid = self._routing_session_id(targets, params.get("session_id"))
+        chat_type = params.get("chat_type")
+        delete_after_run = params.get("delete_after_run")
+        timeout_seconds = params.get("timeout_seconds")
+        # work_mode 解析(严格校验:非法值由 resolve_request_work_mode 返回 BAD_REQUEST);
+        # 默认值按 controller 目标通道推断(tui→code,web/未设置→work)
+        default_channel = (
+            self._target_channel.value if self._target_channel is not None else "web"
+        )
+        work_mode, mode_err = resolve_request_work_mode(params, default_channel)
+        if mode_err is not None:
+            raise ValueError(f"invalid work_mode: {params.get('work_mode')!r}")
+        # 真实项目和非空目录由目标 AgentServer 解析，默认项目由 Gateway 本地确定。
+        raw_project_id = str(params.get("project_id") or "").strip()
+        project_dir_raw = params.get("project_dir")
+        project_dir_val = (
+            str(project_dir_raw).strip()
+            if isinstance(project_dir_raw, str) and project_dir_raw.strip()
+            else ""
+        )
+        needs_agentos_resolution = bool(project_dir_val) or not is_default_project_id(raw_project_id)
+        if needs_agentos_resolution and not allow_unresolved_project_id:
+            raise ValueError(
+                "cron project binding must be resolved by the target AgentServer"
+            )
+        if work_mode not in EXECUTION_WORK_MODES:
+            raise ValueError(f"cron is not supported for work_mode: {work_mode!r}")
+        work_mode = _DEFAULT_PROJECT_MODES.get(raw_project_id, work_mode)
+        resolved_project_id = raw_project_id or resolve_default_project_id(work_mode)
+        app_id = str(params.get("app_id") or "").strip()
+        if not await self._scheduler.project_execution_allowed(
+            resolved_project_id, user_id, group_id, bot_id
+        ):
+            raise ValueError("OPERATION_IN_PROGRESS: project execution is blocked")
+        stored_wake_offset = (
+            int(wake_offset_seconds) if wake_offset_seconds is not None else None
+        )
+        return {
+            "job_id": str(params.get("id") or "").strip() or None,
+            "name": name,
+            "cron_expr": cron_expr,
+            "timezone": timezone,
+            "enabled": enabled,
+            "wake_offset_seconds": stored_wake_offset,
+            "description": description,
+            "targets": targets,
+            "session_id": routing_sid,
+            "chat_type": chat_type,
+            "mode": mode,
+            "delete_after_run": delete_after_run,
+            "timeout_seconds": timeout_seconds,
+            "project_id": resolved_project_id,
+            "model_name": model_name,
+            "model_selection": model_selection,
+            "mcp": mcp,
+            "app_id": app_id,
+            "work_mode": work_mode,
+            "user_id": user_id,
+            "group_id": group_id,
+            "bot_id": bot_id,
+            "credential_ref": credential_ref,
+        }
+
+    async def _prepare_create_model(
+        self,
+        params: dict[str, Any],
+        *,
+        enterprise: bool,
+        auth_session: str,
+        user_id: str,
+        group_id: str,
+        bot_id: str,
+    ) -> tuple[str | None, Any, str]:
+        """解析创建时的模型与 model_selection，并返回登录模型凭据句柄。"""
+        if enterprise:
             from agent_gateway.cron.enterprise_model import (
                 resolve_enterprise_cron_model,
             )
 
-            group_id = _required_enterprise_tenant_id(params.get("group_id"))
-            bot_id = _required_enterprise_tenant_id(params.get("bot_id"))
-            user_id = _required_enterprise_tenant_id(params.get("user_id"))
             # 企业版核对当前身份在企业库里的对话模型，不读本机 config 占位名。
             model_name = await resolve_enterprise_cron_model(
                 params.get("model_name"),
@@ -747,12 +946,8 @@ class CronController:
                 user_id=user_id,
             )
             model_selection = None
-            mcp = None
             credential_ref = ""
         else:
-            group_id = normalize_tenant_id(params.get("group_id"))
-            bot_id = normalize_tenant_id(params.get("bot_id"))
-            user_id = normalize_tenant_id(params.get("user_id"))
             remote_model_rows = None
             if (
                 params.get("model_name") is not None
@@ -802,102 +997,7 @@ class CronController:
                 if model_source == CRON_MODEL_SOURCE_LOGIN
                 else ""
             )
-            # mcp：会话级 MCP 选择，随 job 落库；调度执行时注入 chat.send 的
-            # ``mcp`` 字段走 AgentServer 的 reconcile_session_mcp。只做类型
-            # 规范化（strip/去空/去重），不校验存在性（断连后 job 应降级运行）。
-            mcp = normalize_cron_job_mcp(params.get("mcp"))
-
-        targets = self._normalize_targets(raw_targets)
-
-        self._validate_schedule(cron_expr=cron_expr, timezone=timezone)
-        description = self._normalize_description(description, name)
-        wake_offset_seconds = self._clamp_wake_offset_for_upcoming_run(
-            wake_offset_seconds,
-            cron_expr=cron_expr,
-            timezone=timezone,
-        )
-
-        routing_sid = self._routing_session_id(targets, params.get("session_id"))
-        chat_type = params.get("chat_type")
-        delete_after_run = params.get("delete_after_run")
-        timeout_seconds = params.get("timeout_seconds")
-        # work_mode 解析(严格校验:非法值由 resolve_request_work_mode 返回 BAD_REQUEST);
-        # 默认值按 controller 目标通道推断(tui→code,web/未设置→work)
-        from agent_gateway.runtime.work_mode import (
-            resolve_default_project_id,
-            resolve_request_work_mode,
-        )
-
-        default_channel = (
-            self._target_channel.value if self._target_channel is not None else "web"
-        )
-        work_mode, mode_err = resolve_request_work_mode(params, default_channel)
-        if mode_err is not None:
-            raise ValueError(f"invalid work_mode: {params.get('work_mode')!r}")
-        # project_id / project_dir → project_id 解析(设计文档 §6.1 + work_mode 隔离)。
-        # A3g：项目绑定统一由入口在目标 AgentServer 完成——web/tui 经
-        # PROJECT_CRON_RESOLVE_BINDING，agent 工具经 server 侧 CronTools——
-        # controller 把结果作为不透明值持久化，gateway 本地 project_store
-        # 反查已删除。marker 缺失时仅放行无项目字段/默认项目的系统路径
-        # （proactive.tick 等）；真实 project_id/project_dir 必须先经
-        # AgentServer 解析，防止绑定被部署侧同名项目污染。
-        raw_project_id = str(params.get("project_id") or "").strip()
-        project_dir_raw = params.get("project_dir")
-        project_dir_val = (
-            str(project_dir_raw).strip()
-            if isinstance(project_dir_raw, str) and project_dir_raw.strip()
-            else ""
-        )
-        # 默认项目 ID（default/default_code）直接映射 work_mode，无需查表放行
-        is_default_project = raw_project_id in (DEFAULT_PROJECT_ID_WORK, DEFAULT_PROJECT_ID_CODE)
-        needs_agentos_resolution = bool(project_dir_val) or (
-            bool(raw_project_id) and not is_default_project
-        )
-        if needs_agentos_resolution and not allow_unresolved_project_id:
-            raise ValueError(
-                "cron project binding must be resolved by the target AgentServer"
-            )
-        caller_work_mode = str(params.get("work_mode") or "").strip()
-        if caller_work_mode in ("code", "work"):
-            work_mode = caller_work_mode
-        if work_mode not in EXECUTION_WORK_MODES:
-            raise ValueError(f"cron is not supported for work_mode: {work_mode!r}")
-        resolved_project_id = raw_project_id or resolve_default_project_id(work_mode)
-        app_id = str(params.get("app_id") or "").strip()
-        if not await self._scheduler.project_execution_allowed(
-            resolved_project_id, user_id, group_id, bot_id
-        ):
-            raise ValueError("OPERATION_IN_PROGRESS: project execution is blocked")
-        stored_wake_offset = (
-            int(wake_offset_seconds) if wake_offset_seconds is not None else None
-        )
-        job = await self._store.create_job(
-            job_id=str(params.get("id") or "").strip() or None,
-            name=name,
-            cron_expr=cron_expr,
-            timezone=timezone,
-            enabled=enabled,
-            wake_offset_seconds=stored_wake_offset,
-            description=description,
-            targets=targets,
-            session_id=routing_sid,
-            chat_type=chat_type,
-            mode=mode,
-            delete_after_run=delete_after_run,
-            timeout_seconds=timeout_seconds,
-            project_id=resolved_project_id,
-            model_name=model_name,
-            model_selection=model_selection,
-            mcp=mcp,
-            app_id=app_id,
-            work_mode=work_mode,
-            user_id=user_id,
-            group_id=group_id,
-            bot_id=bot_id,
-            credential_ref=credential_ref,
-        )
-        await self._scheduler.reload()
-        return job.to_dict()
+        return model_name, model_selection, credential_ref
 
     @_serialize_mutation
     async def update_job(
@@ -909,10 +1009,28 @@ class CronController:
         group_id: str = "",
         bot_id: str = "",
     ) -> dict[str, Any]:
-        patch = dict(patch or {})
-        allow_unresolved_project_id = bool(
-            patch.pop("_agentos_project_binding_verified", False)
+        changes = await self._prepare_update(
+            job_id, patch, user_id=user_id, group_id=group_id, bot_id=bot_id
         )
+        job = await self._store.update_job(job_id, changes)
+        return await self._reload_and_export(job)
+
+    async def _reload_and_export(self, job: CronJob) -> dict[str, Any]:
+        """写入成功后统一重载并导出；重载异常原样上抛，store 已提交不回滚，下次 reload 自愈。"""
+        await self._scheduler.reload()
+        return job.to_dict()
+
+    async def _prepare_update(
+        self,
+        job_id: str,
+        patch: dict[str, Any],
+        *,
+        user_id: str = "",
+        group_id: str = "",
+        bot_id: str = "",
+    ) -> dict[str, Any]:
+        patch = dict(patch or {})
+        binding_verified = bool(patch.pop("_agentos_project_binding_verified", False))
         # 登录会话 id（服务端专有键，见 create_job）——改选登录模型时重绑凭据。
         auth_session = str(patch.pop("_auth_session", "") or "").strip()
         # 身份只从函数参数核对，补丁改不了创建时定死的身份。
@@ -957,6 +1075,103 @@ class CronController:
                 raise ValueError(
                     "proactive.tick 是系统内部模式，由设置→主动推荐开关自动维护，不能手动修改"
                 )
+        await self._apply_update_model_patch(
+            patch,
+            enterprise=enterprise,
+            remote_model_rows=remote_model_rows,
+            auth_session=auth_session,
+            user_id=user_id,
+            group_id=group_id,
+            bot_id=bot_id,
+            existing=existing,
+        )
+        if "mcp" in patch:
+            # 显式传 null/[] 归 None（清除选择，执行时回到全局默认集）。
+            # 企业版与个人版同样保留会话级 MCP 选择。
+            patch["mcp"] = normalize_cron_job_mcp(patch.get("mcp"))
+        if "targets" in patch:
+            patch["targets"] = self._normalize_targets(patch["targets"])
+        if "cron_expr" in patch:
+            patch["cron_expr"] = normalize_cron_expr(str(patch["cron_expr"]).strip())
+        if "cron_expr" in patch or "timezone" in patch:
+            cron_expr = str(patch.get("cron_expr") or existing.cron_expr).strip()
+            timezone = str(patch.get("timezone") or existing.timezone).strip()
+            self._validate_schedule(cron_expr=cron_expr, timezone=timezone)
+        if any(
+            key in patch for key in ("wake_offset_seconds", "cron_expr", "timezone")
+        ):
+            upcoming_expr = str(patch.get("cron_expr") or existing.cron_expr).strip()
+            upcoming_tz = str(patch.get("timezone") or existing.timezone).strip()
+            current_offset = (
+                patch["wake_offset_seconds"]
+                if "wake_offset_seconds" in patch
+                else getattr(existing, "wake_offset_seconds", 0)
+            )
+            patch["wake_offset_seconds"] = self._clamp_wake_offset_for_upcoming_run(
+                current_offset,
+                cron_expr=upcoming_expr,
+                timezone=upcoming_tz or "Asia/Shanghai",
+            )
+        if "name" in patch:
+            patch["name"] = _require_cron_job_name(patch.get("name"))
+        if "description" in patch:
+            name = (
+                patch["name"]
+                if "name" in patch
+                else str(existing.name or "").strip()
+            )
+            patch["description"] = self._normalize_description(
+                str(patch.get("description") or ""), name
+            )
+
+        work_mode = existing.work_mode or DEFAULT_WEB_WORK_MODE
+        if binding_verified:
+            resolved_mode = str(patch.get("work_mode") or "").strip()
+            if resolved_mode in EXECUTION_WORK_MODES:
+                work_mode = resolved_mode
+        elif "project_id" in patch or "project_dir" in patch:
+            patch["project_id"], work_mode = _resolve_default_cron_patch(patch, work_mode)
+            patch.pop("project_dir", None)
+        elif "work_mode" in patch:
+            raise ValueError("work_mode patch requires project re-resolution via target AgentServer")
+        project_id = str(patch.get("project_id") or "").strip()
+        patch["work_mode"] = _DEFAULT_PROJECT_MODES.get(project_id, work_mode)
+
+        final_targets = str(patch.get("targets") or existing.targets).strip()
+        if "session_id" in patch:
+            patch["session_id"] = self._routing_session_id(
+                final_targets, patch.get("session_id")
+            )
+        elif "targets" in patch:
+            patch["session_id"] = self._routing_session_id(
+                final_targets, existing.session_id
+            )
+
+        if patch.get("enabled") or any(
+            key in patch for key in ("project_id", "project_dir")
+        ):
+            if not await self._scheduler.project_execution_allowed(
+                patch.get("project_id", existing.project_id),
+                user_id or getattr(existing, "user_id", "") or "",
+                group_id or getattr(existing, "group_id", "") or "",
+                bot_id or getattr(existing, "bot_id", "") or "",
+            ):
+                raise ValueError("OPERATION_IN_PROGRESS: project execution is blocked")
+        return patch
+
+    async def _apply_update_model_patch(
+        self,
+        patch: dict[str, Any],
+        *,
+        enterprise: bool,
+        remote_model_rows: Any,
+        auth_session: str,
+        user_id: str,
+        group_id: str,
+        bot_id: str,
+        existing: Any,
+    ) -> None:
+        """按原顺序就地处理更新 patch 的模型名、绑定与远端 selection 校验。"""
         if enterprise:
             from agent_gateway.cron.enterprise_model import (
                 resolve_enterprise_cron_model,
@@ -964,7 +1179,6 @@ class CronController:
 
             patch.pop("credential_ref", None)
             patch.pop("model_selection", None)
-            patch.pop("mcp", None)
             if "model_name" in patch:
                 patch["model_name"] = await resolve_enterprise_cron_model(
                     patch.get("model_name"),
@@ -1013,92 +1227,6 @@ class CronController:
                     catalog=RemoteModelCatalog(remote_model_rows)
                 ).resolve(selection)
                 patch["_model_selection_remote_validated"] = True
-        if not enterprise and "mcp" in patch:
-            # 显式传 null/[] 归 None（清除选择，执行时回到全局默认集）。
-            patch["mcp"] = normalize_cron_job_mcp(patch.get("mcp"))
-        if "targets" in patch:
-            patch["targets"] = self._normalize_targets(patch["targets"])
-        if "cron_expr" in patch:
-            patch["cron_expr"] = normalize_cron_expr(str(patch["cron_expr"]).strip())
-        if "cron_expr" in patch or "timezone" in patch:
-            cron_expr = str(patch.get("cron_expr") or existing.cron_expr).strip()
-            timezone = str(patch.get("timezone") or existing.timezone).strip()
-            self._validate_schedule(cron_expr=cron_expr, timezone=timezone)
-        if any(
-            key in patch for key in ("wake_offset_seconds", "cron_expr", "timezone")
-        ):
-            upcoming_expr = str(patch.get("cron_expr") or existing.cron_expr).strip()
-            upcoming_tz = str(patch.get("timezone") or existing.timezone).strip()
-            current_offset = (
-                patch["wake_offset_seconds"]
-                if "wake_offset_seconds" in patch
-                else getattr(existing, "wake_offset_seconds", 0)
-            )
-            patch["wake_offset_seconds"] = self._clamp_wake_offset_for_upcoming_run(
-                current_offset,
-                cron_expr=upcoming_expr,
-                timezone=upcoming_tz or "Asia/Shanghai",
-            )
-        if "name" in patch:
-            patch["name"] = _require_cron_job_name(patch.get("name"))
-        if "description" in patch:
-            name = (
-                patch["name"]
-                if "name" in patch
-                else str(existing.name or "").strip()
-            )
-            patch["description"] = self._normalize_description(
-                str(patch.get("description") or ""), name
-            )
-
-        # work_mode / project_id / project_dir 重解析:
-        # A3g：项目字段的重解析统一由入口经目标 AgentServer 完成（marker 标记），
-        # gateway 本地 project_store 反查已删除。marker 缺失的 patch 不允许
-        # 携带项目字段（必须先经 AgentServer 解析）；work_mode 单独 patch
-        # 沿用原规则拒绝（仅能伴随项目重解析生效）。
-        from agent_gateway.common.work_mode import DEFAULT_WEB_WORK_MODE
-
-        caller_work_mode = str(patch.get("work_mode") or "").strip()
-        has_project_fields = "project_id" in patch or "project_dir" in patch
-        patch_touches_binding = has_project_fields or "work_mode" in patch
-        if patch_touches_binding and not allow_unresolved_project_id:
-            if has_project_fields:
-                raise ValueError(
-                    "cron project binding must be resolved by the target AgentServer"
-                )
-            # 值本身可能合法，真正原因是 work_mode 不能脱离项目重解析单独 patch
-            raise ValueError(
-                "work_mode patch requires project re-resolution via target AgentServer"
-            )
-        patch["work_mode"] = (
-            caller_work_mode
-            if caller_work_mode in ("code", "work")
-            else (existing.work_mode or DEFAULT_WEB_WORK_MODE)
-        )
-
-        final_targets = str(patch.get("targets") or existing.targets).strip()
-        if "session_id" in patch:
-            patch["session_id"] = self._routing_session_id(
-                final_targets, patch.get("session_id")
-            )
-        elif "targets" in patch:
-            patch["session_id"] = self._routing_session_id(
-                final_targets, existing.session_id
-            )
-
-        if patch.get("enabled") or any(
-            key in patch for key in ("project_id", "project_dir")
-        ):
-            if not await self._scheduler.project_execution_allowed(
-                patch.get("project_id", existing.project_id),
-                user_id or getattr(existing, "user_id", "") or "",
-                group_id or getattr(existing, "group_id", "") or "",
-                bot_id or getattr(existing, "bot_id", "") or "",
-            ):
-                raise ValueError("OPERATION_IN_PROGRESS: project execution is blocked")
-        job = await self._store.update_job(job_id, patch)
-        await self._scheduler.reload()
-        return job.to_dict()
 
     async def delete_job(
         self,
@@ -1133,6 +1261,29 @@ class CronController:
                 await self._scheduler.stop_job_runs(job_id)
                 await self._scheduler.delete_cron_sessions(job_id, existing.user_id)
         deleted = await self._store.delete_job(job_id, force=force)
+        if deleted:
+            await self._scheduler.reload()
+        return deleted
+
+    async def purge_job(self, job_id: str) -> bool:
+        """删除一个任务，连同它正在执行的任务和会话；哪个版本都这样做。
+
+        供系统清理使用，例如账户被删除后清理它留下的任务。与 ``delete_job``
+        不同：不核对三个身份，也不保留“主动推荐”任务（那是为还能修改设置的
+        用户保留的）；企业版的 ``delete_job`` 只删除任务记录，这里照样停止
+        正在执行的任务并删除会话。返回 ``False`` 表示存储里已经没有这个任务，
+        或者存储读不到它。
+        """
+        await self._wait_for_startup()
+        existing = await self._store.get_job(job_id)
+        if existing is None:
+            return False
+        if existing.enabled:
+            await self._store.update_job(job_id, {"enabled": False})
+            await self._scheduler.reload()
+        await self._scheduler.stop_job_runs(job_id)
+        await self._scheduler.delete_cron_sessions(job_id, existing.user_id)
+        deleted = await self._store.delete_job(job_id, force=True)
         if deleted:
             await self._scheduler.reload()
         return deleted

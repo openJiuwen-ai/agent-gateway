@@ -2571,25 +2571,6 @@
   "reason": "split migrated: gateway envelope/relay/RPC contracts; runtime tools and real AgentServer WS tests remain in jiuwenswarm"
  },
  {
-  "source_path": "tests/unit_tests/gateway/test_hub_catalog_e2a.py",
-  "target_path": "tests/unit_tests/gateway/test_hub_catalog_e2a.py",
-  "category": "F",
-  "owner": "gateway",
-  "enterprise": true,
-  "tier1": true,
-  "deps": [
-   "jiuwenswarm.server.agent_http_routes",
-   "jiuwenswarm.server.app_services",
-   "jiuwenswarm.server.context",
-   "jiuwenswarm.server.control.hub_catalog_service.list_hub_equipment_catalog",
-   "jiuwenswarm.extensions.runtime_management_extension.pod_http_client",
-   "jiuwenswarm.extensions.runtime_management_extension.runtime_routed_client",
-   "jiuwenswarm.common.e2a.models"
-  ],
-  "status": "migrated",
-  "reason": "split migrated: fake send_request catalog/filter/degradation tests; real ASGI/runtime routing remains in jiuwenswarm"
- },
- {
   "source_path": "tests/unit_tests/gateway/test_im_inbound_identity.py",
   "target_path": "tests/unit_tests/gateway/test_im_inbound_identity.py",
   "category": "A",
@@ -2879,8 +2860,7 @@
    "jiuwenswarm.extensions.runtime_management_extension.pod_rest_map",
    "jiuwenswarm.common.e2a.agent_compat",
    "jiuwenswarm.common.e2a.models",
-   "jiuwenswarm.common.schema.message",
-   "jiuwenswarm.common.schema.package_allowlist"
+   "jiuwenswarm.common.schema.message"
   ],
   "status": "migrated",
   "reason": "split migrated: WS identity and enterprise repository/service tests; pod REST/server identity tests remain in jiuwenswarm"

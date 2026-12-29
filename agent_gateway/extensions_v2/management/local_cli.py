@@ -24,6 +24,7 @@ from agent_gateway.routing.e2a_proxy import fetch_agent_unary
 logger = logging.getLogger(__name__)
 
 _PACKAGE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_SYNC_POLL_SECONDS = 0.5
 
 
 async def start_local_cli(runtime: Any) -> LocalControl:
@@ -80,16 +81,7 @@ async def start_local_cli(runtime: Any) -> LocalControl:
             )
         )
         if action == "install":
-            # The AgentServer waits for this host's members; keep reconciling
-            # while it works so an install reports one result for both domains.
-            while True:
-                done, _ = await asyncio.wait({forwarding}, timeout=0.5)
-                if done:
-                    break
-                try:
-                    await runtime.sync_container_members()
-                except Exception:  # noqa: BLE001 - the forwarded request stays authoritative
-                    logger.warning("[GatewayExtensions] CLI member sync failed", exc_info=True)
+            await _sync_until_forwarded(runtime, forwarding)
         ok, payload = await forwarding
         if not ok:
             return {"ok": False, "payload": dict(payload)}
@@ -112,6 +104,31 @@ async def start_local_cli(runtime: Any) -> LocalControl:
         await control.close()
         raise
     return control
+
+
+async def _sync_until_forwarded(runtime: Any, forwarding: asyncio.Task) -> None:
+    """Reconcile members while AgentServer waits for this host's install result."""
+    try:
+        while not forwarding.done():
+            done, _ = await asyncio.wait({forwarding}, timeout=_SYNC_POLL_SECONDS)
+            if done:
+                break
+            try:
+                await runtime.sync_container_members()
+            except Exception:  # noqa: BLE001 - the forwarded request stays authoritative
+                logger.warning("[GatewayExtensions] CLI member sync failed", exc_info=True)
+    except asyncio.CancelledError:
+        # LocalControl drains the handler, but asyncio.wait does not cancel its child.
+        forwarding.cancel()
+        while not forwarding.done():
+            try:
+                await asyncio.wait({forwarding})
+            except asyncio.CancelledError:
+                continue
+        error = None if forwarding.cancelled() else forwarding.exception()
+        if error is not None:
+            logger.warning("[GatewayExtensions] CLI forwarding failed during cancellation", exc_info=error)
+        raise
 
 
 def _forward_params(action: str, params: dict[str, Any]) -> dict[str, Any]:

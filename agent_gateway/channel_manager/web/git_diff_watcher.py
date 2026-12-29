@@ -21,6 +21,7 @@ from typing import Any
 from agent_gateway.channel_manager.web.git_diff_status import (
     extract_files_from_status,
 )
+from agent_gateway.telemetry import unsampled_background_trace
 
 logger = logging.getLogger(__name__)
 
@@ -66,10 +67,15 @@ class GitDiffWatch:
     last_summary_fingerprint: str = ""
     last_files_fingerprint: str = ""
     last_detail_fingerprint: str = ""
-    wake_event: asyncio.Event = field(default_factory=asyncio.Event)
     # 连续推送失败计数:ws 已断开但 cleanup_ws 未覆盖(如断连与 add_watch 竞态
     # 产生的孤儿 watcher)时,达到阈值后自动回收,避免 watcher 泄漏
     push_failures: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _ProjectPoll:
+    task: asyncio.Task[None]
+    wake: asyncio.Event
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,7 +209,7 @@ class GitDiffWatcherRegistry:
         self._watches: dict[str, GitDiffWatch] = {}
         self._ws_watches: dict[int, set[str]] = {}
         self._project_watches: dict[str, set[str]] = {}
-        self._poll_tasks: dict[str, asyncio.Task] = {}
+        self._polls: dict[str, _ProjectPoll] = {}
         self._lock = asyncio.Lock()
         # 可选 diff 状态提供方：由 Gateway 注入（经 E2A 转发到目标 AgentServer）。
         # 未注入时回落到本地计算（仅测试 / 无 AgentServer 的上下文中使用）。
@@ -286,6 +292,25 @@ class GitDiffWatcherRegistry:
         self.commit_initial_summary(watch_id, status_dict)
         return watch
 
+    def _owned_watch(
+        self,
+        watch_id: str,
+        expected_ws: Any = None,
+        expected_project_id: str | None = None,
+    ) -> GitDiffWatch | None:
+        """返回存在且归属匹配的 watch,调用方需持有 ``_lock``。
+
+        ``expected_ws`` / ``expected_project_id`` 非空时校验归属,不匹配按不存在处理。
+        """
+        watch = self._watches.get(watch_id)
+        if watch is None:
+            return None
+        if expected_ws is not None and watch.ws is not expected_ws:
+            return None
+        if expected_project_id is not None and watch.project_id != expected_project_id:
+            return None
+        return watch
+
     async def remove_watch(
         self,
         watch_id: str,
@@ -300,10 +325,8 @@ class GitDiffWatcherRegistry:
         ``expected_ws`` 非空时校验 watch 归属,不匹配按不存在处理。
         """
         async with self._lock:
-            watch = self._watches.get(watch_id)
+            watch = self._owned_watch(watch_id, expected_ws)
             if watch is None:
-                return None
-            if expected_ws is not None and watch.ws is not expected_ws:
                 return None
             if scope == "all":
                 self._remove_watch_internal(watch_id)
@@ -335,15 +358,8 @@ class GitDiffWatcherRegistry:
         交叉项目订阅导致首次快照与后续事件错配。
         """
         async with self._lock:
-            watch = self._watches.get(watch_id)
+            watch = self._owned_watch(watch_id, expected_ws, expected_project_id)
             if watch is None:
-                return None
-            if expected_ws is not None and watch.ws is not expected_ws:
-                return None
-            if (
-                expected_project_id is not None
-                and watch.project_id != expected_project_id
-            ):
                 return None
             watch.files_source = source
             watch.last_files_fingerprint = ""
@@ -361,15 +377,8 @@ class GitDiffWatcherRegistry:
     ) -> GitDiffFilesState | None:
         """Capture files subscription state before a tentative update."""
         async with self._lock:
-            watch = self._watches.get(watch_id)
+            watch = self._owned_watch(watch_id, expected_ws, expected_project_id)
             if watch is None:
-                return None
-            if expected_ws is not None and watch.ws is not expected_ws:
-                return None
-            if (
-                expected_project_id is not None
-                and watch.project_id != expected_project_id
-            ):
                 return None
             return GitDiffFilesState(
                 files_source=watch.files_source,
@@ -389,10 +398,8 @@ class GitDiffWatcherRegistry:
         ``update_files_with_restore``,内部自动管理 snapshot/restore。
         """
         async with self._lock:
-            watch = self._watches.get(watch_id)
+            watch = self._owned_watch(watch_id, expected_ws)
             if watch is None:
-                return
-            if expected_ws is not None and watch.ws is not expected_ws:
                 return
             watch.files_source = state.files_source
             watch.last_files_fingerprint = state.last_files_fingerprint
@@ -465,15 +472,8 @@ class GitDiffWatcherRegistry:
         交叉项目订阅导致首次快照与后续事件错配。
         """
         async with self._lock:
-            watch = self._watches.get(watch_id)
+            watch = self._owned_watch(watch_id, expected_ws, expected_project_id)
             if watch is None:
-                return None
-            if expected_ws is not None and watch.ws is not expected_ws:
-                return None
-            if (
-                expected_project_id is not None
-                and watch.project_id != expected_project_id
-            ):
                 return None
             watch.detail_source = source
             watch.detail_files = set(files)
@@ -491,15 +491,8 @@ class GitDiffWatcherRegistry:
     ) -> GitDiffDetailState | None:
         """Capture detail subscription state before a tentative update."""
         async with self._lock:
-            watch = self._watches.get(watch_id)
+            watch = self._owned_watch(watch_id, expected_ws, expected_project_id)
             if watch is None:
-                return None
-            if expected_ws is not None and watch.ws is not expected_ws:
-                return None
-            if (
-                expected_project_id is not None
-                and watch.project_id != expected_project_id
-            ):
                 return None
             return GitDiffDetailState(
                 detail_source=watch.detail_source,
@@ -520,10 +513,8 @@ class GitDiffWatcherRegistry:
         ``update_detail_with_restore``,内部自动管理 snapshot/restore。
         """
         async with self._lock:
-            watch = self._watches.get(watch_id)
+            watch = self._owned_watch(watch_id, expected_ws)
             if watch is None:
-                return
-            if expected_ws is not None and watch.ws is not expected_ws:
                 return
             watch.detail_source = state.detail_source
             watch.detail_files = set(state.detail_files)
@@ -580,8 +571,16 @@ class GitDiffWatcherRegistry:
         """
         if not self._project_watches.get(project_id):
             return
-        self._ensure_poll_task(project_id)
-        self._wake_project(project_id)
+        poll = self._polls.get(project_id)
+        if poll is None or poll.task.done():
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            wake = asyncio.Event()
+            poll = _ProjectPoll(loop.create_task(self._poll_loop(project_id, wake)), wake)
+            self._polls[project_id] = poll
+        poll.wake.set()
 
     def seed_summary_fingerprint(
         self, watch_id: str, status_dict: dict[str, Any],
@@ -687,51 +686,19 @@ class GitDiffWatcherRegistry:
         self.mark_dirty(watch.project_id, watch_id=watch_id)
 
     def cleanup_ws(self, ws: Any) -> None:
-        """清理该连接下所有 watcher(设计文档 §4.2.0 / §5.2.4)。
-
-        断连时调用,避免 watcher 仍继续轮询推送。
-        同步方法:在 event loop 内序列化执行,dict 遍历使用 ``list()`` 快照,
-        写入操作与持锁的 ``add_watch``/``remove_watch`` 可能交错但不会
-        导致迭代异常(dict size 变更已被 ``list()`` 快照规避)。
-        """
-        ws_id = id(ws)
-        watch_ids: set[str] = set()
-        for wid in list(self._ws_watches.get(ws_id, set())):
-            watch_ids.add(wid)
-        self._ws_watches.pop(ws_id, None)
-        for watch_id in watch_ids:
-            watch = self._watches.pop(watch_id, None)
-            if watch is not None:
-                pid = watch.project_id
-                pw = self._project_watches.get(pid)
-                if pw is not None:
-                    pw.discard(watch_id)
-                    if not pw:
-                        self._project_watches.pop(pid, None)
-                        self._cancel_poll_task(pid)
+        """断连时移除该连接的订阅，保留仍有其他订阅的项目轮询。"""
+        # 先摘下整组索引，逐条移除时就不会修改正在遍历的集合。
+        for watch_id in self._ws_watches.pop(id(ws), ()):
+            self._remove_watch_internal(watch_id)
 
     def cleanup_project(self, project_id: str) -> None:
-        """清理该项目下所有 watcher(设计文档 §4.1.4 / §4.2.0)。
-
-        隐藏/删除项目时调用。同步方法,与 ``cleanup_ws`` 一样依赖 ``list()``
-        快照规避 dict 迭代期间 size 变更,与持锁的 add/remove/update 可能交错
-        但不破坏结构。
-        """
-        watch_ids = list(self._project_watches.get(project_id, set()))
-        for watch_id in watch_ids:
-            watch = self._watches.pop(watch_id, None)
-            if watch is not None:
-                ws_id = id(watch.ws)
-                ws_set = self._ws_watches.get(ws_id)
-                if ws_set is not None:
-                    ws_set.discard(watch_id)
-                    if not ws_set:
-                        self._ws_watches.pop(ws_id, None)
-        self._project_watches.pop(project_id, None)
+        """隐藏或删除项目时移除其所有连接的订阅，并停止项目轮询。"""
+        for watch_id in self._project_watches.pop(project_id, ()):
+            self._remove_watch_internal(watch_id)
         self._cancel_poll_task(project_id)
 
     def _remove_watch_internal(self, watch_id: str) -> GitDiffWatch | None:
-        """从所有索引中移除 watcher(调用方需持锁)。"""
+        """从剩余索引中移除订阅；调用方持锁或在事件循环内同步清理。"""
         watch = self._watches.pop(watch_id, None)
         if watch is None:
             return None
@@ -750,42 +717,16 @@ class GitDiffWatcherRegistry:
                 self._cancel_poll_task(pid)
         return watch
 
-    def _ensure_poll_task(self, project_id: str) -> None:
-        """确保该 project 的轮询任务已启动。"""
-        if project_id in self._poll_tasks:
-            existing = self._poll_tasks[project_id]
-            if not existing.done():
-                return
-            # 已完成的任务清理后重新创建
-            self._poll_tasks.pop(project_id, None)
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            # 没有运行中的事件循环(测试环境),跳过
-            return
-        task = loop.create_task(self._poll_loop(project_id))
-        self._poll_tasks[project_id] = task
-
     def _cancel_poll_task(self, project_id: str) -> None:
         """取消并移除该 project 的轮询任务。"""
-        task = self._poll_tasks.pop(project_id, None)
-        if task is not None and not task.done():
-            task.cancel()
+        poll = self._polls.pop(project_id, None)
+        if poll is not None and not poll.task.done():
+            poll.task.cancel()
 
     def shutdown(self) -> None:
         """取消所有轮询任务,释放后台资源(供单例重置/进程退出时调用)。"""
-        for project_id in list(self._poll_tasks.keys()):
+        for project_id in list(self._polls):
             self._cancel_poll_task(project_id)
-
-    def _wake_project(self, project_id: str) -> None:
-        """唤醒该 project 所有 watcher 的 wake_event。"""
-        watch_ids = self._project_watches.get(project_id, set())
-        if not watch_ids:
-            return
-        for wid in watch_ids:
-            watch = self._watches.get(wid)
-            if watch is not None:
-                watch.wake_event.set()
 
     def _get_watches_for_project(self, project_id: str) -> list[GitDiffWatch]:
         """获取该 project 的所有活跃 watcher(快照)。"""
@@ -797,17 +738,21 @@ class GitDiffWatcherRegistry:
                 result.append(watch)
         return result
 
-    async def _poll_loop(self, project_id: str) -> None:
+    def _is_active(self, watch: GitDiffWatch) -> bool:
+        """共享轮询跨过等待点后，快照中的订阅可能已被退订或清理。"""
+        return self._watches.get(watch.watch_id) is watch
+
+    async def _poll_loop(self, project_id: str, wake: asyncio.Event) -> None:
         """每个 project_id 一个轮询任务,共享 diff 计算。
 
         逻辑:
           1. 收集该 project 的所有 watcher;无 watcher 则退出
-          2. 调用 DiffStatusService 计算完整 diff(include_files=True, include_hunks=True)
+          2. 按订阅需求向 AgentServer 请求 diff
           3. 对每个 watcher:
              a. summary fingerprint 变化 → 推送 diff_changed
              b. files_source 存在且 files fingerprint 变化 → 推送 diff_files_changed
              c. detail_source 存在且 detail fingerprint 变化 → 推送 diff_detail_changed
-          4. 等待 wake_event 或 POLL_INTERVAL_SEC 超时
+          4. 等待项目唤醒或 POLL_INTERVAL_SEC 超时
         """
         logger.debug("[GitDiffWatcher] poll loop started for project=%s", project_id)
         consecutive_errors = 0
@@ -820,39 +765,18 @@ class GitDiffWatcherRegistry:
                         project_id,
                     )
                     return
-                wake_events = [w.wake_event for w in watches]
-                await self._compute_and_push(project_id, watches)
+                with unsampled_background_trace("gw.git.diff.poll", channel="web"):
+                    await self._compute_and_push(project_id, watches)
                 consecutive_errors = 0
-                # 等待:任一 wake_event set 或超时(取消 pending 避免任务泄漏)
-                wake_tasks = [asyncio.ensure_future(e.wait()) for e in wake_events]
                 try:
-                    done, pending = await asyncio.wait(
-                        wake_tasks,
-                        timeout=POLL_INTERVAL_SEC,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for task in pending:
-                        task.cancel()
-                    if pending:
-                        # 等待取消完成,避免 "Task was destroyed but it is pending" 警告
-                        await asyncio.gather(*pending, return_exceptions=True)
-                    # debounce:被 wake_event 唤醒(非超时)时,短暂等待合并连续 mark_dirty。
-                    # 连续 switch_branch / 文件保存等场景下,上游可能短时间内多次 mark_dirty,
-                    # 直接重算会触发密集 Git 子进程。此处等待 DEBOUNCE_SEC 后 consume 所有
-                    # pending wake_event,确保下一轮只计算一次。超时(无唤醒)路径无需 debounce。
-                    if done:
-                        await asyncio.sleep(DEBOUNCE_SEC)
-                except asyncio.CancelledError:
-                    for task in wake_tasks:
-                        task.cancel()
-                    await asyncio.gather(*wake_tasks, return_exceptions=True)
-                    raise
-                except RuntimeError:
-                    for task in wake_tasks:
-                        task.cancel()
-                    await asyncio.gather(*wake_tasks, return_exceptions=True)
-                for w in watches:
-                    w.wake_event.clear()
+                    async with asyncio.timeout(POLL_INTERVAL_SEC):
+                        await wake.wait()
+                except TimeoutError:
+                    pass
+                else:
+                    await asyncio.sleep(DEBOUNCE_SEC)
+                # 下一轮覆盖此前全部唤醒，包括新订阅和与超时同时到达的标记。
+                wake.clear()
             except asyncio.CancelledError:
                 logger.debug(
                     "[GitDiffWatcher] poll loop cancelled for project=%s",
@@ -1008,7 +932,10 @@ class GitDiffWatcherRegistry:
         for watch in watches:
             session_groups.setdefault(watch.session_id, []).append(watch)
 
-        for session_id, group_watches in session_groups.items():
+        for session_id, group in session_groups.items():
+            group_watches = [watch for watch in group if self._is_active(watch)]
+            if not group_watches:
+                continue
             last_turn_need_files = any(
                 w.files_source == "last_turn"
                 or (w.detail_source == "last_turn" and w.detail_files)
@@ -1046,7 +973,11 @@ class GitDiffWatcherRegistry:
                     status_dict["session_id"] = session_id
                     status_dict["last_turn"] = None
 
+            # 同一轮、同一会话共用状态快照，按来源只对文件列表排序、序列化一次。
+            file_fingerprints: dict[str, str] = {}
             for watch in group_watches:
+                if not self._is_active(watch):
+                    continue
                 summary_fp = _summary_fingerprint(
                     status_dict, include_last_turn=watch.include_last_turn,
                 )
@@ -1055,17 +986,22 @@ class GitDiffWatcherRegistry:
                     await self._push_diff_changed(
                         watch, status_dict, summary_fp, revision,
                     )
+                    if not self._is_active(watch):
+                        continue
 
-                if watch.files_source:
-                    files_dict = extract_files_from_status(
-                        status_dict, watch.files_source
-                    )
-                    files_fp = _files_fingerprint(files_dict)
+                source = watch.files_source
+                if source:
+                    files_dict = extract_files_from_status(status_dict, source)
+                    if source not in file_fingerprints:
+                        file_fingerprints[source] = _files_fingerprint(files_dict)
+                    files_fp = file_fingerprints[source]
                     if files_fp != watch.last_files_fingerprint:
                         watch.last_files_fingerprint = files_fp
                         await self._push_files_changed(
                             watch, status_dict, files_dict, files_fp, revision,
                         )
+                        if not self._is_active(watch):
+                            continue
 
                 if watch.detail_source and watch.detail_files:
                     files_dict = extract_files_from_status(
@@ -1074,6 +1010,8 @@ class GitDiffWatcherRegistry:
                     detail_fp = _detail_fingerprint(files_dict, watch.detail_files)
                     if detail_fp != watch.last_detail_fingerprint:
                         watch.last_detail_fingerprint = detail_fp
+                        # 详情事件直接传递原始文件条目，出站处理后不能再假定条目未变。
+                        file_fingerprints.pop(watch.detail_source, None)
                         await self._push_detail_changed(
                             watch, status_dict, files_dict, detail_fp, revision,
                         )
@@ -1292,6 +1230,8 @@ class GitDiffWatcherRegistry:
             "retryable": bool(_attr("retryable", True)),
         }
         for watch in watches:
+            if not self._is_active(watch):
+                continue
             payload = {
                 "watch_id": watch.watch_id,
                 "project_id": project_id,

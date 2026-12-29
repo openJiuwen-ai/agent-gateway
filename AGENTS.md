@@ -18,7 +18,7 @@ agent-gateway 是 AgentServer 的渠道/协议前置网关（Python 包 `agent_g
 - `application/`、`startup/`、`transport/`：装配根、分阶段启停与 uvicorn 监听。
 - `routing/`、`southbound/`：协议运行时、E2A 代理与南向内部契约。
 - `channel_manager/`、`im_pipeline/`、`message_handler/`：渠道抽象与 IM/消息管道。
-- `cron/`、`heartbeat/`、`config_poll/`、`runtime/`：定时任务、心跳代理、配置轮询。
+- `cron/`（含 `domain/`、`storage/`、`delivery/` 子包）、`heartbeat/`、`config_poll/`、`runtime/`：定时任务、心跳代理、配置轮询；cron 业务模型与存储实现不再放在 `runtime/cron/`。
 - `storage/`、`storage_assembly/`、`config/`：存储屏蔽层、按 edition 装配与配置 Repository。
 - `auth/`、`enterprise/`：OAuth/会话凭据、企业平面与 edition 闸门。
 - `extensions/`、`extensions_v2/`：V1 扩展资产与 V2 扩展运行时。
@@ -35,6 +35,14 @@ agent-gateway 是 AgentServer 的渠道/协议前置网关（Python 包 `agent_g
   surface in `__init__.py`, and nearby tests/examples.
 - Prefer small, targeted diffs. Do not refactor unrelated areas
   opportunistically.
+
+## Maintenance Scope
+
+- TUI 已停止维护。除非用户明确要求，需求分析、设计、开发和测试验收默认不包含 TUI 新功能适配，
+  检视时不将 TUI 未与 Web 等渠道同步新增能力视为遗漏。此规则不适用于 CLI。
+- 保留现有 TUI 实现，不因停止维护而删除或重构，也不为新需求增加 TUI 专属兼容逻辑。
+  共享协议、公共组件和其他渠道仍须遵守既有契约与回归测试要求。
+- 历史设计、spec 和开发记录中的 TUI 描述不代表后续功能需要同步适配。
 
 ## Core Boundaries
 

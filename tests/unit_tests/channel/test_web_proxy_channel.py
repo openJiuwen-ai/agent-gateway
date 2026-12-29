@@ -7,16 +7,22 @@ from __future__ import annotations
 import asyncio
 import gzip
 import socket
+import ssl
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
+from unittest.mock import AsyncMock
 
 import aiohttp
 import httpx
 import pytest
 from aiohttp import web
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from starlette.requests import ClientDisconnect
 from yarl import URL
 
+from agent_gateway import telemetry
 from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.protocol.web_proxy import (
     web_proxy_listen,
@@ -398,7 +404,7 @@ async def test_web_proxy_refreshes_missing_token_with_refresh_cookie() -> None:
     iam = _FakeIamClient(user_id="u1", token="fresh-token")
     channel = _proxy_channel(resolver=lambda *_a, **_k: None, iam=iam)
     try:
-        user_id, token = await _authenticate_web_proxy(
+        user_id, token, _iam_user_id = await _authenticate_web_proxy(
             channel,
             path="/?user_id=u1",
             headers={"Cookie": "refresh_token=refresh-good"},
@@ -421,7 +427,7 @@ async def test_web_proxy_retries_invalid_token_without_old_query_token() -> None
     iam = _FakeIamClient(user_id="u1", token="fresh-token")
     channel = _proxy_channel(resolver=lambda *_a, **_k: None, iam=iam)
     try:
-        user_id, token = await _authenticate_web_proxy(
+        user_id, token, _iam_user_id = await _authenticate_web_proxy(
             channel,
             path="/?access_token=expired&user_id=u1",
             headers={"Cookie": "access_token=expired; refresh_token=refresh-good"},
@@ -502,10 +508,10 @@ async def test_web_proxy_refresh_locks_are_per_refresh_token() -> None:
             ),
             timeout=1,
         )
-        assert fast_result == ("fast", "fresh-fast")
+        assert fast_result == ("fast", "fresh-fast", "fast")
         gate.set()
         slow_result = await asyncio.wait_for(slow_task, timeout=1)
-        assert slow_result == ("slow", "fresh-slow")
+        assert slow_result == ("slow", "fresh-slow", "slow")
     finally:
         gate.set()
         await slow_task
@@ -739,9 +745,172 @@ async def test_webchannel_does_not_mount_agent_prefix() -> None:
     assert resp.status_code == 404
 
 
+@pytest.fixture
+async def proxy_spans(request, monkeypatch):
+    monkeypatch.setattr(telemetry, "_runtime", None)
+    if not getattr(request, "param", True):
+        yield None
+        return
+    monkeypatch.delenv("OTEL_ENABLED", raising=False)
+    monkeypatch.delenv("OTEL_TRACES_SAMPLER", raising=False)
+    runtime = telemetry.configure_gateway_telemetry({"telemetry": {"enabled": True, "exporter": "none"}})
+    sink = InMemorySpanExporter()
+    runtime.provider.add_span_processor(SimpleSpanProcessor(sink))
+    try:
+        yield sink
+    finally:
+        await telemetry.shutdown_gateway_telemetry()
+
+
+def _assert_proxy_outcome(span, status: int, outcome: str) -> None:
+    assert span.name == "gw.web_proxy.request"
+    assert span.attributes["http.response.status_code"] == status
+    assert span.attributes["gateway.outcome"] == outcome
+
+
+@pytest.mark.asyncio
+async def test_proxy_browser_assets_propagate_unsampled_context_without_an_inbound_trace(proxy_spans) -> None:
+    async def upstream(request: web.Request) -> web.Response:
+        return web.Response(text=request.headers["traceparent"])
+
+    async with _proxied_upstream(upstream) as ctx:
+        for extra in ({}, {"tracestate": "vendor=k"}, {"traceparent": "invalid"}):
+            headers = {"Sec-Fetch-Dest": "image", **extra}
+            response = await ctx.client.get("/logo?user_id=u1", headers=headers)
+            assert response.text.endswith("-00")
+            assert not proxy_spans.get_finished_spans()
+        headers["traceparent"] = f"00-{'e' * 32}-{'b' * 16}-01"
+        response = await ctx.client.get("/logo?user_id=u1", headers=headers)
+        span, = proxy_spans.get_finished_spans()
+        assert response.text == f"00-{'e' * 32}-{span.context.span_id:016x}-01"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["complete", "disconnect", "send_error"])
+async def test_proxy_sse_keeps_trace_and_lease_until_stream_ends(proxy_spans, mode) -> None:
+    disconnect = mode != "complete"
+    started = asyncio.Event()
+    release_body = asyncio.Event()
+    chunks = []
+
+    async def upstream(request: web.Request) -> web.StreamResponse:
+        stream = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await stream.prepare(request)
+        await release_body.wait()
+        if not disconnect:
+            await stream.write(b"data: hello\n\n")
+        return stream
+
+    async def receive():
+        await started.wait()
+        if not disconnect:
+            await asyncio.Future()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        assert not proxy_spans.get_finished_spans()
+        assert not ctx.releases
+        if message["type"] == "http.response.start":
+            assert message["status"] == 200
+            started.set()
+            if mode == "send_error":
+                raise OSError("peer closed")
+            if not disconnect:
+                release_body.set()
+        else:
+            chunks.append(message["body"])
+
+    async with _proxied_upstream(upstream, with_releaser=True) as ctx:
+        app = build_agent_port_app(ctx.channel, "openclaw")
+        scope = {
+            "type": "http", "asgi": {"spec_version": "2.3"}, "method": "GET", "scheme": "http",
+            "path": "/stream", "headers": [(b"host", b"test")], "query_string": b"user_id=u1",
+        }
+        try:
+            if mode == "send_error":
+                scope["asgi"]["spec_version"] = "2.4"
+                with pytest.raises(ClientDisconnect):
+                    await asyncio.wait_for(app(scope, receive, send), 5)
+            else:
+                await asyncio.wait_for(app(scope, receive, send), 5)
+            assert started.is_set()
+            assert b"".join(chunks) == (b"" if disconnect else b"data: hello\n\n")
+            assert ctx.releases == [("u1", "openclaw")]
+            span, = proxy_spans.get_finished_spans()
+            _assert_proxy_outcome(span, 200, "cancelled" if disconnect else "success")
+            assert telemetry.current_request_trace() is None
+        finally:
+            release_body.set()
+
+
+@pytest.mark.asyncio
+async def test_port_http_traces_each_concurrent_request_until_upstream_response(proxy_spans) -> None:
+    # Inbound headers, upstream status, expected trace ID (None = generated), parent ID.
+    cases = {
+        "/": ({}, 200, None, None),
+        "/api/items": ({"X-Trace-Id": "a" * 32}, 500, "a" * 32, None),
+        "/api/info": ({"TraceParent": f"00-{'c' * 32}-{'b' * 16}-03"}, 200, "c" * 32, "b" * 16),
+        "/api/update": ({"trace_id": "d" * 32}, 502, "d" * 32, None),
+    }
+    barrier = asyncio.Barrier(len(cases))
+    premature = []
+
+    async def upstream(request: web.Request) -> web.Response:
+        # No request can have finished before all four reach the upstream.
+        premature.extend(proxy_spans.get_finished_spans())
+        await asyncio.wait_for(barrier.wait(), 5)
+        _, status, _, _ = cases[request.path]
+        return web.json_response(request.headers.getall("traceparent", []), status=status)
+
+    async with _proxied_upstream(upstream) as ctx:
+        responses = await asyncio.gather(*[
+            ctx.client.get(path, params={"user_id": "u1"}, headers=headers)
+            for path, (headers, _, _, _) in cases.items()
+        ])
+    assert not premature
+    spans = {f"{s.context.span_id:016x}": s for s in proxy_spans.get_finished_spans()}
+    assert len(spans) == len(cases)
+    assert len({s.context.trace_id for s in spans.values()}) == len(cases)
+    for response in responses:
+        _, status, expected_trace, expected_parent = cases[response.request.url.path]
+        assert response.status_code == status
+        parent, = response.json()
+        version, trace_id, span_id, flags = parent.split("-")
+        span = spans.pop(span_id)
+        assert (version, trace_id, flags) == ("00", f"{span.context.trace_id:032x}", "01")
+        assert (f"{span.parent.span_id:016x}" if span.parent else None) == expected_parent
+        if expected_trace is not None:
+            assert trace_id == expected_trace
+        _assert_proxy_outcome(span, status, "failed" if status >= 500 else "success")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flags,expected", [("01", "01"), ("00", "00"), ("02", "00")])
+async def test_traced_proxy_preserves_correlation_and_sampling(proxy_spans, flags, expected) -> None:
+    headers = {"tracestate": "vendor=k", "X-Trace-Id": "legacy-id", "trace_id": "app-id"}
+
+    async def upstream(request: web.Request) -> web.Response:
+        return web.json_response({key: request.headers.get(key) for key in (*headers, "traceparent")})
+
+    async with _proxied_upstream(upstream) as ctx:
+        parent = f"00-{'a' * 32}-{'b' * 16}-{flags}"
+        response = await ctx.client.get("/?user_id=u1", headers={**headers, "traceparent": parent})
+    forwarded = response.json()
+    version, trace_id, span_id, sampled = forwarded.pop("traceparent").split("-")
+    assert forwarded == headers
+    assert (version, trace_id, sampled) == ("00", "a" * 32, expected)
+    if sampled == "01":
+        span, = proxy_spans.get_finished_spans()
+        assert span_id == f"{span.context.span_id:016x}"
+    else:
+        assert not proxy_spans.get_finished_spans()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("flags,expected", [("03", "01"), ("02", "00"), ("01", "01"), ("00", "00"), (None, None)])
-async def test_port_http_preserves_caller_trace_and_sampling(flags, expected) -> None:
+async def test_port_http_preserves_caller_trace_and_sampling(flags, expected, monkeypatch) -> None:
+    monkeypatch.setattr(telemetry, "_runtime", None)
+
     async def upstream(request: web.Request) -> web.Response:
         return web.json_response({
             key: request.headers.get(key) for key in ("traceparent", "tracestate", "X-Trace-Id")
@@ -839,7 +1008,7 @@ async def test_port_http_returns_upstream_redirect_without_following() -> None:
 
 
 @pytest.mark.asyncio
-async def test_http_proxy_upstream_header_timeout_releases(monkeypatch) -> None:
+async def test_http_proxy_upstream_header_timeout_releases(monkeypatch, proxy_spans) -> None:
     async def upstream_handler(request: web.Request) -> web.Response:
         await asyncio.sleep(2)
         return web.Response(text="late")
@@ -852,6 +1021,8 @@ async def test_http_proxy_upstream_header_timeout_releases(monkeypatch) -> None:
     ) as ctx:
         resp = await ctx.client.get("/?user_id=u1")
         assert resp.status_code == 504
+        span, = proxy_spans.get_finished_spans()
+        _assert_proxy_outcome(span, 504, "timeout")
         deadline = asyncio.get_running_loop().time() + 1.0
         while not ctx.releases and asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(0.01)
@@ -859,7 +1030,7 @@ async def test_http_proxy_upstream_header_timeout_releases(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_http_proxy_upstream_body_timeout_releases(monkeypatch) -> None:
+async def test_http_proxy_upstream_body_timeout_releases(monkeypatch, proxy_spans) -> None:
     async def upstream_handler(request: web.Request) -> web.StreamResponse:
         response = web.StreamResponse(headers={"Content-Type": "text/plain"})
         await response.prepare(request)
@@ -878,6 +1049,8 @@ async def test_http_proxy_upstream_body_timeout_releases(monkeypatch) -> None:
     ) as ctx:
         resp = await ctx.client.get("/?user_id=u1")
         assert resp.status_code == 504
+        span, = proxy_spans.get_finished_spans()
+        _assert_proxy_outcome(span, 504, "timeout")
         deadline = asyncio.get_running_loop().time() + 1.0
         while not ctx.releases and asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(0.01)
@@ -964,32 +1137,38 @@ async def test_port_http_preserves_multipart_content_type_boundary() -> None:
 
 
 @pytest.mark.asyncio
-async def test_port_keeps_access_token_and_passes_upstream_set_cookie() -> None:
+@pytest.mark.parametrize("proxy_spans", [False, True], indirect=True, ids=["transparent", "traced"])
+@pytest.mark.parametrize("cookies", [
+    ("access_token=iam; dsh_session=abc", "user_id=u1"),
+    ("access_token=iam; dsh_session=abc; user_id=u1",),
+], ids=["split", "combined"])
+async def test_port_keeps_access_token_and_passes_upstream_set_cookie(proxy_spans, cookies) -> None:
     captured: dict[str, Any] = {}
 
     async def upstream_handler(request: web.Request) -> web.Response:
         captured["host"] = request.headers.get("Host", "")
-        captured["cookie"] = request.headers.get("Cookie", "")
+        captured["cookies"] = request.headers.getall("Cookie", [])
+        captured["parents"] = request.headers.getall("traceparent", [])
         resp = web.Response(text="ok", content_type="text/html")
         resp.headers["Set-Cookie"] = "dsh_session=abc; Path=/; HttpOnly"
         return resp
 
     async with _proxied_upstream(upstream_handler) as ctx:
-        resp = await ctx.client.get(
-            "/?user_id=u1",
-            headers={
-                "Host": "203.0.113.9:19101",
-                "Cookie": "access_token=iam; dsh_session=abc",
-            },
-        )
+        headers = [("Host", "203.0.113.9:19101")]
+        headers.extend(("Cookie", value) for value in cookies)
+        resp = await ctx.client.get("/?user_id=u1", headers=headers)
         assert resp.status_code == 200
+        if proxy_spans is None:
+            assert not captured["parents"]
+        else:
+            span, = proxy_spans.get_finished_spans()
+            assert captured["parents"] == [f"00-{span.context.trace_id:032x}-{span.context.span_id:016x}-01"]
         # Browser Host is passed through (not rewritten to the upstream addr),
         # so an agent's Host/Origin check (e.g. DSH) sees the public authority.
         assert captured["host"] == "203.0.113.9:19101"
         # access_token is forwarded for the DSH kb-service proxy; the agent's
         # own cookie is kept too.
-        assert "access_token=iam" in captured["cookie"]
-        assert "dsh_session=abc" in captured["cookie"]
+        assert captured["cookies"] == ["access_token=iam; dsh_session=abc"]
         # Agent's own Set-Cookie is passed through to the browser.
         set_cookies = resp.headers.get_list("set-cookie")
         assert any("dsh_session=abc" in value for value in set_cookies)
@@ -1223,12 +1402,15 @@ async def test_3rdagent_web_auth_puts_token_in_url_not_log_fields() -> None:
 
 
 @pytest.mark.asyncio
-async def test_port_ws_proxy_pumps_text() -> None:
+@pytest.mark.parametrize("proxy_spans", [False, True], indirect=True, ids=["transparent", "traced"])
+async def test_port_ws_proxy_pumps_text(proxy_spans) -> None:
     prefix = f"00-{'c' * 32}-{'d' * 16}-"
     handshakes = []
+    cookies = []
 
     async def upstream_ws(request: web.Request) -> web.WebSocketResponse:
         handshakes.append(request.headers.get("traceparent"))
+        cookies.append(request.headers.getall("Cookie", []))
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         async for msg in ws:
@@ -1271,13 +1453,24 @@ async def test_port_ws_proxy_pumps_text() -> None:
         async with aiohttp.ClientSession() as session:
             async with session.ws_connect(
                 f"http://127.0.0.1:{port}/ws?user_id=u1",
-                headers={"Origin": "http://127.0.0.1:19107", "traceparent": prefix + "03"},
+                headers=[
+                    ("Origin", "http://127.0.0.1:19107"), ("traceparent", prefix + "03"),
+                    ("Cookie", "app=ok"), ("Cookie", "user_id=u1"),
+                ],
             ) as ws:
-                assert handshakes == [prefix + "01"]
                 await ws.send_str("ping")
                 msg = await ws.receive()
                 assert msg.type == aiohttp.WSMsgType.TEXT
                 assert msg.data == "echo:ping"
+                assert cookies == [["app=ok"]]
+                if proxy_spans is None:
+                    assert handshakes == [prefix + "01"]
+                else:
+                    # The handshake must be exported while the tunnel is still open.
+                    span, = proxy_spans.get_finished_spans()
+                    assert span.parent.span_id == int("d" * 16, 16)
+                    assert handshakes == [f"00-{'c' * 32}-{span.context.span_id:016x}-01"]
+                    _assert_proxy_outcome(span, 101, "success")
         deadline = asyncio.get_running_loop().time() + 1.0
         while not releases and asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(0.01)
@@ -1339,7 +1532,7 @@ async def test_ws_proxy_logs_bundle_summary_not_full_path(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_ws_proxy_upstream_handshake_timeout_releases(monkeypatch) -> None:
+async def test_ws_proxy_upstream_handshake_timeout_releases(monkeypatch, proxy_spans) -> None:
     async def upstream_handler(request: web.Request) -> web.Response:
         await asyncio.sleep(2)
         return web.Response(text="not a websocket")
@@ -1374,6 +1567,9 @@ async def test_ws_proxy_upstream_handshake_timeout_releases(monkeypatch) -> None
         while not releases and asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(0.01)
         assert ("u1", "openclaw") in releases
+        span, = proxy_spans.get_finished_spans()
+        assert span.name == "gw.web_proxy.request"
+        assert span.attributes["gateway.outcome"] == "timeout"
     finally:
         await _close_manager(channel)
         await runner.cleanup()
@@ -1404,6 +1600,71 @@ async def test_3rdagent_web_not_registered_and_not_listening() -> None:
         assert sent[-1]["payload"]["port"] == 19107
     finally:
         await _close_manager(channel)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tls, scheme", [(False, "http"), (True, "https")])
+async def test_registered_web_port_advertises_listener_scheme(
+    tls: bool, scheme: str, unused_tcp_port: int,
+) -> None:
+    channel = _proxy_channel(resolver=AsyncMock(return_value="http://upstream/"), auth_enabled=False)
+    channel.web_proxy_config.advertise_host = "gateway.example"
+    if tls:
+        channel.config.ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        channel.config.web_proxy_listener_ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    port = unused_tcp_port
+    sent = _capture_send(channel)
+    try:
+        manager = await _listen(channel, {"dsh": port})
+        assert manager.port_for("dsh") == port
+        await handle_3rdagent_web(channel, _FakeWs("/ws"), "1", {"agent_type": "dsh"}, user_id="alice")
+        assert sent[-1]["payload"]["url"] == f"{scheme}://gateway.example:{port}/?user_id=alice"
+    finally:
+        await _close_manager(channel)
+
+
+def _tls_proxy_channel() -> WebChannel:
+    channel = _proxy_channel(resolver=None, auth_enabled=False)
+    channel.config.ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    channel.config.web_proxy_listener_ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    return channel
+
+
+@pytest.mark.asyncio
+async def test_cancelling_registry_removal_releases_all_web_ports(unused_tcp_port_factory) -> None:
+    channel = _tls_proxy_channel()
+    ports = {name: unused_tcp_port_factory() for name in ("dsh", "other")}
+    manager = await _listen(channel, ports)
+    try:
+        assert all(manager.port_for(name) == port for name, port in ports.items())
+        removal = asyncio.create_task(manager.reconcile({}))
+        await asyncio.sleep(0)  # The watcher stops while the first listener is draining.
+        removal.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await removal
+    finally:
+        await manager.close_all()
+    for port in ports.values():
+        socket.create_server((channel.web_proxy_config.listen_host, port)).close()
+
+
+@pytest.mark.asyncio
+async def test_registered_web_port_retries_after_bind_conflict(monkeypatch) -> None:
+    channel = _tls_proxy_channel()
+    host = channel.web_proxy_config.listen_host
+    monkeypatch.setattr(web_proxy_listen, "_BIND_RETRY_INTERVAL", 0.1)
+    try:
+        with socket.create_server((host, 0)) as occupied:
+            port = occupied.getsockname()[1]
+            manager = await _listen(channel, {"dsh": port})
+            assert manager.port_for("dsh") is None
+        async with asyncio.timeout(5):
+            while manager.port_for("dsh") is None:
+                await asyncio.sleep(0.02)
+        assert manager.port_for("dsh") == port
+    finally:
+        await _close_manager(channel)
+    socket.create_server((host, port)).close()
 
 
 @pytest.mark.asyncio
@@ -1546,3 +1807,134 @@ async def test_port_keeps_upstream_and_gateway_set_cookie() -> None:
         cookies = resp.headers.get_list("set-cookie")
         assert any("dsh_session=abc" in item for item in cookies)  # upstream cookie kept
         assert len(cookies) >= 2  # gateway session cookie also present
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["identity", "admission", "anonymous"])
+async def test_proxy_boundary_denies_before_resolver(monkeypatch, decision) -> None:
+    from agent_gateway.channel_manager.protocol.web_proxy import web_proxy_connect
+    from agent_gateway.extensions_v2.business_models import AnonymousPrincipal, Rejected, ResolvedPrincipal
+
+    calls = []
+
+    async def boundary(event_type, value, native):
+        calls.append(event_type)
+        assert "secret" not in repr(value)
+        if event_type == "gateway.identity_resolve":
+            if decision == "identity":
+                return Rejected("DENIED")
+            if decision == "anonymous":
+                return AnonymousPrincipal()
+            return ResolvedPrincipal("rewritten")
+        return Rejected("DENIED")
+
+    async def resolver(*args):
+        pytest.fail("resolver must not allocate on rejection")
+
+    monkeypatch.setattr(web_proxy_connect, "invoke_business", boundary)
+    channel = _proxy_channel(resolver=resolver, iam=_FakeIamClient())
+    try:
+        async with await _port_client(channel) as client:
+            response = await client.get("/?user_id=claimed&token=secret")
+        assert response.status_code == (400 if decision == "anonymous" else 403)
+        assert calls[0] == "gateway.identity_resolve"
+        assert len(calls) == (2 if decision == "admission" else 1)
+    finally:
+        await _close_proxy_session(channel)
+
+
+@pytest.mark.asyncio
+async def test_proxy_boundary_rewrites_http_principal_without_native_auth(monkeypatch) -> None:
+    from agent_gateway.channel_manager.protocol.web_proxy import web_proxy_connect
+    from agent_gateway.extensions_v2.business_models import Admitted, ResolvedPrincipal
+
+    async def boundary(event_type, value, native):
+        assert "secret" not in repr(value)
+        if event_type == "gateway.identity_resolve":
+            return ResolvedPrincipal("rewritten", tenant_id="tenant")
+        assert value.context.principal_id == "rewritten"
+        assert value.context.tenant_id == "tenant"
+        return Admitted()
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("direct identity takeover must not call native auth")
+
+    async def handler(request):
+        return web.Response(text=request.headers["X-Forwarded-User"])
+
+    monkeypatch.setattr(web_proxy_connect, "invoke_business", boundary)
+    monkeypatch.setattr(web_proxy_connect, "_authenticate_web_proxy", forbidden)
+    async with _proxied_upstream(handler, with_releaser=True) as ctx:
+        response = await ctx.client.get("/?user_id=claimed&token=secret")
+        assert response.status_code == 302
+        assert response.cookies[WEB_PROXY_USER_COOKIE] == "rewritten"
+        assert response.headers["location"] == "/?user_id=rewritten"
+        response = await ctx.client.get("/?user_id=claimed")
+        assert response.text == "rewritten"
+        assert response.cookies[WEB_PROXY_USER_COOKIE] == "rewritten"
+        assert ctx.resolver_calls == [("rewritten", "openclaw", "http")]
+        assert ctx.releases == [("rewritten", "openclaw")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["allow", "identity", "admission", "anonymous"])
+async def test_proxy_ws_business_identity_and_admission(monkeypatch, decision) -> None:
+    from agent_gateway.channel_manager.protocol.web_proxy import web_proxy_connect
+    from agent_gateway.extensions_v2.business_models import Admitted, AnonymousPrincipal, Rejected, ResolvedPrincipal
+
+    calls = []
+    releases = []
+
+    async def boundary(event_type, value, native):
+        assert "secret" not in repr(value)
+        if event_type == "gateway.identity_resolve":
+            if decision == "identity":
+                return Rejected("DENIED")
+            if decision == "anonymous":
+                return AnonymousPrincipal()
+            return ResolvedPrincipal("rewritten")
+        assert value.context.principal_id == "rewritten"
+        return Rejected("DENIED") if decision == "admission" else Admitted()
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("native auth must not run after takeover")
+
+    async def upstream(request):
+        assert request.headers["X-Forwarded-User"] == "rewritten"
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        async for message in ws:
+            await ws.send_str("echo:" + message.data)
+        return ws
+
+    runner, upstream_port = await _upstream(upstream)
+
+    async def resolver(user_id, agent_type, protocol):
+        calls.append((user_id, agent_type, protocol))
+        return f"http://127.0.0.1:{upstream_port}"
+
+    async def releaser(user_id, agent_type):
+        releases.append((user_id, agent_type))
+
+    monkeypatch.setattr(web_proxy_connect, "invoke_business", boundary)
+    monkeypatch.setattr(web_proxy_connect, "_authenticate_web_proxy", forbidden)
+    channel = _proxy_channel(resolver=resolver, releaser=releaser)
+    port = _free_range(1)
+    try:
+        await _listen(channel, {"openclaw": port})
+        async with aiohttp.ClientSession() as client:
+            url = f"http://127.0.0.1:{port}/socket?user_id=claimed&token=secret"
+            if decision == "allow":
+                async with client.ws_connect(url) as ws:
+                    await ws.send_str("ping")
+                    message = await ws.receive(timeout=2)
+                    assert message.data == "echo:ping"
+                assert calls == [("rewritten", "openclaw", "ws")]
+            else:
+                with pytest.raises(aiohttp.WSServerHandshakeError):
+                    await client.ws_connect(url)
+                assert calls == []
+    finally:
+        await _close_manager(channel)
+        await runner.cleanup()
+    assert releases == ([("rewritten", "openclaw")] if decision == "allow" else [])

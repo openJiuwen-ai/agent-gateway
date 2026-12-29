@@ -19,8 +19,8 @@ from agent_gateway.extensions.runtime_management_extension import runtime_routed
 from agent_gateway.extensions.runtime_management_extension.runtime_routed_client import (
     RuntimeRoutedAgentClient,
 )
-from agent_gateway.southbound.orchestration.delegated import router as routed_impl
-from agent_gateway.southbound.orchestration.delegated.router import _RpcOrigin
+from agent_gateway.southbound.orchestration.delegated import client as routed_impl
+from agent_gateway.southbound.orchestration.delegated.client import _RpcOrigin
 
 
 @pytest.mark.asyncio
@@ -57,23 +57,23 @@ def client(monkeypatch):
 
 def test_origin_entries_are_pruned_after_ttl(client, monkeypatch):
     instance, _ = client
-    instance._remember_rpc_origin(("s1", "1"), "http://pod1")
-    instance._remember_rpc_origin(("s2", "2"), "http://pod2")
+    instance._rpc_origins.remember(("s1", "1"), "http://pod1")
+    instance._rpc_origins.remember(("s2", "2"), "http://pod2")
 
-    # 时间推进到只有第二条还活着
-    later = time.monotonic() + routed_impl._RPC_ORIGIN_TTL_SECONDS + 1
-    monkeypatch.setattr(routed_impl.time, "monotonic", lambda: later)
+    # 时间推进到已有两条记录都过期
+    later = time.monotonic() + instance._rpc_origins.TTL_SECONDS + 1
+    monkeypatch.setattr(time, "monotonic", lambda: later)
 
-    assert instance._remember_rpc_origin(("s3", "3"), "http://pod3") is not None
-    assert list(instance._rpc_origins) == [("s3", "3")]
+    assert instance._rpc_origins.remember(("s3", "3"), "http://pod3") is not None
+    assert list(instance._rpc_origins._entries) == [("s3", "3")]
 
 
 def test_expired_origin_is_not_used_for_reply(client, monkeypatch):
     instance, http = client
-    instance._remember_rpc_origin(("s1", "1"), "http://pod1")
+    instance._rpc_origins.remember(("s1", "1"), "http://pod1")
 
-    later = time.monotonic() + routed_impl._RPC_ORIGIN_TTL_SECONDS + 1
-    monkeypatch.setattr(routed_impl.time, "monotonic", lambda: later)
+    later = time.monotonic() + instance._rpc_origins.TTL_SECONDS + 1
+    monkeypatch.setattr(time, "monotonic", lambda: later)
 
     envelope = routed_impl.E2AEnvelope(
         method="acp.tool_response", request_id="r", session_id="s1", params={"jsonrpc_id": 1}
@@ -85,17 +85,17 @@ def test_expired_origin_is_not_used_for_reply(client, monkeypatch):
 
 def test_origin_table_is_capped(client):
     instance, _ = client
-    for index in range(routed_impl._MAX_RPC_ORIGINS + 10):
-        instance._remember_rpc_origin(("s", str(index)), "http://pod")
-    assert len(instance._rpc_origins) == routed_impl._MAX_RPC_ORIGINS
+    for index in range(instance._rpc_origins.MAX_ENTRIES + 10):
+        instance._rpc_origins.remember(("s", str(index)), "http://pod")
+    assert len(instance._rpc_origins._entries) == instance._rpc_origins.MAX_ENTRIES
     # 保留的是最近的条目
-    assert ("s", str(routed_impl._MAX_RPC_ORIGINS - 1)) in instance._rpc_origins
+    assert ("s", str(instance._rpc_origins.MAX_ENTRIES - 1)) in instance._rpc_origins._entries
 
 
 def test_stale_reply_does_not_consume_other_session_origin(client):
     """显式 session 的回程不命中时，不能吃掉别的 session 同 ID 的 origin。"""
     instance, http = client
-    instance._remember_rpc_origin(("other", "7"), "http://pod-other")
+    instance._rpc_origins.remember(("other", "7"), "http://pod-other")
 
     envelope = routed_impl.E2AEnvelope(
         method="acp.tool_response", request_id="r", session_id="mine", params={"jsonrpc_id": 7}
@@ -103,7 +103,7 @@ def test_stale_reply_does_not_consume_other_session_origin(client):
     with pytest.raises(RuntimeError, match="unavailable"):
         asyncio.run(instance.send_request(envelope))
     http.send_request.assert_not_awaited()
-    assert ("other", "7") in instance._rpc_origins
+    assert ("other", "7") in instance._rpc_origins._entries
 
 
 # --------------------------------------------------------------------------- #
@@ -338,7 +338,7 @@ def _release_probe_handler(agent_client: object):
 
     handler = object.__new__(MessageHandler)
     handler.agent_client = agent_client
-    handler._team_busy_affinity_tasks = set()
+    handler._fire_and_forget_tasks = set()
     return handler
 
 

@@ -11,8 +11,6 @@ _EXPORTS = {
     "A2AOutboundDiscoveryService": ".discovery",
     "DiscoveredCard": ".discovery",
     "A2AOutboundDispatcher": ".dispatcher",
-    "EnterpriseA2AAgentView": ".enterprise",
-    "EnterpriseA2AProjection": ".enterprise",
     "A2AOutboundError": ".errors",
     "A2AOutboundErrorCode": ".errors",
     "safe_error_summary": ".errors",

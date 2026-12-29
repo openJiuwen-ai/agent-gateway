@@ -6,6 +6,7 @@ import asyncio
 
 import pytest
 
+from agent_gateway import telemetry
 from agent_gateway.channel_manager.web import lifecycle_handlers
 
 
@@ -35,6 +36,93 @@ class _FakeChannel:
 
     def connection_user_id(self, ws) -> str:
         return "u1"
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_watchers_stop_cancels_and_drains_tasks(monkeypatch):
+    channel = _FakeChannel()
+    ws = object()
+    channel.clients = [ws]
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def blocked_call(*args, **kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(lifecycle_handlers, "fetch_agent_unary", blocked_call)
+    lifecycle_handlers.register_lifecycle_handlers(channel, lambda: None, lambda: None)
+    stop_watches = getattr(channel, "stop_lifecycle_watches", None)
+    assert callable(stop_watches)
+
+    channel.ensure_lifecycle_watch("u1", ws)
+    await started.wait()
+    await stop_watches()
+
+    assert cancelled.is_set()
+    await stop_watches()
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_watchers_stop_gives_up_on_watcher_that_ignores_cancellation(
+    monkeypatch, caplog,
+):
+    channel = _FakeChannel()
+    ws = object()
+    channel.clients = [ws]
+    started = asyncio.Event()
+    release = asyncio.Event()
+    state = {"ignore": True, "cancellations": 0}
+
+    async def stubborn_call(*args, **kwargs):
+        started.set()
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                state["cancellations"] += 1
+                if not state["ignore"]:
+                    raise
+
+    monkeypatch.setattr(lifecycle_handlers, "fetch_agent_unary", stubborn_call)
+    monkeypatch.setattr(
+        lifecycle_handlers, "_LIFECYCLE_WATCH_STOP_TIMEOUT_SECONDS", 0.05, raising=False,
+    )
+    lifecycle_handlers.register_lifecycle_handlers(channel, lambda: None, lambda: None)
+    stop_watches = getattr(channel, "stop_lifecycle_watches", None)
+    assert callable(stop_watches)
+
+    channel.ensure_lifecycle_watch("u1", ws)
+    await started.wait()
+    watcher = next(
+        (task for task in asyncio.all_tasks() if task.get_name() == "web-lifecycle-events"),
+        None,
+    )
+    assert watcher is not None
+
+    stop_task = asyncio.create_task(stop_watches())
+    try:
+        stopped, _ = await asyncio.wait({stop_task}, timeout=5)
+        returned_in_time = stop_task in stopped
+        still_running = not watcher.done()
+    finally:
+        # 放行并恢复取消语义，失败路径也能干净收束，不会挂住 teardown。
+        state["ignore"] = False
+        release.set()
+        for pending in (stop_task, watcher):
+            if not pending.done():
+                pending.cancel()
+        await asyncio.wait({stop_task, watcher}, timeout=5)
+        await asyncio.sleep(0)
+
+    assert returned_in_time
+    assert state["cancellations"] >= 1
+    assert still_running
+    assert "did not stop within" in caplog.text
+    await stop_watches()
 
 
 @pytest.mark.asyncio
@@ -272,11 +360,13 @@ async def test_lifecycle_completion_poll_clears_busy_flags(monkeypatch, already_
     channel = _FakeChannel()
     channel.clients.append(object())
     polls = 0
+    poll_traces = []
     original_sleep = asyncio.sleep
 
     async def fake_call(*args, **kwargs):
         nonlocal polls
         polls += 1
+        poll_traces.append(telemetry.current_request_trace())
         completed = already_completed or polls > 1
         return True, {"events": [{
             "event": "session.lifecycle",
@@ -301,6 +391,9 @@ async def test_lifecycle_completion_poll_clears_busy_flags(monkeypatch, already_
     await asyncio.wait_for(watcher, 1)
 
     assert channel.cleared == ["s1"]
+    for trace in poll_traces:
+        assert trace.channel == channel.channel_id
+        assert not trace.span.get_span_context().trace_flags.sampled
 
 
 @pytest.mark.asyncio

@@ -8,12 +8,12 @@ notification apart, and it cannot request progress on the stream it reads. The
 stream defined here keeps those facts, which is what a subscription that gates
 traffic needs. Nothing in this module writes to etcd.
 
-etcd's JSON gateway carries a whole bidirectional watch stream on a single HTTP
-request: the request body is a sequence of ``WatchRequest`` JSON objects and the
-response body a sequence of ``WatchResponse`` objects. The request body is kept
-open and given ``progress_request`` messages while the response is being read.
-That needs an HTTP client which can send and receive at the same time:
-``aiohttp`` can, the ``httpx`` client behind ``EtcdJsonClient`` cannot.
+etcd's native gRPC ``Watch`` RPC carries the bidirectional watch stream the
+subscription needs: create requests and progress requests travel on the same
+stream as the watch responses. A non-gRPC endpoint falls back to etcd's HTTP
+JSON watch gateway, which needs an HTTP client that can send and receive at the
+same time: ``aiohttp`` can, the ``httpx`` client behind ``EtcdJsonClient``
+cannot.
 """
 
 from __future__ import annotations
@@ -29,15 +29,21 @@ import logging
 import ssl
 from functools import partial
 from types import TracebackType
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+from urllib.parse import urlparse
 
 import aiohttp
+
+if TYPE_CHECKING:
+    import grpc
+    import grpc.aio
 
 from agent_gateway.common.etcd.client import (
     EtcdError,
     EtcdJsonClient,
     EtcdRangeResult,
     _normalize_endpoint,
+    etcd_ssl_context,
     prefix_range_end,
 )
 
@@ -111,8 +117,12 @@ class WatchResponse(Protocol):
     def close(self) -> Awaitable[None]: ...
 
 
-#: Opens ``POST url`` with *body* as a still-open request body and returns the response.
-WatchOpener = Callable[[str, AsyncIterator[bytes]], Awaitable[WatchResponse]]
+#: Builds a fresh request body for one transport attempt. Each attempt needs
+#: its own body: a failed gRPC sender may still be waiting on the previous one.
+WatchBodyFactory = Callable[[], AsyncIterator[bytes]]
+
+#: Opens ``POST url`` with a fresh request body and returns the response.
+WatchOpener = Callable[[str, WatchBodyFactory], Awaitable[WatchResponse]]
 
 
 class EtcdWatchStream:
@@ -150,7 +160,7 @@ class EtcdWatchStream:
             url = f"{base}/v3/watch"
             response: WatchResponse | None = None
             try:
-                response = await self._opener(url, self._request_body())
+                response = await self._opener(url, self._request_body)
                 if response.status != 200:
                     # Reading the refusal's body can itself fail at the
                     # transport layer; that failure must not escape this loop
@@ -247,20 +257,29 @@ class EtcdRevocationStore:
         endpoints: Iterable[str],
         *,
         ssl_context: ssl.SSLContext | None = None,
+        grpc_credentials: grpc.ChannelCredentials | None = None,
         request_timeout: float = 10.0,
         open_timeout: float = 10.0,
         kv_client: EtcdJsonClient | None = None,
         opener: WatchOpener | None = None,
     ) -> None:
+        endpoint_list = list(endpoints)
         if kv_client is None:
+            if ssl_context is None and grpc_credentials is None:
+                # Build both transports from the same env-backed TLS material.
+                # An explicit custom ssl_context without matching gRPC
+                # credentials stays on HTTP below.
+                ssl_context = etcd_ssl_context(endpoint_list)
+                if ssl_context is not None:
+                    grpc_credentials = _grpc_channel_credentials()
             self._kv = EtcdJsonClient(
-                list(endpoints), timeout=request_timeout, ssl_context=ssl_context
+                endpoint_list, timeout=request_timeout, ssl_context=ssl_context
             )
         else:
             # ``endpoints`` would otherwise be silently ignored; a caller that
             # points the range reads and the watch at different clusters must
             # learn that at construction, not while debugging a watch.
-            given = [item for item in (_normalize_endpoint(ep) for ep in endpoints) if item]
+            given = [item for item in (_normalize_endpoint(ep) for ep in endpoint_list) if item]
             if given != list(kv_client.endpoints):
                 raise ValueError(
                     "endpoints must match the kv client's endpoints when kv_client is given"
@@ -268,7 +287,10 @@ class EtcdRevocationStore:
             self._kv = kv_client
         self._endpoints = self._kv.endpoints
         self._opener = opener or partial(
-            open_aiohttp_watch, ssl_context=ssl_context, open_timeout=open_timeout
+            open_etcd_watch,
+            ssl_context=ssl_context,
+            grpc_credentials=grpc_credentials,
+            open_timeout=open_timeout,
         )
 
     async def aclose(self) -> None:
@@ -285,6 +307,445 @@ class EtcdRevocationStore:
         return EtcdWatchStream(
             self._endpoints, prefix, start_revision=start_revision, opener=self._opener
         )
+
+
+_GRPC_WATCH_METHOD = "/etcdserverpb.Watch/Watch"
+
+
+def _pb_varint(value: int) -> bytes:
+    if value < 0:
+        value &= (1 << 64) - 1
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _pb_int(field: int, value: int) -> bytes:
+    return _pb_varint((field << 3) | 0) + _pb_varint(int(value))
+
+
+def _pb_bytes(field: int, value: bytes) -> bytes:
+    return _pb_varint((field << 3) | 2) + _pb_varint(len(value)) + value
+
+
+def _pb_read_varint(data: bytes, offset: int) -> tuple[int, int]:
+    value = 0
+    shift = 0
+    while True:
+        if offset >= len(data):
+            raise EtcdError("etcd gRPC message ended inside a varint")
+        byte = data[offset]
+        offset += 1
+        value |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return value, offset
+        shift += 7
+        if shift > 70:
+            raise EtcdError("etcd gRPC message has an invalid varint")
+
+
+def _pb_fields(data: bytes) -> list[tuple[int, int, Any]]:
+    fields: list[tuple[int, int, Any]] = []
+    offset = 0
+    while offset < len(data):
+        tag, offset = _pb_read_varint(data, offset)
+        field = tag >> 3
+        wire = tag & 7
+        if wire == 0:
+            value, offset = _pb_read_varint(data, offset)
+        elif wire == 2:
+            length, offset = _pb_read_varint(data, offset)
+            end = offset + length
+            if end > len(data):
+                raise EtcdError("etcd gRPC message ended inside a field")
+            value = data[offset:end]
+            offset = end
+        elif wire == 1:
+            end = offset + 8
+            if end > len(data):
+                raise EtcdError("etcd gRPC message ended inside a fixed64 field")
+            value = data[offset:end]
+            offset = end
+        elif wire == 5:
+            end = offset + 4
+            if end > len(data):
+                raise EtcdError("etcd gRPC message ended inside a fixed32 field")
+            value = data[offset:end]
+            offset = end
+        else:
+            raise EtcdError(f"etcd gRPC message has unsupported wire type {wire}")
+        fields.append((field, wire, value))
+    return fields
+
+
+def _encode_watch_request(message: dict[str, Any]) -> bytes:
+    if "create_request" in message:
+        create = message.get("create_request")
+        if not isinstance(create, dict):
+            raise EtcdError("etcd watch create_request is not an object")
+        inner = b""
+        key = base64.b64decode(str(create.get("key") or "").encode("ascii"))
+        if key:
+            inner += _pb_bytes(1, key)
+        range_end = base64.b64decode(str(create.get("range_end") or "").encode("ascii"))
+        if range_end:
+            inner += _pb_bytes(2, range_end)
+        start_revision = _as_int(create.get("start_revision")) or 0
+        if start_revision:
+            inner += _pb_int(3, start_revision)
+        if create.get("progress_notify"):
+            inner += _pb_int(4, 1)
+        if create.get("prev_kv"):
+            inner += _pb_int(6, 1)
+        watch_id = _as_int(create.get("watch_id")) or 0
+        if watch_id:
+            inner += _pb_int(7, watch_id)
+        return _pb_bytes(1, inner)
+    if "cancel_request" in message:
+        cancel = message.get("cancel_request")
+        if not isinstance(cancel, dict):
+            raise EtcdError("etcd watch cancel_request is not an object")
+        watch_id = _as_int(cancel.get("watch_id")) or 0
+        return _pb_bytes(2, _pb_int(1, watch_id))
+    if "progress_request" in message:
+        return _pb_bytes(3, b"")
+    raise EtcdError("etcd watch request has no known request type")
+
+
+def _decode_header(data: bytes) -> dict[str, str]:
+    header: dict[str, str] = {}
+    for field, wire, value in _pb_fields(data):
+        if wire != 0:
+            continue
+        if field == 1:
+            header["cluster_id"] = str(value)
+        elif field == 2:
+            header["member_id"] = str(value)
+        elif field == 3:
+            header["revision"] = str(value)
+        elif field == 4:
+            header["raft_term"] = str(value)
+    return header
+
+
+def _decode_kv(data: bytes) -> dict[str, str]:
+    kv: dict[str, str] = {}
+    for field, wire, value in _pb_fields(data):
+        if field == 1 and wire == 2:
+            kv["key"] = base64.b64encode(value).decode("ascii")
+        elif field == 2 and wire == 0:
+            kv["create_revision"] = str(value)
+        elif field == 3 and wire == 0:
+            kv["mod_revision"] = str(value)
+        elif field == 4 and wire == 0:
+            kv["version"] = str(value)
+        elif field == 5 and wire == 2:
+            kv["value"] = base64.b64encode(value).decode("ascii")
+        elif field == 6 and wire == 0:
+            kv["lease"] = str(value)
+    return kv
+
+
+def _decode_event(data: bytes) -> dict[str, Any]:
+    event_type = 0
+    kv: dict[str, str] = {}
+    for field, wire, value in _pb_fields(data):
+        if field == 1 and wire == 0:
+            event_type = int(value)
+        elif field == 2 and wire == 2:
+            kv = _decode_kv(value)
+    if event_type == 0:
+        kind = "PUT"
+    elif event_type == 1:
+        kind = "DELETE"
+    else:
+        kind = str(event_type)
+    return {"type": kind, "kv": kv}
+
+
+def _decode_watch_response(data: bytes) -> bytes:
+    result: dict[str, Any] = {"header": {}, "watch_id": "0"}
+    events: list[dict[str, Any]] = []
+    created = False
+    canceled = False
+    compact_revision = 0
+    cancel_reason = ""
+    for field, wire, value in _pb_fields(data):
+        if field == 1 and wire == 2:
+            result["header"] = _decode_header(value)
+        elif field == 2 and wire == 0:
+            result["watch_id"] = str(value)
+        elif field == 3 and wire == 0:
+            created = bool(value)
+        elif field == 4 and wire == 0:
+            canceled = bool(value)
+        elif field == 5 and wire == 0:
+            compact_revision = int(value)
+        elif field == 6 and wire == 2:
+            cancel_reason = value.decode("utf-8", "replace")
+        elif field == 11 and wire == 2:
+            events.append(_decode_event(value))
+    if created:
+        result["created"] = True
+    if canceled:
+        result["canceled"] = True
+    if compact_revision:
+        result["compact_revision"] = str(compact_revision)
+    if cancel_reason:
+        result["cancel_reason"] = cancel_reason
+    if events:
+        result["events"] = events
+    return (json.dumps({"result": result}, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def _grpc_channel_credentials() -> grpc.ChannelCredentials:
+    import grpc
+
+    from pathlib import Path
+
+    from agent_gateway.common.security.link_tls import ClientTLS
+
+    tls = ClientTLS.from_env("etcd")
+    try:
+        ca = Path(tls.ca_file).read_bytes() if tls.ca_file else None
+        cert = Path(tls.cert_file).read_bytes() if tls.cert_file else None
+        key = Path(tls.key_file).read_bytes() if tls.key_file else None
+    except OSError as exc:
+        raise EtcdError(f"etcd gRPC TLS material is unreadable: {exc}") from exc
+    return grpc.ssl_channel_credentials(
+        root_certificates=ca,
+        private_key=key,
+        certificate_chain=cert,
+    )
+
+
+def _grpc_target(url: str) -> tuple[str, bool]:
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    if not host:
+        raise EtcdError(f"{url}: watch endpoint has no host")
+    secure = parsed.scheme == "https"
+    port = parsed.port or (443 if secure else 80)
+    target = f"[{host}]:{port}" if ":" in host and not host.startswith("[") else f"{host}:{port}"
+    return target, secure
+
+
+class _GrpcWatchResponse:
+    """Expose one etcd gRPC Watch stream through the JSON watch seam."""
+
+    def __init__(self, *, url: str, channel: grpc.aio.Channel, call: Any) -> None:
+        self._url = url
+        self._channel = channel
+        self._call = call
+        self._queue: asyncio.Queue[bytes | BaseException | None] = asyncio.Queue()
+        self._closed = False
+        self._first: bytes | None = None
+        self._pump_task = asyncio.create_task(
+            self._pump(), name="agentos-revocation-grpc-watch"
+        )
+
+    @property
+    def status(self) -> int:
+        return 200
+
+    async def _pump(self) -> None:
+        import grpc
+        import grpc.aio
+
+        try:
+            async for raw in self._call:
+                await self._queue.put(_decode_watch_response(raw))
+        except asyncio.CancelledError:
+            raise
+        except grpc.aio.AioRpcError as exc:
+            if not self._closed:
+                code = exc.code()
+                detail = f"{self._url}: gRPC {code.name}: {exc.details() or ''}"[:300]
+                if code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.UNIMPLEMENTED):
+                    await self._queue.put(_GrpcUnavailable(detail))
+                else:
+                    await self._queue.put(EtcdError(detail))
+        except Exception as exc:  # noqa: BLE001 - reported to the stream reader
+            if not self._closed:
+                await self._queue.put(
+                    EtcdError(f"{self._url}: {type(exc).__name__}: {exc}"[:300])
+                )
+        else:
+            await self._queue.put(None)
+
+    async def start(self, timeout: float) -> None:
+        try:
+            async with asyncio.timeout(timeout):
+                item = await self._queue.get()
+        except TimeoutError as exc:
+            raise EtcdError(f"{self._url}: TimeoutError: watch did not respond") from exc
+        if item is None:
+            raise EtcdError(f"{self._url}: watch stream closed before the first response")
+        if isinstance(item, BaseException):
+            if isinstance(item, (EtcdError, _GrpcUnavailable)):
+                raise item
+            raise EtcdError(f"{self._url}: {type(item).__name__}: {item}"[:300]) from item
+        self._first = item
+
+    async def read(self, size: int) -> bytes:
+        del size
+        if self._first is not None:
+            first, self._first = self._first, None
+            return first
+        item = await self._queue.get()
+        if item is None:
+            return b""
+        if isinstance(item, BaseException):
+            if isinstance(item, EtcdError):
+                raise item
+            raise EtcdError(f"{self._url}: {type(item).__name__}: {item}"[:300]) from item
+        return item
+
+    async def close(self) -> None:
+        self._closed = True
+        self._call.cancel()
+        if not self._pump_task.done():
+            self._pump_task.cancel()
+        await asyncio.gather(self._pump_task, return_exceptions=True)
+        await self._channel.close()
+
+
+class _GrpcUnavailable(Exception):
+    """The endpoint is not an etcd gRPC endpoint; let callers try HTTP."""
+
+
+async def open_grpc_watch(
+    url: str,
+    body: AsyncIterator[bytes],
+    *,
+    ssl_context: ssl.SSLContext | None = None,
+    grpc_credentials: grpc.ChannelCredentials | None = None,
+    open_timeout: float = 10.0,
+) -> WatchResponse:
+    """Open one etcd Watch stream over gRPC and return after its first response.
+
+    gRPC provides the bidirectional stream the subscription needs: create and
+    progress requests travel on the same stream as the watch responses.
+    """
+    import grpc
+    import grpc.aio
+
+    del ssl_context
+    target, secure = _grpc_target(url)
+    credentials = grpc_credentials
+    if secure and credentials is None:
+        credentials = _grpc_channel_credentials()
+    channel = (
+        grpc.aio.secure_channel(target, credentials)
+        if secure
+        else grpc.aio.insecure_channel(target)
+    )
+
+    async def _requests() -> AsyncIterator[bytes]:
+        try:
+            async for raw in body:
+                try:
+                    message = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise EtcdError(f"{url}: invalid watch request: {exc}") from exc
+                if not isinstance(message, dict):
+                    raise EtcdError(f"{url}: watch request is not a JSON object")
+                create = message.get("create_request")
+                if isinstance(create, dict):
+                    start_revision = _as_int(create.get("start_revision")) or 0
+                    if start_revision > 1:
+                        # etcd 3.5 does not answer progress requests for a watch
+                        # whose start_revision is ahead of the current revision.
+                        # Anchor at the snapshot revision instead of snapshot+1;
+                        # replayed events at that revision are already deduplicated.
+                        create = dict(create)
+                        create["start_revision"] = str(start_revision - 1)
+                        message = {**message, "create_request": create}
+                yield _encode_watch_request(message)
+        finally:
+            aclose = getattr(body, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except (RuntimeError, asyncio.CancelledError):
+                    pass
+
+    request_stream = _requests()
+    call = channel.stream_stream(
+        _GRPC_WATCH_METHOD,
+        request_serializer=lambda value: value,
+        response_deserializer=lambda value: value,
+    )(request_stream)
+    response = _GrpcWatchResponse(url=url, channel=channel, call=call)
+    try:
+        await response.start(open_timeout)
+    except BaseException:
+        try:
+            await response.close()
+        finally:
+            aclose = getattr(request_stream, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except (RuntimeError, asyncio.CancelledError):
+                    pass
+        raise
+    return response
+
+
+async def open_etcd_watch(
+    url: str,
+    body_factory: WatchBodyFactory,
+    *,
+    ssl_context: ssl.SSLContext | None = None,
+    grpc_credentials: grpc.ChannelCredentials | None = None,
+    open_timeout: float = 10.0,
+) -> WatchResponse:
+    """Prefer etcd's native gRPC Watch; use HTTP JSON only for non-gRPC endpoints."""
+    parsed = urlparse(url)
+    path = parsed.path or ""
+    # EtcdWatchStream appends /v3/watch to its endpoint. Strip only that suffix
+    # when deciding whether the endpoint itself carries a proxy path prefix.
+    watch_suffix = "/v3/watch"
+    base_path = path[: -len(watch_suffix)] if path.endswith(watch_suffix) else path
+    path_prefixed = base_path not in ("", "/") or bool(parsed.query) or bool(parsed.fragment)
+    # A URL prefix is part of the snapshot's service identity. gRPC cannot
+    # express that prefix, and a custom SSLContext cannot be translated into
+    # gRPC ChannelCredentials; both cases stay on the HTTP path.
+    http_only = path_prefixed or (
+        parsed.scheme == "https" and ssl_context is not None and grpc_credentials is None
+    )
+    if http_only:
+        return await open_aiohttp_watch(
+            url,
+            body_factory(),
+            ssl_context=ssl_context,
+            open_timeout=open_timeout,
+        )
+
+    try:
+        return await open_grpc_watch(
+            url,
+            body_factory(),
+            ssl_context=ssl_context,
+            grpc_credentials=grpc_credentials,
+            open_timeout=open_timeout,
+        )
+    except _GrpcUnavailable:
+        pass
+
+    return await open_aiohttp_watch(
+        url,
+        body_factory(),
+        ssl_context=ssl_context,
+        open_timeout=open_timeout,
+    )
 
 
 async def open_aiohttp_watch(
@@ -454,6 +915,7 @@ __all__ = [
     "EtcdWatchClosed",
     "EtcdWatchStalled",
     "EtcdWatchStream",
+    "WatchBodyFactory",
     "WatchCreated",
     "WatchDeleted",
     "WatchMessage",

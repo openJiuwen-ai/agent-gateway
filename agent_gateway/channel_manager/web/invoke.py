@@ -6,11 +6,15 @@ from __future__ import annotations
 
 import inspect
 import logging
+from collections.abc import Mapping
 from contextvars import ContextVar
 from typing import Any
 
 from e2a.message import Message
 
+from agent_gateway.channel_manager.web.slash_command_guard import (
+    enterprise_slash_command_denial,
+)
 from agent_gateway.common.enterprise_methods import ENTERPRISE_TEAM_CONTROL_METHODS
 from agent_gateway.common.protocol_methods import (
     SKILL_UPLOAD_FINALIZE,
@@ -175,6 +179,7 @@ async def _invoke_handler(
     params: dict[str, Any],
     session_id: str,
     handler: Any,
+    metadata: Mapping[str, Any] | None = None,
 ) -> bool:
     from agent_gateway.channel_manager.web.web_connect import (
         _MethodHandlerInvocation,
@@ -182,6 +187,7 @@ async def _invoke_handler(
 
     invocation = _MethodHandlerInvocation(
         outbound, method, request_id, params, session_id, handler,
+        metadata=metadata,
     )
     rpc = getattr(channel, "rpc", None)
     if rpc is not None and hasattr(rpc, "invoke_method_handler"):
@@ -192,6 +198,9 @@ async def _invoke_handler(
 # 门禁实现放在企业版能力包内；HTTP 与 WS 共用同一个入口。
 from agent_gateway.enterprise.capabilities.skill_upload.guard import (  # noqa: E402
     enterprise_skill_upload_denial,
+)
+from agent_gateway.enterprise.capabilities.experts.upload_guard import (  # noqa: E402
+    enterprise_expert_upload_denial,
 )
 
 
@@ -217,6 +226,35 @@ async def dispatch_web_request(
     ``authorization`` / ``cluster_id``（Cookie ``cluster_id``）只用于企业版上传资格校验，不写入
     params 或 metadata，因此不会被转发到 AgentServer。
     """
+    # 用户删除吊销：WS 与 HTTP 共用此入口，已删除账户的请求在此拒绝。
+    # 检查用握手认证出的 IAM UUID（存于连接上）；未启用吊销（gate 为 None）、
+    # 或连接没有认证身份（个人版）时不拦截。
+    gate = getattr(channel, "_revocation_gate", None)
+    if gate is not None:
+        # 订阅暂停过久：本进程不再处理请求，直到订阅重新就绪（WS 侧同样处理）。
+        if not gate.is_available:
+            logger.info(  # 每个请求记录一条；暂停本身只记录一次。
+                "[WebChannel] request denied while account status is unavailable method=%s request_id=%s",
+                method,
+                request_id,
+            )
+            await channel.send_response(
+                outbound, request_id, ok=False,
+                error="account status unavailable", code="SERVICE_UNAVAILABLE",
+            )
+            return
+        ws_uuid = getattr(outbound, "_web_revocation_uuid", None)
+        if ws_uuid and gate.is_revoked(ws_uuid):
+            logger.warning(
+                "[WebChannel] request from revoked account denied method=%s request_id=%s",
+                method,
+                request_id,
+            )
+            await channel.send_response(
+                outbound, request_id, ok=False,
+                error="account revoked", code="FORBIDDEN",
+            )
+            return
     # 安装结果回写不在这里：finalize 的 res 无论是走 WS 还是 HTTP，都由
     # WebChannel.send() 的 res 分支统一调度 schedule_pending_install_result。
     # Lazy import: avoid import cycle with web_connect.
@@ -225,9 +263,8 @@ async def dispatch_web_request(
     )
     from agent_gateway.common.request_identity import read_agent_identity
 
-    agent_identity = read_agent_identity(
-        user_message.metadata if isinstance(user_message.metadata, dict) else None
-    )
+    metadata = user_message.metadata if isinstance(user_message.metadata, dict) else None
+    agent_identity = read_agent_identity(metadata)
     agent_template_id = agent_identity.get("agent_template_id")
 
     denial = await enterprise_skill_upload_denial(
@@ -251,6 +288,44 @@ async def dispatch_web_request(
         )
         return
 
+    denial = await enterprise_expert_upload_denial(
+        method=method,
+        params=params,
+        authorization=authorization,
+        cluster_id=cluster_id,
+        agent_template_id=agent_template_id,
+    )
+    if denial is not None:
+        error, code = denial
+        logger.warning(
+            "[WebChannel] expert upload denied method=%s request_id=%s code=%s",
+            method,
+            request_id,
+            code,
+        )
+        await channel.send_response(
+            outbound, request_id, ok=False, error=error, code=code,
+        )
+        return
+
+    denial = await enterprise_slash_command_denial(
+        method=method,
+        metadata=metadata,
+        params=params,
+    )
+    if denial is not None:
+        error, code = denial
+        logger.warning(
+            "[WebChannel] slash command denied method=%s request_id=%s code=%s",
+            method,
+            request_id,
+            code,
+        )
+        await channel.send_response(
+            outbound, request_id, ok=False, error=error, code=code,
+        )
+        return
+
     if is_enterprise_write_forbidden(method):
         await channel.send_response(
             outbound, request_id, ok=False,
@@ -264,6 +339,7 @@ async def dispatch_web_request(
             await _invoke_handler(
                 channel, outbound=outbound, method=method, request_id=request_id,
                 params=params, session_id=session_id, handler=handler,
+                metadata=metadata,
             )
             return
         # local_only 且未注册本地 handler 的请求不应再进入 bus/回调转发。
@@ -273,9 +349,7 @@ async def dispatch_web_request(
         )
         return
     # 路由身份已由 WS/HTTP 入口写入 metadata.routing；此处只读、不再二次归一化。
-    routing = web_routing_identity(
-        user_message.metadata if isinstance(user_message.metadata, dict) else None
-    )
+    routing = web_routing_identity(metadata)
     if is_enterprise() and not routing.get("bot_id"):
         logger.warning(
             "[WebChannel] missing bot_id in metadata.routing method=%s request_id=%s routing=%s",
@@ -304,6 +378,7 @@ async def dispatch_web_request(
             params=handler_params,
             session_id=session_id,
             handler=handler,
+            metadata=metadata,
         )
         if not handler_already_called:
             return
@@ -350,6 +425,7 @@ async def dispatch_web_request(
             params=handler_params,
             session_id=session_id,
             handler=handler,
+            metadata=metadata,
         )
     else:
         await channel.send_response(

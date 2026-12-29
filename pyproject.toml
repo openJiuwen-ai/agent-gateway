@@ -32,6 +32,9 @@ dependencies = [
     "openai>=1.0,<3",
     "imageio-ffmpeg>=0.6,<1",
     "aiohttp>=3.9,<4",
+    # 账户吊销订阅的 gRPC Watch 传输直接使用（extensions/agentos/auth_revocation/watch.py，
+    # 未安装时回退到 HTTP），此前仅靠 OpenTelemetry gRPC 上报器和 pymilvus 间接带入
+    "grpcio>=1.52,<2",
     "requests>=2.31,<3",
     "charset-normalizer>=3.3,<4",
     # 配置 / 序列化 / 日志
@@ -52,10 +55,10 @@ dependencies = [
     "psutil>=7.2.2,<8",
     # 企业版 OBS 对象存储（common/obs_files.py 顶层 import）
     "minio>=7.2,<8",
-    # 网页出站内容脱敏引擎：security 仓子包（零第三方依赖），未发布到 PyPI，
+    # 网页出站内容脱敏引擎：security 仓子包（仅依赖 regex），未发布到 PyPI，
     # 只能按 rev 从 git 子目录安装，故这里直接写 URL 并由本文件单边钉住版本；
     # 不引入聚合包 openjiuwen-security，避免网关拖入 shield/box/ssas。
-    "security-mask @ git+https://gitcode.com/openJiuwen/agent-security.git@ea2aea1b268912b26c1a0d2761ba049e2747a894#subdirectory=foundation/security-mask",
+    "security-mask @ git+https://gitcode.com/openJiuwen/agent-security.git@40cc6de264246ff320e911e78f20ff7d321ee2f3#subdirectory=foundation/security-mask",
     # OpenTelemetry 1.45.2 fixes CVE-2026-126360 and aligns with openjiuwen.
     "opentelemetry-api>=1.45.2,<1.46",
     "opentelemetry-sdk>=1.45.2,<1.46",
@@ -74,6 +77,7 @@ dependencies = [
 # 企业版审计、DB 与 Runtime HTTP/SSE mTLS。
 # foundation 随 agent-runtime 仓演进；钉 commit，勿回退 PyPI 旧包。
 enterprise = [
+    "asyncpg>=0.30,<1",
     "openjiuwen-runtime-foundation @ git+https://gitcode.com/openJiuwen/agent-runtime.git@a359e1eacacd7de75f229040c43ddc59d006e266#subdirectory=foundation",
 ]
 # A2A 协议端（代码内 try/except ImportError 降级）
@@ -81,6 +85,7 @@ a2a = ["a2a-sdk[http-server]==1.0.0"]
 # SSH 协议端（代码内 try/except ImportError 降级）
 ssh = ["asyncssh>=2.24.1,<2.25"]
 test = [
+    "asyncpg>=0.30,<1",
     "openjiuwen-runtime-foundation @ git+https://gitcode.com/openJiuwen/agent-runtime.git@a359e1eacacd7de75f229040c43ddc59d006e266#subdirectory=foundation",
     "pytest>=8.3.5",
     "pytest-asyncio>=1.0.0",
@@ -105,7 +110,7 @@ agent-gateway-acp = "agent_gateway.channel_manager.protocol.acp.acp_connect:main
 [tool.uv.sources]
 # 开发自动化改这里的 rev 即可覆盖协议包 commit，优先级高于 dependencies 中的 URL。
 openjiuwen-e2a = { git = "https://gitcode.com/openJiuwen/agent-protocol.git", rev = "3d70ab8a9c77b8fde193c2a3bed1345a8b36bf0d", subdirectory = "e2a-python-sdk" }
-openjiuwen = { git = "https://gitcode.com/openJiuwen/agent-core.git", rev = "c08d6f8a53d4af7d78d21c5a6de54075be25c8e8" }
+openjiuwen = { git = "https://gitcode.com/openJiuwen/agent-core.git", rev = "386ec4188e08914db6f901d71ebcfd879ad20ac2" }
 # agent-runtime develop tip（含 install_log_provider_from_env）；升级时同步改 optional-dependencies 里的 git URL。
 openjiuwen-runtime-foundation = { git = "https://gitcode.com/openJiuwen/agent-runtime.git", rev = "a359e1eacacd7de75f229040c43ddc59d006e266", subdirectory = "foundation" }
 

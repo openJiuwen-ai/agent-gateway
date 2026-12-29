@@ -96,7 +96,7 @@ jiuwenswarm 的 `releases/0.2.8` 线（tag `v0.2.8`）不依赖 agent-gateway，
 - **`openjiuwen-runtime-foundation` 的安装方式有变化。** 0.1.0 把它列为必装依赖；0.1.1 起它属于 `enterprise` extra，需要 `pip install openjiuwen-agent-gateway[enterprise]` 才会安装。不带 extra 安装 0.1.1 时，启动会打印一条 `openjiuwen runtime logging bootstrap failed` 告警。
 - **开发线的 git 提交钉不能按包内版本号与已发布版本比较。** 例如 develop 依赖的 agent-runtime `70548ece` 包内版本是 0.1.0，而 PyPI 上同名包已到 0.1.2b3；判断内容新旧要看提交。
 - **Python 版本上限不一致。** Agent-Gateway 声明 `>=3.11,<3.15`，而 `openjiuwen` 0.1.21 和 0.1.22 声明 `>=3.11,<3.14`，Python 3.14 环境无法安装这两个内核版本。
-- **Agent-Gateway 没有独立的运行时版本号。** `agent_gateway/common/version.py` 的 `__version__` 取自 `_build_config.py` 里的 WorkSwarm 基线，即第 1 节表中的"WorkSwarm 基线"一列；该文件由 jiuwenswarm 的 `scripts/build_config.py --sync` 生成，版本标签和更新检查都从这里取名目。已安装的 Agent-Gateway 版本以发行包元数据为准：`python -c "from importlib.metadata import version; print(version('openjiuwen-agent-gateway'))"`。
+- **Agent-Gateway 的运行时版本号来自自身发行包元数据。** `agent_gateway/common/version.py` 依次探测 `openjiuwen-agent-gateway`（PyPI 发行名）与 `agent-gateway`（开发线 git checkout）的发行包版本，源码目录缺少元数据时回退读取 `pyproject.toml` 的 `project.version`。宿主更新器已迁回 jiuwenswarm，网关不再携带 WorkSwarm 基线文件。
 
 ## 6. 版本时间线
 

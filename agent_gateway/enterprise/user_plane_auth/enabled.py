@@ -48,9 +48,11 @@ def user_plane_gates_method(method: str) -> bool:
     return str(method or "") not in _OPEN_METHODS
 
 
-def validate_user_plane_configuration(settings=None) -> None:
+def validate_user_plane_configuration(settings=None, *, enabled: bool | None = None) -> None:
     """启用用户面认证而配置不完整时抛错，不让进程带着不完整的配置启动。"""
-    if not user_plane_enabled():
+    if enabled is None:
+        enabled = user_plane_enabled()
+    if not enabled:
         return
     if settings is None:
         from agent_gateway.enterprise.user_plane_auth.settings import get_user_plane_settings

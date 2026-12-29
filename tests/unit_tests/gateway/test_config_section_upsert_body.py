@@ -54,10 +54,19 @@ class _DictPersistentStore:
                 return dict(row)
         return None
 
-    async def delete(self, name: str, key: dict[str, Any]) -> bool:
+    async def delete(
+        self,
+        name: str,
+        key: dict[str, Any],
+        *,
+        expected: dict[str, Any] | None = None,
+    ) -> bool:
         rows = self._table(name)
         for index, row in enumerate(rows):
-            if all(row.get(field) == value for field, value in key.items()):
+            if (
+                all(row.get(field) == value for field, value in key.items())
+                and (expected is None or row == expected)
+            ):
                 rows.pop(index)
                 return True
         return False

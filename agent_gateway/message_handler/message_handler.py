@@ -11,6 +11,8 @@ import re
 import secrets
 import time
 from abc import ABC
+from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import Enum
 from html import escape
@@ -30,6 +32,7 @@ from e2a.message import (
     TEAM_ATTACH_ONLY_PARAM,
     TOPIC_STARTERS_CONTROL_CHANGED_EVENT,
     TOPIC_STARTERS_READY_EVENT,
+    EventType,
 )
 
 from agent_gateway.telemetry import (
@@ -40,7 +43,6 @@ from agent_gateway.telemetry import (
     release_response_trace, retain_request_continuation, trace_stage,
 )
 from agent_gateway.channel_manager.base import ChannelType
-from agent_gateway.southbound.client import is_failed_agent_chunk
 from agent_gateway.common.hooks_config import load_hooks_config
 from agent_gateway.common.host_services import (
     install_runtime_wake_handler,
@@ -61,6 +63,8 @@ from agent_gateway.common.mode_matrix import (
     is_team_mode,
 )
 from agent_gateway.common.cron_events import CRON_SESSION_STREAM_KEY
+from agent_gateway.common.revision_watermark import RevisionWatermark, read_revision
+from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
 from agent_gateway.hooks.handler import GatewayHookHandler
 from agent_gateway.im_pipeline.session_input import (
     prepare_im_session_input,
@@ -95,6 +99,7 @@ from agent_gateway.routing.agent_request_timeout import (
 from agent_gateway.routing.keys import AgentRef, RoutingKey, make_delivery_target
 from agent_gateway.routing.session_map import SessionMap
 from agent_gateway.routing.session_sharing import SessionSharingRegistry, SubRole
+from agent_gateway.runtime.events import is_failed_agent_chunk
 from agent_gateway.runtime.session_input import (
     resolve_session_input_mode,
     validate_session_input,
@@ -102,8 +107,8 @@ from agent_gateway.runtime.session_input import (
 
 from agent_gateway.channel_manager.persistent_events import FeishuInboundEvent, InboundDisposition
 from agent_gateway.extensions_v2.business_models import (
-    BusinessContext, BusinessMessage, DirectResponse, Dropped, NormalizedMessages,
-    NormalizeInput, Rejected,
+    BoundSession, BusinessContext, BusinessMessage, DirectResponse, Dropped, NormalizedMessages,
+    NormalizeInput, Rejected, SessionBindInput,
 )
 from agent_gateway.extensions_v2.business_runtime import invoke_business
 
@@ -152,6 +157,9 @@ def _audit_agent_push_handle(wire: dict[str, Any], exc: BaseException) -> None:
     except Exception:  # noqa: BLE001
         logger.debug("[MessageHandler] agent_push_handle audit skipped", exc_info=True)
 
+_DEFER_SESSION_BIND_COMMIT: ContextVar[bool] = ContextVar(
+    "defer_session_bind_commit", default=False,
+)
 _DIAGNOSIS_PUSH_EVENTS = frozenset({"trajectory.diagnosis.progress", "trajectory.diagnosis.status"})
 _ACP_CHANNEL_ID = "acp"
 _ACP_ORIGINAL_SESSION_ID_KEY = "acp_original_session_id"
@@ -183,6 +191,8 @@ _UNKNOWN_PTC_MODE_NOTICE = (
 )
 _TUI_DISCONNECT_CANCEL_GRACE_SECONDS = 60.0
 _DEFAULT_INLINE_FILE_SIZE_LIMIT = 128 * 1024
+# 停机收尾时单个后台任务等待取消的上限，与 ChannelManager 的同类常量一致。
+_BACKGROUND_TASK_DRAIN_TIMEOUT_SECONDS = 5.0
 # 匹配消息文本中的 ``@path`` / ``@"quoted path"`` 文件引用，可带 ``#L10-20``
 # 行号后缀（当前实现忽略行号，按整文件读取）。
 _AT_FILE_REFERENCE_PATTERN = re.compile(
@@ -212,6 +222,30 @@ _SESSION_OWNER_AUTH_WAIT_S = 20.0
 # a singleton and the gate is testable on its own.
 _LOGIN_EXPIRED_LOG_WINDOW_S = 60.0
 _login_expired_log_last: dict[str, float] = {}
+
+
+def _session_model_lookup_identity(env: "E2AEnvelope") -> dict[str, Any]:
+    """Keep AG-UI's internal session.get_metadata on the verified chat.send route."""
+    from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled
+
+    lookup: dict[str, Any] = {"user_id": str(getattr(env, "user_id", "") or "").strip() or None}
+    if getattr(env, "channel", None) != "ag-ui" or not user_plane_enabled():
+        return lookup
+
+    from agent_gateway.common.request_identity import (
+        USER_GROUPS_METADATA_KEY, build_message_metadata, web_routing_identity,
+    )
+
+    # Copy the tenant and membership only. Never forward credentials or app state.
+    context = env.channel_context or {}
+    identity = web_routing_identity(context)
+    groups = context.get(USER_GROUPS_METADATA_KEY)
+    lookup["route_metadata"] = build_message_metadata(
+        user_id=lookup["user_id"],
+        routing={key: identity[key] for key in ("group_id", "bot_id") if key in identity},
+        extra={USER_GROUPS_METADATA_KEY: dict(groups)} if isinstance(groups, dict) else None,
+    )
+    return lookup
 
 
 def _login_expired_log_allowed(session_id: str) -> bool:
@@ -258,6 +292,19 @@ _DELIVERY_IDENTITY_METADATA_KEYS = frozenset({
     "open_id",
     "im_sender_user_id",
     "im_thread_id",
+})
+
+_SESSION_BIND_PARAM_KEYS = frozenset({
+    "mode",
+    "project_id",
+    "project_dir",
+    "work_mode",
+    "model_name",
+})
+
+_SESSION_BIND_METADATA_KEYS = _DELIVERY_IDENTITY_METADATA_KEYS | frozenset({
+    "external_session_id",
+    "member_name",
 })
 
 
@@ -446,8 +493,8 @@ class MessageHandler(ABC):
     - _user_messages：Channel 发来的消息，由内部转发循环消费并调用 agent_client.send_request
     - _robot_messages：AgentServer 的响应，由 ChannelManager 消费并派发到对应 Channel
 
-    AgentServer 经 WebSocket 下行 **E2AResponse** 线 JSON；``WebSocketAgentServerClient`` 内
-    （``jiuwenswarm.e2a.wire_codec``）解析并还原为 ``AgentResponse`` / ``AgentResponseChunk``，
+    AgentServer 经 WebSocket 下行 **E2AResponse** 线 JSON；``WebSocketConnection`` 内
+    （``e2a.wire_codec``）解析并还原为 ``AgentResponse`` / ``AgentResponseChunk``，
     本类仍通过 ``_response_to_message`` / ``_chunk_to_message`` 转为 ``Message`` 供 Channel 消费。
 
     单例模式：全局仅存在一个 MessageHandler 实例，可通过
@@ -500,8 +547,29 @@ class MessageHandler(ABC):
         self._stream_metadata: dict[str, dict[str, Any] | None] = {}  # request_id -> request metadata
         self._stream_processing_finished: set[str] = set()
         self._pending_team_pauses: dict[str, asyncio.Task] = {}
+        # Session cancel runs off the forward loop. Later messages for the same
+        # session wait here; other sessions keep moving.
+        self._pending_session_cancels: dict[str, asyncio.Task] = {}
+        # Each deferred item keeps the inbound session id from before channel
+        # resolution. Republishing the rewritten id would allocate a new session.
+        self._session_cancel_deferred: dict[str, list[tuple["Message", str | None]]] = {}
+        self._session_cancel_waiters: dict[str, asyncio.Task] = {}
         self._pausing_consumers: set[asyncio.Task] = set()
         self._web_status = WebStatusRecovery()
+        # server_push 路径已为本流下发过终态的 request_id。与上面那张表分开：
+        # _stream_processing_finished 由 publish_stream_chunk() 对任何
+        # is_processing=False 写入（含挂在本次请求上的外部专家终态），不能直接
+        # 当作「本流自己的完成证据」，否则会吞掉本该补发的收尾 false。
+        self._push_terminal_streams: set[str] = set()
+        # Only an owner terminal, not a nested expert's false, suppresses EOF fallback.
+        self._owner_terminal_streams: set[str] = set()
+        # 版本化状态帧出站去重：同一 (事件, session, app 作用域) 只放行更高 revision，
+        # 以及同一 (session, request) 每轮的权威终态只放行一次。这两张表让追加型消费方
+        # （飞书等把每条状态帧渲染成一条消息的渠道）不再重复渲染上游重发的状态。
+        # AgentServer 三条生产者路径（Front / Worker / Supervisor）都会把同一个会话
+        # 投影 revision 附在帧上重发；Web 自己用 revision 单调门丢弃，网关此前是纯透传。
+        self._status_frame_watermark = RevisionWatermark()
+        self._status_terminal_requests = MessageDeduplicator()
         # AgentServer server_push frames only carry request_id. Keep the
         # authenticated owner so cron mutations and reverse E2A stay routed.
         self._stream_user_ids: dict[str, str] = {}
@@ -523,6 +591,18 @@ class MessageHandler(ABC):
         self._stream_app_ids: dict[str, str] = {}  # request_id -> app_id, 多应用流式精确路由
         self._fire_and_forget_tasks: set[asyncio.Task] = set()  # prevent GC of fire-and-forget tasks
         self._server_push_lock = asyncio.Lock()
+        # session_id -> pause request ids whose authoritative interrupt_result
+        # has not been published yet. Server-push completion frames for those
+        # sessions wait until the result is out so the frontend cannot stop
+        # reading at ps{false} before it sees chat.interrupt_result (issue 8378).
+        self._pause_result_pending: dict[str, set[str]] = {}
+        self._deferred_pause_pushes: dict[str, list[dict[str, Any]]] = {}
+        # session_id -> monotonically increasing sequence of session-owning
+        # work registrations. A pause result window snapshots this sequence so
+        # pre-existing unary chats or other consumers that pause does not cancel
+        # are not mistaken for a newer round superseding the pause terminal.
+        self._session_work_seq: dict[str, int] = {}
+        self._pause_result_work_baseline: dict[str, int] = {}
         self._evolution_approval = EvolutionApprovalCoordinator()
         self._session_last_user_query: dict[str, str] = {}
         # session_id -> 最近一次人类发起请求的 (channel_id, member_name)。
@@ -530,8 +610,15 @@ class MessageHandler(ABC):
         # 投递时按 session_id 取最近发起者兜底（并发时可能取到另一 human，仅投错人不泄漏）。
         self._session_last_originator: dict[str, tuple[str, str]] = {}
         self._acp_session_aliases: dict[str, str] = {}  # external_session_id -> internal_session_id
+        # internal_session_id -> every external id bound to it, in write order.
+        # Lets a Session deletion drop all of its aliases without scanning the
+        # map above, and keeps the reverse lookup constant time on the ACP
+        # event hot path. The earliest entry stays first, so the reverse lookup
+        # keeps returning the first external id that reached this Session.
+        self._acp_alias_by_internal: dict[str, list[str]] = {}
         self._acp_session_alias_lock = asyncio.Lock()
         self._external_session_aliases: dict[tuple[str, str], str] = {}
+        self._external_alias_by_internal: dict[str, list[tuple[str, str]]] = {}
         self._external_session_alias_lock = asyncio.Lock()
 
         # per-channel 控制状态：支持 \new_session / \mode 指令。
@@ -545,7 +632,7 @@ class MessageHandler(ABC):
             ChannelType.WECHAT.value,
         }
         # 使用 SessionMap 的 channel 族（由 config 中 gateway.session_map_scope 决定是否在 key 中含 user）
-        # feishu 普通通道同样纳入：否则 _apply_channel_state 把 msg.session_id 置 None 后，
+        # feishu 普通通道同样纳入：否则绑定决策把 msg.session_id 置 None 后，
         # _forward_loop 用 None 做 key 重新 get_or_create_channel_state，sid 写进
         # "feishu:None" 而复用查 "feishu:oc_xxx"，永远对不上，每条消息都新建 session、丢上下文。
         # 走 SessionMap 用 identity_key(provider,chat_id,bot_id[,user_id]) 查找，不依赖
@@ -555,11 +642,7 @@ class MessageHandler(ABC):
             "feishu_enterprise",
         })
         self._channel_states: Dict[str, ChannelControlState] = {}
-        # 入站 session_id 是平台侧「逻辑会话 id」的受控渠道（小艺 conversationId）：
-        # _apply_channel_state 清空 session_id 前记住其状态键，gateway 侧 session.create
-        # 分配出真实会话后写回同一状态，后续入站才能复用（见 _ensure_inbound_session）。
-        self._sticky_channel_state_types = frozenset({ChannelType.XIAOYI.value})
-        self._pending_alloc_state_key: Dict[str, str] = {}
+
         self._session_map = SessionMap()
         self._session_sharing = SessionSharingRegistry()
         # 组合：/join /exit 团队成员管理逻辑（独立文件维护，通过 self._h 访问宿主能力）
@@ -591,13 +674,6 @@ class MessageHandler(ABC):
             channel_id=channel_id,
         )
 
-    def trigger_session_start_hook(self, session_id: str, source: str = "startup") -> None:
-        """供 Channel 层调用，触发 SessionStart hook."""
-        if self._gateway_hook_handler:
-            asyncio.create_task(
-                self._gateway_hook_handler.on_session_start(session_id, source=source)
-            )
-
     def set_inbound_pipeline(self, pipeline: Any) -> None:
         self._inbound_pipeline = pipeline
 
@@ -615,10 +691,7 @@ class MessageHandler(ABC):
 
     def _register_agent_server_push_handler(self) -> None:
         """Attach the side-channel callback for local and routed clients."""
-        # Both the local WebSocket client and AgentOSRouterClient expose this
-        # callback.  Restricting registration to WebSocketAgentServerClient
-        # silently discarded AgentOS AgentServer ``send_push`` frames, so cron
-        # tool mutations never reached the Gateway-owned store.
+        # Bind by capability so routed AgentServer pushes also reach the Gateway cron store.
         setter = getattr(self.agent_client, "set_server_push_handler", None)
         if callable(setter):
             setter(self._handle_agent_server_push)
@@ -1031,7 +1104,7 @@ class MessageHandler(ABC):
     async def _maybe_register_godview(self, msg: "Message") -> None:
         """V2: auto-register a GodView subscriber for the channel.
 
-        Called from _forward_loop after _apply_channel_state, so msg.session_id is
+        Called from _forward_loop after _decide_channel_session, so msg.session_id is
         already the real team session_id (not the inbound chat_id like oc_xxx) and
         msg.params.mode has been injected. Registering here ensures GodView lands
         under the same session_id that team-event dispatch uses, so fan_out's
@@ -1170,12 +1243,64 @@ class MessageHandler(ABC):
         return self._session_last_originator.get(str(session_id))
 
     def forget_session_context(self, session_id: str | None) -> None:
-        """Drop the cached query/originator for a session that no longer exists."""
+        """Drop cached query/originator and external-id aliases for a deleted session.
+
+        Keep this method synchronous: no ``await`` may split the reverse-index
+        removal from the forward-alias check that guards a rebound entry.
+        """
         sid = str(session_id or "").strip()
         if not sid:
             return
         self._session_last_user_query.pop(sid, None)
         self._session_last_originator.pop(sid, None)
+        work_seq = getattr(self, "_session_work_seq", None)
+        if work_seq is not None:
+            work_seq.pop(sid, None)
+        work_baseline = getattr(self, "_pause_result_work_baseline", None)
+        if work_baseline is not None:
+            work_baseline.pop(sid, None)
+        for external in self._acp_alias_by_internal.pop(sid, None) or ():
+            if self._acp_session_aliases.get(external) == sid:
+                self._acp_session_aliases.pop(external, None)
+        for key in self._external_alias_by_internal.pop(sid, None) or ():
+            if self._external_session_aliases.get(key) == sid:
+                self._external_session_aliases.pop(key, None)
+
+    def _bind_acp_alias(self, external: str, internal: str) -> None:
+        """Record ``external -> internal`` and keep the reverse index in step."""
+        previous = self._acp_session_aliases.get(external)
+        if previous is not None and previous != internal:
+            self._unbind_acp_alias(previous, external)
+        self._acp_session_aliases[external] = internal
+        bound = self._acp_alias_by_internal.setdefault(internal, [])
+        if external not in bound:
+            bound.append(external)
+
+    def _unbind_acp_alias(self, internal: str, external: str) -> None:
+        bound = self._acp_alias_by_internal.get(internal)
+        if bound is None or external not in bound:
+            return
+        bound.remove(external)
+        if not bound:
+            self._acp_alias_by_internal.pop(internal, None)
+
+    def _bind_external_alias(self, key: tuple[str, str], internal: str) -> None:
+        """Record ``(channel, external) -> internal`` and keep the reverse index in step."""
+        previous = self._external_session_aliases.get(key)
+        if previous is not None and previous != internal:
+            self._unbind_external_alias(previous, key)
+        self._external_session_aliases[key] = internal
+        bound = self._external_alias_by_internal.setdefault(internal, [])
+        if key not in bound:
+            bound.append(key)
+
+    def _unbind_external_alias(self, internal: str, key: tuple[str, str]) -> None:
+        bound = self._external_alias_by_internal.get(internal)
+        if bound is None or key not in bound:
+            return
+        bound.remove(key)
+        if not bound:
+            self._external_alias_by_internal.pop(internal, None)
 
     def _attach_original_request_to_ask_user_answer(self, msg: "Message") -> "Message":
         if not isinstance(msg.params, dict):
@@ -1211,25 +1336,49 @@ class MessageHandler(ABC):
         return ChannelMode.is_ptc_mode(str(msg.params.get("mode") or ""))
 
     @classmethod
-    def _is_unknown_team_mode_send(cls, msg: "Message") -> bool:
-        """True when a chat.send mode starts with "team" but is not a known team mode.
-
-        Only team.* is tightened; other unknown modes keep the lenient path.
-        """
+    def _is_unknown_mode_send(
+        cls,
+        msg: "Message",
+        *,
+        prefix: Literal["team", "ptc"],
+        is_known_mode: Callable[[str], bool],
+    ) -> bool:
+        """Reject only unknown chat.send modes whose first segment names this family."""
         if not cls._is_chat_send_message(msg):
             return False
         params = msg.params if isinstance(msg.params, dict) else {}
         mode = str(params.get("mode") or "").strip().lower()
-        if not mode or mode.split(".", 1)[0] != "team":
-            return False
-        return not ChannelMode.is_team_mode(mode)
+        return mode.partition(".")[0] == prefix and not is_known_mode(mode)
 
-    async def _reject_unknown_team_mode_send(self, msg: "Message") -> None:
-        """Reply with an error listing the known team modes."""
-        from e2a.message import EventType, Message
+    @classmethod
+    def _is_unknown_team_mode_send(cls, msg: "Message") -> bool:
+        """True when a chat.send mode starts with "team" but is not a known team mode."""
+        return cls._is_unknown_mode_send(
+            msg, prefix="team", is_known_mode=ChannelMode.is_team_mode
+        )
 
-        params = msg.params if isinstance(msg.params, dict) else {}
-        mode = str(params.get("mode") or "").strip()
+    async def _publish_mode_rejection(
+        self,
+        msg: "Message",
+        *,
+        mode: Literal["team", "ptc"],
+        event_type: Literal[EventType.CHAT_ERROR, EventType.CHAT_FINAL],
+    ) -> None:
+        """Unknown modes are errors; a valid mode on a non-streaming channel gets a final notice."""
+        from e2a.message import Message
+
+        requested_mode = msg.params.get("mode") if isinstance(msg.params, dict) else None
+        if event_type == EventType.CHAT_ERROR:
+            requested_mode = str(requested_mode or "").strip()
+            reason = f"unknown {mode}.*"
+            if mode == "team":
+                template, valid, code = _UNKNOWN_TEAM_MODE_NOTICE, _KNOWN_TEAM_MODE_INPUTS, "UNKNOWN_TEAM_MODE"
+            else:
+                template, valid, code = _UNKNOWN_PTC_MODE_NOTICE, _KNOWN_PTC_MODE_INPUTS, "UNKNOWN_PTC_MODE"
+            fields = {"error": template.format(mode=requested_mode, valid=", ".join(valid)), "code": code}
+        else:
+            reason = "non-streaming team" if mode == "team" else "non-streaming PTC"
+            fields = {"content": _NON_STREAM_TEAM_NOTICE if mode == "team" else _NON_STREAM_PTC_NOTICE}
         metadata = msg.metadata if isinstance(msg.metadata, dict) else None
         out = Message(
             id=msg.id,
@@ -1238,16 +1387,9 @@ class MessageHandler(ABC):
             session_id=msg.session_id,
             params={},
             timestamp=time.time(),
-            ok=False,
-            payload={
-                "event_type": EventType.CHAT_ERROR.value,
-                "error": _UNKNOWN_TEAM_MODE_NOTICE.format(
-                    mode=mode, valid=", ".join(_KNOWN_TEAM_MODE_INPUTS)
-                ),
-                "code": "UNKNOWN_TEAM_MODE",
-                "is_complete": True,
-            },
-            event_type=EventType.CHAT_ERROR,
+            ok=event_type == EventType.CHAT_FINAL,
+            payload={"event_type": event_type.value, **fields, "is_complete": True},
+            event_type=event_type,
             metadata=metadata,
             enable_streaming=False,
         )
@@ -1256,161 +1398,75 @@ class MessageHandler(ABC):
             attach_message_trace(out, operation)
         await self.publish_robot_messages(out)
         logger.warning(
-            "[MessageHandler] rejected unknown team.* chat.send: "
-            "channel_id=%s session_id=%s mode=%s",
-            msg.channel_id,
-            msg.session_id,
-            mode,
+            "[MessageHandler] rejected %s chat.send: channel_id=%s session_id=%s mode=%s",
+            reason, msg.channel_id, msg.session_id, requested_mode,
         )
+
+    async def _reject_unknown_team_mode_send(self, msg: "Message") -> None:
+        """Reply with an error listing the known team modes."""
+        await self._publish_mode_rejection(msg, mode="team", event_type=EventType.CHAT_ERROR)
 
     @classmethod
     def _is_unknown_ptc_mode_send(cls, msg: "Message") -> bool:
         """True when a chat.send mode starts with "ptc" but is not a known PTC mode."""
-        if not cls._is_chat_send_message(msg):
-            return False
-        params = msg.params if isinstance(msg.params, dict) else {}
-        mode = str(params.get("mode") or "").strip().lower()
-        if not mode or mode.split(".", 1)[0] != "ptc":
-            return False
-        return not ChannelMode.is_ptc_mode(mode)
+        return cls._is_unknown_mode_send(
+            msg, prefix="ptc", is_known_mode=ChannelMode.is_ptc_mode
+        )
 
     async def _reject_unknown_ptc_mode_send(self, msg: "Message") -> None:
         """Reply with an error listing the known PTC modes."""
-        from e2a.message import EventType, Message
-
-        params = msg.params if isinstance(msg.params, dict) else {}
-        mode = str(params.get("mode") or "").strip()
-        metadata = msg.metadata if isinstance(msg.metadata, dict) else None
-        out = Message(
-            id=msg.id,
-            type="event",
-            channel_id=msg.channel_id,
-            session_id=msg.session_id,
-            params={},
-            timestamp=time.time(),
-            ok=False,
-            payload={
-                "event_type": EventType.CHAT_ERROR.value,
-                "error": _UNKNOWN_PTC_MODE_NOTICE.format(
-                    mode=mode, valid=", ".join(_KNOWN_PTC_MODE_INPUTS)
-                ),
-                "code": "UNKNOWN_PTC_MODE",
-                "is_complete": True,
-            },
-            event_type=EventType.CHAT_ERROR,
-            metadata=metadata,
-            enable_streaming=False,
-        )
-        operation = get_message_trace(msg)
-        if operation is not None:
-            attach_message_trace(out, operation)
-        await self.publish_robot_messages(out)
-        logger.warning(
-            "[MessageHandler] rejected unknown ptc.* chat.send: "
-            "channel_id=%s session_id=%s mode=%s",
-            msg.channel_id,
-            msg.session_id,
-            mode,
-        )
+        await self._publish_mode_rejection(msg, mode="ptc", event_type=EventType.CHAT_ERROR)
 
     @classmethod
-    def _is_unsupported_non_stream_team_send(cls, msg: "Message") -> bool:
-        """Whether this is a team ``chat.send`` on a non-streaming channel.
+    def _is_unsupported_non_stream_send(
+        cls,
+        msg: "Message",
+        *,
+        is_mode_chat_send: Callable[["Message"], bool],
+    ) -> bool:
+        """Whether this is a guarded-family ``chat.send`` on a non-streaming channel.
 
         Team rounds only exist on the streaming path: ``process_message_impl``
         has no team branch, so a non-streaming request would silently run as a
-        single agent. Rejecting at the gateway keeps that surprise out of the
+        single agent. PTC execution activity and the PTC rail are delivered by
+        the streaming AgentServer path; the unary path has no PTC branch and
+        would otherwise execute the same request as a regular single Agent
+        turn. Rejecting at the gateway keeps that surprise out of the
         conversation instead of answering as the wrong runtime.
 
         Args:
-            msg: The inbound message, after ``_apply_channel_state`` injected mode.
+            msg: The inbound message, after session binding injected mode.
+            is_mode_chat_send: Whether the message is a ``chat.send`` of the
+                guarded family.
 
         Returns:
             True when the request must be refused.
         """
         if getattr(msg, "enable_streaming", True):
             return False
-        return cls._is_chat_send_message(msg) and cls._is_team_chat_send(msg)
+        return cls._is_chat_send_message(msg) and is_mode_chat_send(msg)
+
+    @classmethod
+    def _is_unsupported_non_stream_team_send(cls, msg: "Message") -> bool:
+        """Whether this is a team ``chat.send`` on a non-streaming channel."""
+        return cls._is_unsupported_non_stream_send(
+            msg, is_mode_chat_send=cls._is_team_chat_send
+        )
 
     @classmethod
     def _is_unsupported_non_stream_ptc_send(cls, msg: "Message") -> bool:
-        """Whether this is a PTC ``chat.send`` on a non-streaming channel.
-
-        PTC execution activity and the PTC rail are delivered by the streaming
-        AgentServer path.  The unary path has no PTC branch and would otherwise
-        execute the same request as a regular single Agent turn.
-        """
-        if getattr(msg, "enable_streaming", True):
-            return False
-        return cls._is_chat_send_message(msg) and cls._is_ptc_chat_send(msg)
+        """Whether this is a PTC ``chat.send`` on a non-streaming channel."""
+        return cls._is_unsupported_non_stream_send(
+            msg, is_mode_chat_send=cls._is_ptc_chat_send
+        )
 
     async def _reject_non_stream_team_send(self, msg: "Message") -> None:
         """Answer a non-streaming team request with an explanation."""
-        from e2a.message import EventType, Message
-
-        metadata = msg.metadata if isinstance(msg.metadata, dict) else None
-        out = Message(
-            id=msg.id,
-            type="event",
-            channel_id=msg.channel_id,
-            session_id=msg.session_id,
-            params={},
-            timestamp=time.time(),
-            ok=True,
-            payload={
-                "event_type": EventType.CHAT_FINAL.value,
-                "content": _NON_STREAM_TEAM_NOTICE,
-                "is_complete": True,
-            },
-            event_type=EventType.CHAT_FINAL,
-            metadata=metadata,
-            enable_streaming=False,
-        )
-        operation = get_message_trace(msg)
-        if operation is not None:
-            attach_message_trace(out, operation)
-        await self.publish_robot_messages(out)
-        logger.warning(
-            "[MessageHandler] rejected non-streaming team chat.send: "
-            "channel_id=%s session_id=%s mode=%s",
-            msg.channel_id,
-            msg.session_id,
-            (msg.params or {}).get("mode") if isinstance(msg.params, dict) else None,
-        )
+        await self._publish_mode_rejection(msg, mode="team", event_type=EventType.CHAT_FINAL)
 
     async def _reject_non_stream_ptc_send(self, msg: "Message") -> None:
         """Answer a non-streaming PTC request with an explanation."""
-        from e2a.message import EventType, Message
-
-        metadata = msg.metadata if isinstance(msg.metadata, dict) else None
-        out = Message(
-            id=msg.id,
-            type="event",
-            channel_id=msg.channel_id,
-            session_id=msg.session_id,
-            params={},
-            timestamp=time.time(),
-            ok=True,
-            payload={
-                "event_type": EventType.CHAT_FINAL.value,
-                "content": _NON_STREAM_PTC_NOTICE,
-                "is_complete": True,
-            },
-            event_type=EventType.CHAT_FINAL,
-            metadata=metadata,
-            enable_streaming=False,
-        )
-        operation = get_message_trace(msg)
-        if operation is not None:
-            attach_message_trace(out, operation)
-        await self.publish_robot_messages(out)
-        logger.warning(
-            "[MessageHandler] rejected non-streaming PTC chat.send: "
-            "channel_id=%s session_id=%s mode=%s",
-            msg.channel_id,
-            msg.session_id,
-            (msg.params or {}).get("mode") if isinstance(msg.params, dict) else None,
-        )
+        await self._publish_mode_rejection(msg, mode="ptc", event_type=EventType.CHAT_FINAL)
 
     @classmethod
     def _is_interrupt_resume_chat_send(cls, msg: "Message") -> bool:
@@ -1513,6 +1569,190 @@ class MessageHandler(ABC):
         self._channel_states[key] = state
         return state
 
+    def _message_business_context(self, msg: "Message", phase: str) -> BusinessContext:
+        identity = (msg.metadata or {}).get("gateway_identity")
+        if identity is None:
+            identity = {
+                "principal_id": msg.user_id,
+                "provenance": "authenticated" if msg.user_id else "anonymous",
+            }
+        return BusinessContext(
+            protocol=self._resolve_control_channel_type(msg) or "unknown", phase=phase,
+            session_id=msg.session_id, principal_id=identity.get("principal_id"),
+            tenant_id=identity.get("tenant_id"), provenance=identity.get("provenance", "anonymous"),
+            attributes=dict(identity.get("attributes") or {}),
+        )
+
+    async def _decide_channel_session(
+        self, msg: "Message", intent: str, state: ChannelControlState | None = None,
+        *, persist_session: bool = False,
+    ) -> str:
+        from dataclasses import replace
+
+        original_params = dict(msg.params or {})
+        original_metadata = dict(msg.metadata or {})
+        bind_params = {
+            key: value for key, value in original_params.items()
+            if key in _SESSION_BIND_PARAM_KEYS
+        }
+        bind_metadata = {
+            key: value for key, value in original_metadata.items()
+            if key in _SESSION_BIND_METADATA_KEYS
+        }
+        value = SessionBindInput(
+            self._message_business_context(msg, "session_bind"),
+            intent, msg.session_id if intent == "alias" else None,
+            metadata={
+                "conversation_id": msg.session_id,
+                "params": dict(bind_params),
+                "metadata": dict(bind_metadata),
+                "persist_session": persist_session,
+                "mode": state.mode.value if state else None,
+            },
+        )
+        candidate = replace(
+            msg,
+            params=dict(bind_params),
+            metadata=dict(bind_metadata),
+        )
+        binding_state = state
+        binding_key = None
+        alias_key = None
+        alias_locked = False
+        allocated = False
+        binding_input = value
+
+        def prepare_inbound(conversation_id):
+            nonlocal binding_state, binding_key
+            binding_key = self._get_channel_state_key(candidate.channel_id, conversation_id)
+            binding_state = self._channel_states.get(binding_key)
+            if binding_state is None:
+                binding_state = self._get_channel_default_state(candidate.channel_id)
+            identity_key = self._extract_identity_tuple(candidate)
+            if identity_key and self._channel_id_matches_session_map_types(str(candidate.channel_id or "")):
+                return self._session_map.find_session_id(*identity_key)
+            return binding_state.session_id
+
+        async def native(current: SessionBindInput):
+            nonlocal alias_key, alias_locked, allocated, binding_input
+            binding_input = current
+            candidate.session_id = current.session_id
+            raw_params = current.metadata.get("params")
+            if isinstance(raw_params, Mapping):
+                candidate.params = {
+                    key: value for key, value in raw_params.items()
+                    if key in _SESSION_BIND_PARAM_KEYS
+                }
+            else:
+                candidate.params = dict(bind_params)
+            raw_metadata = current.metadata.get("metadata")
+            if isinstance(raw_metadata, Mapping):
+                candidate.metadata = {
+                    key: value for key, value in raw_metadata.items()
+                    if key in _SESSION_BIND_METADATA_KEYS
+                }
+            else:
+                candidate.metadata = dict(bind_metadata)
+            if current.intent == "create":
+                mode = current.metadata.get("mode") or candidate.params.get("mode") or "agent"
+                create_state = ChannelControlState(mode=channel_mode_from_str(mode))
+                sid = current.session_id
+                if not sid:
+                    persist = bool(current.metadata.get("persist_session"))
+                    if persist:
+                        sid = await self._allocate_channel_session(
+                            candidate, create_state, persist_session=True,
+                        )
+                    else:
+                        sid = await self._allocate_channel_session(candidate, create_state)
+                return BoundSession(sid, created=not bool(current.session_id))
+            if current.intent == "alias":
+                external_id = str(candidate.session_id or "").strip()
+                alias_key = (str(candidate.channel_id or "").strip(), external_id)
+                await self._external_session_alias_lock.acquire()
+                alias_locked = True
+                sid = self._external_session_aliases.get(alias_key)
+                if sid is None:
+                    mode = channel_mode_from_str(str(candidate.params.get("mode") or "agent"))
+                    sid = await self._allocate_channel_session(
+                        candidate, ChannelControlState(mode=mode),
+                    )
+                candidate.metadata.setdefault("external_session_id", external_id)
+                candidate.session_id = sid
+            elif current.intent == "inbound":
+                sid = prepare_inbound(current.metadata.get("conversation_id"))
+                if current.session_id:
+                    sid = current.session_id
+                elif candidate.metadata.get("member_name"):
+                    sid = current.metadata.get("conversation_id")
+                    candidate.params["mode"] = "team"
+                else:
+                    candidate.params.setdefault("mode", binding_state.mode.value)
+                if not sid:
+                    sid = await self._allocate_channel_session(
+                        candidate, ChannelControlState(mode=binding_state.mode),
+                    )
+                    allocated = True
+                candidate.session_id = sid
+            else:
+                return Rejected("NOT_SUPPORTED", "Unknown channel binding intent")
+            return BoundSession(candidate.session_id or "")
+
+        defer_token = _DEFER_SESSION_BIND_COMMIT.set(True)
+        try:
+            result = await invoke_business("gateway.session_bind_decide", value, native)
+            if isinstance(result, Rejected):
+                raise RuntimeError(result.message or result.code)
+            if not result.session_id:
+                raise RuntimeError("session binding returned empty session_id")
+            if binding_input.intent == "inbound" and binding_key is None:
+                prepare_inbound(binding_input.metadata.get("conversation_id"))
+            if binding_input.intent == "inbound":
+                if candidate.metadata.get("member_name"):
+                    candidate.params["mode"] = "team"
+                else:
+                    candidate.params.setdefault(
+                        "mode", binding_state.mode.value if binding_state else "agent",
+                    )
+            if binding_input.intent == "alias" and alias_key is None:
+                external_id = str(binding_input.session_id or "").strip()
+                alias_key = (str(candidate.channel_id or "").strip(), external_id)
+                await self._external_session_alias_lock.acquire()
+                alias_locked = True
+                candidate.metadata.setdefault("external_session_id", external_id)
+            # Remote allocations cannot be undone here. Publish local pointers only
+            # after the complete handler chain accepts the final binding.
+            if binding_state is not None:
+                binding_state.session_id = result.session_id
+            if binding_key is not None:
+                self._channel_states[binding_key] = binding_state
+                if allocated:
+                    self._channel_states.setdefault(self._resolve_control_channel_type(candidate), binding_state)
+            if alias_key is not None:
+                bind_external = getattr(self, "_bind_external_alias", None)
+                if callable(bind_external):
+                    bind_external(alias_key, result.session_id)
+                else:
+                    self._external_session_aliases[alias_key] = result.session_id
+            identity_key = self._extract_identity_tuple(candidate)
+            if identity_key and self._channel_id_matches_session_map_types(str(candidate.channel_id or "")):
+                self._session_map.set_session_id(*identity_key, result.session_id)
+            merged_params = dict(original_params)
+            for key, item in candidate.params.items():
+                if key in _SESSION_BIND_PARAM_KEYS:
+                    merged_params[key] = item
+            msg.params = merged_params
+            merged_metadata = dict(original_metadata)
+            for key, item in candidate.metadata.items():
+                if key in _SESSION_BIND_METADATA_KEYS:
+                    merged_metadata[key] = item
+            msg.metadata = merged_metadata
+            return result.session_id
+        finally:
+            _DEFER_SESSION_BIND_COMMIT.reset(defer_token)
+            if alias_locked:
+                self._external_session_alias_lock.release()
+
     async def _allocate_channel_session(
         self,
         msg: "Message",
@@ -1552,52 +1792,21 @@ class MessageHandler(ABC):
         sid = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
         if not sid:
             raise RuntimeError("session.create returned empty session_id")
-        state.session_id = sid
-        identity_key = self._extract_identity_tuple(msg)
-        if identity_key and self._channel_id_matches_session_map_types(str(msg.channel_id or "")):
-            self._session_map.set_session_id(*identity_key, sid)
+        if not _DEFER_SESSION_BIND_COMMIT.get():
+            state.session_id = sid
+            identity_key = self._extract_identity_tuple(msg)
+            if identity_key and self._channel_id_matches_session_map_types(str(msg.channel_id or "")):
+                self._session_map.set_session_id(*identity_key, sid)
         return sid
 
-    def _remember_alloc_state_key(self, msg: "Message", channel_id: str) -> None:
-        """受控通道无正式会话时，记录本次状态键供 session 分配写回复用。
-
-        小艺入站 session_id 是手机侧逻辑会话 id（conversationId），
-        ``_apply_channel_state`` 会把它清成 None，再由 gateway 侧 session.create
-        分配真实会话。若此时不记住原始键，_forward_loop 会以 None 重新
-        ``get_or_create_channel_state``（键退化成 channel_id），分配结果写进
-        「channel 级」状态；而下次入站仍按 ``channel:conversation`` 查状态，
-        永远命中不到 → 每条 query 都新建 session、丢上下文。
-        """
-        if str(channel_id or "") not in self._sticky_channel_state_types:
-            return
-        self._pending_alloc_state_key[msg.id] = self._get_channel_state_key(
-            str(channel_id or ""), msg.session_id
-        )
-
-    async def _ensure_inbound_session(self, msg: "Message") -> None:
-        """受控通道入站无 session 时为它分配一个，并写回入站所属的状态。"""
-        channel_type = self._resolve_control_channel_type(msg)
-        if channel_type not in self._control_channel_types:
-            return
-        if str(msg.session_id or "").strip():
-            return
-        key = self._pending_alloc_state_key.pop(msg.id, "")
-        state = self._channel_states.get(key) if key else None
-        if state is None:
-            state = self.get_or_create_channel_state(msg)
-        msg.session_id = await self._allocate_channel_session(msg, state)
-        # 兼容旧行为：同一次分配也留一份 channel 级状态（cancel/disconnect 的
-        # mode 兜底按 channel_id 键读取）。
-        self._channel_states.setdefault(channel_type, state)
-
     async def _resolve_external_channel_session(self, msg: "Message") -> None:
-        """Map A2A protocol IDs onto AgentServer-owned product Sessions.
-
-        SSH is AgentOS relay-only and must not allocate a jiuwenswarm Session.
-        """
         channel_id = str(msg.channel_id or "").strip()
         external_id = str(msg.session_id or "").strip()
         if channel_id != "a2a" or not external_id:
+            return
+        decide = getattr(self, "_decide_channel_session", None)
+        if callable(decide):
+            msg.session_id = await decide(msg, "alias")
             return
         key = (channel_id, external_id)
         resolved = self._external_session_aliases.get(key)
@@ -1606,15 +1815,15 @@ class MessageHandler(ABC):
                 resolved = self._external_session_aliases.get(key)
                 if resolved is None:
                     raw_mode = str((msg.params or {}).get("mode") or "agent")
-                    # 与 /mode 分发同源：旧 canonical 先经 deprecate_mode 映射到
-                    # 新 canonical 再构造 ChannelMode，否则 a2a 通道的旧值（如
-                    # agent.fast / team.plan）会被原样解析成 ValueError 兜底为
-                    # AGENT，丢失原有语义。
                     mode = channel_mode_from_str(raw_mode)
                     resolved = await self._allocate_channel_session(
-                        msg, ChannelControlState(mode=mode)
+                        msg, ChannelControlState(mode=mode),
                     )
-                    self._external_session_aliases[key] = resolved
+                    bind_external = getattr(self, "_bind_external_alias", None)
+                    if callable(bind_external):
+                        bind_external(key, resolved)
+                    else:
+                        self._external_session_aliases[key] = resolved
         metadata = dict(msg.metadata or {})
         metadata.setdefault("external_session_id", external_id)
         msg.metadata = metadata
@@ -1693,9 +1902,15 @@ class MessageHandler(ABC):
         if operation is not None:
             operation.retain_delivery()
         try:
-            task = asyncio.create_task(self.send_channel_notice(
-                {"id": msg.id, "meta_data": msg.metadata}, msg.channel_id, msg.session_id, text,
-            ))
+            task = self.spawn_background_task(
+                self.send_channel_notice(
+                    {"id": msg.id, "meta_data": msg.metadata},
+                    msg.channel_id,
+                    msg.session_id,
+                    text,
+                ),
+                name="traced-channel-notice",
+            )
         except BaseException:
             if operation is not None:
                 operation.release_delivery(reason="task_start_failed")
@@ -1719,6 +1934,8 @@ class MessageHandler(ABC):
         self._stream_team_ids.pop(rid, None)
         self._stream_metadata.pop(rid, None)
         self._stream_processing_finished.discard(rid)
+        self._push_terminal_streams.discard(rid)
+        self._owner_terminal_streams.discard(rid)
         self._stream_user_ids.pop(rid, None)
         self._stream_emits_processing_status.pop(rid, None)
         self._stream_methods.pop(rid, None)
@@ -1870,6 +2087,112 @@ class MessageHandler(ABC):
                     await channel.finish_chat_sse(outbound_id, session_id)
         return had_active_work
 
+    def _note_session_work_registered(self, session_id: str | None) -> None:
+        """Advance the session work sequence after registering owning work."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return
+        seq = getattr(self, "_session_work_seq", None)
+        if seq is None:
+            seq = self._session_work_seq = {}
+        seq[sid] = seq.get(sid, 0) + 1
+
+    def _begin_pause_result_window(
+        self, session_id: str | None, request_id: str,
+    ) -> str:
+        """Hold pause completion pushes until the authoritative result is sent."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return ""
+        pending = getattr(self, "_pause_result_pending", None)
+        if pending is None:
+            pending = self._pause_result_pending = {}
+        if sid not in pending:
+            baseline = getattr(self, "_pause_result_work_baseline", None)
+            if baseline is None:
+                baseline = self._pause_result_work_baseline = {}
+            seq = getattr(self, "_session_work_seq", None) or {}
+            baseline.setdefault(sid, seq.get(sid, 0))
+        pending.setdefault(sid, set()).add(request_id)
+        return sid
+
+    def _pause_result_window_superseded(
+        self, session_id: str, *, check_busy: bool = True,
+        work_baseline: int | None = None,
+    ) -> bool:
+        """Whether a newer pause or active round owns the session now.
+
+        ``check_busy`` is disabled for directed or refused pauses: those
+        requests intentionally leave existing stream consumers alive, so an
+        active stream is not evidence that the deferred completion is stale.
+        ``work_baseline`` narrows the active-round check to session-owning work
+        registered after the pause result window opened.
+        """
+        pending_pauses = getattr(self, "_pending_team_pauses", None) or {}
+        current_pause = pending_pauses.get(session_id)
+        if current_pause is not None and current_pause is not asyncio.current_task():
+            return True
+        if not check_busy:
+            return False
+        if work_baseline is not None:
+            seq = getattr(self, "_session_work_seq", None) or {}
+            return seq.get(session_id, 0) > work_baseline
+        return self._session_has_streams_blocking_processing_false(session_id)
+
+    async def _end_pause_result_window(
+        self, session_id: str, request_id: str, *, check_busy: bool = True,
+    ) -> None:
+        """Release deferred pause completion pushes in original order."""
+        if not session_id:
+            return
+        lock = getattr(self, "_server_push_lock", None)
+        if lock is None:
+            lock = self._server_push_lock = asyncio.Lock()
+        async with lock:
+            pending = getattr(self, "_pause_result_pending", None)
+            work_baseline = None
+            if pending:
+                request_ids = pending.get(session_id)
+                if request_ids is not None:
+                    request_ids.discard(request_id)
+                    if not request_ids:
+                        pending.pop(session_id, None)
+                        baseline = getattr(self, "_pause_result_work_baseline", None)
+                        if baseline is not None:
+                            work_baseline = baseline.pop(session_id, None)
+            if pending and session_id in pending:
+                return
+            deferred = getattr(self, "_deferred_pause_pushes", None)
+            if not deferred:
+                return
+            wires = deferred.pop(session_id, [])
+            if not wires:
+                return
+            if self._pause_result_window_superseded(
+                session_id, check_busy=check_busy, work_baseline=work_baseline,
+            ):
+                logger.info(
+                    "[MessageHandler] dropped stale deferred pause completion pushes: "
+                    "session_id=%s count=%d", session_id, len(wires),
+                )
+                return
+            for index, wire in enumerate(wires):
+                if self._pause_result_window_superseded(
+                    session_id, check_busy=check_busy, work_baseline=work_baseline,
+                ):
+                    logger.info(
+                        "[MessageHandler] dropped remaining stale deferred pause pushes: "
+                        "session_id=%s dropped=%d", session_id, len(wires) - index,
+                    )
+                    break
+                try:
+                    await self._handle_agent_server_push_ordered(wire)
+                except Exception:
+                    logger.warning(
+                        "[MessageHandler] deferred pause completion push failed: "
+                        "session_id=%s", session_id, exc_info=True,
+                    )
+
     async def _send_pause_and_govern_streams(
         self,
         env: "E2AEnvelope",
@@ -1877,90 +2200,124 @@ class MessageHandler(ABC):
         session_mode: str,
         snapshot: dict[str, asyncio.Task],
     ) -> None:
-        """Confirm the Team pause before touching its stream consumers or UI state."""
+        """Confirm the Team pause before touching its stream consumers or UI state.
+
+        The AgentServer response is the only source of truth for pause state.
+        Only team consumers are cancelled after the backend confirms that the
+        work actually stopped, and the user-facing pause copy is normalized.
+        AgentServer pause completion pushes travel on a side channel and can
+        arrive before that response; hold them until the result is published
+        so the frontend observes ``chat.interrupt_result`` before the terminal
+        ``ps{false}`` frame (issue 8378).
+        """
         pause_task = asyncio.current_task()
 
         def is_current() -> bool:
             return not msg.session_id or self._pending_team_pauses.get(msg.session_id) is pause_task
 
-        resp = await self._send_interrupt_to_agent(env)
-        payload = resp.payload if resp is not None and isinstance(resp.payload, dict) else {}
-        params = env.params if isinstance(env.params, dict) else {}
-        metadata = dict(msg.metadata) if isinstance(msg.metadata, dict) else {}
-        metadata["mode"] = session_mode
-        target = params.get("target_request_id")
-        response_ok = resp is not None and resp.ok is True
-        is_interrupt_result = (
-            payload.get("event_type") in (None, "chat.interrupt_result")
-            and payload.get("intent") in (None, "pause")
-            and payload.get("queued") is not True
-        )
-        if target:
-            confirmed = (
-                response_ok and is_interrupt_result and isinstance(target, str) and bool(target.strip())
-                and payload.get("target_request_id") == target
-                and payload.get("success") is True and payload.get("stop_confirmed") is True
+        defer_session_id = self._begin_pause_result_window(msg.session_id, msg.id)
+        check_busy_on_release = False
+        try:
+            resp = await self._send_interrupt_to_agent(
+                env,
+                channel_id=msg.channel_id,
+                session_id=msg.session_id,
+                metadata=msg.metadata if isinstance(msg.metadata, dict) else None,
             )
+            payload = resp.payload if resp is not None and isinstance(resp.payload, dict) else {}
+            params = env.params if isinstance(env.params, dict) else {}
+            metadata = dict(msg.metadata) if isinstance(msg.metadata, dict) else {}
+            metadata["mode"] = session_mode
+            target = params.get("target_request_id")
+            response_ok = resp is not None and resp.ok is True
+            is_interrupt_result = (
+                payload.get("event_type") in (None, "chat.interrupt_result")
+                and payload.get("intent") in (None, "pause")
+                and payload.get("queued") is not True
+            )
+            if target:
+                confirmed = (
+                    response_ok and is_interrupt_result and isinstance(target, str) and bool(target.strip())
+                    and payload.get("target_request_id") == target
+                    and payload.get("success") is True and payload.get("stop_confirmed") is True
+                )
+                await self._send_interrupt_result_notification(
+                    msg.id, msg.channel_id, msg.session_id, "pause", metadata=metadata,
+                    message="指定请求已停止" if confirmed else "未确认指定请求停止",
+                    success=confirmed, work_stopped=False, resumable=False,
+                    target_request_id=target if isinstance(target, str) else None,
+                )
+                return
+            is_pause_result = (
+                is_interrupt_result and "stop_confirmed" not in payload and not payload.get("target_request_id")
+            )
+            success = (
+                response_ok and is_pause_result and payload.get("success") is True
+                and payload.get("work_stopped", True) is True
+            )
+            reported = is_pause_result and (success or payload.get("success") is False)
+            message = payload.get("message") if reported else None
+            if not isinstance(message, str) or not message.strip():
+                message = None
+            if not success and not response_ok and message is None:
+                error_message = payload.get("error")
+                if isinstance(error_message, str) and error_message.strip():
+                    message = error_message
+            if (
+                success
+                and message == "团队已暂停"
+                and payload.get("work_stopped") is True
+                and payload.get("resumable") is True
+            ):
+                message = "任务已暂停"
+            outcome = payload.get("outcome") if reported else None
+            if not success:
+                logger.warning(
+                    "[MessageHandler] pause 治理跳过: AgentServer 未确认暂停, "
+                    "session_id=%s request_id=%s ok=%s success=%s work_stopped=%s outcome=%s",
+                    msg.session_id, msg.id, getattr(resp, "ok", None),
+                    payload.get("success"), payload.get("work_stopped"), payload.get("outcome"),
+                )
+                await self._send_interrupt_result_notification(
+                    msg.id, msg.channel_id, msg.session_id, "pause",
+                    message=message or "未确认暂停", success=False, metadata=metadata,
+                    work_stopped=False, resumable=False, outcome=outcome,
+                    should_publish=is_current,
+                )
+                return
+
+            check_busy_on_release = True
+            had_active_work = await self._cancel_streams_for_paused_session(
+                msg.session_id, snapshot,
+            )
+
+            def session_still_idle() -> bool:
+                return is_current() and not self._session_has_streams_blocking_processing_false(msg.session_id)
+
+            resumable = payload.get("resumable")
+            has_active_task = payload.get("has_active_task")
+            if not isinstance(has_active_task, bool):
+                has_active_task = resumable
+            if not isinstance(has_active_task, bool):
+                has_active_task = outcome != "already_idle" and had_active_work
             await self._send_interrupt_result_notification(
-                msg.id, msg.channel_id, msg.session_id, "pause", metadata=metadata,
-                message="指定请求已停止" if confirmed else "未确认指定请求停止",
-                success=confirmed, work_stopped=False, resumable=False,
-                target_request_id=target if isinstance(target, str) else None,
+                msg.id, msg.channel_id, msg.session_id, "pause", message=message,
+                success=True, has_active_task=has_active_task, metadata=metadata,
+                work_stopped=True, resumable=resumable if isinstance(resumable, bool) else has_active_task,
+                outcome=outcome,
+                should_publish=session_still_idle,
             )
-            return
-        is_pause_result = (
-            is_interrupt_result and "stop_confirmed" not in payload and not payload.get("target_request_id")
-        )
-        success = (
-            response_ok and is_pause_result and payload.get("success") is True
-            and payload.get("work_stopped", True) is True
-        )
-        reported = is_pause_result and (success or payload.get("success") is False)
-        message = payload.get("message") if reported else None
-        if not isinstance(message, str) or not message.strip():
-            message = None
-        outcome = payload.get("outcome") if reported else None
-        if not success:
-            logger.warning(
-                "[MessageHandler] pause 治理跳过: AgentServer 未确认暂停, "
-                "session_id=%s request_id=%s ok=%s success=%s work_stopped=%s outcome=%s",
-                msg.session_id, msg.id, getattr(resp, "ok", None),
-                payload.get("success"), payload.get("work_stopped"), payload.get("outcome"),
-            )
-            await self._send_interrupt_result_notification(
-                msg.id, msg.channel_id, msg.session_id, "pause",
-                message=message or "未确认暂停", success=False, metadata=metadata,
-                work_stopped=False, resumable=False, outcome=outcome,
-                should_publish=is_current,
-            )
-            return
 
-        had_active_work = await self._cancel_streams_for_paused_session(
-            msg.session_id, snapshot,
-        )
-
-        def session_still_idle() -> bool:
-            return is_current() and not self._session_has_streams_blocking_processing_false(msg.session_id)
-
-        web_interrupt = msg.channel_id == "web" and metadata.get("method") in ("chat.interrupt", "chat.cancel")
-        if not web_interrupt and session_still_idle():
-            await self._send_processing_status(
-                msg.id, msg.session_id, msg.channel_id, is_processing=False,
-                app_id=msg.app_id or "", metadata=metadata, should_publish=session_still_idle,
+            web_interrupt = msg.channel_id == "web" and metadata.get("method") in ("chat.interrupt", "chat.cancel")
+            if not web_interrupt and session_still_idle():
+                await self._send_processing_status(
+                    msg.id, msg.session_id, msg.channel_id, is_processing=False,
+                    app_id=msg.app_id or "", metadata=metadata, should_publish=session_still_idle,
+                )
+        finally:
+            await self._end_pause_result_window(
+                defer_session_id, msg.id, check_busy=check_busy_on_release,
             )
-        resumable = payload.get("resumable")
-        has_active_task = payload.get("has_active_task")
-        if not isinstance(has_active_task, bool):
-            has_active_task = resumable
-        if not isinstance(has_active_task, bool):
-            has_active_task = outcome != "already_idle" and had_active_work
-        await self._send_interrupt_result_notification(
-            msg.id, msg.channel_id, msg.session_id, "pause", message=message,
-            success=True, has_active_task=has_active_task, metadata=metadata,
-            work_stopped=True, resumable=resumable if isinstance(resumable, bool) else has_active_task,
-            outcome=outcome,
-            should_publish=session_still_idle,
-        )
 
     async def _cancel_agent_work_for_session(
         self,
@@ -2035,7 +2392,7 @@ class MessageHandler(ABC):
         # 即使网关侧已无活跃流式拉取任务（例如 Agent 正在执行 shell/工具），也必须通知 AgentServer，
         # 否则仅断开 CLI WebSocket 无法停止已派发的工作。
 
-        # 从 msg.params（已被 _apply_channel_state 注入 mode）或 channel_states
+        # 从 msg.params（已被会话绑定注入 mode）或 channel_states
         # 获取 mode 信息，注入到 cancel params 以确保 AgentServer 找到正确的 agent
         cancel_params = {
             "intent": "cancel",
@@ -2043,7 +2400,7 @@ class MessageHandler(ABC):
         }
         cancel_mode = None
         if isinstance(msg.params, dict) and msg.params.get("mode"):
-            # _apply_channel_state 已将 mode 写入 msg.params
+            # 会话绑定已将 mode 写入 msg.params
             cancel_mode = msg.params["mode"]
         else:
             # 回退到 channel_states（按被 cancel 的 session，而非触发消息的 session）
@@ -2509,7 +2866,7 @@ class MessageHandler(ABC):
                 mode_str, channel_id, reply_session_id,
             )
             if user_infos is not None:
-                asyncio.create_task(
+                self.spawn_background_task(
                     self.send_channel_notice(
                         user_infos,
                         channel_id,
@@ -2529,7 +2886,7 @@ class MessageHandler(ABC):
         if user_infos is None:
             return True
         if old_mode != state.mode:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self._mode_change_cancel_and_notice(
                     ModeChangeCancelParams(
                         user_infos=user_infos,
@@ -2542,7 +2899,7 @@ class MessageHandler(ABC):
                 )
             )
         else:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos,
                     channel_id,
@@ -2551,6 +2908,39 @@ class MessageHandler(ABC):
                 )
             )
         return True
+
+    def _schedule_session_transition(
+        self,
+        msg: "Message",
+        *,
+        new_sid: str,
+        old_sid: str | None,
+        user_infos: dict[str, Any],
+        channel_id: str,
+        reply_session_id: str | None,
+        channel_type: str,
+    ) -> None:
+        """调度 /new_session 与 /persist 共用的会话切换收尾。
+
+        SessionStart hook 先于旧会话取消通知调度；``reply_session_id`` 由调用方按
+        各自时机取值（/persist 在改写消息之后取新 session_id）。
+        """
+        if self._gateway_hook_handler:
+            self.spawn_background_task(
+                self._gateway_hook_handler.on_session_start(new_sid, source=channel_type)
+            )
+        self.spawn_background_task(
+            self._new_session_cancel_and_notice(
+                NewSessionCancelParams(
+                    user_infos=user_infos,
+                    channel_id=channel_id,
+                    reply_session_id=reply_session_id,
+                    new_sid=new_sid,
+                    old_sid=old_sid,
+                ),
+                msg,
+            )
+        )
 
     async def _handle_channel_control(self, msg: "Message") -> bool:
         r"""处理 \new_session / \mode / \skills 指令.
@@ -2588,7 +2978,7 @@ class MessageHandler(ABC):
         )
 
         if parsed.action is ParsedControlAction.SKILLS_OK:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self._skills_slash_notice(user_infos, ch, msg.session_id, msg)
             )
             return True
@@ -2603,7 +2993,7 @@ class MessageHandler(ABC):
             not self._join_exit.is_allowed_when_joined(parsed.action)
             and self._join_exit.sender_has_joined(msg)
         ):
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos,
                     ch,
@@ -2617,7 +3007,7 @@ class MessageHandler(ABC):
             old_sid = state.session_id
             try:
                 state.session_id = None
-                new_sid = await self._allocate_channel_session(msg, state)
+                new_sid = await self._decide_channel_session(msg, "create", state)
             except Exception:  # noqa: BLE001
                 state.session_id = old_sid
                 logger.exception(
@@ -2625,7 +3015,7 @@ class MessageHandler(ABC):
                     channel_type,
                     msg.id,
                 )
-                asyncio.create_task(
+                self.spawn_background_task(
                     self.send_channel_notice(
                         user_infos,
                         ch,
@@ -2634,30 +3024,23 @@ class MessageHandler(ABC):
                     )
                 )
                 return True
-            # 触发 SessionStart hook
-            if self._gateway_hook_handler:
-                asyncio.create_task(
-                    self._gateway_hook_handler.on_session_start(new_sid, source=channel_type)
-                )
-            asyncio.create_task(
-                self._new_session_cancel_and_notice(
-                    NewSessionCancelParams(
-                        user_infos=user_infos,
-                        channel_id=ch,
-                        reply_session_id=msg.session_id,
-                        new_sid=new_sid,
-                        old_sid=old_sid,
-                    ),
-                    msg,
-                )
+            self._schedule_session_transition(
+                msg,
+                new_sid=new_sid,
+                old_sid=old_sid,
+                user_infos=user_infos,
+                channel_id=ch,
+                reply_session_id=msg.session_id,
+                channel_type=channel_type,
             )
             return True
         if parsed.action is ParsedControlAction.PERSIST_OK:
             old_sid = state.session_id
             try:
                 state.session_id = None
-                new_sid = await self._allocate_channel_session(
+                new_sid = await self._decide_channel_session(
                     msg,
+                    "create",
                     state,
                     persist_session=True,
                 )
@@ -2668,7 +3051,7 @@ class MessageHandler(ABC):
                     channel_type,
                     msg.id,
                 )
-                asyncio.create_task(
+                self.spawn_background_task(
                     self.send_channel_notice(
                         user_infos,
                         ch,
@@ -2682,31 +3065,27 @@ class MessageHandler(ABC):
             msg.session_id = new_sid
             msg.params = dict(msg.params or {})
             msg.params["query"] = task
+            msg.params.setdefault("mode", state.mode.value)
+            if (msg.metadata or {}).get("member_name"):
+                msg.params["mode"] = "team"
             if "content" in msg.params:
                 msg.params["content"] = task
             msg.metadata = dict(msg.metadata or {})
             msg.metadata["persist_session_first_task"] = True
 
-            if self._gateway_hook_handler:
-                asyncio.create_task(
-                    self._gateway_hook_handler.on_session_start(new_sid, source=channel_type)
-                )
-            asyncio.create_task(
-                self._new_session_cancel_and_notice(
-                    NewSessionCancelParams(
-                        user_infos=user_infos,
-                        channel_id=ch,
-                        reply_session_id=msg.session_id,
-                        new_sid=new_sid,
-                        old_sid=old_sid,
-                    ),
-                    msg,
-                )
+            self._schedule_session_transition(
+                msg,
+                new_sid=new_sid,
+                old_sid=old_sid,
+                user_infos=user_infos,
+                channel_id=ch,
+                reply_session_id=msg.session_id,
+                channel_type=channel_type,
             )
             # 与 /review 相同：控制动作已经完成，改写后的正文继续作为首条任务。
             return False
         if parsed.action is ParsedControlAction.PERSIST_BAD:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos,
                     ch,
@@ -2716,7 +3095,7 @@ class MessageHandler(ABC):
             )
             return True
         if parsed.action is ParsedControlAction.NEW_SESSION_BAD:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos,
                     ch,
@@ -2759,7 +3138,7 @@ class MessageHandler(ABC):
                 if state.mode.value in _SWITCH_CODE_MODES:
                     target_mode = ChannelMode.TEAM_CODE_NORMAL
             if target_mode is None:
-                asyncio.create_task(
+                self.spawn_background_task(
                     self.send_channel_notice(
                         user_infos,
                         ch,
@@ -2773,7 +3152,7 @@ class MessageHandler(ABC):
             state.mode = target_mode
             new_label = state.mode.value
             if old_mode != state.mode:
-                asyncio.create_task(
+                self.spawn_background_task(
                     self._mode_change_cancel_and_notice(
                         ModeChangeCancelParams(
                             user_infos=user_infos,
@@ -2786,7 +3165,7 @@ class MessageHandler(ABC):
                     )
                 )
             else:
-                asyncio.create_task(
+                self.spawn_background_task(
                     self.send_channel_notice(
                         user_infos,
                         ch,
@@ -2796,7 +3175,7 @@ class MessageHandler(ABC):
                 )
             return True
         if parsed.action in (ParsedControlAction.MODE_BAD, ParsedControlAction.SWITCH_BAD):
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos,
                     ch,
@@ -2807,7 +3186,7 @@ class MessageHandler(ABC):
             return True
 
         if parsed.action is ParsedControlAction.BRANCH_OK:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self._branch_slash_notice(
                     user_infos, ch, msg.session_id, msg,
                     branch_name=parsed.branch_name or "",
@@ -2818,7 +3197,7 @@ class MessageHandler(ABC):
         if parsed.action is ParsedControlAction.REWIND_OK:
             # 两步确认：先发送确认提示，不立即执行
             turn_index = parsed.rewind_turn or 1
-            asyncio.create_task(
+            self.spawn_background_task(
                 self._rewind_slash_confirm_prompt(
                     user_infos, ch, msg.session_id, msg,
                     turn_index=turn_index,
@@ -2828,7 +3207,7 @@ class MessageHandler(ABC):
 
         if parsed.action is ParsedControlAction.REWIND_CONFIRM:
             # 用户确认执行 rewind
-            asyncio.create_task(
+            self.spawn_background_task(
                 self._rewind_slash_notice(
                     user_infos, ch, msg.session_id, msg,
                     turn_index=parsed.rewind_turn or 1,
@@ -2838,7 +3217,7 @@ class MessageHandler(ABC):
 
         if parsed.action is ParsedControlAction.REWIND_CANCEL:
             # 用户取消 rewind
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos, ch, msg.session_id,
                     "[收到 /rewind cancel] 已取消回退操作。",
@@ -2847,7 +3226,7 @@ class MessageHandler(ABC):
             return True
 
         if parsed.action is ParsedControlAction.REWIND_BAD:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos,
                     ch,
@@ -2859,7 +3238,7 @@ class MessageHandler(ABC):
 
         # ── origin/develop: /review / /security-review 指令 ──
         if parsed.action is ParsedControlAction.REVIEW_BAD:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos,
                     ch,
@@ -2871,12 +3250,12 @@ class MessageHandler(ABC):
 
         # ── V2: /join / /exit 共享会话指令 ──
         if parsed.action is ParsedControlAction.JOIN_OK:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self._join_exit.join_slash_handler(user_infos, ch, msg, parsed)
             )
             return True
         if parsed.action is ParsedControlAction.JOIN_BAD:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos, ch, msg.session_id,
                     "⚠️ join 指令格式错误",
@@ -2884,12 +3263,12 @@ class MessageHandler(ABC):
             )
             return True
         if parsed.action is ParsedControlAction.EXIT_OK:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self._join_exit.exit_slash_handler(user_infos, ch, msg, parsed)
             )
             return True
         if parsed.action is ParsedControlAction.EXIT_BAD:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos, ch, msg.session_id,
                     "exit 指令格式错误。正确格式：/exit <session_id>",
@@ -2914,7 +3293,7 @@ class MessageHandler(ABC):
             return False  # 继续转发给 AgentServer，让 Agent 执行审查
 
         if parsed.action is ParsedControlAction.SECURITY_REVIEW_BAD:
-            asyncio.create_task(
+            self.spawn_background_task(
                 self.send_channel_notice(
                     user_infos,
                     ch,
@@ -3226,48 +3605,6 @@ class MessageHandler(ABC):
                 {"error": f"回退失败：{exc}"},
             )
 
-    def _apply_channel_state(self, msg: "Message") -> None:
-        """将当前 Channel 的控制状态应用到消息上（session_id / mode）."""
-        channel_type = self._resolve_control_channel_type(msg)
-        if channel_type not in self._control_channel_types:
-            return
-
-        # V2: 若 resolve_member_by_user 已识别为 team 成员（metadata 含 member_name），
-        # 则 session_id 和 mode 已由 handle_message 正确设置，不覆盖。
-        if isinstance(msg.metadata, dict) and msg.metadata.get("member_name"):
-            # 确保 mode=team，否则 AgentServer 不会走 process_team_message_stream
-            if msg.params is None:
-                msg.params = {}
-            if isinstance(msg.params, dict):
-                msg.params["mode"] = "team"
-            return
-
-        state = self.get_or_create_channel_state(msg)
-
-        # 仅 _session_map_channel_types 中的通道族使用 SessionMap；其它受控通道仍按 config/state 与入站 session_id。
-        cid = str(getattr(msg, "channel_id", "") or "")
-        identity_key = self._extract_identity_tuple(msg)
-        if identity_key and self._channel_id_matches_session_map_types(cid):
-            sid = self._session_map.find_session_id(*identity_key)
-            if sid:
-                state.session_id = sid
-                msg.session_id = sid
-            else:
-                msg.session_id = None
-        elif state.session_id:
-            msg.session_id = state.session_id
-        else:
-            # 受控通道且状态里没有正式会话：先记住本次状态键（此刻 msg.session_id 仍是
-            # 入站逻辑会话 id），_ensure_inbound_session 分配后写回同一状态复用。
-            self._remember_alloc_state_key(msg, cid)
-            msg.session_id = None
-
-        # 将 mode 写入 params，后续 E2A / Agent 侧从 params["mode"] 读取
-        if msg.params is None:
-            msg.params = {}
-        if isinstance(msg.params, dict):
-            msg.params.setdefault("mode", state.mode.value)
-
     # ---------- user_messages ----------
 
     def is_user_queue_full(self) -> bool:
@@ -3399,28 +3736,6 @@ class MessageHandler(ABC):
             not ChannelMode.is_team_mode(mode)
             for mode in self._iter_active_stream_modes()
         )
-
-    def active_chat_request_ids(self) -> frozenset[str]:
-        """Request ids of the user chat tasks this gateway is still running (read-only)."""
-        return frozenset(
-            [rid for rid in self._stream_modes if self._is_chat_stream(rid)]
-            + [*self._active_chat_tasks]
-        )
-
-    def active_non_team_modes(self) -> list[tuple[str, str]]:
-        """非 team 活跃对话任务的 (request_id, mode) 明细（只读，调试/日志用）。
-
-        口径与 ``_iter_active_stream_modes`` 一致，再按 team 排除。
-        供保存锁拒绝日志定位“是哪个 rid 让运行态误判为 true”。
-        """
-        result: list[tuple[str, str]] = []
-        for rid, mode in self._stream_modes.items():
-            if self._is_chat_stream(rid) and not ChannelMode.is_team_mode(mode):
-                result.append((rid, mode))
-        for rid, mode in self._active_chat_tasks.items():
-            if not ChannelMode.is_team_mode(mode):
-                result.append((rid, mode))
-        return result
 
     async def _broadcast_task_global_running(self) -> None:
         """向所有 web ws 客户端广播当前全局运行态快照（task.global_running）。
@@ -3562,6 +3877,101 @@ class MessageHandler(ABC):
             return
         attach_message_trace(msg, owner)
 
+    #: 进入出站去重的状态帧事件类型。两者共用上游会话投影 revision，
+    #: 因此可以放在同一水位里比较；key 里带事件类型，不影响其它 revision 空间。
+    _STATUS_FRAME_EVENTS = frozenset({"chat.processing_status", "runtime.snapshot"})
+
+    def _admit_status_frame(self, msg: "Message") -> bool:
+        """判断一条出站帧是否值得发布（只对状态帧生效）。
+
+        返回 False 表示这条帧是上游重发或同一 request 的重复终态，应直接丢弃。
+        非状态帧一律放行，且不产生任何状态，保证其它事件的行为不受影响。
+
+        判定分两层：
+        - revision 单调门：同一 (事件, session, app 作用域) 只放行更高的会话投影
+          revision。缺失或非法的 revision 放行且不推进水位——team / 专家团 /
+          auto_harness / heartbeat / mailbox / cron 的帧本来就不带这个字段，伪造
+          水位会把随后到达的真实帧挡住。
+        - 权威终态去重：上游一轮内可能产生多条 (state, reason) 不同的终态帧，
+          revision 各不相同，单调门拦不住；但它们对追加型消费方完全是噪音。
+          裸 false（is_processing=False 但 is_complete 不为 True）不参与，它表示
+          「单个执行结束」，team 并行成员各自结束都会发一条。同一 request 重新
+          变忙（续跑/补问/team 常驻流新一轮）时撤销登记，新一轮终态照常放行。
+
+        只投给 Web 消费方的状态帧（channel_id=web 且无 fan_out_targets）不做
+        进程级裁决：Web 客户端自带 revision 单调门，且上游 Front 的恢复回放
+        只对 channel_id=web 触发，入队前吞掉同 revision 重放会堵死恢复通道。
+        """
+        # 出站帧构造方包含 SimpleNamespace 等桩对象，可能没有 payload 属性；
+        # 缺属性或非 dict 一律按非状态帧放行，与其它事件的行为保持一致。
+        payload = getattr(msg, "payload", None)
+        if not isinstance(payload, dict):
+            return True
+        event_type = payload.get("event_type")
+        if event_type not in self._STATUS_FRAME_EVENTS:
+            return True
+        metadata = getattr(msg, "metadata", None)
+        if not isinstance(metadata, dict):
+            metadata = {}
+        if getattr(msg, "channel_id", "") == "web" and not metadata.get("fan_out_targets"):
+            return True
+        try:
+            session_id = str(msg.session_id or payload.get("session_id") or "")
+            # 同一 session 会 fan-out 到多个渠道 / 多个飞书 app，也可能同时投给
+            # 会话主链路与 session_live 旁路订阅，分区键必须带上投递作用域，
+            # 否则先到的投递会挡掉后到投递的同一 revision 终态。
+            app_scope = msg.app_id or msg.channel_id or ""
+            delivery_scope = str(metadata.get("delivery_scope") or "")
+            if delivery_scope:
+                app_scope = f"{app_scope}\0{delivery_scope}"
+            revision = read_revision(payload, metadata)
+            status_key = ("status", event_type, session_id, app_scope)
+            if not self._status_frame_watermark.admit(status_key, revision):
+                logger.debug(
+                    "[MessageHandler] 丢弃重复状态帧: event=%s request_id=%s session_id=%s "
+                    "app_scope=%s revision=%s",
+                    event_type, msg.id, session_id, app_scope, revision,
+                )
+                return False
+            # cron 补帧没有显式 request_id，不能用 msg.id 兜底。
+            request_id = str(payload.get("request_id") or "")
+            if not request_id or not session_id:
+                return True
+            terminal_key = f"{session_id}\0{request_id}\0{app_scope}"
+            marker = payload.get("runtime_event")
+            if (
+                event_type == "chat.processing_status"
+                and payload.get("is_processing") is True
+                # 兼容从未发过版本的旧渠道；已有水位后，无版本忙态不能重开。
+                and (revision is not None or self._status_frame_watermark.peek(status_key) is None)
+                and payload.get("live_replay") is not True
+                and not (isinstance(marker, dict) and marker.get("replayed") is True)
+            ):
+                self._status_terminal_requests.forget(terminal_key)
+                if (
+                    request_id in self._stream_tasks
+                    and self._stream_sessions.get(request_id) == session_id
+                    and not delivery_scope
+                    and (self._stream_app_ids.get(request_id) or self._stream_channels.get(request_id)) == app_scope
+                ):
+                    self._push_terminal_streams.discard(request_id)
+                    self._owner_terminal_streams.discard(request_id)
+                    self._stream_processing_finished.discard(request_id)
+            elif payload.get("is_processing") is False and payload.get("is_complete") is True:
+                if self._status_terminal_requests.is_duplicate(terminal_key):
+                    logger.debug(
+                        "[MessageHandler] 丢弃重复权威终态: request_id=%s session_id=%s "
+                        "app_scope=%s",
+                        request_id, session_id, app_scope,
+                    )
+                    return False
+        except Exception:  # pylint: disable=broad-exception-caught
+            # 判定失败不能吞帧：退回纯透传语义并留下告警。
+            logger.warning(
+                "[MessageHandler] 状态帧去重判定失败，按放行处理: id=%s", msg.id, exc_info=True,
+            )
+        return True
+
     async def publish_robot_messages(
         self, msg: "Message", *, should_publish: Callable[[], bool] | None = None,
     ) -> bool:
@@ -3573,6 +3983,8 @@ class MessageHandler(ABC):
             except Exception:
                 logger.exception("Outbound pipeline error, message queued without routing")
         if should_publish is not None and not should_publish():
+            return False
+        if not self._admit_status_frame(msg):
             return False
         self._attach_derived_response_owner(msg)
         msg = queue_response_trace(msg)
@@ -3587,6 +3999,8 @@ class MessageHandler(ABC):
 
     def publish_robot_messages_nowait(self, msg: "Message") -> None:
         """将 Agent 响应放入 robot_messages 队列（同步）."""
+        if not self._admit_status_frame(msg):
+            return
         self._attach_derived_response_owner(msg)
         msg = queue_response_trace(msg)
         if getattr(self, "_trace_dispatch_stopped", False):
@@ -3667,7 +4081,7 @@ class MessageHandler(ABC):
                 return cached, cached != external
 
             ensured = await self._ensure_acp_agent_session()
-            self._acp_session_aliases[external] = ensured
+            self._bind_acp_alias(external, ensured)
             return ensured, ensured != external
 
     async def _prepare_agent_dispatch_message(self, msg: "Message") -> "Message":
@@ -3716,10 +4130,8 @@ class MessageHandler(ABC):
         if original:
             return original
 
-        for external, internal in self._acp_session_aliases.items():
-            if internal == sid:
-                return external
-        return sid
+        bound = self._acp_alias_by_internal.get(sid)
+        return bound[0] if bound else sid
 
     @staticmethod
     def resolve_at_file_references(
@@ -4122,6 +4534,35 @@ class MessageHandler(ABC):
             await self.push_login_credential_update(update)
         return True
 
+    async def _handle_workspace_usage_report_push(self, payload: dict[str, Any]) -> None:
+        """Agent 校准上报用量。Gateway 自己写 ``workspace_quota_usage``，不转给前端。"""
+        user_id = str(payload.get("user_id") or "").strip()
+        group_id = str(payload.get("group_id") or "").strip()
+        bot_id = str(payload.get("bot_id") or "").strip()
+        raw = payload.get("used_bytes")
+        if not user_id or not bot_id:
+            logger.warning("[workspace.usage] ignore usage report: missing user_id/bot_id")
+            return
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            logger.warning(
+                "[workspace.usage] ignore usage report: invalid used_bytes=%r",
+                raw,
+            )
+            return
+        try:
+            from agent_gateway.enterprise.capabilities.workspace.quota import (
+                upsert_usage_cache,
+            )
+
+            await upsert_usage_cache(
+                user_id=user_id,
+                group_id=group_id,
+                bot_id=bot_id,
+                used_bytes=raw,
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning("[workspace.usage] usage report upsert failed", exc_info=True)
+
     async def push_login_credential_update(self, params: dict[str, Any]) -> bool:
         """把登录凭据的新 token（或撤销）推给 AgentServer。返回是否被接受。"""
         from e2a.gateway_normalize import e2a_from_agent_fields
@@ -4165,12 +4606,10 @@ class MessageHandler(ABC):
         ):
             # Feishu membership and message reads can take seconds. They must not
             # hold the ordered push lock, or the next colleague's check times out.
-            tasks = getattr(self, "_feishu_group_inspect_tasks", None)
-            if tasks is None:
-                tasks = self._feishu_group_inspect_tasks = set()
-            task = asyncio.create_task(self._handle_feishu_group_push(chunk.payload))
-            tasks.add(task)
-            task.add_done_callback(tasks.discard)
+            self.spawn_background_task(
+                self._handle_feishu_group_push(chunk.payload),
+                name="feishu-group-inspect",
+            )
             return
         if (
             isinstance(chunk.payload, dict)
@@ -4184,14 +4623,18 @@ class MessageHandler(ABC):
         ):
             if isinstance(chunk.payload.get("file"), dict):
                 # An upload may take minutes; it must not hold the ordered push lock.
-                tasks = getattr(self, "_result_delivery_tasks", None)
-                if tasks is None:
-                    tasks = self._result_delivery_tasks = set()
-                task = asyncio.create_task(self._handle_result_delivery_push(chunk.payload))
-                tasks.add(task)
-                task.add_done_callback(tasks.discard)
+                self.spawn_background_task(
+                    self._handle_result_delivery_push(chunk.payload),
+                    name="result-delivery",
+                )
             else:
                 await self._handle_result_delivery_push(chunk.payload)
+            return
+        if (
+            isinstance(chunk.payload, dict)
+            and chunk.payload.get("event_type") == "workspace.quota.usage_report"
+        ):
+            await self._handle_workspace_usage_report_push(chunk.payload)
             return
         rid = str(chunk.request_id or "")
         if await self._handle_login_credential_refresh_push(chunk):
@@ -4201,6 +4644,31 @@ class MessageHandler(ABC):
             session_id: str | None = str(sid_raw)
         else:
             session_id = self._stream_sessions.get(rid)
+
+        push_payload = chunk.payload if isinstance(chunk.payload, dict) else {}
+        push_session_id = (
+            session_id
+            or str(push_payload.get("session_id") or "").strip()
+            or None
+        )
+        pending_pauses = getattr(self, "_pause_result_pending", None)
+        if (
+            push_session_id
+            and pending_pauses
+            and push_session_id in pending_pauses
+            and push_payload.get("event_type") == "chat.processing_status"
+            and push_payload.get("is_processing") is False
+        ):
+            deferred = getattr(self, "_deferred_pause_pushes", None)
+            if deferred is None:
+                deferred = self._deferred_pause_pushes = {}
+            deferred.setdefault(push_session_id, []).append(wire)
+            logger.info(
+                "[MessageHandler] deferred pause completion push until interrupt_result: "
+                "session_id=%s request_id=%s",
+                push_session_id, rid,
+            )
+            return
 
         from agent_gateway.extensions.video_duplex.backend.tasks.bridge import (
             EVENT,
@@ -4365,10 +4833,12 @@ class MessageHandler(ABC):
         # 企业版 cron 执行页只订 /live，不挂会话 WS；send_file 的 chat.file
         # 若只进 WebChannel 会被丢掉。旁路抄进 CronLiveBus。
         self._mirror_cron_live_file_push(out)
-        await self.publish_robot_messages(out)
+        if await self.publish_robot_messages(out) is False:
+            return
         if isinstance(chunk.payload, dict):
             if chunk.channel_id == "web" and chunk.payload.get("event_type") == "chat.processing_status":
                 self._web_status.observe(rid, session_id, chunk.payload, wmd)
+            self._note_push_processing_terminal(rid, chunk.payload)
             self._maybe_release_team_busy_affinity(session_id, chunk.payload)
         logger.debug(
             "[MessageHandler] server_push 已写入 robot_messages: request_id=%s channel_id=%s app_id=%s",
@@ -5120,7 +5590,8 @@ class MessageHandler(ABC):
             metadata=request_metadata,
             app_id=self._stream_app_ids.get(chunk.request_id, ""),
         )
-        await self.publish_robot_messages(out)
+        if await self.publish_robot_messages(out) is False:
+            return False
         if (
             isinstance(payload, dict)
             and payload.get("event_type") == "chat.processing_status"
@@ -5129,6 +5600,37 @@ class MessageHandler(ABC):
             self._stream_processing_finished.add(chunk.request_id)
         self._maybe_release_team_busy_affinity(session_id, payload)
         return True
+
+    def _note_push_processing_terminal(self, request_id: str, payload: Any) -> None:
+        """Record a terminal that the server_push path already published for a stream.
+
+        ``_process_stream_impl`` decides whether to synthesise a last
+        ``is_processing=false`` from a local flag that only covers chunks read
+        by its own ``async for`` loop. Terminals delivered over server_push
+        never pass through that loop, so without this the finally block adds a
+        second identical terminal after the round is already complete - one
+        extra "已完成" bubble per conversation for append-only channels.
+
+        Only frames that belong to a stream this handler is tracking are
+        recorded: Supervisor recovery frames carry the execution id in
+        ``request_id``, and treating that as a stream id would suppress the
+        real stream's own terminal.
+        """
+        if not isinstance(payload, dict):
+            return
+        rid = str(request_id or "")
+        if not rid or rid not in self._stream_tasks:
+            return
+        if payload.get("event_type") != "chat.processing_status":
+            return
+        if payload.get("is_processing") is not False:
+            return
+        # 与 _maybe_release_team_busy_affinity / owner_round_terminal 同口径：
+        # 只有权威终态（is_complete=True 且不是等待用户输入的暂停帧）才算本流
+        # 已下发终态；裸 false / 暂停帧登记进来会吞掉 finally 本该补发的收尾 false。
+        if payload.get("is_complete") is not True or payload.get("awaiting_user_input") is True:
+            return
+        self._push_terminal_streams.add(rid)
 
     def _maybe_release_team_busy_affinity(
         self,
@@ -5164,15 +5666,10 @@ class MessageHandler(ABC):
         release = getattr(self.agent_client, "release_busy_session_affinity", None)
         if not callable(release):
             return
-        tasks = getattr(self, "_team_busy_affinity_tasks", None)
-        if tasks is None:
-            tasks = self._team_busy_affinity_tasks = set()
-        task = asyncio.create_task(
+        self.spawn_background_task(
             release(str(session_id)),
             name="team-busy-affinity-release",
         )
-        tasks.add(task)
-        task.add_done_callback(tasks.discard)
 
     async def _publish_stream_error(
         self,
@@ -5672,7 +6169,8 @@ class MessageHandler(ABC):
         )
 
     async def _effective_session_model(
-        self, session_id: str, params: dict[str, Any], user_id: str | None = None
+        self, session_id: str, params: dict[str, Any], user_id: str | None = None,
+        *, route_metadata: dict[str, Any] | None = None,
     ) -> str | None:
         """返回会话生效模型名；``None`` 表示读取失败（未知），空串表示明确无模型。
 
@@ -5703,6 +6201,7 @@ class MessageHandler(ABC):
                 PROVIDER_DOMAIN_SESSION_METADATA
             ).get_session_metadata_async(
                 session_id, cache_bust=True, enable_writeback=False, user_id=user_id,
+                **({"metadata": route_metadata} if route_metadata is not None else {}),
             )
         except SessionMetadataRemoteUnavailable:
             # 传输失败≠读为空：模型未知，调用方应跳过登录提示判定
@@ -5750,7 +6249,7 @@ class MessageHandler(ABC):
 
             owner = await self._session_login_bindings.lookup(session_id)
             effective_model = await self._effective_session_model(
-                session_id, params, user_id=str(getattr(env, "user_id", "") or "").strip() or None,
+                session_id, params, **_session_model_lookup_identity(env),
             )
             if effective_model is None:
                 # 模型未知（传输失败）：不下登录结论，放行本条
@@ -5933,9 +6432,10 @@ class MessageHandler(ABC):
                        for item in self._non_stream_chat_messages.values()):
                 self._non_stream_chat_locks.pop(key, None)
             if self._running:
-                notification = asyncio.create_task(self._broadcast_task_global_running())
-                self._fire_and_forget_tasks.add(notification)
-                notification.add_done_callback(self._fire_and_forget_tasks.discard)
+                self.spawn_background_task(
+                    self._broadcast_task_global_running(),
+                    name="task-global-running-status",
+                )
 
         async def run() -> None:
             if bypass:
@@ -5956,6 +6456,7 @@ class MessageHandler(ABC):
         self._non_stream_chat_messages[rid] = msg
         if msg.session_id and not self._expert_stream_route(msg.params):
             self._pending_team_pauses.pop(msg.session_id, None)
+            self._note_session_work_registered(msg.session_id)
         operation = get_message_trace(msg)
         if operation is not None:
             operation.accepted = True
@@ -5986,14 +6487,7 @@ class MessageHandler(ABC):
             await asyncio.gather(*tasks, return_exceptions=True)
 
     def _message_normalize_context(self, msg: "Message"):
-        user_id = str(getattr(msg, "user_id", "") or "").strip()
-        return BusinessContext(
-            protocol=self._resolve_control_channel_type(msg) or "unknown",
-            phase="message_normalize",
-            session_id=msg.session_id,
-            principal_id=user_id or None,
-            provenance="authenticated" if user_id else "anonymous",
-        )
+        return self._message_business_context(msg, "message_normalize")
 
     @staticmethod
     def _chat_inbound_payload(params: dict) -> Any:
@@ -6323,7 +6817,7 @@ class MessageHandler(ABC):
                 operation = get_message_trace(msg)
                 if operation is not None:
                     operation.accepted = True
-                task = asyncio.create_task(
+                task = self.spawn_background_task(
                     self._process_non_stream_request(msg, env, complete_trace=True),
                     name=f"gw-nonstr-{env.method or 'none'}-{stream_rid[:24]}",
                 )
@@ -6388,10 +6882,22 @@ class MessageHandler(ABC):
                     # 该消息仅用于修改 session/mode，已给 Channel 回复提示，不再转发给 Agent
                     continue
 
-                # 将当前 Channel 的控制状态应用到消息上
+                # 解析外部渠道会话；受控通道按绑定决策解析会话与 mode，
+                # persist 首条消息沿用 /persist 已写入的新会话与 mode。
+                inbound_session_id = msg.session_id
                 await self._resolve_external_channel_session(msg)
-                self._apply_channel_state(msg)
-                await self._ensure_inbound_session(msg)
+                if (
+                    self._resolve_control_channel_type(msg) in self._control_channel_types
+                    and not (msg.metadata or {}).get("persist_session_first_task")
+                ):
+                    msg.session_id = await self._decide_channel_session(msg, "inbound")
+
+                # A single-agent cancel is waiting on AgentServer in the
+                # background. Hold only this session's later messages so the
+                # forward loop can still dispatch other sessions.
+                if self._defer_until_pending_session_cancel(msg, inbound_session_id):
+                    handed_off = True
+                    continue
 
                 # IM chat.send has no steer control. A message that arrives
                 # while this Session is processing joins that turn instead of
@@ -6415,7 +6921,7 @@ class MessageHandler(ABC):
                     msg.params["input_mode"] = resolve_session_input_mode(msg.params).value
                     msg.params.pop("runtime_mode", None)
 
-                # mode is only known after _apply_channel_state, so the team/PTC
+                # mode is only known after session binding, so the team/PTC
                 # guards (unknown mode / non-streaming) refuse here —
                 # before GodView registration, which would otherwise subscribe
                 # for a round that never runs.
@@ -6432,7 +6938,7 @@ class MessageHandler(ABC):
                     await self._reject_non_stream_ptc_send(msg)
                     continue
 
-                # V2: _apply_channel_state has resolved msg.session_id to the real team
+                # V2: session binding has resolved msg.session_id to the real team
                 # session_id and injected params.mode; register GodView now so it lands
                 # under the same session team-event dispatch uses.
                 await self._maybe_register_godview(msg)
@@ -6489,240 +6995,7 @@ class MessageHandler(ABC):
                     continue
 
                 if msg.req_method == ReqMethod.CHAT_CANCEL:
-                    params = msg.params if isinstance(msg.params, dict) else {}
-                    organization_stop = params.get("organization_owner_stop") is True
-                    organization_stop = organization_stop or params.get("organization_stop") is True
-                    if organization_stop or await self._is_targeted_expert_cancel(msg):
-                        # Preserve Team routing and return the actual AgentServer result.
-                        agent_msg = await self._prepare_agent_dispatch_message(msg)
-                        await self._process_non_stream_request(msg, self.message_to_e2a(agent_msg))
-                        continue
-                    logger.debug(
-                        "[MessageHandler] 收到中断请求: id=%s channel_id=%s",
-                        msg.id, msg.channel_id,
-                    )
-                    new_input = (msg.params or {}).get("new_input")
-                    has_new_input = isinstance(new_input, str) and new_input.strip()
-                    raw_attachments = (msg.params or {}).get("attachments")
-                    supplement_attachments = (
-                        raw_attachments if isinstance(raw_attachments, list) else None
-                    )
-                    intent = (msg.params or {}).get("intent", "cancel")
-                    if msg.session_id and not params.get("target_request_id") and intent in ("cancel", "resume"):
-                        self._pending_team_pauses.pop(msg.session_id, None)
-
-                    if has_new_input:
-                        if self._evolution_approval.should_queue_supplement(msg.session_id):
-                            queued_input = new_input.strip()
-                            self._evolution_approval.queue_supplement(
-                                msg.session_id,
-                                queued_input,
-                                supplement_attachments,
-                            )
-                            logger.info(
-                                "[MessageHandler] evolution phase pending, queue supplement input: session_id=%s",
-                                msg.session_id,
-                            )
-                            await self._send_interrupt_result_notification(
-                                msg.id,
-                                msg.channel_id,
-                                msg.session_id,
-                                "supplement",
-                                message="已加入队列，等待演进完成",
-                            )
-                            continue
-
-
-                        # 有新输入：取消旧任务 → 保留 todo → 启动新任务（非并发）
-
-                        # 1. 取消 gateway 侧当前 session 相关的流式任务（而非所有任务）
-                        tasks_to_cancel = []
-                        rids_cancelled = []
-                        current_sid = msg.session_id
-                        await self._cancel_non_stream_chat_tasks(current_sid)
-                        for rid, task in list(self._stream_tasks.items()):
-                            # 只取消与当前 session_id 关联的任务
-                            if self._stream_sessions.get(rid) != current_sid:
-                                continue
-                            if not task.done():
-                                logger.info(
-                                    "[MessageHandler] supplement: 取消流式任务 request_id=%s session_id=%s",
-                                    rid, current_sid,
-                                )
-                                task.cancel()
-                                tasks_to_cancel.append(task)
-                                rids_cancelled.append(rid)
-                        if tasks_to_cancel:
-                            await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
-
-                        # 2. 通知前端 supplement（前端据此判断 is_processing 状态）
-                        await self._send_interrupt_result_notification(
-                            msg.id, msg.channel_id, msg.session_id, "supplement",
-                        )
-
-                        # 3. 发送 supplement intent 到 AgentServer（取消任务但保留 todo）
-                        #    用 await 确保 agent 侧先完成取消再启动新任务
-                        from e2a.gateway_normalize import (
-                            e2a_from_agent_fields,
-                        )
-
-                        agent_msg = await self._prepare_agent_dispatch_message(msg)
-                        source_params = msg.params if isinstance(msg.params, dict) else {}
-                        runtime_params: dict[str, Any] = {}
-                        for key in ("cwd", "trusted_dirs", "mode"):
-                            value = source_params.get(key)
-                            if value:
-                                runtime_params[key] = value
-                        if "cwd" not in runtime_params and isinstance(msg.metadata, dict):
-                            metadata_cwd = msg.metadata.get("cwd")
-                            if isinstance(metadata_cwd, str) and metadata_cwd.strip():
-                                runtime_params["cwd"] = metadata_cwd.strip()
-                        # 注入 mode 信息，确保 AgentServer 找到正确的 agent
-                        sup_state = self._channel_states.get(
-                            self._get_channel_state_key(msg.channel_id, msg.session_id)
-                        ) or self._channel_states.get(msg.channel_id)
-                        if "mode" not in runtime_params and sup_state is not None:
-                            runtime_params["mode"] = (
-                                sup_state.mode.value
-                                if hasattr(sup_state.mode, 'value')
-                                else str(sup_state.mode)
-                            )
-                        supplement_params = {
-                            "intent": "supplement",
-                            "new_input": new_input.strip(),
-                            "session_id": agent_msg.session_id,
-                            **runtime_params,
-                        }
-                        supplement_env = e2a_from_agent_fields(
-                            request_id=f"supplement_{int(time.time() * 1000):x}",
-                            channel_id=msg.channel_id,
-                            session_id=agent_msg.session_id,
-                            req_method=ReqMethod.CHAT_CANCEL,
-                            params=supplement_params,
-                            is_stream=False,
-                            timestamp=time.time(),
-                            metadata=msg.metadata,
-                            user_id=getattr(msg, "user_id", None),
-                        )
-                        try:
-                            resp = await self._send_non_stream_agent_request(supplement_env)
-                            # 发送被中断工具的 tool_result 给前端
-                            payload = resp.payload if isinstance(resp.payload, dict) else {}
-                            await self._send_cancelled_tool_results(
-                                msg.channel_id, msg.session_id, payload, msg.metadata
-                            )
-                        except Exception:
-                            pass  # 即使失败也继续启动新任务
-
-                        # 4. 入队新任务（单一任务，不并发）
-                        from e2a.message import Message
-
-                        new_req_id = f"req_{int(time.time() * 1000):x}_{msg.id}"
-                        sup_meta = dict(msg.metadata) if msg.metadata else None
-                        original_request = self._get_session_last_user_query(msg.session_id)
-                        new_msg = Message(
-                            id=new_req_id,
-                            type="req",
-                            channel_id=msg.channel_id,
-                            session_id=msg.session_id,
-                            params={
-                                "query": self._build_supplement_continuation_query(
-                                    new_input,
-                                    original_request,
-                                ),
-                                "supplement_input": new_input.strip(),
-                                "original_request": original_request,
-                                "session_id": msg.session_id,
-                                "is_supplement": True,
-                                **runtime_params,
-                                **(
-                                    {"model_name": (msg.params or {}).get("model_name")}
-                                    if (msg.params or {}).get("model_name")
-                                    else {}
-                                ),
-                                **(
-                                    {"attachments": supplement_attachments}
-                                    if supplement_attachments
-                                    else {}
-                                ),
-                            },
-                            timestamp=time.time(),
-                            ok=True,
-                            req_method=ReqMethod.CHAT_SEND,
-                            is_stream=True,
-                            provider=msg.provider,
-                            chat_id=msg.chat_id,
-                            user_id=msg.user_id,
-                            bot_id=msg.bot_id,
-                            metadata=sup_meta,
-                        )
-                        self._enqueue_supplement_continuation(new_msg, msg)
-                        logger.info(
-                            "[MessageHandler] supplement: 旧任务已取消，新任务已入队: id=%s session_id=%s",
-                            new_msg.id, msg.session_id,
-                        )
-
-                    elif intent == "cancel":
-                        # Await AgentServer's actual result for the command response.
-                        # ACP prompts finish locally before that response; their
-                        # cancelled result does not confirm AgentServer termination.
-                        # 先推 success=True 会让 UI 以为已停，但亲和漂走时实际
-                        # killed=0；等真实结果再反馈（含 ws_id 寻址）。
-                        try:
-                            cancel_ok = await self._cancel_agent_work_for_session(
-                                msg,
-                                msg.session_id,
-                                channel_id=(
-                                    msg.channel_id
-                                    if msg.channel_id == _ACP_CHANNEL_ID
-                                    else None
-                                ),
-                                agent_notify="await",
-                            )
-                        except Exception as exc:
-                            _audit_chat_interrupt(msg, success=False, message=str(exc))
-                            raise
-                        _audit_chat_interrupt(
-                            msg,
-                            success=bool(cancel_ok),
-                            message="intent=cancel",
-                        )
-
-                    elif intent in ("pause", "resume"):
-                        # 暂停/恢复：转发给 AgentServer 处理 ReAct 循环
-                        agent_msg = await self._prepare_agent_dispatch_message(msg)
-                        # 确保 mode 信息存在，否则从 channel_states 注入
-                        if isinstance(agent_msg.params, dict) and not agent_msg.params.get("mode"):
-                            pr_state = self._channel_states.get(
-                                self._get_channel_state_key(msg.channel_id, msg.session_id)
-                            ) or self._channel_states.get(msg.channel_id)
-                            if pr_state is not None:
-                                agent_msg.params["mode"] = (
-                                    pr_state.mode.value
-                                    if hasattr(pr_state.mode, 'value')
-                                    else str(pr_state.mode)
-                                )
-                        env_interrupt = self.message_to_e2a(agent_msg)
-                        pause_mode = (
-                            agent_msg.params.get("mode", "") if isinstance(agent_msg.params, dict) else ""
-                        )
-                        if intent == "pause" and ChannelMode.is_team_mode(pause_mode):
-                            self._start_pause_task(env_interrupt, msg, pause_mode)
-                            continue
-                        self._start_interrupt_task(env_interrupt)
-                        # 检查当前 session 是否有活跃的流式任务
-                        current_sid = msg.session_id
-                        has_active_task = False
-                        for rid, task in list(self._stream_tasks.items()):
-                            if self._stream_sessions.get(rid) == current_sid and not task.done():
-                                has_active_task = True
-                                break
-                        # 通知前端状态变更（事件）
-                        await self._send_interrupt_result_notification(
-                            msg.id, msg.channel_id, msg.session_id, intent,
-                            has_active_task=has_active_task,
-                        )
-
+                    await self._handle_chat_cancel(msg)
                     continue
 
                 if msg.req_method == ReqMethod.CHAT_SEND:
@@ -6778,6 +7051,261 @@ class MessageHandler(ABC):
                         # 归一化子任务各自释放持有。这里释放原消息可能携带的续跑引用。
                         release_request_continuation(msg, reason="task_cancelled" if outcome == "cancelled" else "")
                     trace_scope.__exit__(None, None, None)
+
+    async def _handle_chat_cancel(self, msg: "Message") -> None:
+        """Dispatch one CHAT_CANCEL request without growing the forward loop."""
+        params = msg.params if isinstance(msg.params, dict) else {}
+        organization_stop = params.get("organization_owner_stop") is True
+        organization_stop = organization_stop or params.get("organization_stop") is True
+        if organization_stop or await self._is_targeted_expert_cancel(msg):
+            # Preserve Team routing and return the actual AgentServer result.
+            agent_msg = await self._prepare_agent_dispatch_message(msg)
+            await self._process_non_stream_request(msg, self.message_to_e2a(agent_msg))
+            return
+
+        logger.debug(
+            "[MessageHandler] 收到中断请求: id=%s channel_id=%s",
+            msg.id,
+            msg.channel_id,
+        )
+        new_input = (msg.params or {}).get("new_input")
+        raw_attachments = (msg.params or {}).get("attachments")
+        supplement_attachments = (
+            raw_attachments if isinstance(raw_attachments, list) else None
+        )
+        intent = (msg.params or {}).get("intent", "cancel")
+        if (
+            msg.session_id
+            and not params.get("target_request_id")
+            and intent in ("cancel", "resume")
+        ):
+            self._pending_team_pauses.pop(msg.session_id, None)
+
+        if isinstance(new_input, str) and new_input.strip():
+            await self._handle_chat_cancel_supplement(
+                msg,
+                new_input,
+                supplement_attachments,
+            )
+        elif intent == "cancel":
+            # The real AgentServer result still has to reach the requester.
+            # Waiting for it on the forward loop blocks every other session,
+            # so the wait runs in the background and the loop continues.
+            # 先推 success=True 会让 UI 以为已停，但亲和漂走时实际
+            # killed=0；等真实结果再反馈（含 ws_id 寻址）。
+            self._start_session_cancel_task(msg)
+        elif intent in ("pause", "resume"):
+            await self._handle_chat_pause_resume(msg, intent)
+
+    async def _handle_chat_cancel_supplement(
+        self,
+        msg: "Message",
+        new_input: str,
+        supplement_attachments: list[Any] | None,
+    ) -> None:
+        """Cancel the active turn, then enqueue one supplement continuation."""
+        if self._evolution_approval.should_queue_supplement(msg.session_id):
+            self._evolution_approval.queue_supplement(
+                msg.session_id,
+                new_input.strip(),
+                supplement_attachments,
+            )
+            logger.info(
+                "[MessageHandler] evolution phase pending, queue supplement input: session_id=%s",
+                msg.session_id,
+            )
+            await self._send_interrupt_result_notification(
+                msg.id,
+                msg.channel_id,
+                msg.session_id,
+                "supplement",
+                message="已加入队列，等待演进完成",
+            )
+            return
+
+        await self._cancel_session_streams_for_supplement(msg.session_id)
+        await self._send_interrupt_result_notification(
+            msg.id,
+            msg.channel_id,
+            msg.session_id,
+            "supplement",
+        )
+
+        from e2a.gateway_normalize import e2a_from_agent_fields
+        from e2a.message import ReqMethod
+
+        agent_msg = await self._prepare_agent_dispatch_message(msg)
+        runtime_params = self._supplement_runtime_params(msg)
+        supplement_env = e2a_from_agent_fields(
+            request_id=f"supplement_{int(time.time() * 1000):x}",
+            channel_id=msg.channel_id,
+            session_id=agent_msg.session_id,
+            req_method=ReqMethod.CHAT_CANCEL,
+            params={
+                "intent": "supplement",
+                "new_input": new_input.strip(),
+                "session_id": agent_msg.session_id,
+                **runtime_params,
+            },
+            is_stream=False,
+            timestamp=time.time(),
+            metadata=msg.metadata,
+            user_id=getattr(msg, "user_id", None),
+        )
+        try:
+            resp = await self._send_non_stream_agent_request(supplement_env)
+            payload = resp.payload if isinstance(resp.payload, dict) else {}
+            await self._send_cancelled_tool_results(
+                msg.channel_id,
+                msg.session_id,
+                payload,
+                msg.metadata,
+            )
+        except Exception:
+            pass  # 即使失败也继续启动新任务
+
+        continuation = self._build_supplement_continuation_message(
+            msg,
+            new_input,
+            runtime_params,
+            supplement_attachments,
+        )
+        self._enqueue_supplement_continuation(continuation, msg)
+        logger.info(
+            "[MessageHandler] supplement: 旧任务已取消，新任务已入队: id=%s session_id=%s",
+            continuation.id,
+            msg.session_id,
+        )
+
+    async def _cancel_session_streams_for_supplement(
+        self,
+        session_id: str | None,
+    ) -> None:
+        """Cancel only the active Gateway work owned by one session."""
+        await self._cancel_non_stream_chat_tasks(session_id)
+        tasks_to_cancel = []
+        for rid, task in list(self._stream_tasks.items()):
+            if self._stream_sessions.get(rid) != session_id or task.done():
+                continue
+            logger.info(
+                "[MessageHandler] supplement: 取消流式任务 request_id=%s session_id=%s",
+                rid,
+                session_id,
+            )
+            task.cancel()
+            tasks_to_cancel.append(task)
+        if tasks_to_cancel:
+            await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+
+    def _supplement_runtime_params(self, msg: "Message") -> dict[str, Any]:
+        """Collect the trusted runtime context shared by both supplement requests."""
+        source_params = msg.params if isinstance(msg.params, dict) else {}
+        runtime_params: dict[str, Any] = {}
+        for key in ("cwd", "trusted_dirs", "mode"):
+            value = source_params.get(key)
+            if value:
+                runtime_params[key] = value
+        if "cwd" not in runtime_params and isinstance(msg.metadata, dict):
+            metadata_cwd = msg.metadata.get("cwd")
+            if isinstance(metadata_cwd, str) and metadata_cwd.strip():
+                runtime_params["cwd"] = metadata_cwd.strip()
+        if "mode" not in runtime_params:
+            mode = self._channel_state_mode(msg)
+            if mode is not None:
+                runtime_params["mode"] = mode
+        return runtime_params
+
+    def _channel_state_mode(self, msg: "Message") -> str | None:
+        """Resolve the current channel mode for interrupt-side fallbacks."""
+        state = self._channel_states.get(
+            self._get_channel_state_key(msg.channel_id, msg.session_id)
+        ) or self._channel_states.get(msg.channel_id)
+        if state is None:
+            return None
+        return state.mode.value if hasattr(state.mode, "value") else str(state.mode)
+
+    def _build_supplement_continuation_message(
+        self,
+        msg: "Message",
+        new_input: str,
+        runtime_params: dict[str, Any],
+        supplement_attachments: list[Any] | None,
+    ) -> "Message":
+        """Build the single follow-up chat request that resumes the session."""
+        from e2a.message import Message, ReqMethod
+
+        original_request = self._get_session_last_user_query(msg.session_id)
+        return Message(
+            id=f"req_{int(time.time() * 1000):x}_{msg.id}",
+            type="req",
+            channel_id=msg.channel_id,
+            session_id=msg.session_id,
+            params={
+                "query": self._build_supplement_continuation_query(
+                    new_input,
+                    original_request,
+                ),
+                "supplement_input": new_input.strip(),
+                "original_request": original_request,
+                "session_id": msg.session_id,
+                "is_supplement": True,
+                **runtime_params,
+                **(
+                    {"model_name": (msg.params or {}).get("model_name")}
+                    if (msg.params or {}).get("model_name")
+                    else {}
+                ),
+                **(
+                    {"attachments": supplement_attachments}
+                    if supplement_attachments
+                    else {}
+                ),
+            },
+            timestamp=time.time(),
+            ok=True,
+            req_method=ReqMethod.CHAT_SEND,
+            is_stream=True,
+            provider=msg.provider,
+            chat_id=msg.chat_id,
+            user_id=msg.user_id,
+            bot_id=msg.bot_id,
+            metadata=dict(msg.metadata) if msg.metadata else None,
+        )
+
+    async def _handle_chat_pause_resume(
+        self,
+        msg: "Message",
+        intent: str,
+    ) -> None:
+        """Forward pause/resume to AgentServer and publish the resulting state."""
+        agent_msg = await self._prepare_agent_dispatch_message(msg)
+        if isinstance(agent_msg.params, dict) and not agent_msg.params.get("mode"):
+            mode = self._channel_state_mode(msg)
+            if mode is not None:
+                agent_msg.params["mode"] = mode
+        env_interrupt = self.message_to_e2a(agent_msg)
+        pause_mode = (
+            agent_msg.params.get("mode", "")
+            if isinstance(agent_msg.params, dict)
+            else ""
+        )
+        if intent == "pause" and ChannelMode.is_team_mode(pause_mode):
+            self._start_pause_task(env_interrupt, msg, pause_mode)
+            return
+
+        self._start_interrupt_task(env_interrupt)
+        has_active_task = False
+        for rid, task in list(self._stream_tasks.items()):
+            if self._stream_sessions.get(rid) == msg.session_id and not task.done():
+                has_active_task = True
+                break
+        await self._send_interrupt_result_notification(
+            msg.id,
+            msg.channel_id,
+            msg.session_id,
+            intent,
+            has_active_task=has_active_task,
+        )
 
     async def stream_application_request(self, env: "E2AEnvelope"):
         """Stream an isolated application run using shared credential preparation.
@@ -6839,7 +7367,6 @@ class MessageHandler(ABC):
         has_processing_status_false = False
         track_cron_resume = self._is_permission_resume(env, session_id)
         saw_another_pause = False
-        forwarded_processing_false = False
         _proc_count = 0
         logger.debug(
             "[MessageHandler] process_stream started: request_id=%s channel=%s session_id=%s",
@@ -6950,8 +7477,7 @@ class MessageHandler(ABC):
                         if tracked_session and owns_status:
                             self._web_status.observe(rid, session_id, payload, chunk.metadata)
                         if payload.get("is_processing") is False and owns_status:
-                            has_processing_status_false = True
-                            forwarded_processing_false = True
+                            self._owner_terminal_streams.add(rid)
                     elif event_type == "chat.processing_status_deferred":
                         # Internal placeholder from the cluster-mode
                         # follow-up short stream: the real round-complete
@@ -7008,7 +7534,7 @@ class MessageHandler(ABC):
                 )
                 await self.publish_robot_messages(self._build_error_out_message(request_message, exc))
                 return
-            if self._enterprise_parked_read_timeout(exc, forwarded_processing_false):
+            if self._enterprise_parked_read_timeout(exc, rid in self._owner_terminal_streams):
                 # 结束灯已经送到浏览器。队长流空挂到读超时不是用户可见的失败，
                 # 补一帧不带 idle 的 false，让企业版 SSE 按现有规则收口。
                 logger.warning(
@@ -7070,6 +7596,12 @@ class MessageHandler(ABC):
             # 卡在最后一次广播值（通常为 True），仅靠重连自愈。
             registered_task = self._stream_tasks.get(rid)
             owns_tracking = registered_task is None or registered_task is asyncio.current_task()
+            #
+            # 补发判定必须在 pop 之前取值：_pop_stream_tracking() 会 discard 掉
+            # _push_terminal_streams，晚读恒为假，server_push 路径已下发的终态
+            # 就又会被补发一条。
+            has_processing_status_false = has_processing_status_false or rid in self._owner_terminal_streams
+            push_terminal_published = rid in self._push_terminal_streams
             if owns_tracking:
                 await self._pop_stream_tracking_and_broadcast([rid])
             if session_id is not None and session_id not in self._stream_sessions.values():
@@ -7077,19 +7609,23 @@ class MessageHandler(ABC):
                 self._evolution_approval.clear_session_in_progress(session_id)
             # EOF, cancellation and transport errors only end this request.
             # Web chat recovers missing revisions independently of stream cleanup.
+            # 补发判定要把 server_push 路径已直接发布的终态也算上，否则追加型渠道
+            # 会为本轮再收到一条重复的「已完成」（见 _note_push_processing_terminal）。
+            already_terminal = has_processing_status_false or push_terminal_published
             _will_broadcast = (
                 owns_tracking
                 and not agent_session_status
                 and asyncio.current_task() not in self._pausing_consumers
                 and emit_processing_status
-                and not has_processing_status_false
+                and not already_terminal
                 and (bool(stream_route) or not self._session_has_streams_blocking_processing_false(session_id))
             )
             logger.debug(
                 "[task.global_running] stream 退出: rid=%s cancelled=%s emit=%s "
-                "has_status_false=%s remaining_stream=%d remaining_chat=%d "
+                "has_status_false=%s push_terminal=%s remaining_stream=%d remaining_chat=%d "
                 "will_broadcast_processing_status=%s",
                 rid, cancelled, emit_processing_status, has_processing_status_false,
+                push_terminal_published,
                 len(self._stream_modes), len(self._active_chat_tasks),
                 _will_broadcast,
             )
@@ -7099,6 +7635,8 @@ class MessageHandler(ABC):
             )
             # Legacy channels such as TUI still settle on cancellation without
             # waiting for interrupt_result, unless another owner is running.
+            # 补发依据：本循环读到的 chunk 里的 processing_status=false，或
+            # server_push 路径直接发布的终态（见 _note_push_processing_terminal）。
             if _will_broadcast:
                 def still_idle() -> bool:
                     return not self._session_has_streams_blocking_processing_false(session_id)
@@ -7132,6 +7670,7 @@ class MessageHandler(ABC):
         self._stream_methods[rid] = str(getattr(env.method, "value", env.method))
         if session_id and self._stream_owns_session_work(rid):
             self._pending_team_pauses.pop(session_id, None)
+            self._note_session_work_registered(session_id)
         self._stream_modes[rid] = (env.params or {}).get("mode", "plan")
         self._stream_tasks[rid] = task
         self._stream_channels[rid] = env.channel
@@ -7139,6 +7678,12 @@ class MessageHandler(ABC):
         self._stream_metadata[rid] = metadata
         self._stream_user_ids[rid] = str(env.user_id or "").strip()
         self._stream_app_ids[rid] = app_id
+
+    @staticmethod
+    def _uses_agent_team_cron_status(env: "E2AEnvelope") -> bool:
+        from agent_gateway.enterprise import is_enterprise
+
+        return env.channel == "web" and is_team_mode((env.params or {}).get("mode")) and is_enterprise()
 
     async def register_background_stream(self, env: "E2AEnvelope", session_id: str) -> None:
         """Let a scheduler-owned stream use ordinary chat bookkeeping."""
@@ -7152,6 +7697,9 @@ class MessageHandler(ABC):
         )
         self._scheduler_stream_ids.add(env.request_id)
         try:
+            if self._uses_agent_team_cron_status(env):
+                await self._broadcast_task_global_running()
+                return
             await self._send_processing_status(
                 env.request_id, session_id, env.channel, is_processing=True, app_id=app_id, metadata=metadata,
             )
@@ -7169,6 +7717,9 @@ class MessageHandler(ABC):
         metadata = self._stream_metadata.get(env.request_id)
         processing_finished = env.request_id in self._stream_processing_finished
         await self._pop_stream_tracking_and_broadcast([env.request_id])
+        # An approval pause or lost connection cannot establish session idle.
+        if self._uses_agent_team_cron_status(env):
+            return
         if not processing_finished and not self._session_has_streams_blocking_processing_false(session_id):
             await self._send_processing_status(
                 env.request_id, session_id, env.channel, is_processing=False, app_id=app_id, metadata=metadata,
@@ -7258,9 +7809,223 @@ class MessageHandler(ABC):
             task.add_done_callback(lambda done: operation.release_delivery(
                 reason="task_cancelled" if done.cancelled() else "",
             ))
-        self._fire_and_forget_tasks.add(task)
-        task.add_done_callback(self._fire_and_forget_tasks.discard)
+        return self._track_background_task(task)
+
+    def _track_background_task(self, task: asyncio.Task) -> asyncio.Task:
+        """Keep a message-handler background task owned until shutdown drains it."""
+        tasks = getattr(self, "_fire_and_forget_tasks", None)
+        if tasks is None:
+            tasks = self._fire_and_forget_tasks = set()
+        leftovers = getattr(self, "_lingering_background_tasks", None)
+        tasks.add(task)
+
+        def _forget(done: asyncio.Task) -> None:
+            tasks.discard(done)
+            if leftovers is not None:
+                leftovers.discard(done)
+
+        task.add_done_callback(_forget)
         return task
+
+    @staticmethod
+    def _consume_late_background_task_result(task: asyncio.Task) -> None:
+        """取走停机时被留下的任务的异常。
+
+        有界 drain 之后，超时遗留的任务仍登记、仍会继续跑；它们若以异常结束，
+        没有任何人 await，解释器会在 GC 时打印 "Task exception was never
+        retrieved" 并静默丢掉根因。这里把结果取走并记一条日志，保持"停机不
+        因遗留任务挂住"与"遗留任务的错误可见"两件事同时成立。
+        """
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning(
+                "[MessageHandler] 停机时留下的后台任务以异常结束: %s: %r",
+                task.get_name(),
+                exc,
+                exc_info=exc,
+            )
+
+    def spawn_background_task(
+        self, coro: Any, *, name: str | None = None,
+    ) -> asyncio.Task:
+        """Create a background task retained by this handler until it exits."""
+        return self._track_background_task(asyncio.create_task(coro, name=name))
+
+    async def _drain_background_tasks(self) -> None:
+        """Cancel owned background work, including children spawned by cleanup.
+
+        Bounded per round: a callback that swallows ``CancelledError`` (or is
+        blocked in a thread that never returns) must not hang shutdown.  Round
+        up the tasks that did finish, warn about the rest, and let the caller
+        continue stopping — the leftovers stay registered and keep their strong
+        reference.  ``ChannelManager._drain_background_tasks`` uses the same
+        contract.
+        """
+        owned = getattr(self, "_fire_and_forget_tasks", None)
+        leftovers = getattr(self, "_lingering_background_tasks", None)
+        if leftovers is None:
+            leftovers = self._lingering_background_tasks = set()
+        while owned:
+            # 上一轮超时留下的任务已在登记表里：不再重复 cancel/等待/挂回调，
+            # 否则同一次停机里第二次调用还会再等满一个超时窗口。
+            tasks = tuple(owned - leftovers)
+            if not tasks:
+                return
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            done, pending = await asyncio.wait(
+                tasks, timeout=_BACKGROUND_TASK_DRAIN_TIMEOUT_SECONDS
+            )
+            owned.difference_update(done)
+            # 取走已结束任务的异常，避免 "Task exception was never retrieved"。
+            await asyncio.gather(*done, return_exceptions=True)
+            if pending:
+                logger.warning(
+                    "[MessageHandler] %d 个后台任务未在 %ss 内结束，保留登记并继续停机: %s",
+                    len(pending),
+                    _BACKGROUND_TASK_DRAIN_TIMEOUT_SECONDS,
+                    sorted(task.get_name() for task in pending),
+                )
+                # 遗留任务没人 await，异常必须由我们取走，否则 GC 时只剩一行
+                # "Task exception was never retrieved"。登记到 leftovers 后再挂
+                # 回调，后续 drain 既不重复等待也不重复挂回调。
+                for task in pending:
+                    if task in leftovers:
+                        continue
+                    leftovers.add(task)
+                    task.add_done_callback(self._consume_late_background_task_result)
+                return
+
+    def _defer_until_pending_session_cancel(
+        self,
+        msg: "Message",
+        inbound_session_id: str | None,
+    ) -> bool:
+        """Park a same-session message until its in-flight cancel finishes."""
+        session_id = str(getattr(msg, "session_id", None) or "").strip()
+        if not session_id:
+            return False
+        pending = self._pending_session_cancels.get(session_id)
+        deferred = self._session_cancel_deferred.get(session_id)
+        cancel_running = pending is not None and not pending.done()
+        # Keep later messages behind anything already deferred. Cancel completion
+        # clears the pending task before flush republishes those earlier messages.
+        if not cancel_running and not deferred:
+            return False
+        self._session_cancel_deferred.setdefault(session_id, []).append(
+            (msg, inbound_session_id)
+        )
+        self._ensure_session_cancel_flush(session_id, pending)
+        return True
+
+    def _ensure_session_cancel_flush(
+        self,
+        session_id: str,
+        pending: asyncio.Task | None,
+    ) -> None:
+        """Start one flush task for a session that still has deferred messages."""
+        waiter = self._session_cancel_waiters.get(session_id)
+        if waiter is not None and not waiter.done():
+            return
+        task = asyncio.create_task(
+            self._flush_session_cancel_deferred(session_id, pending),
+            name=f"gw-cancel-defer-{session_id[:24]}",
+        )
+        self._session_cancel_waiters[session_id] = task
+        self._track_background_task(task)
+
+    async def _flush_session_cancel_deferred(
+        self,
+        session_id: str,
+        pending: asyncio.Task | None,
+    ) -> None:
+        """Requeue messages that arrived while this session's cancel was running."""
+        try:
+            if pending is not None:
+                await asyncio.gather(pending, return_exceptions=True)
+            while True:
+                queued = self._session_cancel_deferred.pop(session_id, [])
+                if not queued:
+                    break
+                for item, inbound_session_id in queued:
+                    # Channel resolution already rewrote session_id. Restore the
+                    # inbound id so the next loop pass looks up the same state.
+                    item.session_id = inbound_session_id
+                    await self.publish_user_messages(item)
+        finally:
+            current = self._session_cancel_waiters.get(session_id)
+            if current is asyncio.current_task():
+                self._session_cancel_waiters.pop(session_id, None)
+                if self._running and self._session_cancel_deferred.get(session_id):
+                    self._ensure_session_cancel_flush(session_id, None)
+
+    def _start_session_cancel_task(self, msg: "Message") -> asyncio.Task:
+        """Cancel one session without holding the shared forward loop."""
+        operation = current_request_trace()
+        if operation is not None and not operation.finished:
+            operation.retain_delivery()
+        else:
+            operation = None
+        try:
+            task = asyncio.create_task(
+                self._run_session_cancel(msg),
+                name=f"gw-session-cancel-{str(msg.session_id or '')[:24]}",
+            )
+        except BaseException:
+            if operation is not None:
+                operation.release_delivery(reason="task_start_failed")
+            raise
+        session_id = str(msg.session_id or "").strip()
+        if session_id:
+            self._pending_session_cancels[session_id] = task
+
+            def release_cancel(done: asyncio.Task) -> None:
+                if self._pending_session_cancels.get(session_id) is done:
+                    self._pending_session_cancels.pop(session_id, None)
+
+            task.add_done_callback(release_cancel)
+        if operation is not None:
+            task.add_done_callback(lambda done: operation.release_delivery(
+                reason="task_cancelled" if done.cancelled() else "",
+            ))
+        return self._track_background_task(task)
+
+    async def _run_session_cancel(self, msg: "Message") -> None:
+        """Wait for the real cancel result and publish it to the requester."""
+        try:
+            cancel_ok = await self._cancel_agent_work_for_session(
+                msg,
+                msg.session_id,
+                channel_id=(
+                    msg.channel_id
+                    if msg.channel_id == _ACP_CHANNEL_ID
+                    else None
+                ),
+                agent_notify="await",
+            )
+        except Exception as exc:
+            _audit_chat_interrupt(msg, success=False, message=str(exc))
+            logger.exception(
+                "[MessageHandler] session cancel failed: id=%s session_id=%s",
+                msg.id,
+                msg.session_id,
+            )
+            try:
+                await self.publish_robot_messages(self._build_error_out_message(msg, exc))
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "[MessageHandler] failed to publish session cancel error: id=%s",
+                    msg.id,
+                )
+            return
+        _audit_chat_interrupt(
+            msg,
+            success=bool(cancel_ok),
+            message="intent=cancel",
+        )
 
     def _start_pause_task(
         self,
@@ -7297,9 +8062,7 @@ class MessageHandler(ABC):
             task.add_done_callback(lambda done: operation.release_delivery(
                 reason="task_cancelled" if done.cancelled() else "",
             ))
-        self._fire_and_forget_tasks.add(task)
-        task.add_done_callback(self._fire_and_forget_tasks.discard)
-        return task
+        return self._track_background_task(task)
 
     async def _finish_cancelled_cron_session_runs(
         self, env: "E2AEnvelope", response: "AgentResponse",
@@ -7336,11 +8099,11 @@ class MessageHandler(ABC):
     ) -> "AgentResponse | None":
         """Fire-and-forget: 发送中断到 AgentServer，不阻塞转发循环.
 
-        返回 AgentServer 的响应，调用方（如 pause 治理）可据此确认中断
-        是否被接受；请求失败时返回 ``None``。其余既有调用方忽略返回值，
-        行为不变。
-        同时把响应里的 ``cancelled_tools`` 转成 ``chat.tool_result``，否则前端 tool 卡片会一直转圈，
-        直到刷新历史才看到 ``[Interrupted]``.
+        返回 AgentServer 的响应，调用方（如 pause 治理）可据此发布权威
+        ``interrupt_result`` 并确认中断是否被接受；请求失败时返回 ``None``。
+        其余既有调用方忽略返回值，行为不变。
+        同时把响应里的 ``cancelled_tools`` 转成 ``chat.tool_result``，否则前端
+        tool 卡片会一直转圈，直到刷新历史才看到 ``[Interrupted]``.
         """
         try:
             resp = await self._send_non_stream_agent_request(env)
@@ -7349,7 +8112,8 @@ class MessageHandler(ABC):
                 resp.request_id, resp.ok,
             )
             await self._finish_cancelled_cron_session_runs(env, resp)
-            payload = resp.payload if isinstance(resp.payload, dict) else {}
+            payload = getattr(resp, "payload", None)
+            payload = payload if isinstance(payload, dict) else {}
             ch = (channel_id or getattr(env, "channel", None) or "").strip()
             sid = (session_id or getattr(env, "session_id", None) or "").strip()
             if ch and sid and payload.get("cancelled_tools"):
@@ -7690,6 +8454,8 @@ class MessageHandler(ABC):
         if is_enterprise():
             await self._interrupt_in_flight_sessions_on_shutdown()
 
+        await self._drain_background_tasks()
+
         unary_tasks = list(self._non_stream_chat_tasks.values())
         for task in unary_tasks:
             task.cancel()
@@ -7728,6 +8494,12 @@ class MessageHandler(ABC):
         self._stream_team_ids.clear()
         self._stream_metadata.clear()
         self._stream_processing_finished.clear()
+        self._push_terminal_streams.clear()
+        self._owner_terminal_streams.clear()
+        # 出站状态帧去重的两张表是进程内投影，停机后必须与新进程一致地重来，
+        # 否则单例复用会把上一轮的 revision 水位带进下一轮。
+        self._status_frame_watermark.clear()
+        self._status_terminal_requests.clear()
         self._stream_user_ids.clear()
         self._stream_emits_processing_status.clear()
         self._stream_methods.clear()
@@ -7744,6 +8516,13 @@ class MessageHandler(ABC):
         if pending_disconnect_cancels:
             await asyncio.gather(*pending_disconnect_cancels, return_exceptions=True)
         self._disconnect_cancel_tasks.clear()
+        await self._drain_background_tasks()
+        self._pending_session_cancels.clear()
+        self._pending_team_pauses.clear()
+        self._session_cancel_waiters.clear()
+        # 被 drain 取消的 flush 不再排空队列；残留的延迟消息若不清，单例重启后
+        # 同会话的第一条消息会把上一轮的消息重放出去。
+        self._session_cancel_deferred.clear()
         self._evolution_approval.clear_all()
         self._session_last_user_query.clear()
         # 同族会话级缓存一并清理：MessageHandler 是进程内单例，停机后重新
@@ -7754,14 +8533,17 @@ class MessageHandler(ABC):
         self._session_last_originator.clear()
         async with self._acp_session_alias_lock:
             self._acp_session_aliases.clear()
+            self._acp_alias_by_internal.clear()
         async with self._external_session_alias_lock:
             self._external_session_aliases.clear()
+            self._external_alias_by_internal.clear()
         # 在飞的 host 请求等不到 SESSION_REQUEST_COMPLETED_EVENT（:4078 是它唯一的
         # 弹出点），停机后这些 request_id 再也不会命中，留着只是残留。
         self._awaiting_host_completion.clear()
-        # _pending_alloc_state_key 故意不清：它在同一个处理流程内 :1380 写入、
-        # :1391 弹出成对使用，只有停机恰好打断两者之间才会留一条；而清空会让
-        # 该流程后续读到空串，反而改变行为，收益与风险不成比例。
+        self._pause_result_pending.clear()
+        self._deferred_pause_pushes.clear()
+        self._session_work_seq.clear()
+        self._pause_result_work_baseline.clear()
 
         # 取消转发循环
         if self._forward_task is not None:

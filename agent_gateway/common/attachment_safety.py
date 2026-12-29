@@ -13,10 +13,9 @@ from pathlib import Path, PurePosixPath
 
 _UNSAFE_FILENAME_CHARS = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]+')
 
-# Bidirectional overrides let a name render as a different extension than the
-# one on disk (``evil‮gnp.md`` shows up as ``evil.md``), so they are
-# stripped even though a filesystem would happily store them.
-_BIDI_CONTROL_CHARS = re.compile("[‎‏‪-‮⁦-⁩]")
+# Strip bidirectional controls that can disguise a filename's extension.
+# Use Unicode escapes to keep the controls out of the source text.
+_BIDI_CONTROL_CHARS = re.compile("[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 # Session ids are machine-generated ASCII and name a directory, so they keep
 # the stricter allowlist: anything unexpected collapses to an underscore.

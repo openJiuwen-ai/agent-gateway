@@ -17,7 +17,7 @@ files: [agent_gateway/enterprise/user_plane_auth/__init__.py, agent_gateway/ente
 | 类型 | spec |
 | 编号 / slug | S_01 / user_plane_auth |
 | 关联模块 | `agent_gateway/enterprise/user_plane_auth`（判定）；`agent_gateway/channel_manager/web`（HTTP 与 WS 入口）；`agent_gateway/extensions/runtime_management_extension`（Agent 准入） |
-| 最近一次修订日期 | 2026-12-08 |
+| 最近一次修订日期 | 2026-12-18 |
 | 关联 feature | [F_20261205_1754_enterprise_user_plane_auth](../../features/F_20261205_1754_enterprise_user_plane_auth.md) |
 | 设计依据 | [D-20261205-1646-enterprise-user-plane-auth](../../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
 
@@ -60,8 +60,9 @@ files: [agent_gateway/enterprise/user_plane_auth/__init__.py, agent_gateway/ente
 | `/api/trajectory/*` | 轨迹路由的 HTTP 中间件 | 通过后按认证出的用户读取 |
 | `/ws`、`/ws/git` 握手 | 握手被接受之前 | 通过后认证出的身份作为连接身份 |
 | `/ws` 连接上的每条上行消息 | `_handle_raw_message` 的开头 | 见 3.5 |
+| `POST /api/ag-ui/run` | AG-UI 的线程占用之前 | 每轮含工具回填均检查平台会话、组织、实例和 Agent 执行权限，预检 OPTIONS 不做业务认证 |
 
-不经过判定的路径：`/api/v1/health`、`/api/v1/connection/status`（就绪探针，可以不带会话凭据）、静态资源、账号登录与 MCP OAuth 路由、MCP 应用沙箱页、AG-UI 的 `/api/ag-ui/run`，以及 Manager Server 调用的管理面路由（它们有自己的鉴权）。`connection.status` 方法列入 `user_plane_gates_method` 的例外，路由层和分发层都按它跳过。
+以下入口不经过判定，包括 `/api/v1/health`、`/api/v1/connection/status`（就绪探针，可以不带会话凭据）、静态资源、账号登录与 MCP OAuth 路由、MCP 应用沙箱页，以及 Manager Server 调用的管理面路由（它们有自己的鉴权）。`connection.status` 方法列入 `user_plane_gates_method` 的例外，路由层和分发层都按它跳过。
 
 ### 3.2 判定顺序
 
@@ -75,6 +76,8 @@ files: [agent_gateway/enterprise/user_plane_auth/__init__.py, agent_gateway/ente
 6. 实例准入：读取授权给该用户或其所属组织所在实例的行（占位组织 `__none__` 不算组织，不参与查询），只看启用且未过期的；`login_policy=deny` 的行进入拒绝集合，其余进入允许集合；允许集合非空且拒绝集合为空才通过。不通过：403 `INSTANCE_NOT_ADMITTED`。读取失败或超时：503。
 
 ### 3.3 HTTP 结果
+
+AG-UI 保留 `{"error", "code"}` 响应结构。公共门禁核对请求头、query 和 2 MiB 上限内的 JSON 顶层声明。实例准入通过后，AG-UI 单独要求 `group_id` 和 `bot_id`，缺失时返回 403 `AGENT_SCOPE_REQUIRED`。随后按 `chat.send` 检查 Agent 执行权限，拒绝返回 403，授权依赖不可用返回 503。详见 [AG-UI HTTP 入口规约](../ag_ui/S_01_http_ingress.md)。
 
 | 结论 | 状态码 | `/api/v1` 响应体 | 另外两组入口的响应体 |
 | --- | --- | --- | --- |

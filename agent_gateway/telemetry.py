@@ -18,6 +18,12 @@ from typing import TYPE_CHECKING, Callable
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
+from e2a.message import TEAM_ATTACH_ONLY_PARAM
+
+from agent_gateway.common.log_context import log_message_scope
+from agent_gateway.common.log_masking.infra_utils import masked_with_fp
+from agent_gateway.common.mode_matrix import deprecate_mode, is_single_agent_mode
+
 if TYPE_CHECKING:
     from e2a.models import E2AEnvelope
 
@@ -82,6 +88,7 @@ CONTROL_PLANE_TRACE_METHODS = frozenset({
     "webui.connection.closed",
     "models.list",
     "session.get_metadata",
+    "session.input.intent",
     "session.list",
     "session.switch",
     "skills.list",
@@ -91,7 +98,29 @@ CONTROL_PLANE_TRACE_METHODS = frozenset({
     "history.get",
     "project.list",
     "project.get_sessions",
+    "project.get_cron_sessions",
+    "project.pinned_sessions",
+    "extensions.v2.catalog",
+    "plugin_packages.list",
+    "agent_templates.list",
+    "agent_groups.list",
+    "team.history.get",
+    "personal_context.fetch.list_services",
+    "personal_context.runtime.status",
+    "personal_context.fetch.get_run_status",
+    "jiuwenmate.conversation.list",
+    "jiuwenmate.schedule.list",
+    "group.get",
+    "group.history.get",
+    "group.execution.list",
 })
+
+
+def _is_control_plane_request(attrs: dict) -> bool:
+    method = str(attrs.get("method") or "")
+    if method == "command.goal":
+        return attrs.get("goal.action") not in _GOAL_EXECUTION_ACTIONS
+    return method in CONTROL_PLANE_TRACE_METHODS or attrs.get("gateway.control_plane") is True
 
 
 def create_request_id_generator() -> object:
@@ -171,27 +200,29 @@ def _create_request_sampler() -> object:
             result = self._delegate.should_sample(
                 parent_context, trace_id, name, kind, attributes, links, trace_state,
             )
-            if not self._must_stay_unsampled(name, attributes):
+            if not self._must_stay_unsampled(name, attributes, parent_context):
                 return result
             if result.decision == Decision.RECORD_AND_SAMPLE:
                 return SamplingResult(Decision.RECORD_ONLY, result.attributes, result.trace_state)
             return result
 
         @staticmethod
-        def _must_stay_unsampled(name: str, attributes: dict | None) -> bool:
+        def _must_stay_unsampled(name: str, attributes: dict | None, parent_context: object) -> bool:
+            if name == "gw.web_proxy.request":
+                # Unlike chat, a transparent proxy must not upgrade a caller's unsampled trace.
+                from opentelemetry import trace
+
+                parent = trace.get_current_span(parent_context).get_span_context()
+                if parent.is_valid:
+                    return not parent.trace_flags.sampled
+                return bool((attributes or {}).get("web_proxy.asset"))
             if name == "adx.environment.wait":
                 # ParentBased already covers ordinary children. An explicit ID
                 # can make this wait a root even inside an unsampled request.
                 owner = current_request_trace()
                 return (owner is not None and not owner.finished
                         and not owner.span.get_span_context().trace_flags.sampled)
-            if name != _REQUEST_SPAN_NAME:
-                return False
-            attrs = attributes or {}
-            method = str(attrs.get("method") or "")
-            if method == "command.goal":
-                return attrs.get("goal.action") not in _GOAL_EXECUTION_ACTIONS
-            return method in CONTROL_PLANE_TRACE_METHODS
+            return name == _REQUEST_SPAN_NAME and _is_control_plane_request(attributes or {})
 
         def get_description(self) -> str:
             return "PlaneSampler{%s}" % getattr(self._delegate, "get_description", lambda: "")()
@@ -268,6 +299,13 @@ def _extract_request_context(carrier: dict | None) -> tuple[object, int, str]:
     return empty, supplied_id, "trace_id" if supplied_id else "generated"
 
 
+def _trace_attribute_value(name: str, value: object) -> object:
+    """Keep legacy ADX target fields and events on the same fingerprint as environment.id."""
+    if name in {"instance_id", "adx.environment", "environment.id"} and value:
+        return masked_with_fp(value)
+    return value
+
+
 @dataclass(eq=False)
 class TraceOperation:
     """A single gateway request and its tracing context."""
@@ -297,8 +335,14 @@ class TraceOperation:
     parent_operation: TraceOperation | None = None
     log_summaries: bool = True
     is_agent_request: bool = False
+    is_control_plane: bool = False
+    single_agent_chat: bool = False
+    final_attempted: bool = False
+    final_written: bool = False
+    close_timer: asyncio.TimerHandle | None = None
     _events_seen: set[str] = field(default_factory=set)
     _event_count: int = 0
+    _environment_set: bool = False
 
     @property
     def trace_id(self) -> str:
@@ -315,7 +359,7 @@ class TraceOperation:
         try:
             first_events = {
                 "response.first", "response.received", "client.first_content",
-                "client.write.first", "queue.dequeued", "response.dequeued",
+                "client.write.first", "queue.dequeued", "response.dequeued", "agent.ready",
             }
             if name in first_events and name in self._events_seen:
                 return
@@ -330,7 +374,7 @@ class TraceOperation:
                        "response_received", "error_type", "instance_id", "attempt",
                        "from_status", "to_status", "agent_type"}
             attrs = {
-                k: v for k, v in (attributes or {}).items()
+                k: _trace_attribute_value(k, v) for k, v in (attributes or {}).items()
                 if k in allowed and isinstance(v, (str, int, float, bool))
             }
             if self.log_summaries and name in boundary_events:
@@ -363,9 +407,28 @@ class TraceOperation:
         if self.finished:
             return
         try:
-            self.span.set_attribute(name, value)
+            self.span.set_attribute(name, _trace_attribute_value(name, value))
         except Exception:
             logger.debug("Unable to record gateway span attribute", exc_info=True)
+
+    def set_environment(self, environment_id: str | None) -> None:
+        # An ADX name can contain the user ID. Keep the first target on a shared request.
+        if environment_id and not self._environment_set:
+            self.set_attribute("environment.id", environment_id)
+            self._environment_set = True
+
+    def is_trailing_chat_stop(self, event: str | None, payload: object) -> bool:
+        """A spinner update behind a final does not decide whether the reply arrived."""
+        return (self.final_attempted and event == "chat.processing_status" and isinstance(payload, dict)
+                and payload.get("is_processing") is False and not payload.get("paused"))
+
+    def record_chat_content(self, event: str) -> None:
+        """Track only content that the originating WebSocket actually wrote."""
+        self.event("client.first_content")
+        if self.single_agent_chat:
+            self.final_written = event == "chat.final"
+            if self.final_written:
+                self.event("client.final_written")
 
     def retain_delivery(self) -> None:
         """Hold a queue item or an actual writer frame until it is resolved."""
@@ -400,6 +463,9 @@ class TraceOperation:
         self.record_outcome(outcome, reason=reason)
         outcome, reason = self.outcome, self.reason
         self.finished = True
+        if self.close_timer is not None:
+            self.close_timer.cancel()
+            self.close_timer = None
         if self.log_summaries and outcome != "success":
             try:
                 logger.info("event=request.finished trace_id=%s request_id=%s user_id=%s outcome=%s reason=%s",
@@ -689,10 +755,28 @@ def configure_gateway_telemetry(
     return runtime
 
 
+def is_control_plane_action(method: str, params: object) -> bool:
+    """Classify mixed RPCs before head sampling without recording their payloads."""
+    if not isinstance(params, dict):
+        return False
+    if method == "chat.send":
+        # Keep real input sampled even when a client also sets the subscription flag.
+        return params.get(TEAM_ATTACH_ONLY_PARAM) is True and not any(
+            params.get(key) for key in ("query", "content", "files", "media_items")
+        )
+    if method == "command.mcp":
+        return params.get("action") == "show"
+    # Slot mount/replay is automatic. Explicit previews are user actions.
+    if method != "webui.dispatch" or params.get("event") != "ui.ready":
+        return False
+    payload = params.get("payload", {})
+    return isinstance(payload, dict) and payload.get("preview", False) is False
+
+
 def start_request_trace(
     request_id: str, method: str, *, channel: str, connection_id: str,
     user_id: str = "", session_id: str = "", trace_context: dict | None = None,
-    goal_action: object = None,
+    goal_action: object = None, control_plane: bool = False,
 ) -> TraceOperation | None:
     """Continue this request's trace or start a root, unless disabled."""
     if not _runtime or not _runtime.tracer:
@@ -713,6 +797,8 @@ def start_request_trace(
             action = goal_action.strip().lower()
             if action in _GOAL_ACTIONS:
                 attrs["goal.action"] = action
+        if control_plane:
+            attrs["gateway.control_plane"] = True
         if session_id:
             attrs["session_id"] = session_id
         safe_user_id = ""
@@ -741,6 +827,7 @@ def start_request_trace(
         operation = TraceOperation(
             request_id, method, channel, connection_id, span, ctx,
             time.monotonic(), safe_user_id=safe_user_id,
+            is_control_plane=_is_control_plane_request(attrs),
         )
         operation.event("received")
         return operation
@@ -822,7 +909,7 @@ def start_gateway_trace(
             if owner_trace != explicit_trace:
                 owner = None
                 pinned = True
-        attrs = {key: value for key, value in (attributes or {}).items()
+        attrs = {key: _trace_attribute_value(key, value) for key, value in (attributes or {}).items()
                  if isinstance(value, (str, int, float, bool))}
         user_id = attrs.pop("user_id", "")
         safe_user_id = owner.safe_user_id if owner is not None else ""
@@ -845,8 +932,9 @@ def start_gateway_trace(
             session_id = (getattr(owner.span, "attributes", None) or {}).get("session_id")
             if session_id:
                 attrs.setdefault("session_id", session_id)
-        sdk_links = [trace.Link(operation.span.get_span_context()) for operation in (links or [])
-                     if operation is not None and operation.span.get_span_context().is_valid]
+        # Control-plane owners can have valid IDs without ever being exported.
+        targets = (op.span.get_span_context() for op in (links or ()) if op is not None)
+        sdk_links = [trace.Link(ctx) for ctx in targets if ctx.is_valid and ctx.trace_flags.sampled]
         if upstream_context is not None:
             span = _runtime.tracer.start_span(
                 name, context=upstream_context, attributes=attrs, links=sdk_links,
@@ -901,9 +989,11 @@ def trace_operation(
 
 
 @contextmanager
-def unsampled_background_trace(name: str):
-    """Give detached maintenance work a local, non-recording parent.
+def unsampled_background_trace(name: str, *, trace_id: str | None = None, channel: str = ""):
+    """Give maintenance work a local, non-recording parent.
 
+    Polls can retain the caller's trace ID for logs. Detached work gets a new ID.
+    Pass the originating channel so E2A dispatch can inherit the sampling decision.
     ParentBased children inherit the decision. Even with Gateway export off,
     propagate it on the wire so ADX does not start a sampled trace of its own.
     """
@@ -913,12 +1003,12 @@ def unsampled_background_trace(name: str):
 
         ids = RandomIdGenerator()
         span = trace.NonRecordingSpan(trace.SpanContext(
-            trace_id=ids.generate_trace_id(), span_id=ids.generate_span_id(),
+            trace_id=_parse_trace_id(trace_id) or ids.generate_trace_id(), span_id=ids.generate_span_id(),
             is_remote=False, trace_flags=trace.TraceFlags(0),
         ))
         operation = TraceOperation(
-            "", name, "", "", span, trace.set_span_in_context(span, context.Context()),
-            time.monotonic(), log_summaries=False,
+            "", name, channel, "", span, trace.set_span_in_context(span, context.Context()),
+            time.monotonic(), log_summaries=False, is_control_plane=True,
         )
     except Exception:
         logger.debug("Unable to create background trace context", exc_info=True)
@@ -1130,10 +1220,13 @@ def queue_request_trace(message: object) -> TraceOperation | None:
             if not method:
                 return None
             metadata = getattr(message, "metadata", None) or {}
-            params = getattr(message, "params", None) if method == "command.goal" else None
+            params = None
+            if method in ("chat.send", "command.goal", "command.mcp", "webui.dispatch"):
+                params = getattr(message, "params", None)
             return start_request_trace(
                 str(getattr(message, "id", "") or ""), method,
-                goal_action=params.get("action") if isinstance(params, dict) else None,
+                goal_action=params.get("action") if method == "command.goal" and isinstance(params, dict) else None,
+                control_plane=is_control_plane_action(method, params),
                 channel=str(getattr(message, "channel_id", "") or ""),
                 connection_id=str(metadata.get("ws_id", "") or ""),
                 session_id=str(getattr(message, "session_id", "") or ""),
@@ -1195,6 +1288,13 @@ def queue_response_trace(message: object) -> object:
     if (
         getattr(message, "ok", True) is False
         or (isinstance(payload, dict) and payload.get("event_type") in {"chat.error", "runtime.error"})
+        # A successfully delivered interruption result can report a failed stop.
+        or (
+            operation.method in ("chat.interrupt", "chat.cancel")
+            and isinstance(payload, dict)
+            and payload.get("event_type") == "chat.interrupt_result"
+            and payload.get("success") is False
+        )
     ):
         operation.record_outcome("failed", reason="response_failed")
     queued = copy(message)
@@ -1209,7 +1309,10 @@ def queue_response_trace(message: object) -> object:
 def bind_message_trace(message: object):
     """Restore a message's scope while a long-lived queue consumer uses it."""
     operation = get_message_trace(message)
-    with bind_request_trace(operation):
+    # The ids of the message also label the log lines written while it is handled.
+    with bind_request_trace(operation), log_message_scope(
+        getattr(message, "session_id", None), getattr(message, "id", None),
+    ):
         response_token = _response.set(operation if getattr(message, "type", None) in {"event", "res"} else None)
         try:
             if operation is not None:
@@ -1273,7 +1376,7 @@ def release_queued_message_traces(queue: object, *, requests: bool = False) -> N
 
 
 def _start_agent_request(
-    owner: TraceOperation, request_id: str, method: str, *, derived: bool,
+    owner: TraceOperation, request_id: str, method: str, *, derived: bool, channel: str | None = None,
 ) -> TraceOperation | None:
     """Create a child of the explicit Gateway owner, never an independent E2A root."""
     if not _runtime or not _runtime.tracer:
@@ -1286,9 +1389,10 @@ def _start_agent_request(
         # requests still need their own id and scope, including RECORD_ONLY ones.
         if not parent.is_valid or (not derived and not parent.trace_flags.sampled):
             return None
+        channel = channel or owner.channel
         attrs = {
             "request_id": request_id, "method": method,
-            "channel": owner.channel, "channel_id": owner.channel,
+            "channel": channel, "channel_id": channel,
             "rpc.system": "e2a", "rpc.method": method,
         }
         if derived:
@@ -1301,7 +1405,7 @@ def _start_agent_request(
             span.end()
             return None
         return TraceOperation(
-            request_id, method, owner.channel, owner.connection_id, span,
+            request_id, method, channel, owner.connection_id, span,
             trace.set_span_in_context(span, context.Context()), time.monotonic(),
             safe_user_id=owner.safe_user_id, parent_operation=owner,
             is_agent_request=True, log_summaries=derived,
@@ -1328,10 +1432,22 @@ class AgentDeliveryTrace:
         client = owner if owner.is_agent_request else _start_agent_request(
             owner, owner.request_id, owner.method, derived=False,
         )
+        # Unsampled requests still report the Web writer's outcome in the request log.
+        if owner.channel == "web" and owner.method == "chat.send" and envelope.is_stream:
+            params = getattr(envelope, "params", None)
+            mode = params.get("mode", "agent") if isinstance(params, dict) else None
+            owner.single_agent_chat = isinstance(mode, str) and is_single_agent_mode(deprecate_mode(mode))
         if client is not None:
             client.set_attribute("is_stream", bool(envelope.is_stream))
             if envelope.session_id:
                 client.set_attribute("session_id", envelope.session_id)
+            target = getattr(envelope, "_gateway_trace_target", None)
+            if target:
+                environment_id, agent_type = target
+                client.set_environment(environment_id)
+                client.set_attribute("agent_type", agent_type)
+                if client is not owner:
+                    owner.set_environment(environment_id)
         return cls(owner, client)
 
     def event(self, name: str, attributes: dict) -> None:
@@ -1341,12 +1457,15 @@ class AgentDeliveryTrace:
         if self.client is not None and self.client is not self.owner:
             self.client.event(name, attributes)
 
-    def record_failure(self, outcome: str, reason: str) -> None:
+    def record_failure(self, outcome: str, reason: str, *, error_type: str = "") -> None:
         """Keep transport failures on the request even if the writer later succeeds."""
-        if self.owner is not None:
+        if self.owner is not None and self.owner is not self.client:
             self.owner.record_outcome(outcome, reason=reason)
-        if self.client is not None and self.client is not self.owner:
+        if self.client is not None:
+            previous = self.client.outcome
             self.client.record_outcome(outcome, reason=reason)
+            if self.client.outcome != previous and outcome in ("failed", "timeout"):
+                self.client.set_attribute("error.type", error_type or reason)
 
     def finish(self) -> None:
         """Stop at the terminal response, before stream draining or client writes."""
@@ -1369,10 +1488,18 @@ def bind_agent_request_trace(envelope: object):
     if _matches_attached_parent(attached, current, request_id, channel, method):
         owner = current
     child = None
-    if owner is not None and (owner.finished or channel != owner.channel):
+    if owner is not None and owner.finished:
         owner = None
+    if owner is not None and channel != owner.channel:
+        # Verified HTTP downloads read their chunks over the Web E2A channel.
+        # Only the active file request may bridge this specific boundary.
+        if not (
+            owner is current and owner.channel == "file-api" and owner.method in ("get", "head")
+            and channel == "web" and method == "file.download_verified_chunk"
+        ):
+            owner = None
     if owner is not None and (request_id != owner.request_id or method != owner.method):
-        child = _start_agent_request(owner, request_id, method, derived=True)
+        child = _start_agent_request(owner, request_id, method, derived=True, channel=channel)
         owner = child
     if owner is None:
         # Keep unrelated third-party SDK contexts intact, but never inject the

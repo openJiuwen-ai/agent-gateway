@@ -20,28 +20,12 @@ from agent_gateway.southbound.data.websocket import (
 
 
 async def _stamp_expert_packages(envelope: E2AEnvelope) -> None:
-    """Keep existing enterprise request preparation at the legacy boundary."""
-    from agent_gateway.enterprise.edition import is_enterprise
+    """Retain the standalone helper for callers outside the client assembly."""
+    from agent_gateway.southbound.orchestration.assembly import resolve_envelope_preparer
 
-    if not is_enterprise():
-        return
-    from agent_gateway.enterprise.capabilities.experts.outbound_packages import apply_packages_to_envelope
-    from agent_gateway.enterprise.capabilities.experts.bound_packages import packages_for_bot
-    from agent_gateway.common.request_identity import web_routing_identity
-
-    bot_id = web_routing_identity(envelope.channel_context).get("bot_id", "")
-    apply_packages_to_envelope(envelope, await packages_for_bot(bot_id))
-
-
-class WebSocketAgentServerClient(WebSocketConnection, SouthboundAgentClient):
-    """Compatibility client for existing northbound and router callers."""
-
-    shared_directory_layout = True
-    agent_client_mode = "websocket"
-    requires_initial_connection = True
-
-    async def _prepare_envelope(self, envelope: E2AEnvelope) -> None:
-        await _stamp_expert_packages(envelope)
+    prepare = resolve_envelope_preparer()
+    if prepare is not None:
+        await prepare(envelope)
 
 
 if __name__ == "__main__":

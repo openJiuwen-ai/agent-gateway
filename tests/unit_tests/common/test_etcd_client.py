@@ -20,6 +20,7 @@ from agent_gateway.common.etcd.client import (
     _WATCH_PROGRESS_NOTIFY,
     _WATCH_READ_TIMEOUT,
     _WATCH_RECONCILE_SECONDS,
+    EtcdCasError,
     EtcdError,
     EtcdJsonClient,
     EtcdWatchReconciled,
@@ -47,6 +48,47 @@ def _watch_body(captured: list[dict[str, Any]], chunks: list[str]):
 
 async def _drain(client: EtcdJsonClient, **kwargs) -> list[list]:
     return [batch async for batch in client.watch_prefix(b"p/", **kwargs)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("won", [True, False])
+async def test_atomic_snapshot_cas(won):
+    def handler(request):
+        assert request.url.path == "/v3/kv/txn"
+        body = json.loads(request.content)
+        assert body["compare"] == [
+            {"key": _b64(b"owner"), "target": "MOD", "result": "EQUAL", "mod_revision": "0"},
+            {"key": _b64(b"jobs/"), "range_end": _b64(b"jobs0"), "target": "MOD",
+             "result": "LESS", "mod_revision": "10"},
+        ]
+        assert body["success"] == [
+            {"request_put": {"key": _b64(b"owner"), "value": _b64(b"value")}},
+            {"request_delete_range": {"key": _b64(b"jobs/1")}},
+        ]
+        assert body["failure"] == []
+        return httpx.Response(200, json={"header": {"revision": "11"}, "succeeded": won})
+
+    client = _client(handler)
+    txn = client.put_and_delete_if_unchanged(
+        b"owner", b"value", mod_revision=0, snapshot_prefix=b"jobs/",
+        snapshot_revision=9, delete_keys=[b"jobs/1"],
+    )
+    if won:
+        assert await txn == 11
+    else:
+        with pytest.raises(EtcdCasError):
+            await txn
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [{}, {"header": {"revision": "9"}, "count": "1"},
+                                     {"header": {"revision": "9"}, "kvs": [{}]}])
+async def test_strict_range_rejects_incomplete_snapshot(payload):
+    client = _client(lambda _: httpx.Response(200, json=payload))
+    with pytest.raises(EtcdError):
+        await client.range(b"owner", strict=True)
+    await client.aclose()
 
 
 @pytest.mark.asyncio

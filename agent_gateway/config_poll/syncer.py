@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import logging
 
+from agent_gateway.storage.revision import POLL_REVISION_TABLES
+
 from .appliers import TABLE_APPLIERS, TableApplyContext
-from .db import ConfigPollReadError, POLL_TABLES, list_table_records, row_snapshot
+from .db import ConfigPollReadError, list_table_records, row_snapshot
 
 logger = logging.getLogger(__name__)
 
-if frozenset(TABLE_APPLIERS) != frozenset(POLL_TABLES):
+# 按处理器注册顺序轮询；存储层只约束哪些表支持版本检测。
+POLL_TABLES = tuple(TABLE_APPLIERS)
+if frozenset(POLL_TABLES) != POLL_REVISION_TABLES:
     raise RuntimeError(
         f"[ConfigPoll] TABLE_APPLIERS keys {sorted(TABLE_APPLIERS)} "
-        f"!= POLL_TABLES {list(POLL_TABLES)}"
+        f"!= POLL_REVISION_TABLES {sorted(POLL_REVISION_TABLES)}"
     )
 
 

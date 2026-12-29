@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, KeysView, Mapping
+from collections.abc import Awaitable, Callable, Iterator, KeysView, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
@@ -36,11 +36,12 @@ from agent_gateway.channel_manager.base import (
 from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
     new_web_proxy_client_session,
 )
+from agent_gateway.channel_manager.web import sensitive_mask
 from agent_gateway.channel_manager.web import trusted_header_authenticator as _trusted
 from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound, HttpSseOutbound
 from agent_gateway.channel_manager.web.trusted_header_authenticator import TrustedHeaderAuthenticator
 from agent_gateway.common.mode_matrix import is_team_mode
-from agent_gateway.common.paths import get_logs_dir
+from agent_gateway.common.paths import get_gateway_logs_dir
 from agent_gateway.common.protocol_compat import ensure_req_method
 from agent_gateway.common.protocol_ids import (
     InvalidProtocolId,
@@ -97,12 +98,20 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _WEB_CONNECTION_USER_ID_ATTR = "_web_connection_user_id"
+# 吊销登记使用的 IAM UUID（握手认证值）：断连时凭它注销引用。
+_WEB_REVOKATION_UUID_ATTR = "_web_revocation_uuid"
 # 连接注册时刻：断连清理晚于新连接注册时，用它区分「重连后继」与「早已在的其他窗口」。
 _WEB_REGISTERED_AT_ATTR = "_web_registered_at"
-# 断连窗口的重连宽限期：原连接的在途输出只允许沿同一主体、同一会话的
-# 后继连接续投，宽限之外或其他窗口一律不再继承。与 TUI 共用同一取值。
+# 断连窗口的重连宽限期：断连后只有在宽限期内、同一主体同一会话的新连接才被认作
+# 原连接的后继并继承在途输出；已认领的后继在线期间续投不受该宽限限制，其他窗口
+# 仍不继承。与 TUI 共用同一取值。
 _WEB_REATTACH_GRACE_SECONDS = REATTACH_GRACE_SECONDS
 _WEB_DETACHED_ORIGINS_KEPT = 64
+# deferred 后台轮次登记簿的窗口与容量：终态帧不清理登记（检视意见 3——终态帧
+# 同样要能回退给重连订阅者），生命周期只由 TTL 兜底异常中断；容量上限防泄漏，
+# 淘汰顺序为先清过期，再按登记顺序 FIFO。
+_DEFERRED_SESSION_TTL_SEC = 21600
+_DEFERRED_SESSIONS_KEPT = 256
 
 
 @dataclass
@@ -288,6 +297,8 @@ class _MethodHandlerInvocation:
     params: dict[str, Any]
     session_id: str
     handler: MethodHandler
+    #: 进站已采信的 metadata 投影；声明了 metadata 参数的 handler 按签名注入。
+    metadata: Mapping[str, Any] | None = None
 
 
 @dataclass
@@ -335,9 +346,17 @@ class WebChannel(BaseWsChannel):
         credential_update_sink: CredentialUpdateSink | None = None,
         frame_projector: Callable[[Any], Any] | None = None,
         attachment_overwrite: bool | None = None,
+        revocation_gate: Any | None = None,
     ):
         super().__init__(config, router)
         self.config: WebChannelConfig = config
+        # deferred 后台轮次的会话登记簿（B_20261221_2120 缺陷 A）：帧出站绑定
+        # 失效时，仅 TTL 窗口内的会话允许回退会话桶；值为登记时刻，供过期判定。
+        self._deferred_round_sessions: dict[str, float] = {}
+        # 用户删除吊销的连接登记（auth_revocation.ConnectionIndex）；None 表示
+        # 部署未启用，握手与派发的吊销检查全部旁路，行为与未引入时一致。
+        # 装配（后续 MR）负责把已启动的订阅接到这里。
+        self._revocation_gate = revocation_gate
         # Phase 2：注入 AgentServerClient，供 _process_files 文件导入 E2A 转发使用
         self._bind_agent_client(
             agent_client, frame_projector=frame_projector,
@@ -394,6 +413,7 @@ class WebChannel(BaseWsChannel):
         self.git_watcher_registry: Any = None
         # AgentOSRouterClient for same-port HTTP container file APIs (set by handlers).
         self.container_file_client: Any = None
+        self.deployment_profile: Any = None
         # Agent client the diagnosis HTTP proxy uses to reach the AgentServer
         # service; bound by the web handler registration.
         self.diagnosis_agent_client: Any = None
@@ -436,16 +456,17 @@ class WebChannel(BaseWsChannel):
     ) -> None:
         """Bind a client together with its deployment-specific Web policies."""
         from agent_gateway.application.client_policies import (
-            select_attachment_overwrite,
-            select_web_frame_projector,
+            select_attachment_overwrite_from_client,
+            select_web_frame_projector_from_client,
         )
 
         self._agent_client = client
         self._project_frame = (
-            select_web_frame_projector(client) if frame_projector is None else frame_projector
+            select_web_frame_projector_from_client(client)
+            if frame_projector is None else frame_projector
         )
         self._attachment_overwrite = (
-            select_attachment_overwrite(client)
+            select_attachment_overwrite_from_client(client)
             if attachment_overwrite is None else attachment_overwrite
         )
 
@@ -645,10 +666,10 @@ class WebChannel(BaseWsChannel):
     def _apply_content_masking_frame(
         self, ws: Any, data: Any,
     ) -> tuple[list[dict[str, Any]], Any]:
-        """对网页出站事件帧做内容脱敏，返回（收尾补发帧, 脱敏后的帧副本）。
+        """返回（收尾补发帧列表, 待发送帧）。
 
-        帧由多个连接共享，不能就地改写；每个连接拿独立 payload 副本，
-        流式缓冲也按连接隔离，避免多端重复推送同一段文本。
+        事件不需要脱敏、脱敏关闭、无可用规则或脱敏失败时，返回共享原帧，
+        下游必须只读。仅执行脱敏时才按连接浅拷贝帧和 payload，并隔离流式缓冲。
         """
         if not isinstance(data, dict) or data.get("type") != "event":
             return [], data
@@ -656,28 +677,29 @@ class WebChannel(BaseWsChannel):
         if not isinstance(payload, dict):
             return [], data
         event = str(data.get("event") or "")
-        request_id = str(payload.get("request_id") or "")
-        scope = self._mask_scope(ws)
-        masked_frame: dict[str, Any] = {**data, "payload": dict(payload)}
-        masked_payload = masked_frame["payload"]
+        if not sensitive_mask.is_web_mask_event(event):
+            return [], data
+        tails = []
         try:
-            from agent_gateway.channel_manager.web.sensitive_mask import (
-                apply_web_event_mask,
-                pop_final_tail_frames,
+            scope = self._mask_scope(ws)
+            request_id = str(payload.get("request_id") or "")
+            if event in {"chat.final", "chat.error"}:
+                tails = sensitive_mask.pop_final_tail_frames(payload, request_id, scope)
+            options = None
+            if not sensitive_mask.has_mask_stream(payload, event, scope):
+                options = sensitive_mask.active_web_mask_options()
+                if not options:
+                    return tails, data
+            masked_frame: dict[str, Any] = {**data, "payload": dict(payload)}
+            sensitive_mask.apply_web_event_mask(
+                event, masked_frame["payload"], request_id, scope, options=options,
             )
-
-            tails = (
-                pop_final_tail_frames(masked_payload, request_id, scope)
-                if event == "chat.final"
-                else []
-            )
-            apply_web_event_mask(event, masked_payload, request_id, scope)
         except Exception:  # noqa: BLE001 - 脱敏失败不能阻断消息投递
             logger.warning(
                 "[WebChannel] content masking failed; sending original frame",
                 exc_info=True,
             )
-            return [], data
+            return tails, data
         return tails, masked_frame
 
     def _enqueue_projected(self, ws: Any, data: Any) -> None:
@@ -689,8 +711,11 @@ class WebChannel(BaseWsChannel):
             if frame is None:
                 return
             accept = getattr(ws, "accept_frame", None)
-            if callable(accept):
-                accept(frame)
+            if callable(accept) and accept(frame) is False:
+                logger.debug(
+                    "[WebChannel] HTTP outbound rejected frame outbound_id=%s",
+                    getattr(ws, "outbound_id", ""),
+                )
             return
         ws_id = getattr(ws, "_jiuwen_ws_id", "")
         queue = self._send_queues.get(ws_id) if ws_id else None
@@ -942,18 +967,50 @@ class WebChannel(BaseWsChannel):
         if not ws_id or not session_ids:
             return
         now = time.monotonic()
-        for stale in [key for key, record in self._detached_origins.items() if record.expires_at <= now]:
-            self._detached_origins.pop(stale, None)
-        while len(self._detached_origins) >= _WEB_DETACHED_ORIGINS_KEPT:
-            self._detached_origins.pop(next(iter(self._detached_origins)), None)
         record = _DetachedWebOrigin(
             user_id=self.connection_user_id(ws),
             session_ids=frozenset(session_ids),
             expires_at=now + _WEB_REATTACH_GRACE_SECONDS,
             registered_at=getattr(ws, _WEB_REGISTERED_AT_ATTR, None),
         )
+        # 先登记新记录，使旧谱系在本次断连过渡期间仍可沿新记录的下标继续解析。
         self._detached_origins[ws_id] = record
         self._claim_registered_successor(ws, record)
+        # 清理已无认领或续投可能的记录：过期未认领，或认领链已不可达。
+        for stale in [
+            key for key in self._detached_origins
+            if key != ws_id and not self._detached_origin_resolvable(key, now)
+        ]:
+            self._detached_origins.pop(stale, None)
+        # 容量保护：优先保留刚登记的新记录；全部仍可解析时按插入顺序淘汰最早项。
+        while len(self._detached_origins) > _WEB_DETACHED_ORIGINS_KEPT:
+            oldest = next((key for key in self._detached_origins if key != ws_id), None)
+            if oldest is None:
+                break
+            self._detached_origins.pop(oldest, None)
+
+    def _detached_origin_resolvable(self, key: str, now: float) -> bool:
+        """Whether a detached origin can still be claimed or reach a live successor."""
+        origin = self._detached_origins.get(key)
+        if origin is None:
+            return False
+        if not origin.successor_ws_id:
+            return origin.expires_at > now
+        for session_id in origin.session_ids:
+            current = key
+            seen: set[str] = set()
+            while current and current not in seen:
+                seen.add(current)
+                record = self._detached_origins.get(current)
+                if record is None or not record.successor_ws_id:
+                    if record is not None and record.expires_at > now:
+                        return True
+                    break
+                current = record.successor_ws_id
+                peer = self._lookup_peer(current)
+                if peer is not None and peer in self._peers_for_session(session_id):
+                    return True
+        return False
 
     def _claim_registered_successor(self, ws: Any, record: _DetachedWebOrigin) -> None:
         """断连清理可能晚于新连接注册，此时在已注册连接里补认领一次.
@@ -1023,7 +1080,8 @@ class WebChannel(BaseWsChannel):
         """Follow the successor chain of a dropped request connection.
 
         后继只由同一主体的连接认领（匿名连接按同会话认领），链条不跨已知主体；
-        其他窗口与无会话归属的消息都不继承。
+        其他窗口与无会话归属的消息都不继承。``expires_at`` 只限制认领窗口：
+        已认领的后继在其仍在线且仍持有该会话期间继续接收在途输出。
         """
         if not session_id:
             return None
@@ -1032,7 +1090,7 @@ class WebChannel(BaseWsChannel):
         while current and current not in seen:
             seen.add(current)
             record = self._detached_origins.get(current)
-            if record is None or record.expires_at <= time.monotonic() or not record.successor_ws_id:
+            if record is None or not record.successor_ws_id:
                 return None
             current = record.successor_ws_id
             peer = self._lookup_peer(current)
@@ -1043,12 +1101,33 @@ class WebChannel(BaseWsChannel):
             return peer
         return None
 
-    def _inherit_request_target(self, msg: Message, request_ws_id: str) -> Any | None:
-        """请求级目标失效时的唯一续投口：A4P 改绑优先，其次同主体重连谱系."""
-        rebound_ws = self._rebound_ws_for(msg)
-        if rebound_ws is not None:
-            return rebound_ws
-        return self._lineage_peer(request_ws_id, str(msg.session_id or ""))
+    def _resolve_orphaned_request(
+        self, msg: Message, request_ws_id: str, metadata: dict[str, Any],
+    ) -> tuple[set[Any], TargetLevel]:
+        """非团队请求断连后的续投决策。空集表示丢弃，禁止再回退普通会话桶。"""
+        peer = self._rebound_ws_for(msg)
+        if peer is None:
+            peer = self._lineage_peer(request_ws_id, str(msg.session_id or ""))
+        if peer is not None:
+            return {peer}, TargetLevel.REQUEST
+
+        automation = metadata.get("automation")
+        heartbeat = msg.type == "event" and isinstance(automation, dict) and automation.get("kind") == "heartbeat"
+        if heartbeat:
+            peer = self._unique_heartbeat_recipient(msg, metadata)
+            if peer is not None:
+                return {peer}, TargetLevel.CONNECTION
+
+        # 未命中的心跳也清理过期登记，但只有非心跳帧能回退给身份匹配的订阅者。
+        if self._deferred_round_active(msg.session_id) and not heartbeat:
+            peers = self._fallback_session_peers(msg)
+            if peers:
+                return peers, TargetLevel.SESSION
+
+        self._log_outbound_resolution(msg, OutboundResolution(
+            OutboundOutcome.DISCONNECTED, TargetLevel.REQUEST, "web", "request-target-gone",
+        ))
+        return set(), TargetLevel.REQUEST
 
     @staticmethod
     def _log_outbound_resolution(msg: Message, resolution: OutboundResolution) -> None:
@@ -1064,18 +1143,96 @@ class WebChannel(BaseWsChannel):
             return ws
         return self.delivery.lookup(oid)
 
+    def _peers_for_routing_target(self, target: RoutingTarget) -> set[Any]:
+        """Prefer the physical WS or HTTP peer, then try the logical WS routes."""
+        ws_id = getattr(target.delivery, "ws_id", "")
+        if ws_id:
+            peer = self._lookup_peer(str(ws_id))
+            if peer is not None:
+                return {peer}
+        return {
+            peer
+            for key in target.routing_keys
+            for peer in self._clients_by_key.get(key) or ()
+            if not getattr(peer, "closed", False)
+        }
+
+    def _iter_open_session_clients(self, session_id: str) -> Iterator[Any]:
+        """Yield open WS registrations; callers filter before deduplicating across keys."""
+        for rk, ws_list in self._clients_by_key.items():
+            if rk.session_id != session_id:
+                continue
+            for ws in ws_list:
+                if not getattr(ws, "closed", False):
+                    yield ws
+
     def _peers_for_session(self, session_id: str) -> set[Any]:
         """WS clients + HTTP outbounds bound to ``session_id``."""
-        peers: set[Any] = set()
         sid = str(session_id or "").strip()
         if not sid:
-            return peers
-        for rk, ws_list in self._clients_by_key.items():
-            if rk.session_id == sid:
-                for w in ws_list:
-                    if not getattr(w, "closed", False):
-                        peers.add(w)
+            return set()
+        peers = self._clients_for_session(sid)
         peers.update(self.delivery.peers_for_session(sid))
+        return peers
+
+    def _mark_deferred_round_session(self, session_id: str) -> None:
+        """登记 deferred 后台轮次会话：先清过期，再按 FIFO 容量淘汰。
+
+        登记簿生命周期是 TTL 制而非轮次终态制：终态帧本身也要能回退给重连
+        订阅者（检视意见 3），不设终态清理；登记入口顺带清扫，TTL 兜底异常
+        中断的会话，容量淘汰兜底泄漏。
+        """
+        now = time.monotonic()
+        registry = self._deferred_round_sessions
+        for stale in [
+            sid for sid, marked_at in registry.items()
+            if now - marked_at >= _DEFERRED_SESSION_TTL_SEC
+        ]:
+            registry.pop(stale, None)
+        registry.pop(session_id, None)
+        registry[session_id] = now
+        while len(registry) > _DEFERRED_SESSIONS_KEPT:
+            registry.pop(next(iter(registry)))
+
+    def _deferred_round_active(self, session_id: Any) -> bool:
+        """会话是否仍在 deferred 轮次 TTL 窗口内；过期的顺带摘除。"""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return False
+        marked_at = self._deferred_round_sessions.get(sid)
+        if marked_at is None:
+            return False
+        if time.monotonic() - marked_at >= _DEFERRED_SESSION_TTL_SEC:
+            self._deferred_round_sessions.pop(sid, None)
+            return False
+        return True
+
+    def _fallback_session_peers(self, msg: Message) -> set[Any]:
+        """deferred 轮次回退的会话订阅者：候选按帧身份过滤（检视意见 1/2）。
+
+        团队会话可能登记多个用户的连接（WS 路由桶同 session 不同 user、HTTP
+        出站同 session 并发），无过滤会把轮次帧投给身份不匹配的订阅者；候选
+        覆盖 WS 路由桶与 delivery 登记的存活 HTTP 出站，两侧同一套过滤。帧未
+        携带 user_id 时个人版不过滤（单用户语义不变），企业版身份契约不完整、
+        宁丢不串，返回空集。
+        """
+        from agent_gateway.enterprise import is_enterprise
+
+        metadata = msg.metadata if isinstance(msg.metadata, dict) else {}
+        msg_user = str(metadata.get("user_id") or "").strip() or None
+        sid = str(msg.session_id or "").strip()
+        if not sid or (msg_user is None and is_enterprise()):
+            return set()
+        peers = {
+            ws for ws in self._iter_open_session_clients(sid)
+            if not msg_user or self.connection_user_id(ws) == msg_user
+        }
+        for outbound in self.delivery.peers_for_session(sid):
+            if getattr(outbound, "closed", False):
+                continue
+            if msg_user and self.connection_user_id(outbound) != msg_user:
+                continue
+            peers.add(outbound)
         return peers
 
     def _matches_cron_recipient(self, peer: Any, msg: Message) -> bool:
@@ -1106,10 +1263,6 @@ class WebChannel(BaseWsChannel):
     def _unique_heartbeat_recipient(self, msg: Message, metadata: dict[str, Any]) -> Any | None:
         """Find a single identity-matched WebSocket for an orphaned heartbeat."""
         from agent_gateway.enterprise import is_enterprise
-
-        automation = metadata.get("automation")
-        if msg.type != "event" or not isinstance(automation, dict) or automation.get("kind") != "heartbeat":
-            return None
 
         app_id = msg.app_id or metadata.get("app_id")
         if not msg.session_id or not app_id:
@@ -1408,6 +1561,13 @@ class WebChannel(BaseWsChannel):
         用户面的身份在握手被接受之前已经由平台会话认证得出，随连接带入；这里
         直接使用，并把连接身份记在连接上，供后续每条消息读取。
         """
+        if getattr(ws, "business_identity_override", False) is True:
+            from agent_gateway.extensions_v2.business_models import ResolvedPrincipal
+
+            principal = ws.business_principal
+            user_id = principal.principal_id if isinstance(principal, ResolvedPrincipal) else None
+            setattr(ws, _WEB_CONNECTION_USER_ID_ATTR, user_id)
+            return user_id, cls._routing_key_user_id(user_id, remote)
         bound = getattr(ws, "user_plane_identity", None)
         if bound is not None:
             setattr(ws, _WEB_CONNECTION_USER_ID_ATTR, bound.user_id)
@@ -1419,8 +1579,11 @@ class WebChannel(BaseWsChannel):
             invocation: _MethodHandlerInvocation,
     ) -> bool:
         kwargs: dict[str, Any] = {}
-        if "user_id" in inspect.signature(invocation.handler).parameters:
+        sig_params = inspect.signature(invocation.handler).parameters
+        if "user_id" in sig_params:
             kwargs["user_id"] = self._connection_user_id(invocation.ws)
+        if "metadata" in sig_params:
+            kwargs["metadata"] = invocation.metadata
         try:
             await invocation.handler(
                 invocation.ws,
@@ -1609,6 +1772,7 @@ class WebChannel(BaseWsChannel):
         self._listener = None
         self._listener_start_error = None
         self._listener_available.clear()
+        stop_login_models_events = self._announce_login_models()
         try:
             # 握手早于任何业务帧，必须在监听前开始装配扩展，否则首个 Upgrade
             # 上 gateway.handshake 会看到空注册表。装配包含同步导入，放到后台
@@ -1627,10 +1791,29 @@ class WebChannel(BaseWsChannel):
             self._listener_available.set()
             raise
         finally:
+            stop_login_models_events()
             await self._shutdown_extensions()
             self._starting = False
             self._running = False
             self._stop_trajectory_hints()
+
+    def _announce_login_models(self) -> Callable[[], None]:
+        """登录模型目录在本进程里变了就让页面重新拉，返回注销函数。
+
+        登录后的目录预取在 Gateway 进程里跑，``models.list`` 由 AgentServer 应答：预取比应答
+        晚完成时，AgentServer 不知道目录已经好了，只能从这里通知。
+        """
+        from agent_gateway.auth.model_catalog import register_updated_listener
+
+        loop = asyncio.get_running_loop()
+        pending: set[asyncio.Task[None]] = set()
+
+        def _broadcast() -> None:
+            task = loop.create_task(self.broadcast_event("models.updated", {}))
+            pending.add(task)
+            task.add_done_callback(pending.discard)
+
+        return register_updated_listener(lambda: loop.call_soon_threadsafe(_broadcast))
 
     async def wait_ready(self) -> None:
         """Wait for the current listener or propagate its startup failure."""
@@ -1742,9 +1925,12 @@ class WebChannel(BaseWsChannel):
     async def _start_uvicorn_server(self) -> None:
         """同一端口承载 WebChannel 的 WebSocket 与 HTTP 路由（uvicorn/FastAPI）。"""
         from agent_gateway.channel_manager.web.web_channel_app import build_web_channel_app
+        from agent_gateway.storage_assembly.ag_ui import build_ag_ui_store
         from agent_gateway.transport.uvicorn_listener import UvicornListener
 
+        ag_ui_store = await build_ag_ui_store()
         app = build_web_channel_app(self)
+        app.state.ag_ui_store = ag_ui_store
         ssl_context = getattr(app.state, "web_listener_ssl_context", self.config.ssl_context)
         ws_enabled = getattr(app.state, "web_listener_ws_enabled", True)
         scheme = ("wss" if ws_enabled else "https") if ssl_context is not None else "ws"
@@ -1826,6 +2012,10 @@ class WebChannel(BaseWsChannel):
         self._expert_processing_requests.clear()
         self._detached_origins.clear()
         await self.delivery.clear()
+
+        stop_lifecycle_watches = getattr(self, "stop_lifecycle_watches", None)
+        if callable(stop_lifecycle_watches):
+            await stop_lifecycle_watches()
 
         watcher = getattr(self, "web_registry_watcher", None)
         if watcher is not None:
@@ -1940,14 +2130,7 @@ class WebChannel(BaseWsChannel):
 
     def _clients_for_session(self, session_id: str) -> set[Any]:
         """Return open connections registered for ``session_id``."""
-        clients: set[Any] = set()
-        for routing_key, ws_list in self._clients_by_key.items():
-            if routing_key.session_id != session_id:
-                continue
-            for ws in ws_list:
-                if not getattr(ws, "closed", False):
-                    clients.add(ws)
-        return clients
+        return set(self._iter_open_session_clients(session_id))
 
     async def send_session_event(
         self,
@@ -2129,19 +2312,14 @@ class WebChannel(BaseWsChannel):
                 raise
             finally:
                 if operation is not None and not operation.finished and operation.attempted_frames == before:
-                    operation.record_outcome("incomplete", reason="client_route_miss")
+                    payload = msg.payload if isinstance(msg.payload, dict) else {}
+                    if not operation.is_trailing_chat_stop(payload.get("event_type"), payload):
+                        operation.record_outcome("incomplete", reason="client_route_miss")
 
     async def _project_web_frames(
         self, msg: Message, frames: tuple[dict[str, Any], ...],
     ) -> list[dict[str, Any]]:
         """Project Web output frames through the event_project boundary."""
-        from copy import deepcopy
-
-        from agent_gateway.extensions_v2.business_models import (
-            BusinessContext, Dropped, ProjectInput, ProjectedFrames, ProtocolFrame, RecipientSpec, Rejected,
-        )
-        from agent_gateway.extensions_v2.business_runtime import invoke_business
-
         if not frames:
             return []
         raw_event = self._resolve_event_name(msg) or str(msg.type)
@@ -2151,6 +2329,17 @@ class WebChannel(BaseWsChannel):
         for frame in frames:
             if frame.get("event") == "context.usage":
                 await self._persist_frontend_context_usage(frame)
+        from agent_gateway.extensions_v2.business_runtime import has_active_user_handler
+
+        if not has_active_user_handler("gateway.event_project"):
+            return list(frames)
+        from copy import deepcopy
+
+        from agent_gateway.extensions_v2.business_models import (
+            BusinessContext, Dropped, ProjectInput, ProjectedFrames, ProtocolFrame, RecipientSpec, Rejected,
+        )
+        from agent_gateway.extensions_v2.business_runtime import invoke_business
+
         recipient = RecipientSpec("web", msg.id or uuid.uuid4().hex, msg.session_id)
         context = BusinessContext(
             protocol="web", phase="event_project", session_id=msg.session_id, provenance="host",
@@ -2219,6 +2408,14 @@ class WebChannel(BaseWsChannel):
         if msg is None:
             return
         self._remember_a4p_route(msg)
+        # deferred 后台轮次登记：轮次的后续帧生命周期长于发起连接，出站绑定
+        # 失效时允许这些会话的帧回退会话桶（B_20261221_2120 缺陷 A）。
+        _def_pl = msg.payload if isinstance(msg.payload, dict) else {}
+        if (
+            _def_pl.get("event_type") == "chat.processing_status_deferred"
+            and str(msg.session_id or "").strip()
+        ):
+            self._mark_deferred_round_session(str(msg.session_id))
         _pl = getattr(msg, "payload", None) or {}
         _et = _pl.get("event_type", "") if isinstance(_pl, dict) else ""
         _has_fanout = bool((getattr(msg, "metadata", None) or {}).get("fan_out_targets"))
@@ -2401,31 +2598,14 @@ class WebChannel(BaseWsChannel):
                     ws_set.add(ws)
 
             if not ws_set and routing_target is not None:
-                delivery = routing_target.delivery
-                if delivery is not None:
-                    ws_id = getattr(delivery, "ws_id", "")
-                    if ws_id:
-                        ws = self._lookup_peer(str(ws_id))
-                        if ws is not None:
-                            ws_set.add(ws)
-                if not ws_set:
-                    for rk in routing_target.routing_keys:
-                        ws_list = self._clients_by_key.get(rk) or []
-                        for w in ws_list:
-                            if not getattr(w, "closed", False):
-                                ws_set.add(w)
+                ws_set = self._peers_for_routing_target(routing_target)
                 if ws_set:
                     level = TargetLevel.CONNECTION
 
             if not ws_set and request_ws_id and routing_target is None:
-                peer = self._inherit_request_target(msg, request_ws_id)
-                if peer is None:
-                    # 请求级目标失效且没有同主体重连谱系：明确丢弃，不再落到会话桶。
-                    self._log_outbound_resolution(msg, OutboundResolution(
-                        OutboundOutcome.DISCONNECTED, TargetLevel.REQUEST, "web", "request-target-gone",
-                    ))
+                ws_set, level = self._resolve_orphaned_request(msg, request_ws_id, metadata)
+                if not ws_set:
                     return
-                ws_set.add(peer)
 
             if not ws_set and msg.session_id and (not request_ws_id or routing_target is not None):
                 # 无请求级目标时按会话投；team fan_out（routing_target）是显式多目标
@@ -2453,26 +2633,8 @@ class WebChannel(BaseWsChannel):
 
         # ── V2 精确路由 ──
         if routing_target is not None:
-            routing_keys = routing_target.routing_keys
             member_names = list(routing_target.member_names)
-
-            # ── 优先：按 delivery.ws_id 物理寻址 ──
-            ws_set: set[Any] = set()
-            delivery = routing_target.delivery
-            if delivery is not None:
-                ws_id = getattr(delivery, "ws_id", "")
-                if ws_id:
-                    ws = self._lookup_peer(str(ws_id))
-                    if ws is not None:
-                        ws_set.add(ws)
-
-            # ── 兜底：按 routing_keys 5 维逻辑查 _clients_by_key ──
-            if not ws_set and routing_keys:
-                for rk in routing_keys:
-                    ws_list = self._clients_by_key.get(rk) or []
-                    for w in ws_list:
-                        if not getattr(w, "closed", False):
-                            ws_set.add(w)
+            ws_set = self._peers_for_routing_target(routing_target)
             if ws_set:
                 frame_data = self._serialize_frame(msg, routing_target, member_names=member_names)
                 projected_frames = await self._project_web_frames(msg, (frame_data,))
@@ -2489,10 +2651,11 @@ class WebChannel(BaseWsChannel):
                 ))
                 return
             # V2 精确路由未命中 —— 回退到 session_id 路由
+            delivery = routing_target.delivery
             logger.debug(
                 "[WebChannel] V2 routing miss: looked up %d routing_keys + ws_id=%s,"
                 " ws_set empty — falling back to session_id=%s",
-                len(routing_keys), getattr(delivery, "ws_id", "") if delivery else "",
+                len(routing_target.routing_keys), getattr(delivery, "ws_id", "") if delivery else "",
                 getattr(msg, "session_id", ""),
             )
 
@@ -2513,17 +2676,9 @@ class WebChannel(BaseWsChannel):
             elif routing_target is None:
                 # routing_target 非 None 时保留 team fan_out 的既有回退：team 是显式
                 # 多目标策略，V2 未命中后仍投会话桶，不受请求级孤儿丢弃影响。
-                peer = self._inherit_request_target(msg, request_ws_id)
-                if peer is None:
-                    peer = self._unique_heartbeat_recipient(msg, metadata)
-                    if peer is not None:
-                        level = TargetLevel.CONNECTION
-                if peer is None:
-                    self._log_outbound_resolution(msg, OutboundResolution(
-                        OutboundOutcome.DISCONNECTED, TargetLevel.REQUEST, "web", "request-target-gone",
-                    ))
+                ws_set, level = self._resolve_orphaned_request(msg, request_ws_id, metadata)
+                if not ws_set:
                     return
-                ws_set.add(peer)
 
         if not ws_set and not msg.session_id:
             logger.warning(
@@ -2632,21 +2787,11 @@ class WebChannel(BaseWsChannel):
         anonymous_owner 为真时无主连接（user_id 为 None）可见，
         否则仅 user_id 等于 owner_scope_id 的连接可见。
         """
-        clients: set[Any] = set()
-        for rk, ws_list in self._clients_by_key.items():
-            if rk.session_id != session_id:
-                continue
-            for ws in ws_list:
-                if getattr(ws, "closed", False):
-                    continue
-                ws_user_id = self.connection_user_id(ws)
-                owner_matched = (
-                    ws_user_id is None if anonymous_owner
-                    else ws_user_id == owner_scope_id
-                )
-                if owner_matched:
-                    clients.add(ws)
-        return clients
+        owner = None if anonymous_owner else owner_scope_id
+        return {
+            ws for ws in self._iter_open_session_clients(session_id)
+            if self.connection_user_id(ws) == owner
+        }
 
     def _remember_a4p_route(self, msg: Message) -> None:
         """Remember only Host-provided request identity, never client parameters."""
@@ -2806,8 +2951,11 @@ class WebChannel(BaseWsChannel):
         事件语义:
           - chat.processing_status: 直接取 payload.is_processing,
             session_id 缺失时回退 msg.session_id
-          - 团队 pause 结果不改变 busy，由 chat.processing_status 更新；
-            其他中断维持原有 intent 判定。
+          - 携带 work_stopped 的结构化 pause 结果（含 Team 模式）按
+            work_stopped 优先于 success 更新 busy：work_stopped 为 True 时
+            一律清除 busy；为 False 时 success=False 保持 busy，其余置 busy。
+            旧协议（无 work_stopped）的团队 pause 结果不改 busy，由
+            chat.processing_status 更新；其他中断维持原有 intent 判定。
         """
         if isinstance(msg.payload, dict) and msg.payload.get("output_suppressed") is True:
             return
@@ -2862,10 +3010,22 @@ class WebChannel(BaseWsChannel):
                 self._session_busy[sid] = bool(payload.get("is_processing", False))
         elif event_name == "chat.interrupt_result":
             intent = payload.get("intent", "cancel") if payload is not None else "cancel"
-            if intent == "pause" and is_team_mode((msg.metadata or {}).get("mode")):
+            sid = msg.session_id
+            if sid and intent == "pause" and payload is not None and "work_stopped" in payload:
+                # Structured pause result: follow the backend-confirmed state,
+                # including Team mode before the legacy team-mode short-circuit.
+                if payload.get("work_stopped") is True:
+                    self._session_busy[sid] = False
+                elif payload.get("success") is False:
+                    # A failed pause must keep the session busy.
+                    pass
+                else:
+                    self._session_busy[sid] = True
+            elif intent == "pause" and is_team_mode((msg.metadata or {}).get("mode")):
                 return
-            if msg.session_id:
-                self._session_busy[msg.session_id] = intent in ("pause", "supplement", "resume")
+            elif sid:
+                # Legacy protocol without structured work_stopped fields.
+                self._session_busy[sid] = intent in ("pause", "supplement", "resume")
 
         if event_name in {"chat.processing_status", "chat.ask_user_question"} and payload is not None:
             sid = payload.get("session_id") or msg.session_id
@@ -3008,7 +3168,16 @@ class WebChannel(BaseWsChannel):
 
         from agent_gateway.enterprise import is_enterprise
 
-        if _user_plane is not None:
+        if getattr(ws, "business_identity_override", False) is True:
+            from agent_gateway.extensions.auth.identity import IdentityContract, IdentitySource
+
+            identity = IdentityContract(
+                user_id=connection_user_id,
+                scope={key: _flat_query[key] for key in ("group_id", "bot_id", "gateway_id") if _flat_query.get(key)},
+                identity_source=IdentitySource.EXTENSION if connection_user_id else None,
+                extensions={"display_trusted": False, "agent_identity": {}},
+            )
+        elif _user_plane is not None:
             identity = _user_plane
         else:
             identity = (
@@ -3024,12 +3193,13 @@ class WebChannel(BaseWsChannel):
                     )
                 )
             ).identity
+        setattr(ws, "connection_identity", identity)
         _routing = dict(identity.scope)
         setattr(ws, "_web_routing", _routing)
-        # 模板引用（Manager 下发的 runtime_template_id/agent_template_id）随连接
-        # 保存，每条消息再写入 metadata.agent_identity 供 AgentServer 消费。
+        # 展示身份（Manager 计算的 agent_name/agent_id/模板 id）随连接保存，
+        # 每条消息再写入 metadata.agent_identity 供 AgentServer 落盘。
         # 与 HTTP 入口共用同一个信任开关，且仅企业版采信：个人版（含回环与
-        # 显式开启信任开关）不接收模板引用，metadata 与 REST 透传均不携带。
+        # 显式开启信任开关）不接收展示身份，metadata 与 REST 透传均不携带。
         if identity.extensions["display_trusted"]:
             setattr(ws, "_web_agent_identity", dict(identity.extensions["agent_identity"]))
         if is_enterprise() and not _routing.get("bot_id"):
@@ -3171,6 +3341,36 @@ class WebChannel(BaseWsChannel):
             await self.unregister_ws(ws)
             await ws.close(code=close_code, reason="connection rejected")
             return
+        # 用户删除吊销：登记本连接（先 retain 再查失效，见 ConnectionIndex）。
+        # 已删除账户的连接在此关闭；IAM UUID 取握手认证出的值，未启用 IAM 的
+        # 部署（authenticated_user_id 为空）不登记也不检查。
+        # 放在 gateway.connect 放行之后：被扩展拒绝的连接在此摘除引用，
+        # 不会在索引里留下永不释放的登记（检视意见）。
+        gate = self._revocation_gate
+        # 订阅暂停过久时本进程不再处理请求：已接受的连接以 1013 关闭（Try Again
+        # Later），客户端保留凭据、退避后重连。经 FastAPI 入口进来的握手在 accept
+        # 之前已经以 503 结束（web_channel_app），这里兜住直接调用本方法的入口。
+        if gate is not None and not gate.is_available:
+            logger.warning(
+                "[WebChannel] connection refused while account status is unavailable path=%s remote=%s",
+                request_path,
+                remote,
+            )
+            await self.unregister_ws(ws)
+            await ws.close(code=1013, reason="account status unavailable")
+            return
+        gate_uuid = getattr(ws, "authenticated_user_id", None) if gate is not None else None
+        if gate is not None and gate_uuid:
+            if not gate.register(gate_uuid, ws):
+                logger.warning(
+                    "[WebChannel] revoked account rejected path=%s remote=%s",
+                    request_path,
+                    remote,
+                )
+                await self.unregister_ws(ws)
+                await ws.close(code=1008, reason="account revoked")
+                return
+            setattr(ws, _WEB_REVOKATION_UUID_ATTR, gate_uuid)
         welcome = getattr(connect_verdict, "welcome", None) if connect_verdict is not None else None
         if isinstance(welcome, dict) and isinstance(welcome.get("event"), str):
             welcome_payload = welcome.get("payload")
@@ -3249,6 +3449,11 @@ class WebChannel(BaseWsChannel):
                 ),
             )
         finally:
+            gate = self._revocation_gate
+            gate_uuid = getattr(ws, _WEB_REVOKATION_UUID_ATTR, None) if gate is not None else None
+            if gate is not None and gate_uuid:
+                gate.unregister(gate_uuid, ws)
+            sensitive_mask.drop_connection_streams(self._mask_scope(ws))
             await self.unregister_ws(ws)
 
             # 上报断连事件
@@ -3473,7 +3678,9 @@ class WebChannel(BaseWsChannel):
         if not isinstance(params, dict):
             params = {}
 
-        from agent_gateway.telemetry import bind_request_trace, bind_request_trace_start, start_request_trace
+        from agent_gateway.telemetry import (
+            bind_request_trace, bind_request_trace_start, is_control_plane_action, start_request_trace,
+        )
 
         operation = None
         started = False
@@ -3491,6 +3698,7 @@ class WebChannel(BaseWsChannel):
                     user_id=self._connection_user_id(ws) or "",
                     session_id=explicit_session if isinstance(explicit_session, str) else "",
                     goal_action=params.get("action") if method == "command.goal" else None,
+                    control_plane=is_control_plane_action(method, params),
                     trace_context=(
                         data.get("trace_context") or _trace_context_from_ws(ws)
                     ),
@@ -3505,6 +3713,8 @@ class WebChannel(BaseWsChannel):
         if method in {
             "models.list", "chat.send", "history.get", "chat.interrupt",
             "chat.resume", "chat.user_answer", "chat.swarmflow_reply",
+            # Large attachments send file.upload_chunk before the final proxy call.
+            "media.persist", "document.persist",
         }:
             start(req_id, self.channel_id)
         with bind_request_trace(operation), bind_request_trace_start(start):
@@ -3541,6 +3751,35 @@ class WebChannel(BaseWsChannel):
                     code="BAD_REQUEST",
                 )
                 return
+
+        # 用户删除吊销：与下面的企业版门禁同理，必须在扩展拦截前复核，
+        # 否则 gateway.request 扩展可抢先给出成功应答，绕过账户已删除的
+        # 拒绝（检视意见）。HTTP 侧在 dispatch_web_request 入口复核。
+        gate = self._revocation_gate
+        # 订阅暂停过久：存量连接由装配方统一以 1013 关闭，关闭之前到达的请求不处理。
+        # 不限于已登记身份的连接：这时拒绝的原因与账户无关。
+        if gate is not None and not gate.is_available:
+            # 每个请求记录一条，暂停期间请求可能很多，所以用 info；暂停本身只记录一次。
+            logger.info(
+                "[WebChannel] request denied while account status is unavailable method=%s request_id=%s",
+                method,
+                req_id,
+            )
+            await self.send_response(
+                ws, req_id, ok=False, error="account status unavailable", code="SERVICE_UNAVAILABLE",
+            )
+            return
+        ws_uuid = getattr(ws, _WEB_REVOKATION_UUID_ATTR, None) if gate is not None else None
+        if gate is not None and ws_uuid and gate.is_revoked(ws_uuid):
+            logger.warning(
+                "[WebChannel] request from revoked account denied method=%s request_id=%s",
+                method,
+                req_id,
+            )
+            await self.send_response(
+                ws, req_id, ok=False, error="account revoked", code="FORBIDDEN",
+            )
+            return
 
         # 企业版上传门禁与写保护必须在扩展拦截前执行。否则 gateway.request
         # 扩展可通过 consume/local 抢在企业门禁前给出成功应答，绕过管理面策略。
@@ -3761,10 +4000,11 @@ class WebChannel(BaseWsChannel):
     @staticmethod
     def _write_frontend_context_usage(serialized: str) -> None:
         """Append one serialized frontend usage frame from a worker thread."""
-        output_path = get_logs_dir() / "agent" / _CONTEXT_USAGE_JSONL_FILENAME
+        output_path = get_gateway_logs_dir() / _CONTEXT_USAGE_JSONL_FILENAME
         output_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         serialized_line = f"{serialized}\n"
-        serialized_size = len(serialized_line.encode("utf-8"))
+        # The text-mode append below translates the final newline to os.linesep.
+        serialized_size = len(serialized_line.encode("utf-8")) + len(os.linesep) - 1
         with _CONTEXT_USAGE_FILE_LOCK:
             try:
                 current_size = output_path.stat().st_size
@@ -3850,6 +4090,12 @@ class WebChannel(BaseWsChannel):
             payload = {"session_id": getattr(msg, "session_id", None), "content": ""}
 
         payload = self._attach_automation_metadata(payload, msg)
+
+        # Session-live delivery uses this serializer instead of _build_event_payload.
+        # Status frames need the chat request_id; the live SSE id is the subscription.
+        missing_request_id = "request_id" not in payload and getattr(msg, "id", None)
+        if event_name == "chat.processing_status" and missing_request_id:
+            payload["request_id"] = msg.id
 
         agent_ref = getattr(msg, "agent_ref", None)
         if agent_ref:

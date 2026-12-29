@@ -43,6 +43,9 @@ Gateway 的鉴权分五层，各层独立生效、互不替代：
 - **多进程共享**：Gateway 写、AgentServer 读。按存档 mtime 判断变化即重载；写操作前强制重读一次，防止用陈旧内存快照覆盖另一进程的更新。
 - **绑定**：`session_id`（随机 24 字节 urlsafe）关联 `user_id`（华为账号 openid）。**同一账号只保留一个会话**，重新登录会顶掉旧会话。
 - **生命周期**：会话 TTL 30 天；`id_token` 约 1 小时一换，剩余不足 5 分钟时后台续期（按 user_id 加锁合并并发续期）；登出即删除会话。
+- **续期失败**：30 秒内没过期的 token 不再去续，已过期的照常重试。只有登录服务明确拒绝 refresh_token（400/401 且 `error` 指向凭据，如 `invalid_grant`）才算登录过期，之后再遇到临时故障也不会变回来，直到凭据换新。超时、408、429、5xx、响应看不懂或配置还没拉到，都是暂时续不了：`/auth/status` 返回 `islogin: true` 加 `credentialUnavailable: true`，取凭据报 `login_unavailable`，不返回 `expired`，也不撤销正在用的凭据句柄。过期的 token 任何时候都不会交给推理请求。
+- **目录按账号隔离**：`model_catalog.json` 按 `user_id` 分开存，列表只给会话所属账号的目录；会话注销后才返回的目录请求直接丢弃。
+- **模型列表等待有上限**：`list_login_model_entries_bounded()` 在本地有目录时立即返回，配置、token、目录在后台更新，结果有变化时回调 `register_updated_listener()` 登记的监听方（登记前发生的变化在登记时补发）；登录后的预取和它共用同一次请求，Gateway 的 WebChannel 也登记监听，预取完成后广播 `models.updated`。自配模型和免费模型在同一个 `models.list` 响应里，一直等会让两者一起超时。一个免费模型都还列不出来时（进程刚启动、刚登录）最多等 3 秒：响应里少了会话正在用的模型，页面会当它被删了，换成别的并存下来。
 
 ### HTTP 会话标识
 

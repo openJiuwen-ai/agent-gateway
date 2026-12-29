@@ -1,4 +1,4 @@
-"""Expert templates reject hidden Hub assets before writing the repository."""
+"""Expert templates validate Hub asset ids before writing the repository."""
 from __future__ import annotations
 
 from unittest.mock import AsyncMock
@@ -11,14 +11,34 @@ from agent_gateway.enterprise.config.manager_config.core.template import expert_
 
 
 @pytest.mark.asyncio
-async def test_hidden_asset_is_rejected_before_repository_write(monkeypatch):
+async def test_connector_dependent_hub_assets_can_be_written(monkeypatch):
     repo = AsyncMock()
     repo.get.return_value = None
     monkeypatch.setattr(templates, "require_enterprise_repository", lambda name: repo)
-    with pytest.raises(ValueError, match="hidden hub asset"):
+    await templates.ExpertPackageTemplateService().create({
+        "template_id": "experts", "template_name": "Experts",
+        "packages": [
+            {"kind": "agent_template", "asset_id": "794db1bfe8884d6897d62d3584894a59"},
+            {"kind": "agent_group", "asset_id": "32c223d69b834c35b40bc3935c6f9f67"},
+        ],
+    })
+    repo.create.assert_awaited_once()
+    row = repo.create.await_args.args[0]
+    assert [item["asset_id"] for item in row["packages"]] == [
+        "794db1bfe8884d6897d62d3584894a59",
+        "32c223d69b834c35b40bc3935c6f9f67",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_invalid_asset_is_rejected_before_repository_write(monkeypatch):
+    repo = AsyncMock()
+    repo.get.return_value = None
+    monkeypatch.setattr(templates, "require_enterprise_repository", lambda name: repo)
+    with pytest.raises(ValueError, match="invalid hub asset id"):
         await templates.ExpertPackageTemplateService().create({
             "template_id": "experts", "template_name": "Experts",
-            "packages": [{"kind": "agent_template", "asset_id": "794db1bfe8884d6897d62d3584894a59"}],
+            "packages": [{"kind": "agent_template", "asset_id": "../escape"}],
         })
     repo.create.assert_not_awaited()
 

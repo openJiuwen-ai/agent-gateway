@@ -90,6 +90,25 @@ def _ws_ids(sends: list[object]) -> list[str]:
     return [getattr(getattr(item, "delivery", None), "ws_id", "") for item in sends]
 
 
+async def test_disconnect_preserves_delivery_order_for_remaining_windows() -> None:
+    web = _RecordingChannel()
+    feishu = _RecordingChannel()
+    channels = _Channels({
+        ChannelKey("web", "default"): web,
+        ChannelKey("feishu", "default"): feishu,
+    })
+    registry = await _registry()
+    assert await registry.unregister_by_ws_id("ws-2", channel_id="web") == 1
+
+    delivered = await SessionDispatcher.dispatch(
+        _message(session_live=False), "sess-live", [LogicalTarget(intent="godview")],
+        channels, registry,
+    )
+    assert delivered == 3
+    assert _ws_ids(web.sends) == ["ws-1", "ws-3"]
+    assert len(feishu.sends) == 1
+
+
 def test_session_live_reaches_web_once_and_feishu_once() -> None:
     async def _run() -> None:
         web = _RecordingChannel()

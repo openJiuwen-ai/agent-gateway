@@ -26,14 +26,14 @@ stop_file = Path(STOP_FILE)
 # Exercise the same shutdown Event as the signal handler on every OS.
 # Windows SIGTERM force-terminates a process and cannot verify finally blocks.
 original_run_single = single.run_single
-async def run_until_stop(**kwargs):
+async def run_until_stop(ctx):
     async def watch_stop():
         while not stop_file.exists():
             await asyncio.sleep(.05)
-        kwargs['shutdown_event'].set()
+        ctx.shutdown_event.set()
     watcher = asyncio.create_task(watch_stop())
     try:
-        return await original_run_single(**kwargs)
+        return await original_run_single(ctx)
     finally:
         watcher.cancel()
         await asyncio.gather(watcher, return_exceptions=True)

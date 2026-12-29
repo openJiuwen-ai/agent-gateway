@@ -10,6 +10,7 @@ import ssl
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -23,8 +24,13 @@ from websockets.exceptions import ConnectionClosed, InvalidHandshake
 from websockets.legacy.client import connect
 from websockets.legacy.server import serve
 
+from agent_gateway.common.expert_packages import METADATA_KEY
 from agent_gateway.extensions.adx.control_client import AdxControlClient
 from agent_gateway.extensions.adx.router_client import AdxRouterClient
+from agent_gateway.health_check import HEALTH_CHECK_CHANNEL_ID
+from agent_gateway.southbound.client import SouthboundAgentClient
+from agent_gateway.southbound.data.websocket import WebSocketConnection
+from e2a.constants import E2A_WIRE_SERVER_PUSH_KEY
 from e2a.models import E2AEnvelope
 from e2a.wire_codec import (
     encode_agent_chunk_for_wire,
@@ -77,6 +83,8 @@ async def _network(tmp_path, monkeypatch, *, restart_policy='default'):
             requests.append(request)
             rid = request["request_id"]
             action = request["params"].get("action")
+            if action == "push":
+                await ws.send(json.dumps({"request_id": "push", "metadata": {E2A_WIRE_SERVER_PUSH_KEY: True}}))
             if request["is_stream"]:
                 for index in range(3):
                     chunk = AgentResponseChunk(rid, request["channel"], {"index": index}, index == 2)
@@ -152,6 +160,7 @@ def _request(user="alice", rid="request", action=""):
 
 
 async def test_wss_proxy_isolates_users_reuses_connections_and_multiplexes_streams(tmp_path, monkeypatch):
+    monkeypatch.delenv("JIUWENSWARM_EDITION", raising=False)
     async with _network(tmp_path, monkeypatch) as (router, requests, handshakes, targets):
         responses = await asyncio.gather(*[
             router.send_request(_request(user, f"unary-{index}"))
@@ -167,8 +176,84 @@ async def test_wss_proxy_isolates_users_reuses_connections_and_multiplexes_strea
             assert [chunk.payload["index"] for chunk in chunks] == [0, 1, 2]
             assert chunks[-1].is_complete
         assert len(handshakes) == 2 and len(set(targets)) == 2
+        assert len(router._ws_pool.clients) == 2
+        for connection in router._ws_pool.clients.values():
+            assert isinstance(connection, WebSocketConnection)
+            assert not isinstance(connection, SouthboundAgentClient)
         assert all(headers["authorization"] == "Bearer platform-secret" for _, headers in handshakes)
         assert len(requests) == 6
+        assert all(METADATA_KEY not in request["channel_context"] for request in requests)
+
+
+async def test_managed_connection_delivers_push_separately_from_reply(tmp_path, monkeypatch):
+    async with _network(tmp_path, monkeypatch) as (router, _, _, _):
+        pushes = asyncio.Queue()
+        router.set_server_push_handler(pushes.put)
+        response = await router.send_request(_request(action="push"))
+        assert response.ok and response.payload["user"] == "alice"
+        assert (await asyncio.wait_for(pushes.get(), timeout=2))["request_id"] == "push"
+
+
+def _enterprise_request(bot_id):
+    envelope = _request(rid=bot_id)
+    envelope.channel_context = {
+        "routing": {"bot_id": bot_id},
+        METADATA_KEY: [{"kind": "agent_template", "id": "untrusted"}],
+    }
+    return envelope
+
+
+async def test_enterprise_managed_connection_refreshes_packages_for_each_request(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    packages = [{"kind": "agent_template", "id": "bound"}]
+    lookups = []
+
+    async def packages_for_bot(bot_id):
+        lookups.append(bot_id)
+        return {"bot-1": packages, "bot-2": []}[bot_id]
+
+    monkeypatch.setattr(
+        "agent_gateway.enterprise.capabilities.experts.bound_packages.packages_for_bot", packages_for_bot,
+    )
+
+    async with _network(tmp_path, monkeypatch) as (router, requests, handshakes, _):
+        health = _request(rid="health")
+        health.channel = HEALTH_CHECK_CHANNEL_ID
+        assert (await router.send_request(health)).ok
+        assert not handshakes
+
+        router._schedule_connect_warmup("alice")
+        await asyncio.wait_for(router._warmup_tasks["alice"], timeout=5)
+        assert len(handshakes) == 1
+        assert len(router._ws_pool.clients) == 1
+        warmed_connection, = router._ws_pool.clients.values()
+        assert warmed_connection.server_ready
+        assert not lookups and not requests
+
+        assert (await router.send_request(_enterprise_request("bot-1"))).ok
+        chunks = [chunk async for chunk in router.send_request_stream(_enterprise_request("bot-2"))]
+        assert chunks[-1].is_complete
+        assert len(handshakes) == 1
+        assert list(router._ws_pool.clients.values()) == [warmed_connection]
+        assert lookups == ["bot-1", "bot-2"]
+        assert [req["channel_context"][METADATA_KEY] for req in requests] == [packages, []]
+
+
+async def test_enterprise_package_lookup_timeout_sends_empty_packages(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    lookup = AsyncMock(side_effect=TimeoutError("bot binding lookup timed out"))
+    monkeypatch.setattr("agent_gateway.enterprise.config.effective.db_queries.list_records", lookup)
+
+    async with _network(tmp_path, monkeypatch) as (router, requests, handshakes, _):
+        response = await router.send_request(_enterprise_request("bot-1"))
+        chunks = [chunk async for chunk in router.send_request_stream(_enterprise_request("bot-2"))]
+
+        assert response.ok and response.payload["user"] == "alice"
+        assert [chunk.payload["index"] for chunk in chunks] == [0, 1, 2]
+        assert chunks[-1].is_complete
+        assert lookup.await_count == 2
+        assert len(handshakes) == 1
+        assert [req["channel_context"][METADATA_KEY] for req in requests] == [[], []]
 
 
 @pytest.mark.parametrize('restart_policy', ['default', None])

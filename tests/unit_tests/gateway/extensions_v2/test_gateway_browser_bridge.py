@@ -217,6 +217,76 @@ async def test_request_policy_can_consume_without_dispatching_ui(tmp_path):
         await runtime.shutdown()
 
 
+def _presentation_ready():
+    return {
+        "event": "ui.ready",
+        "target": {"scope": "application", "slot_id": "application.presentation", "package_id": "", "instance_key": ""},
+        "payload": {},
+    }
+
+
+async def test_presentation_mount_stays_local_before_and_after_plugin_activation(tmp_path):
+    runtime = GatewayRuntime(channel=_channel(), config=GatewayExtensionConfig(install_dir=tmp_path))
+    await runtime.start()
+    try:
+        ws = SimpleNamespace(closed=False)
+        assert not runtime.active
+        for request_id in ("mount", "replay"):
+            visited, _ = await runtime.intercept(ws, request_id, WEBUI_DISPATCH_METHOD, _presentation_ready())
+            assert visited
+            assert runtime.channel.responses[-1]["ok"]
+            assert runtime.channel.responses[-1]["payload"] == {"accepted": False, "status": "unhandled"}
+
+        for slot in ("application.sidebar.footer", "application.settings", "application.unknown"):
+            params = _presentation_ready()
+            params["target"]["slot_id"] = slot
+            visited, returned = await runtime.intercept(ws, "other", WEBUI_DISPATCH_METHOD, params)
+            assert not visited and returned == params
+        assert len(runtime.channel.responses) == 2
+
+        async def ready(event, ops, next_handler):
+            return UiActionOutput(accepted=True, status="ready")
+
+        runtime.publish(LoadedPackage(
+            package_id=PACKAGE, version="1.0.0", root=tmp_path, client={},
+            ui={"apiVersion": 1, "items": [{"type": "web.slot.contribution", "slot": "application.presentation"}]},
+            handlers=(HandlerDeclaration("ui.ready", ready, {"target.package_id": PACKAGE}, "ready"),),
+        ))
+        visited, _ = await runtime.intercept(ws, "installed", WEBUI_DISPATCH_METHOD, _presentation_ready())
+        assert visited and runtime.channel.responses[-1]["payload"] == {"accepted": True, "status": "ready"}
+    finally:
+        await runtime.shutdown()
+
+
+async def test_presentation_mount_without_provider_still_checks_policy_and_schema(tmp_path):
+    async def policy(event, ops, next_handler):
+        if event.event_input.request_id == "deny":
+            return GatewayRequestOutput(handled=True, route="deny", error={"code": "POLICY_DENIED"})
+        return await next_handler(event)
+
+    runtime = GatewayRuntime(channel=_channel(), config=GatewayExtensionConfig(install_dir=tmp_path))
+    await runtime.start()
+    try:
+        runtime.publish(LoadedPackage(
+            package_id=PACKAGE, version="1.0.0", root=tmp_path, client={}, ui={},
+            handlers=(HandlerDeclaration("gateway.request", policy, {}, "policy"),),
+        ))
+        assert runtime.active and not runtime.browser.application_enabled
+        ws = SimpleNamespace(closed=False)
+        visited, _ = await runtime.intercept(ws, "deny", WEBUI_DISPATCH_METHOD, _presentation_ready())
+        assert visited and runtime.channel.responses[-1]["code"] == "POLICY_DENIED"
+
+        invalid = _presentation_ready()
+        invalid["target"]["connection_id"] = "forged"
+        visited, _ = await runtime.intercept(ws, "invalid", WEBUI_DISPATCH_METHOD, invalid)
+        assert visited and runtime.channel.responses[-1]["payload"]["code"] == "SCHEMA_ERROR"
+
+        visited, _ = await runtime.intercept(ws, "allow", WEBUI_DISPATCH_METHOD, _presentation_ready())
+        assert visited and runtime.channel.responses[-1]["payload"] == {"accepted": False, "status": "unhandled"}
+    finally:
+        await runtime.shutdown()
+
+
 async def test_other_package_ui_keeps_the_existing_forward_path(tmp_path):
     runtime = await _runtime(tmp_path)
     try:

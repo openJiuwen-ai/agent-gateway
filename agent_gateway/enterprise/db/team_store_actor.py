@@ -76,77 +76,90 @@ def policy_enabled_value(enabled: bool) -> bool | int:
     return 1 if enabled else 0
 
 
-def upsert_policy_sql() -> str:
-    """Insert or replace one ``team_quota_policy`` row for the shared database.
+# 冲突分支只重写业务列：主键与创建审计列保持首次写入的值。
+_POLICY_KEY_COLUMN = "policy_id"
+_POLICY_IMMUTABLE_COLUMNS = frozenset(
+    {_POLICY_KEY_COLUMN, "created_at", "created_by"}
+)
 
-    PostgreSQL rejects ``ON DUPLICATE KEY UPDATE`` and needs JSON casts.
+_QUOTA_POLICY_COLUMNS = (
+    "policy_id",
+    "policy_name",
+    "policy_desc",
+    "match_expr",
+    "priority",
+    "max_teams_per_user",
+    "max_teammates_per_team",
+    "max_teams_per_org",
+    "enabled",
+    "source",
+    "created_at",
+    "created_by",
+    "updated_at",
+    "updated_by",
+)
+
+_SWARMFLOW_POLICY_COLUMNS = (
+    "policy_id",
+    "policy_name",
+    "policy_desc",
+    "match_expr",
+    "priority",
+    "swarmflow",
+    "enabled",
+    "source",
+    "created_at",
+    "created_by",
+    "updated_at",
+    "updated_by",
+)
+
+
+def _upsert_policy_sql(
+    table: str,
+    columns: tuple[str, ...],
+    json_columns: frozenset[str] = frozenset(),
+) -> str:
+    """Insert-or-replace one policy row for the shared team database.
+
+    The column order drives both halves of the statement: ``json_columns`` go
+    through ``json_value_expr`` in ``VALUES``, and every column outside
+    ``_POLICY_IMMUTABLE_COLUMNS`` is rewritten by the conflict branch.
+    PostgreSQL rejects ``ON DUPLICATE KEY UPDATE`` and needs JSON casts;
     MariaDB rejects ``CAST(... AS json)``, so the MySQL family keeps its upsert.
     """
-    columns = (
-        "policy_id, policy_name, policy_desc, match_expr, priority, "
-        "max_teams_per_user, max_teammates_per_team, max_teams_per_org, enabled, source, "
-        "created_at, created_by, updated_at, updated_by"
+    if _POLICY_KEY_COLUMN not in columns:
+        raise ValueError(f"{table} upsert requires the {_POLICY_KEY_COLUMN} column")
+    values = ", ".join(
+        json_value_expr(name) if name in json_columns else f":{name}"
+        for name in columns
     )
-    values = (
-        ":policy_id, :policy_name, :policy_desc, "
-        f"{json_value_expr('match_expr')}, :priority, "
-        ":max_teams_per_user, :max_teammates_per_team, :max_teams_per_org, :enabled, :source, "
-        ":created_at, :created_by, :updated_at, :updated_by"
-    )
-    insert = f"INSERT INTO team_quota_policy ({columns}) VALUES ({values}) "
+    insert = f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({values}) "
+    updatable = [name for name in columns if name not in _POLICY_IMMUTABLE_COLUMNS]
     if team_store_db_type() == "postgres":
+        assignments = ", ".join(f"{name}=EXCLUDED.{name}" for name in updatable)
         return insert + (
-            "ON CONFLICT (policy_id) DO UPDATE SET "
-            "policy_name=EXCLUDED.policy_name, policy_desc=EXCLUDED.policy_desc, "
-            "match_expr=EXCLUDED.match_expr, priority=EXCLUDED.priority, "
-            "max_teams_per_user=EXCLUDED.max_teams_per_user, "
-            "max_teammates_per_team=EXCLUDED.max_teammates_per_team, "
-            "max_teams_per_org=EXCLUDED.max_teams_per_org, "
-            "enabled=EXCLUDED.enabled, source=EXCLUDED.source, "
-            "updated_at=EXCLUDED.updated_at, updated_by=EXCLUDED.updated_by"
+            f"ON CONFLICT ({_POLICY_KEY_COLUMN}) DO UPDATE SET {assignments}"
         )
-    return insert + (
-        "ON DUPLICATE KEY UPDATE "
-        "policy_name=VALUES(policy_name), policy_desc=VALUES(policy_desc), "
-        "match_expr=VALUES(match_expr), priority=VALUES(priority), "
-        "max_teams_per_user=VALUES(max_teams_per_user), "
-        "max_teammates_per_team=VALUES(max_teammates_per_team), "
-        "max_teams_per_org=VALUES(max_teams_per_org), "
-        "enabled=VALUES(enabled), source=VALUES(source), "
-        "updated_at=VALUES(updated_at), updated_by=VALUES(updated_by)"
+    assignments = ", ".join(f"{name}=VALUES({name})" for name in updatable)
+    return insert + f"ON DUPLICATE KEY UPDATE {assignments}"
+
+
+def upsert_policy_sql() -> str:
+    """Insert or replace one ``team_quota_policy`` row for the shared database."""
+    return _upsert_policy_sql(
+        "team_quota_policy",
+        _QUOTA_POLICY_COLUMNS,
+        frozenset({"match_expr"}),
     )
 
 
 def upsert_swarmflow_policy_sql() -> str:
     """Insert or replace one ``team_swarmflow_policy`` row (mirror of ``upsert_policy_sql``)."""
-    columns = (
-        "policy_id, policy_name, policy_desc, match_expr, priority, "
-        "swarmflow, enabled, source, "
-        "created_at, created_by, updated_at, updated_by"
-    )
-    values = (
-        ":policy_id, :policy_name, :policy_desc, "
-        f"{json_value_expr('match_expr')}, :priority, "
-        f"{json_value_expr('swarmflow')}, :enabled, :source, "
-        ":created_at, :created_by, :updated_at, :updated_by"
-    )
-    insert = f"INSERT INTO team_swarmflow_policy ({columns}) VALUES ({values}) "
-    if team_store_db_type() == "postgres":
-        return insert + (
-            "ON CONFLICT (policy_id) DO UPDATE SET "
-            "policy_name=EXCLUDED.policy_name, policy_desc=EXCLUDED.policy_desc, "
-            "match_expr=EXCLUDED.match_expr, priority=EXCLUDED.priority, "
-            "swarmflow=EXCLUDED.swarmflow, enabled=EXCLUDED.enabled, "
-            "source=EXCLUDED.source, "
-            "updated_at=EXCLUDED.updated_at, updated_by=EXCLUDED.updated_by"
-        )
-    return insert + (
-        "ON DUPLICATE KEY UPDATE "
-        "policy_name=VALUES(policy_name), policy_desc=VALUES(policy_desc), "
-        "match_expr=VALUES(match_expr), priority=VALUES(priority), "
-        "swarmflow=VALUES(swarmflow), enabled=VALUES(enabled), "
-        "source=VALUES(source), "
-        "updated_at=VALUES(updated_at), updated_by=VALUES(updated_by)"
+    return _upsert_policy_sql(
+        "team_swarmflow_policy",
+        _SWARMFLOW_POLICY_COLUMNS,
+        frozenset({"match_expr", "swarmflow"}),
     )
 
 

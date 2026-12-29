@@ -10,6 +10,7 @@ update_gateway_log_levels 只经标准库基类 + 文件名映射分类 handler�
 from __future__ import annotations
 
 import logging
+from contextlib import closing
 from logging.handlers import QueueHandler
 from pathlib import Path
 
@@ -123,6 +124,26 @@ def test_apply_payload_builds_kwargs():
     apply_logging_config_payload({"console_level": "WARNING", "full": "ERROR"})
 
     assert handler.level == logging.WARNING
+
+
+def test_permissions_debug_reaches_its_file_after_a_config_update(tmp_path, monkeypatch):
+    root = logging.getLogger("gateway")
+    with closing(_file_handler(tmp_path, "permissions.log")) as permissions_log:
+        root.addHandler(permissions_log)
+        try:
+            apply_logging_config_payload({"level": "WARNING", "permissions": "DEBUG"})
+            root.debug("permission level from payload")
+
+            monkeypatch.setattr(ls, "_load_logging_config_from_yaml", lambda: {"permissions": "DEBUG"})
+            apply_logging_config_payload({"level": "ERROR"})
+            root.debug("permission level from YAML")
+        finally:
+            root.removeHandler(permissions_log)
+
+    assert (tmp_path / "permissions.log").read_text(encoding="utf-8").splitlines() == [
+        "permission level from payload",
+        "permission level from YAML",
+    ]
 
 
 def test_console_only_downgrade_reaches_console_handler(tmp_path):

@@ -33,9 +33,12 @@ from typing import Any
 from e2a.gateway_normalize import e2a_from_agent_fields
 from e2a.message import ReqMethod
 from agent_gateway.common.request_identity import apply_routing_metadata
-from agent_gateway.telemetry import bind_request_trace, current_request_trace, ensure_request_trace, start_request_trace
+from agent_gateway.telemetry import (
+    bind_request_trace, current_request_trace, ensure_request_trace, is_control_plane_action, start_request_trace,
+)
 from agent_gateway.trace_context import trace_context_from_headers
 from agent_gateway.routing.agent_client import DuplicateRequestIdError
+from agent_gateway.southbound.control.runtime import AgentAdmissionError
 from agent_gateway.routing.agent_request_timeout import (
     AGENT_SERVER_TIMEOUT_CODE,
     AGENT_SERVER_TIMEOUT_ERROR,
@@ -63,7 +66,7 @@ def _agent_unavailable(agent_client: Any) -> bool:
 def _new_fetch_request_id() -> str:
     """生成 Gateway 侧主动发起的 E2A request_id（``fetch-`` 前缀）。
 
-    request_id 是 ``WebSocketAgentServerClient`` 路由响应的唯一键：同一连接上
+    request_id 是 ``WebSocketConnection`` 路由响应的唯一键：同一连接上
     若两个在途请求撞号，客户端会拒绝注册第二个队列并抛错（请求根本发不出去）。
 
     因此不能只用 ``time.time_ns()``：
@@ -96,7 +99,7 @@ def is_legacy_shared_directory_client(agent_client: Any) -> bool:
 @contextmanager
 def _bind_proxy_request_trace(
     channel: Any, ws: Any, request_id: str, method: str,
-    session_id: str | None, user_id: str | None,
+    session_id: str | None, user_id: str | None, *, params: dict | None = None,
 ):
     """Reuse the incoming user operation, or own a standalone proxy operation."""
     owned = False
@@ -108,7 +111,7 @@ def _bind_proxy_request_trace(
         operation = start_request_trace(
             request_id, method, channel=channel.channel_id, connection_id=str(id(ws)),
             session_id=session_id or "", user_id=user_id or "",
-            trace_context=carrier or None,
+            trace_context=carrier or None, control_plane=is_control_plane_action(method, params),
         )
         if operation is not None:
             track = getattr(channel, "_track_request_trace", None)
@@ -164,8 +167,7 @@ async def proxy_unary_request(
     Args:
         channel: 通道对象，提供 ``send_response(ws, req_id, *, ok, payload,
             error, code)``。
-        agent_client: 已解析的 AgentServerClient（WebSocketAgentServerClient /
-            AgentOSRouterClient）；None 视为不可达。
+        agent_client: 已解析的 AgentServerClient，None 视为不可达。
         extra_params: 追加到请求 params 的字段（如 create_token、user_id）。
         drop_params: 需从请求 params 剔除的字段（如内部 session_id）。
         timeout_seconds: 显式超时；None 走既有超时策略
@@ -186,7 +188,7 @@ async def proxy_unary_request(
         True 表示已向通道回写响应（调用方无需再 send_response）。
     """
     with _bind_proxy_request_trace(
-        channel, ws, req_id, req_method.value, session_id, user_id,
+        channel, ws, req_id, req_method.value, session_id, user_id, params=params,
     ) as operation:
         if _agent_unavailable(agent_client):
             if operation is not None:
@@ -307,6 +309,7 @@ async def fetch_agent_unary(
     label: str = DEFAULT_PROXY_LABEL,
     timeout_seconds: float | None = None,
     metadata: dict[str, Any] | None = None,
+    report_admission_status: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     """向目标 AgentServer 发起一次 unary E2A 请求，返回 ``(ok, payload)``。
 
@@ -314,6 +317,7 @@ async def fetch_agent_unary(
     需要消费 AgentServer 结果后自行决策的桥接场景（如 Git watch 快照计算）
     使用。目标 AgentServer 不可达/超时/失败时返回 ``(False, {error, code})``；
     失败 payload 自带整数 ``status`` 时一并转发。
+    仅显式请求 ``report_admission_status`` 的入口区分路由前的权限拒绝和依赖故障。
     """
     if _agent_unavailable(agent_client):
         return False, {
@@ -365,6 +369,12 @@ async def fetch_agent_unary(
                 exc.request_id,
             )
             return False, {"error": str(exc), "code": SERVICE_UNAVAILABLE_CODE}
+        except AgentAdmissionError as exc:
+            if not report_admission_status:
+                return False, {"error": str(exc), "code": SERVICE_UNAVAILABLE_CODE}
+            if exc.code == "FORBIDDEN":
+                return False, {"error": "Agent access denied", "code": exc.code, "status": 403}
+            return False, {"error": "Agent admission unavailable", "code": SERVICE_UNAVAILABLE_CODE, "status": 503}
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "[%s] %s 转发失败: request_id=%s error=%s",

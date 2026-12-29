@@ -30,6 +30,7 @@ from agent_gateway.channel_manager.web.http_routes.mapped import (
     catalog_entries,
     mapped_routes_for_edition,
 )
+from agent_gateway.channel_manager.web.outbound import release_request_outbound
 from agent_gateway.channel_manager.web.web_http_dispatch import dispatch_http_request
 from agent_gateway.channel_manager.web.web_http_timeouts import (
     resolve_web_http_history_timeout,
@@ -215,6 +216,28 @@ def _response_headers(request_id: str, method: str = "") -> dict[str, str]:
     return headers
 
 
+def _error_response(
+    request_id: str,
+    method: str,
+    *,
+    code: str,
+    message: str,
+    status_code: int,
+    details: dict[str, Any] | None = None,
+) -> JSONResponse:
+    """Build the ``/api/v1`` error envelope shared by the HTTP entry points."""
+    return JSONResponse(
+        {
+            "request_id": request_id,
+            "ok": False,
+            "error": {"code": code, "message": message, "details": details or {}},
+            "metadata": _web_http_metadata(method),
+        },
+        status_code=status_code,
+        headers=_response_headers(request_id, method),
+    )
+
+
 def _envelope_from_res(
     frame: dict[str, Any],
     request_id: str,
@@ -258,6 +281,7 @@ def _envelope_from_res(
         "METHOD_NOT_FOUND": 404,
         "CONFLICT": 409,
         "TIMEOUT": 504,
+        "AGENT_SERVER_TIMEOUT": 504,
         "SERVICE_UNAVAILABLE": 503,
         "WORKSPACE_QUOTA_EXCEEDED": 403,
         "SKILL_UPLOAD_FEATURE_RETIRED": 403,
@@ -266,6 +290,7 @@ def _envelope_from_res(
         "SKILL_UPLOAD_UNAUTHORIZED": 401,
         "SKILL_UPLOAD_FORBIDDEN": 403,
         "SKILL_INVALID_PACKAGE": 400,
+        "SKILL_INVALID_METADATA": 400,
         "SKILL_UNSAFE_PATH": 400,
         "SKILL_ALREADY_EXISTS": 409,
         "SKILL_IMPORT_OVERWRITE_REQUIRED": 409,
@@ -281,6 +306,25 @@ def _envelope_from_res(
         "SKILL_UPLOAD_NAME_CONFLICT": 409,
         "SKILL_UPLOAD_BUILTIN_READ_ONLY": 403,
         "SKILL_UPLOAD_FEATURE_DISABLED": 403,
+        "MCP_BAD_REQUEST": 400,
+        "MCP_FORBIDDEN_ACTION": 403,
+        "MCP_NOT_FOUND": 404,
+        "MCP_INTERNAL": 500,
+        "MCP_CONFIG_UNAVAILABLE": 503,
+        "ASSET_NOT_FOUND": 404,
+        "ASSET_EXPORT_FORBIDDEN": 403,
+        "ASSET_INVALID_PACKAGE": 400,
+        "ASSET_UNSAFE_PATH": 400,
+        "ASSET_CREDENTIAL_DETECTED": 400,
+        "ASSET_LIMIT_EXCEEDED": 413,
+        "ASSET_ALREADY_EXISTS": 409,
+        "ASSET_BUILTIN_READ_ONLY": 403,
+        "ASSET_UPLOAD_DISABLED": 403,
+        "ASSET_UPLOAD_UNAUTHORIZED": 401,
+        "ASSET_UPLOAD_FORBIDDEN": 403,
+        "ASSET_UPLOAD_POLICY_UNAVAILABLE": 503,
+        "ASSET_KIND_REQUIRED": 400,
+        "ASSET_KIND_NOT_ALLOWED": 403,
     }.get(err_code, 500)
     return body, status
 
@@ -310,6 +354,14 @@ def register_web_http_api_routes(
     register_share_job_routes(app)
     register_special_http_routes(app, channel)
 
+    @app.get("/api/v1/health/agent-rpc", include_in_schema=False)
+    async def agent_rpc_ready() -> JSONResponse:
+        # Only token-aware images implement this readiness contract.
+        from agent_gateway.southbound.data.http_sse import agent_rpc_token
+
+        ready = bool(agent_rpc_token())
+        return JSONResponse({"ok": ready}, status_code=200 if ready else 503)
+
     @app.get("/api/v1/health", tags=["health"], summary="探活")
     async def health(request: Request) -> JSONResponse:
         rid = request.headers.get("x-request-id") or uuid.uuid4().hex
@@ -326,7 +378,7 @@ def register_web_http_api_routes(
     async def cron_runs_live(request: Request) -> Response:
         from agent_gateway.channel_manager.web.web_http_dispatch import resolve_http_routing_identity
         from agent_gateway.common.cron_events import cron_notification_scope
-        from agent_gateway.cron.live_bus import cron_live_bus
+        from agent_gateway.cron.delivery.live_bus import cron_live_bus
 
         # Apply the same ownership checks as the task list before subscribing.
         access = await _unary(request, channel, "cron.job.list", {}, bind_session_param=False)
@@ -476,7 +528,7 @@ def register_web_http_api_routes(
         if not envelope.get("ok"):
             return metadata_response
         if (envelope.get("data") or {}).get("cron_id"):
-            from agent_gateway.cron.live_bus import cron_live_bus
+            from agent_gateway.cron.delivery.live_bus import cron_live_bus
 
             queue = cron_live_bus.subscribe(sid, replay=True)
 
@@ -755,11 +807,7 @@ async def _history_json(
             headers={"X-Request-Id": req_id},
         )
     finally:
-        if outbound is not None:
-            try:
-                await channel.unregister_request_outbound(outbound)
-            except Exception:  # noqa: BLE001
-                logger.debug("[WebHTTP] unregister_request_outbound failed", exc_info=True)
+        await release_request_outbound(channel, outbound, caller_logger=logger)
 
 
 def _chat_identity_error(
@@ -774,19 +822,13 @@ def _chat_identity_error(
         body_value = str(value).strip() if value is not None else ""
         # Match routing normalization: missing/null/blank identity is unset.
         if header and body_value and body_value != header:
-            return JSONResponse(
-                {
-                    "request_id": request_id,
-                    "ok": False,
-                    "error": {
-                        "code": "IDENTITY_CONFLICT",
-                        "message": "Request header and body identity must match",
-                        "details": {"field": field},
-                    },
-                    "metadata": _web_http_metadata(method),
-                },
+            return _error_response(
+                request_id,
+                method,
+                code="IDENTITY_CONFLICT",
+                message="Request header and body identity must match",
                 status_code=400,
-                headers=_response_headers(request_id, method),
+                details={"field": field},
             )
     return None
 
@@ -895,36 +937,22 @@ async def _unary(
         )
     except RestAssemblyError as exc:
         # 缺路径占位符等入参错误：勿落成 500，与 _envelope_from_res(BAD_REQUEST) 一致。
-        return JSONResponse(
-            {
-                "request_id": req_id,
-                "ok": False,
-                "error": {
-                    "code": "BAD_REQUEST",
-                    "message": str(exc),
-                    "details": {},
-                },
-                "metadata": _web_http_metadata(method),
-            },
+        return _error_response(
+            req_id,
+            method,
+            code="BAD_REQUEST",
+            message=str(exc),
             status_code=400,
-            headers=_response_headers(req_id, method),
         )
     except InvalidProtocolId as exc:
         # swarmflow 控制入口的 run_id 入站契约（与 WS 入口同一份校验）：
         # 超长/错配的 run_id 返回 400，不透传给 AgentServer。
-        return JSONResponse(
-            {
-                "request_id": req_id,
-                "ok": False,
-                "error": {
-                    "code": "BAD_REQUEST",
-                    "message": str(exc),
-                    "details": {},
-                },
-                "metadata": _web_http_metadata(method),
-            },
+        return _error_response(
+            req_id,
+            method,
+            code="BAD_REQUEST",
+            message=str(exc),
             status_code=400,
-            headers=_response_headers(req_id, method),
         )
     except Exception as exc:  # noqa: BLE001
         if method in ASSET_PUBLISH_PATHS:
@@ -939,26 +967,15 @@ async def _unary(
             )
         logger.exception("[WebHTTP] unary %s failed: %s", method, exc)
         _emit_http_internal_error_audit(exc, req_id, method)
-        return JSONResponse(
-            {
-                "request_id": req_id,
-                "ok": False,
-                "error": {
-                    "code": "INTERNAL_ERROR",
-                    "message": str(exc),
-                    "details": {},
-                },
-                "metadata": _web_http_metadata(method),
-            },
+        return _error_response(
+            req_id,
+            method,
+            code="INTERNAL_ERROR",
+            message=str(exc),
             status_code=500,
-            headers=_response_headers(req_id, method),
         )
     finally:
-        if outbound is not None:
-            try:
-                await channel.unregister_request_outbound(outbound)
-            except Exception:  # noqa: BLE001
-                logger.debug("[WebHTTP] unregister_request_outbound failed", exc_info=True)
+        await release_request_outbound(channel, outbound, caller_logger=logger)
 
 
 async def _session_live(request: Request, channel: Any, session_id: str) -> Response:
@@ -1095,11 +1112,7 @@ async def _stream(
             logger.exception("[WebHTTP] stream %s failed: %s", method, exc)
             yield _sse_pack(req_id, "chat.error", {"error": str(exc)})
         finally:
-            if outbound is not None:
-                try:
-                    await channel.unregister_request_outbound(outbound)
-                except Exception:  # noqa: BLE001
-                    logger.debug("[WebHTTP] unregister_request_outbound failed", exc_info=True)
+            await release_request_outbound(channel, outbound, caller_logger=logger)
 
     return StreamingResponse(
         gen(),

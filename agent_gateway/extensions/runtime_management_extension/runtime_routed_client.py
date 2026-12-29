@@ -8,11 +8,11 @@ from agent_gateway.enterprise.plane import load_gateway_link_profile
 from agent_gateway.extensions.runtime_management_extension.agent_authorization import authorize_agent
 from agent_gateway.extensions.runtime_management_extension.invoke_ids import apply_invoke_ids_to_envelope
 from agent_gateway.extensions.runtime_management_extension.pod_http_client import HttpSseAgentServerClient
-from agent_gateway.southbound.orchestration.delegated import router as delegated_router
-from agent_gateway.southbound.orchestration.delegated.router import DelegatedRouter
+from agent_gateway.southbound.orchestration.delegated import client as delegated_client
+from agent_gateway.southbound.orchestration.delegated.client import DelegatedAgentClient
 
 
-class RuntimeRoutedAgentClient(DelegatedRouter):
+class RuntimeRoutedAgentClient(DelegatedAgentClient):
     """Supply Runtime-specific dependencies at the extension boundary."""
 
     def __init__(self, **kwargs):
@@ -27,4 +27,4 @@ class RuntimeRoutedAgentClient(DelegatedRouter):
 
 
 def __getattr__(name):
-    return getattr(delegated_router, name)
+    return getattr(delegated_client, name)

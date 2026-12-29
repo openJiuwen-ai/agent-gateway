@@ -432,15 +432,15 @@ async def test_wecom_preserves_display_name_and_propagates_persist_failure(
         "agent_gateway.channel_manager.im_platforms.wecom.wecom_file_service.time",
         SimpleNamespace(time=lambda: 123.0),
     )
-    hook = AsyncMock(return_value={"path": "/ws/file/renamed", "name": "renamed"})
+    hook = AsyncMock(return_value={"path": "/ws/files/renamed", "name": "renamed"})
     service.set_persist_hook(hook)
 
     doc = await service.download_file("url", "key", "msg", filename=original_name)
 
     local_name = "msg_123000_report.pdf" if original_name else "msg_123000.bin"
-    hook.assert_awaited_once_with(b"data", "file", local_name)
+    hook.assert_awaited_once_with(b"data", "files", local_name)
     assert doc == {
-        "path": "/ws/file/renamed",
+        "path": "/ws/files/renamed",
         "name": original_name or local_name,
         "size": 4,
         "mime_type": "application/pdf" if original_name else "application/octet-stream",

@@ -10,15 +10,16 @@ from typing import Any
 
 from agent_gateway.config.enterprise.repository import EnterpriseRecordRepository
 from agent_gateway.config.enterprise.tables.template_models import EXPERT_PACKAGE_TEMPLATE_TABLE_DEF
-from agent_gateway.common.expert_packages import HIDDEN_HUB_ASSET_IDS
 
 from ...infrastructure.repository_access import require_enterprise_repository
 from ...infrastructure.utils import utc_now
 from ...schemas.template_schemas import ExpertPackageTemplateUpdateRequest
 from .persistence import (
-    delete_template_row,
+    create_template_via_service,
+    delete_template_via_service,
+    finish_template_update,
     get_template_row,
-    upsert_template_row,
+    prepare_template_update,
 )
 from .template_id import normalize_template_id
 
@@ -31,8 +32,6 @@ def _normalize_asset_id(value: Any) -> str:
     asset = str(value or "").strip()
     if not asset or asset in {".", ".."} or len(asset) > 128 or "/" in asset or "\\" in asset:
         raise ValueError("invalid hub asset id")
-    if asset in HIDDEN_HUB_ASSET_IDS:
-        raise ValueError("hidden hub asset cannot be included in an expert package")
     return asset
 
 
@@ -55,7 +54,7 @@ def _coerce_packages(value: Any) -> list[Any]:
 
 
 def normalize_packages(value: Any) -> list[dict[str, str]]:
-    """按 (kind, asset_id) 去重。隐藏或非法的 Hub 标识不能写入。"""
+    """按 (kind, asset_id) 去重。非法的 Hub 标识不能写入。"""
     seen: set[tuple[str, str]] = set()
     packages: list[dict[str, str]] = []
     for item in _coerce_packages(value):
@@ -157,42 +156,23 @@ class ExpertPackageTemplateService:
         if not isinstance(template, dict):
             raise ValueError("expert_package_templates.create requires template object")
         repo = require_enterprise_repository(_TABLE)
-        await upsert_template_row(
+        return await create_template_via_service(
             repo,
-            template.get("template_id"),
-            lambda now: _build_row(template, now=now),
+            template,
+            build_row=_build_row,
+            logger=logger,
         )
-        result = {"template_id": normalize_template_id(template.get("template_id"))}
-        logger.info(
-            "[ManagerConfigReceiver] expert_package_templates create template_id=%s",
-            result["template_id"],
-        )
-        return result
 
     async def update(self, template_id: str, updates: dict[str, Any]) -> None:
-        if not template_id:
-            raise ValueError("expert_package_templates.update requires template_id")
-        if not isinstance(updates, dict) or not updates:
-            raise ValueError("expert_package_templates.update requires non-empty updates")
-        req = ExpertPackageTemplateUpdateRequest.model_validate(updates)
-        tid = normalize_template_id(template_id)
+        tid, req = prepare_template_update(
+            _TABLE, template_id or None, updates, ExpertPackageTemplateUpdateRequest.model_validate,
+        )
         repo = require_enterprise_repository(_TABLE)
         existing = await get_template_row(repo, tid)
         row = await update_expert_package_template(repo, tid, req, existing=existing)
-        if row is None:
-            raise ValueError(f"expert package template template_id={tid!r} not found")
-        logger.info(
-            "[ManagerConfigReceiver] expert_package_templates update template_id=%s",
-            tid,
-        )
+        finish_template_update(_TABLE, tid, row, logger=logger)
 
     async def delete(self, template_id: str) -> None:
         if not template_id:
             raise ValueError("expert_package_templates.delete requires template_id")
-        tid = normalize_template_id(template_id)
-        repo = require_enterprise_repository(_TABLE)
-        await delete_template_row(repo, tid)
-        logger.info(
-            "[ManagerConfigReceiver] expert_package_templates delete template_id=%s",
-            tid,
-        )
+        await delete_template_via_service(_TABLE, template_id, logger=logger)

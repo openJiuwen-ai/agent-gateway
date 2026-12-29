@@ -183,6 +183,11 @@ per call. The wire envelope's `traceparent` identifies that span. A typical trac
 Derived calls such as channel configuration sync reuse their existing `gw.agent.request` span.
 Filter either kind of call by `rpc.system=e2a` and `rpc.method`.
 
+For unary calls, `response_wait_timeout_ms` is the E2A client's response wait limit.
+An earlier caller deadline can cancel the wait, producing `cancelled` on the client span.
+For failures and timeouts, `error.type` records the exception class or a response category
+such as `chat.error`, `runtime.error` or `agent_response`, without the error body.
+
 Delivery time includes waiting for the send lock, writing the request and awaiting the response.
 Unary delivery ends after parsing the reply. Streaming delivery records `response.first` on the first
 frame and ends at the first frame with `is_complete=true`, excluding the grace period for late frames.

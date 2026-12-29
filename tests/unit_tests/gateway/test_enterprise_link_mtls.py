@@ -66,6 +66,7 @@ async def test_enforced_web_channel_uses_mtls_on_the_shared_port(
 ):
     from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import _listener_ssl_context
     from agent_gateway.channel_manager.web import web_channel_app, web_http_routes
+    from agent_gateway.enterprise.config.manager_config.routers import quota_routers
 
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
     monkeypatch.setenv("JIUWENSWARM_LINK_MTLS_MODE", "enforce")
@@ -76,6 +77,10 @@ async def test_enforced_web_channel_uses_mtls_on_the_shared_port(
     websocket_handler = AsyncMock()
     monkeypatch.setattr(web_http_routes, "_unary", user_rpc)
     monkeypatch.setattr(web_channel_app, "_serve_channel_websocket", websocket_handler)
+    quota_usage = AsyncMock(return_value={"items": []})
+    monkeypatch.setattr(
+        quota_routers, "WorkspaceQuotaUsageService", lambda: SimpleNamespace(list_usage=quota_usage),
+    )
 
     async def chat_frames(*args, **kwargs):
         yield {"type": "event", "event": "chat.delta", "payload": {"text": "pong"}}
@@ -95,6 +100,15 @@ async def test_enforced_web_channel_uses_mtls_on_the_shared_port(
             assert (await client.post("/api/v1/agent-templates", json={})).status_code == 403
             assert (await client.patch("/api/v1/agent-templates/template-1", json={})).status_code == 403
             assert (await client.delete("/api/v1/agent-templates/template-1")).status_code == 403
+            assert (
+                await client.post("/api/v1/agent-templates/actions/create", json={})
+            ).status_code == 200
+            assert (
+                await client.post(
+                    "/api/v1/agent-templates/template-1/actions/delete", json={},
+                )
+            ).status_code == 200
+            assert (await client.get("/api/v1/workspace-quota/usage")).status_code == 403
             async with client.stream(
                 "POST", "/api/v1/chat/completions", json={"session_id": "web_test", "query": "ping"},
             ) as response:
@@ -110,8 +124,16 @@ async def test_enforced_web_channel_uses_mtls_on_the_shared_port(
         async with httpx.AsyncClient(
             base_url=base_url, verify=manager_ssl, headers=manager.headers(), trust_env=False,
         ) as client:
-            assert (await client.get("/api/v1/package-allowlists/catalog")).status_code == 200
+            assert (await client.get("/api/v1/workspace-quota/usage")).status_code == 200
             assert (await client.get("/api/v1/agent-templates")).status_code == 403
+            assert (
+                await client.post("/api/v1/agent-templates/actions/create", json={})
+            ).status_code == 403
+            assert (
+                await client.post(
+                    "/api/v1/agent-templates/template-1/actions/delete", json={},
+                )
+            ).status_code == 403
         async with httpx.AsyncClient(
             base_url=base_url, verify=ssl.create_default_context(cafile=web.ca_file), trust_env=False,
         ) as client:
@@ -122,9 +144,16 @@ async def test_enforced_web_channel_uses_mtls_on_the_shared_port(
                 pytest.fail("the enterprise mTLS listener upgraded to WebSocket")
         assert upgrade.value.status_code == 404
 
-    assert user_rpc.await_count == 2
+    assert user_rpc.await_count == 4
+    assert [call.args[2] for call in user_rpc.await_args_list] == [
+        "agent_templates.list",
+        "agent_templates.show",
+        "agent_templates.create",
+        "agent_templates.delete",
+    ]
     dispatch.assert_awaited_once()
     websocket_handler.assert_not_awaited()
+    quota_usage.assert_awaited_once()
 
 
 async def test_managed_runtime_assembly_keeps_outbound_identity_and_pinning(
@@ -304,6 +333,7 @@ async def test_web_channel_keeps_http_and_websocket_without_mtls(
     async def websocket_probe(channel, websocket):
         await websocket.accept()
         await websocket.send_text("connected")
+        await websocket.close()
 
     monkeypatch.setenv("JIUWENSWARM_EDITION", edition)
     monkeypatch.setenv("JIUWENSWARM_LINK_MTLS_MODE", mode)
@@ -314,8 +344,20 @@ async def test_web_channel_keeps_http_and_websocket_without_mtls(
     async with _running_web_channel() as (authority, _):
         async with httpx.AsyncClient(trust_env=False) as client:
             assert (await client.get(f"http://{authority}{path}")).status_code == status
+            if edition == "enterprise":
+                readiness = f"http://{authority}/api/v1/health/agent-rpc"
+                monkeypatch.delenv("JIUWENSWARM_AGENT_RPC_TOKEN", raising=False)
+                assert (await client.get(readiness)).status_code == 503
+                monkeypatch.setenv("JIUWENSWARM_AGENT_RPC_TOKEN", "short")
+                assert (await client.get(readiness)).status_code == 503
+                monkeypatch.setenv("JIUWENSWARM_AGENT_RPC_TOKEN", "ab" * 32)
+                response = await client.get(readiness)
+                assert response.status_code == 200
+                assert response.json() == {"ok": True}
         async with connect(f"ws://{authority}/ws") as websocket:
             assert await asyncio.wait_for(websocket.recv(), 5) == "connected"
+            await asyncio.wait_for(websocket.wait_closed(), 5)
+            assert websocket.close_code == 1000
 
 
 @pytest.fixture

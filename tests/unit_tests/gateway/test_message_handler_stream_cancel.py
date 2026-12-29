@@ -133,7 +133,7 @@ async def test_permission_resume_releases_hold_independently_of_session_prefix(m
     scheduler._permission_hold = {"job": (float("inf"), session_id)}
     scheduler._schedule_hold_redis_clear = Mock()
     scheduler._now_fn = lambda: 123.0
-    monkeypatch.setattr("agent_gateway.cron.live_bus.cron_live_bus.clear_session", Mock())
+    monkeypatch.setattr("agent_gateway.cron.delivery.live_bus.cron_live_bus.clear_session", Mock())
     mark = Mock(wraps=scheduler.mark_permission_resume_succeeded)
     handler.set_cron_controller(SimpleNamespace(mark_permission_resume_succeeded=mark))
     monkeypatch.setattr(handler, "_apply_session_login_owner", AsyncMock())
@@ -180,6 +180,29 @@ async def test_background_cron_cleanup_preserves_newer_stream_processing(monkeyp
     finally:
         newer.cancel()
         await asyncio.gather(newer, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("enterprise", "mode", "legacy"), [
+    (True, "team", False), (False, "team", True), (True, "agent", True),
+])
+async def test_background_team_status_ownership(monkeypatch, enterprise, mode, legacy):
+    monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: enterprise)
+    handler = _TestMessageHandler.create()
+    monkeypatch.setattr(handler, "_send_processing_status", AsyncMock())
+    monkeypatch.setattr(handler, "_broadcast_task_global_running", AsyncMock())
+    envelope = e2a_from_agent_fields(
+        request_id="cron-team", channel_id="web", session_id="session", req_method=ReqMethod.CHAT_SEND,
+        params={"mode": mode}, metadata={"cron_session_stream": True}, is_stream=True,
+    )
+    await handler.register_background_stream(envelope, "session")
+    assert handler._stream_sessions["cron-team"] == "session"
+    await handler.finish_background_stream(envelope, "session")
+    assert "cron-team" not in handler._stream_sessions
+    sent = [call.kwargs["is_processing"] for call in handler._send_processing_status.await_args_list]
+    assert sent == ([True, False] if legacy else [])
+    if not legacy:
+        assert handler._broadcast_task_global_running.await_count == 2
 
 
 @pytest.mark.asyncio

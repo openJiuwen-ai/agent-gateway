@@ -41,30 +41,30 @@ See the [E2A protocol reference](../reference/e2a-protocol.md) for field definit
 
 | Module | Responsibility |
 | --- | --- |
-| `app_gateway.py` | Process entry point: startup orchestration, AgentServer connection and retries, channel config application, workspace lock, background task lifecycle |
-| `channel_manager/` | Channel registration, lazy loading, and message dispatch; `web/`, `tui/`, `im_platforms/`, `protocol/` (ACP, A2A, SSH, web proxy) |
-| `message_handler/` | Message normalization, command parsing, join/exit handling, evolution approval, and related logic |
-| `routing/` | AgentServer client, E2A forwarding, route binding, session mapping, and multi-instance routing |
-| `cron/` | Cron job store, scheduler, and command acknowledgement; jobs are executed by the AgentServer |
-| `heartbeat/`, `health_check/` | Periodic health checks and heartbeat, exposing Gateway / AgentServer state |
-| `im_pipeline/` | IM inbound/outbound adapters and media handling |
-| `extensions/` | Pluggable capabilities such as extension registration and authentication |
-| `embedded/` | Built-in runtime adapters: agent prewarming, attachments, sessions, HarmonyOS, and so on |
+| `app_gateway.py`, `startup/`, `application/`, `transport/` | Process entry point, composition root, staged startup/shutdown orchestration, and uvicorn listener management |
+| `channel_manager/`, `im_pipeline/`, `message_handler/` | Northbound channel registration and lazy loading (`web/`, `tui/`, `im_platforms/`, `protocol/`), IM inbound/outbound media pipeline, command and session handling |
+| `routing/`, `southbound/` | E2A forwarding, session and route bindings, southbound transport/orchestration (Static / Managed / Delegated), and internal contracts |
+| `cron/`, `heartbeat/`, `health_check/`, `config_poll/`, `hooks/`, `runtime/` | Cron job persistence and scheduling, heartbeat and health checks, config polling, lifecycle hooks, and shared runtime models |
+| `storage/`, `storage_assembly/`, `config/` | Persistent / Ephemeral storage abstraction, edition-aware storage assembly, and configuration repositories |
+| `auth/`, `enterprise/` | Unified authentication gates and session credentials, enterprise control/data plane, and the `is_enterprise()` boundary |
+| `extensions/`, `extensions_v2/` | V1 profile extensions (AgentOS, ADX, and so on) and V2 extension runtime with WebUI host bridges |
+| `common/`, `resources/` | Stateless shared utilities (environment registry, config loading, logging, TLS, secret persistence) and packaged static resources |
 
 ## Startup sequence
 
-1. Parse `--dotenv` / environment variables and prepare the workspace (the first start initializes default skills, config, and so on).
-2. Read `config.yaml` and parse `channels` and `health_check`.
-3. Connect to the AgentServer over WebSocket (retry according to `AGENT_CONNECT_RETRY`).
-4. Acquire the workspace singleton lock `.gateway.lock` to prevent multiple gateways on one workspace.
+1. Parse `--dotenv` and environment variables and prepare the workspace and default config as needed.
+2. Read `config-gateway.yaml` and parse `channels` and `health_check`.
+3. Acquire the workspace lock. In managed HarmonyOS deployments the launcher enforces single-instance execution and Gateway only records process metadata.
+4. Connect to the AgentServer over WebSocket (retry according to `AGENT_CONNECT_RETRY`).
 5. Start the cron scheduler, heartbeat and health checks, WebChannel, and the TUI route.
 6. Lazily load IM channels and their dependencies for entries present under `channels`.
 
 ## Outbound target model
 
-Interactive channels (Web / TUI / ACP) resolve outbound targets in three classes with a
-fixed precedence: **request level > connection level > session level > explicit broadcast
-policy**. The first level that hits an open connection short-circuits.
+For ordinary targeted delivery, interactive channels (Web / TUI / ACP) check **request >
+connection > session** and stop at the first open connection. Explicit broadcasts and team
+fan-out have separate policies. Web team events check `RoutingTarget` first, while responses
+check the request connection first.
 
 | Target class | Authoritative source |
 | --- | --- |
@@ -76,14 +76,15 @@ The resolution outcome is read-only and used only for diagnostic logs and test
 assertions; it does not change the return contract of `channel.send` /
 `dispatch_to_session`:
 
-- `delivered`: a single target was hit and delivered.
+- `delivered`: the channel sent the frame to the resolved recipients.
 - `no_target`: no candidate could be resolved.
 - `ambiguous`: several incompatible candidates at one level; **never delivered**, none is picked arbitrarily.
-- `disconnected`: a candidate exists but is closed; a closed request-level target is **not** degraded to session level.
+- `disconnected`: the original target disconnected and no eligible replacement was found.
 
 Invariants:
 
-- When a request-level target is gone, only two continuations are allowed: an A4P rebind, or the reconnect successor of the same subject and session. Other windows, other subjects, and connections past the grace period never inherit.
+- When a request target is gone, an A4P rebind or a reconnect successor for the same subject and session takes priority. The grace period limits when a successor can claim the request, not how long it can receive output while connected to that session.
+- Without an explicit team target or a successor, Web sends a background heartbeat event only to a single matching WebSocket. Zero or multiple matches mean no delivery. Other responses and events can reach session subscribers filtered by frame identity only while the session has an active deferred round registration. An ordinary disconnect never triggers a session broadcast.
 - No level may fall back across users or across sessions.
 - Session-less broadcast is allowed only for explicit policies (cron push, cron status, health-check relay, proactive notification) and is never the fallback of a failed resolution.
 
@@ -101,6 +102,108 @@ supported, and restricted combinations (IM under AgentOS, proxy channels under
 personal/enterprise, plain A2A under enterprise) keep an explicit state. See the
 [northbound channel support matrix](../reference/northbound-support-matrix.md).
 
+### Enterprise Runtime client
+
+With `GATEWAY_AGENT_CLIENT_MODE=runtime`, the Runtime extension still constructs
+[`RuntimeRoutedAgentClient`](../../../agent_gateway/extensions/runtime_management_extension/runtime_routed_client.py).
+It supplies authorization, envelope preparation, the HTTP client factory and link settings.
+Follow unary and streaming requests in its parent class,
+[`DelegatedAgentClient`](../../../agent_gateway/southbound/orchestration/delegated/client.py).
+The client owns a [`DelegatedRouter`](../../../agent_gateway/southbound/orchestration/delegated/router.py)
+that looks up the target Pod in Runtime and retries the lookup when appropriate. Interrupts try Pods
+still streaming for the session first. Tool replies go only to the Pod that initiated the call.
+The client handles HTTP/SSE delivery, request retries and lease renewal. Runtime creates and reclaims Pods.
+
+If you used `delegated.router.DelegatedRouter` to send requests, switch to `delegated.client.DelegatedAgentClient`.
+The new `DelegatedRouter` only selects targets and has no send methods. Keep using `delegated.client` for log filters.
+
+### Fixed WebSocket connections
+
+When Runtime is not selected and no extension supplies a southbound client, both editions use
+`StaticAgentClient` to connect to the configured AgentServer. Each enterprise direct request
+now passes through `gateway.southbound_dispatch` once, including streaming requests. Check
+extension matching rules before upgrading. Existing handlers can now rewrite, handle or reject this traffic.
+
+Before sending, the enterprise client replaces any supplied expert packages with the current
+bot's bindings or an empty list. Handling or rejecting a request skips the default lookup and send.
+Enterprise direct connections support reconnection without sharing local directories or restarting
+the AgentServer process.
+
+To check the fixed target and its origin, follow `_resolved_target` in [static/client.py](../../../agent_gateway/southbound/orchestration/static/client.py)
+to `StaticRouter.resolve` in [static/router.py](../../../agent_gateway/southbound/orchestration/static/router.py).
+`StaticRouter` explicitly inherits [RoutePolicy](../../../agent_gateway/southbound/orchestration/route_policy.py)
+with `RouteRequest` as input and `RouteSelection` as the result.
+The client keeps the `async with` block open until the unary request finishes or the response stream closes.
+In the personal edition, [static/recovery.py](../../../agent_gateway/southbound/orchestration/static/recovery.py) handles terminal instance failures when a `restart_agentserver` callback is configured.
+Each recovery attempt requests at most one restart. The client rejects new requests until the replacement is ready and does not replay them afterward.
+
+### Upgrading extensions and choosing a client
+
+[mode.py](../../../agent_gateway/southbound/orchestration/mode.py) reads the client mode and validates configuration and extension registration.
+To trace client selection, start at `assemble_client` in [assembly.py](../../../agent_gateway/southbound/orchestration/assembly.py).
+It calls `resolve_agent_server_client` in the same module to prefer the registered extension's client and invoke `websocket_factory` only for built-in direct connections.
+Explicit `runtime` mode fails startup if no valid Runtime client is available.
+
+The forwarding module `agent_gateway.southbound.orchestration.client` has been removed. In extensions and tests,
+import `assemble_client` from `agent_gateway.southbound.orchestration.assembly` and `SouthboundAgentClient`
+from [`agent_gateway.southbound.client`](../../../agent_gateway/southbound/client.py).
+
+`WebSocketAgentServerClient` has been removed from `agent_gateway` and `agent_gateway.routing.agent_client`.
+Check imports, constructors and subclasses in extensions, scripts and tests before upgrading.
+
+- For transport alone, use `agent_gateway.southbound.data.websocket.WebSocketConnection`. It provides no business dispatch or enterprise expert package preparation.
+- If an extension returns a fixed-target client from `get_client()`, set `shared_directory_layout=True` only when both ends share the same single-user directory. Sharing defaults to off.
+
+The example below assumes the extension knows the AgentServer URL at construction time. The `uri` string must
+match the URL Gateway uses at startup exactly. Even a trailing slash difference causes `StaticAgentClient.connect()`
+to raise `ValueError`. Gateway retries the connection and fails to start when it exhausts the retry budget.
+
+The Gateway CLI uses `--agent-server-url` first, then `AGENT_SERVER_URL`, then builds `ws://host:port`.
+The host comes from `AGENT_SERVER_HOST` and defaults to `127.0.0.1`. The port comes from `AGENT_SERVER_PORT`,
+then `AGENT_PORT`, and defaults to `18092`.
+
+```python
+from agent_gateway.southbound.orchestration.assembly import resolve_envelope_preparer
+from agent_gateway.southbound.orchestration.static.client import build_static_client
+
+client = build_static_client(uri, prepare_envelope=resolve_envelope_preparer())
+```
+
+`get_client()` receives no startup URL, so reading environment variables alone can miss a CLI override.
+If the extension cannot determine the URL in advance, implement `AgentServerClient`, declare
+`requires_initial_connection = True` and use the inherited `start()` method. Gateway then passes the final URL to `connect(uri)`.
+
+- **TLS** Ordinary `wss://` connections can use the default trust store. Gateway does not inject its built-in TLS settings into extension clients. For a private CA or mutual TLS, pass the appropriate `ssl_context` to `build_static_client`.
+- **Process recovery** The example omits `restart_agentserver`. WebSocket reconnection still works, but the client will not restart the local AgentServer process in the personal edition.
+
+Extensions implementing `AgentServerClient` directly keep their existing interface. Subclasses of
+`SouthboundAgentClient` must implement both `_send_request_native` and `_send_request_stream_native`.
+The streaming method returns an asynchronous iterator. Incomplete subclasses cannot be instantiated.
+
+### ADX southbound client on appliances
+
+[`managed.router.ManagedRouter`](../../../agent_gateway/southbound/orchestration/managed/router.py) selects instances and holds a reference for each streaming request.
+Extensions and tests that need the former client should import `ManagedAgentClient` from
+`agent_gateway.southbound.orchestration.managed.client`.
+The extension import paths for `AdxRouterClient` and `AgentOSRouterClient` are unchanged.
+
+In ADX deployments, the `agentos_router` extension returns an `AdxRouterClient` that inherits
+instance management and request orchestration from `ManagedAgentClient`.
+The client and its `ManagedRouter` share one `AgentManager`. Interrupts and session cleanup use
+`resolve_existing` to find a ready instance without starting a sandbox.
+For streaming chat, follow [`ManagedAgentClient._send_request_stream_native`](../../../agent_gateway/southbound/orchestration/managed/client.py)
+to `ManagedRouter.resolve`. The router follows [RoutePolicy](../../../agent_gateway/southbound/orchestration/route_policy.py)
+and holds the instance until the stream finishes, fails, is cancelled or closes early.
+For ordinary unary requests and SSH, `_resolve_agent` still returns the instance to the caller, which releases it after use.
+
+After selection, the client calls [`AdxRouterClient._prepare_runtime`](../../../agent_gateway/extensions/adx/router_client.py)
+to update the network configuration when needed. If preparation fails, the client releases the hold before returning
+the error and sends no business request.
+
+Business requests, file operations and SSH relays share the same instance records. V2 business extensions can call
+`ops.targets()` to list the verified caller's existing instances. Each entry contains only the
+instance ID, agent type and status. The query never creates or wakes an instance.
+
 ## Key design decisions
 
 - **Team rounds and workflows finish separately**: a round can run several SwarmFlow workflows in parallel. The Gateway and AgentServer track each run by `workflow.id`. A leader's `chat.final` cannot end the round while a workflow is running, a team task is open, a member is busy, or a leader tool call is pending. Once that work settles, a new leader summary can end the round. Explicit `team.completed` events still take precedence.
@@ -108,7 +211,7 @@ personal/enterprise, plain A2A under enterprise) keep an explicit state. See the
 - **One downstream connection + request-id multiplexing**: all clients share one AgentServer WebSocket instead of opening a downstream connection per client; responses and stream chunks are demultiplexed by request id.
 - **Lazy channel loading**: only channels present under `channels` are initialized; unconfigured channels pull in no dependencies and hold no connections.
 - **Routing state lives in the gateway**: on reconnect or channel switch, the gateway preserves session, project, work mode, and channel bindings.
-- **Workspace singleton lock**: held by an OS file lock and released automatically if the process crashes; only one gateway may serve a workspace, which prevents duplicate cron scheduling.
+- **One Gateway per workspace** prevents duplicate cron scheduling. By default the OS releases the file lock when the process exits. A HarmonyOS launcher that sets `JIUWEN_HARMONY_RUNTIME=1` must wait for the old process to exit before starting its replacement.
 - **Security boundary**: WebSocket Origin checks, `user_id` allow-list, explicit stripping of client-forged auth keys, and credentials forwarded only from authenticated channels.
 - **System task protection**: system-owned jobs such as `proactive.tick` cannot be created or edited manually.
 - **Execution neutrality**: the gateway never writes into the user's project directory; IM files are persisted by the AgentServer.

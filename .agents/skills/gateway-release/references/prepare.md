@@ -2,7 +2,7 @@
 
 在 `release/<版本线>` 分支上把版本号和依赖改成可发布的状态。develop 分支始终保持包名 `agent-gateway`、版本 `0.0.1`、git 依赖，发版需要的改动只出现在 release 分支上。
 
-先例：0.1.0 是 !279（依赖切换）加 !268（WorkSwarm 基线）；0.1.1 是 !574（两个提交：依赖与版本号、WorkSwarm 基线）。
+先例：0.1.0 是 !279（依赖切换）加 !268（WorkSwarm 基线）；0.1.1 是 !574（两个提交：依赖与版本号、WorkSwarm 基线）。WorkSwarm 基线文件已迁出网关仓库，不再需要单独的基线提交。
 
 ## 1. 取基线
 
@@ -62,23 +62,9 @@ grep -o 'registry = "[^"]*"' uv.lock | sort | uniq -c    # 只有 https://pypi.o
 
 如果 PyPI 上还没有某个依赖版本（例如内核还没发布），`uv lock` 会失败。这时停下来告诉用户缺哪个版本，不要用本地 wheel 或 git 地址代替。
 
-## 4. WorkSwarm 基线
+## 4. 提交与 MR
 
-`agent_gateway/common/_build_config.py` 里有 5 个字段带版本号，要一起改：
-
-```text
-VERSION             '0.2.10'
-APP_FULL_NAME       'WorkSwarm 0.2.10'
-DMG_FILENAME        'WorkSwarm-0.2.10-macos.dmg'
-SETUP_BASE_NAME     'WorkSwarm-0.2.10-windows'
-SETUP_FILENAME      'WorkSwarm-0.2.10-windows.exe'
-```
-
-文件头写着“由脚本生成，不要手工修改”，但网关仓库里没有这个生成脚本，先例（!268）也是直接改这个文件。基线版本由用户给出。
-
-## 5. 提交与 MR
-
-分两个提交，并带上签名。署名和 sign-off 一律用本机 git 配置，不要写死他人姓名；
+带上签名提交。署名和 sign-off 一律用本机 git 配置，不要写死他人姓名；
 Trae 等工具会注入 `GIT_COMMITTER_*`，显式覆盖可以避免把提交者写成工具账号：
 
 ```bash
@@ -86,14 +72,10 @@ git add pyproject.toml uv.lock
 GIT_AUTHOR_NAME="$(git config user.name)" GIT_AUTHOR_EMAIL="$(git config user.email)" \
 GIT_COMMITTER_NAME="$(git config user.name)" GIT_COMMITTER_EMAIL="$(git config user.email)" \
 git commit -s -m "chore(gateway): v0.1.x 发布准备，切换 git 依赖为 PyPI 发行版本"
-git add agent_gateway/common/_build_config.py
-GIT_AUTHOR_NAME="$(git config user.name)" GIT_AUTHOR_EMAIL="$(git config user.email)" \
-GIT_COMMITTER_NAME="$(git config user.name)" GIT_COMMITTER_EMAIL="$(git config user.email)" \
-git commit -s -m "[0.1.x] chore(gateway): bump WorkSwarm baseline to <基线版本>"
 git push -u origin chore/rel01x-pypi-pins
 ```
 
-第一个提交的正文列出改了哪些依赖、各改成什么版本，以及锁文件只有哪些包变化。
+提交正文列出改了哪些依赖、各改成什么版本，以及锁文件只有哪些包变化。
 
 MR 的目标分支是 release 分支，不是 develop。正文按仓库的 `.gitcode/PULL_REQUEST_TEMPLATE.md` 填写，类型用 `/kind task`。正文里不要出现 `#数字`，平台会把它变成关联的 issue；引用其他 MR 用 `!编号`。
 
@@ -111,7 +93,6 @@ MR 的目标分支是 release 分支，不是 develop。正文按仓库的 `.git
 1. 包名由 `agent-gateway` 改为 `openjiuwen-agent-gateway`，版本由 `0.0.1` 改为 `0.1.x`。
 2. git 依赖切换为 PyPI 发行版本：`openjiuwen==…`、`openjiuwen-e2a==…`、`openjiuwen-runtime-foundation==…`。
 3. 删除 `[tool.uv.sources]`，重新生成 `uv.lock`：只有根包和上述包变化，不再包含 git 依赖。
-4. WorkSwarm 基线由 … 提到 …（单独一个提交，便于按需调整）。
 
 **Which issue(s) this PR fixes**:
 

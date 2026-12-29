@@ -91,6 +91,8 @@ from agent_gateway.extensions.agentos.agentos_router.backend import (
     AgentTimeoutError,
     deterministic_agent_instance_id,
 )
+from agent_gateway.southbound.client import SouthboundAgentClient
+from agent_gateway.southbound.data.websocket import WebSocketConnection
 
 
 def _ssh_channel(
@@ -280,10 +282,38 @@ def _router_client(
     )
 
 
+def test_managed_client_defaults_to_a_data_connection() -> None:
+    router = _router_client(FakeAdxControlClient(), ws_client_factory=None)
+    connection = router._ws_pool._factory()
+    assert isinstance(connection, WebSocketConnection)
+    assert not isinstance(connection, SouthboundAgentClient)
+
+
+@pytest.mark.asyncio
+async def test_register_web_handlers_binds_container_file_client_for_agentos_router() -> None:
+    from agent_gateway.channel_manager.base import RobotMessageRouter
+    from agent_gateway.channel_manager.web.app_web_handlers import WebHandlersBindParams, _register_web_handlers
+    from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+
+    router = _router_client(FakeAdxControlClient())
+    router_channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    _register_web_handlers(WebHandlersBindParams(channel=router_channel, agent_client=router))
+    assert router_channel.container_file_client is router
+    methods = router_channel.registered_methods()
+    assert "file.raw.read" not in methods
+    assert "file.raw.write" not in methods
+    assert "file.content.write" not in methods
+
+    plain_channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    _register_web_handlers(WebHandlersBindParams(channel=plain_channel, agent_client=WebSocketConnection()))
+    assert plain_channel.container_file_client is None
+
+
 class FakeRegistryClient:
     def __init__(self) -> None:
         self.registered: list[AgentInfo] = []
         self.unregistered: list[dict[str, str]] = []
+        self.unregistered_expected: list[str] = []
         self.updated_instances: list[dict] = []
         self.image_lookups = 0
         self.list_user_images_calls: list[str] = []
@@ -341,7 +371,9 @@ class FakeRegistryClient:
         *,
         user_id: str | None = None,
         agent_type: str | None = None,
+        expected_instance_id: str = "",
     ) -> None:
+        self.unregistered_expected.append(str(expected_instance_id or ""))
         self.unregistered.append(
             {
                 "agent_id": str(agent_id or ""),
@@ -384,6 +416,61 @@ def _envelope(*, agent_type: str | None = None) -> E2AEnvelope:
         session_id="sess-1",
         params=params,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_preparation_timeout_releases_runtime_without_retiring_it(stream: bool) -> None:
+    backend = FakeAdxControlClient()
+    prepare = AsyncMock(side_effect=TimeoutError("preparation failed"))
+    router = _router_client(backend, prepare_envelope=prepare)
+    try:
+        with pytest.raises(TimeoutError, match="preparation failed"):
+            if stream:
+                await anext(router._send_request_stream_native(_envelope()))
+            else:
+                await router._send_request_native(_envelope())
+
+        runtime = await router._agent_manager.get_agent("u1", "jiuwenswarm")
+        assert runtime is not None and runtime.is_ready() and runtime.task_count == 0
+        assert backend.send_calls == 0
+        prepare.assert_awaited_once()
+    finally:
+        await router.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_broadcast_request_prepares_outbound_envelope() -> None:
+    backend = FakeAdxControlClient()
+    prepared: list[E2AEnvelope] = []
+
+    async def prepare(envelope: E2AEnvelope) -> None:
+        prepared.append(envelope)
+        envelope.channel_context["prepared"] = True
+
+    client = _router_client(backend, prepare_envelope=prepare)
+    try:
+        created = await client.send_request(_envelope())
+        assert created.ok
+        prepared.clear()
+        send_calls_before = backend.send_calls
+
+        results = await client.broadcast_request(
+            E2AEnvelope(
+                request_id="quota-refresh-1",
+                channel="gateway",
+                method="workspace.quota_policy.refresh",
+                params={},
+            )
+        )
+
+        assert results and results[0].ok
+        assert backend.send_calls == send_calls_before + 1
+        assert len(prepared) == 1
+        assert prepared[0].channel_context.get("prepared") is True
+        assert prepared[0].method == "workspace.quota_policy.refresh"
+    finally:
+        await client.disconnect()
 
 
 @pytest.mark.asyncio
@@ -949,6 +1036,139 @@ async def test_webui_connection_closed_skips_non_ready_runtime(status: AgentStat
     await client.shutdown()
 
 
+def _cron_sessions_delete_envelope(*, user_id: str = "u1") -> E2AEnvelope:
+    return E2AEnvelope(
+        request_id="req-cron-sessions",
+        channel="__cron__",
+        user_id=user_id,
+        session_id=None,
+        method=ReqMethod.CRON_SESSIONS_DELETE.value,
+        params={"cron_id": "job-1"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_cron_sessions_delete_does_not_cold_start_when_no_runtime() -> None:
+    """cron.sessions.delete 在没有就绪实例时不得冷启动沙箱（no-op 成功）。
+
+    A deleted account has no sandbox to hold any session. Starting one just to
+    be told there is nothing to delete would bring the sandbox back.
+    """
+    backend = FakeAdxControlClient()
+    agent_manager = AgentManager()
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
+
+    response = await client.send_request(_cron_sessions_delete_envelope())
+
+    assert response.ok
+    assert response.payload == {"status": "noop", "results": [], "failed_count": 0}
+    assert backend.create_calls == 0
+    assert await agent_manager.list_user_agents("u1") == []
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cron_sessions_delete_forwards_to_ready_runtime() -> None:
+    """cron.sessions.delete 在已有 READY builtin 时正常转发，不额外建沙箱。"""
+    backend = FakeAdxControlClient()
+    agent_manager = AgentManager()
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
+
+    await client.send_request(_envelope())
+    await asyncio.sleep(0.05)
+
+    response = await client.send_request(_cron_sessions_delete_envelope())
+
+    assert response.ok
+    assert backend.create_calls == 1
+    assert backend.send_calls == 2
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [AgentStatus.CREATING, AgentStatus.FAILED])
+async def test_cron_sessions_delete_skips_non_ready_runtime(status: AgentStatus) -> None:
+    """删除会话遇到未就绪实例时不等待、不新建，直接 no-op 成功。"""
+    backend = FakeAdxControlClient()
+    agent_manager = AgentManager()
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
+
+    await client.send_request(_envelope())
+    await asyncio.sleep(0.05)
+    agents = await agent_manager.list_user_agents("u1")
+    assert len(agents) == 1
+    agent_manager._runtimes[agents[0].key].info.status = status
+
+    response = await client.send_request(_cron_sessions_delete_envelope())
+
+    assert response.ok
+    assert response.payload == {"status": "noop", "results": [], "failed_count": 0}
+    assert backend.create_calls == 1
+    assert backend.send_calls == 1
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cron_sessions_delete_that_cannot_be_answered_is_a_routing_error() -> None:
+    """删除会话的请求定位不到实例时必须失败，不能伪装成“没有会话可删”。
+
+    The scheduler removes the cron job's record once this request succeeds, so
+    a failure must stay a failure: the job is then tried again later.
+    """
+    backend = FakeAdxControlClient()
+    client = _router_client(backend, FakeRegistryClient(), AgentManager())
+
+    response = await client.send_request(_cron_sessions_delete_envelope(user_id=""))
+
+    assert not response.ok
+    assert "user_id is required" in response.payload["error"]
+    assert backend.create_calls == 0
+    assert backend.send_calls == 0
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cron_sessions_delete_fails_when_instances_are_keyed_by_session() -> None:
+    """实例按会话划分时，不带会话的删除会话请求定位不到实例，同样必须失败。"""
+    backend = FakeAdxControlClient()
+    agent_manager = AgentManager(key_fields=("user_id", "agent_type", "session_id"))
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
+
+    await client.send_request(_envelope())
+    await asyncio.sleep(0.05)
+
+    response = await client.send_request(_cron_sessions_delete_envelope())
+
+    assert not response.ok
+    assert "session_id is required" in response.payload["error"]
+    assert backend.create_calls == 1  # The one from the chat request; nothing was started for the cleanup.
+    assert backend.send_calls == 1  # And nothing was sent to it.
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_webui_connection_closed_that_cannot_be_answered_is_still_a_noop() -> None:
+    """连接关闭通知的处理不变：定位不到实例时直接成功。"""
+    backend = FakeAdxControlClient()
+    client = _router_client(backend, FakeRegistryClient(), AgentManager())
+
+    cleanup = E2AEnvelope(
+        request_id="req-closed",
+        channel="web",
+        user_id="",
+        session_id=None,
+        method=ReqMethod.WEBUI_CONNECTION_CLOSED.value,
+        params={},
+    )
+
+    response = await client.send_request(cleanup)
+
+    assert response.ok
+    assert response.payload == {"status": "closed"}
+    assert backend.create_calls == 0
+    await client.shutdown()
+
+
 def test_resolve_agent_workspace_requires_existing_writable_dir(tmp_path) -> None:
     workspace_root = tmp_path / "ws"
     alice = workspace_root / "alice"
@@ -961,6 +1181,36 @@ def test_resolve_agent_workspace_requires_existing_writable_dir(tmp_path) -> Non
     assert resolve_agent_workspace(
         "alice/../bob", workspace_root=str(workspace_root)
     ) == str(sanitized)
+
+
+@pytest.mark.parametrize("user", [".", ".."])
+def test_resolve_agent_workspace_requires_a_user_directory(tmp_path, user) -> None:
+    with pytest.raises(ValueError, match="workspace name"):
+        resolve_agent_workspace(user, workspace_root=str(tmp_path))
+
+
+def test_resolve_agent_workspace_preserves_root_after_parent_traversal(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "home" / "child").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "home" / "child", target_is_directory=True)
+    (tmp_path / "imports" / "alice").mkdir(parents=True)
+    users = tmp_path / "home" / "users"
+    users.symlink_to(tmp_path / "imports", target_is_directory=True)
+
+    assert resolve_agent_workspace("alice", workspace_root="link/../users") == str(users / "alice")
+
+
+def test_resolve_agent_workspace_checks_symlink_target(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    users = tmp_path / "users"
+    users.mkdir()
+    target = tmp_path / "target"
+    (users / "alice").symlink_to(target, target_is_directory=True)
+    with pytest.raises(ValueError, match="does not exist"):
+        resolve_agent_workspace("alice", workspace_root="users")
+    target.touch()
+    with pytest.raises(ValueError, match="not a directory"):
+        resolve_agent_workspace("alice", workspace_root="users")
 
 
 def test_resolve_agent_workspace_rejects_missing_dir(tmp_path) -> None:
@@ -2376,7 +2626,7 @@ def _pre_reconnect_client(monkeypatch, manager=None, **kwargs):
     backend = FakeAdxControlClient()
     client = _router_client(backend, FakeRegistryClient(), resolved_manager, **kwargs)
     monkeypatch.setattr(
-        "agent_gateway.southbound.orchestration.managed.router.random.uniform",
+        "agent_gateway.southbound.orchestration.managed.client.random.uniform",
         lambda _low, _high: 0.0,
     )
     return client, backend, resolved_manager
@@ -4235,7 +4485,7 @@ class SendFailsWsClient(FakeAgentWsClient):
 
 
 def test_is_agent_network_error_classifies_transport_failures() -> None:
-    # 请求阶段被 WebSocketAgentServerClient 包装的网络错误
+    # 请求阶段被 WebSocketConnection 包装的网络错误
     assert _is_agent_network_error(
         RuntimeError("AgentServer WebSocket connection closed")
     )
@@ -5670,6 +5920,7 @@ async def test_visible_old_instance_is_deleted_again_before_replacement(recovery
 async def test_background_retirement_retries_without_new_create(recovery_router):
     router, frontend, _ = recovery_router()
     visible = True
+    poll_flags = []
 
     async def delete(_):
         nonlocal visible
@@ -5678,6 +5929,8 @@ async def test_background_retirement_retries_without_new_create(recovery_router)
         visible = False
 
     async def get(_):
+        parent = telemetry.inject_request_headers({}).get("traceparent", "")
+        poll_flags.append(parent.rsplit("-", 1)[-1])
         if visible:
             return {"status": "running"}
         raise AgentNotFoundError("gone")
@@ -5691,6 +5944,7 @@ async def test_background_retirement_retries_without_new_create(recovery_router)
         task = lifecycle.retirement_task
         assert task is not None
         await asyncio.wait_for(asyncio.shield(task), 5)
+        assert poll_flags == ["00", "00"]
         assert frontend.delete_sandbox.await_count == 2
         frontend.delete_sandbox.assert_awaited_with(old.info.sandbox_id)
         assert not lifecycle.retired_instance
@@ -5734,12 +5988,12 @@ async def test_background_cleanup_stops_after_round_budget(
     router, frontend, _ = recovery_router()
     frontend.get_agent_info = AsyncMock(return_value={"status": "running"})
     monkeypatch.setattr(
-        "agent_gateway.southbound.orchestration.managed.router"
+        "agent_gateway.southbound.orchestration.managed.client"
         "._RETIRED_SANDBOX_MAX_CLEANUP_ROUNDS",
         2,
     )
     monkeypatch.setattr(
-        "agent_gateway.southbound.orchestration.managed.router"
+        "agent_gateway.southbound.orchestration.managed.client"
         "._RETIRED_SANDBOX_BUDGET_SECONDS",
         3600.0,
     )
@@ -6547,7 +6801,7 @@ async def test_retired_sandbox_delete_logs_sparsely_and_keeps_count(caplog) -> N
 
     重试循环无上限，若每轮都打 INFO，卡住的旧沙箱会持续刷屏。
     """
-    from agent_gateway.southbound.orchestration.managed import router as mr
+    from agent_gateway.southbound.orchestration.managed import client as managed_client_module
 
     client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
     lifecycle = SimpleNamespace(
@@ -6557,12 +6811,12 @@ async def test_retired_sandbox_delete_logs_sparsely_and_keeps_count(caplog) -> N
     )
     try:
         with caplog.at_level(logging.DEBUG):
-            for _ in range(mr._RETIRED_SANDBOX_LOG_EVERY + 1):
+            for _ in range(managed_client_module._RETIRED_SANDBOX_LOG_EVERY + 1):
                 await client._delete_retired_sandbox(lifecycle)
     finally:
         await client.shutdown()
 
-    assert lifecycle.retired_delete_attempts == mr._RETIRED_SANDBOX_LOG_EVERY + 1
+    assert lifecycle.retired_delete_attempts == managed_client_module._RETIRED_SANDBOX_LOG_EVERY + 1
     info_events = [
         r for r in caplog.records
         if "sandbox.delete.retry" in r.getMessage() and r.levelno == logging.INFO
@@ -6573,7 +6827,7 @@ async def test_retired_sandbox_delete_logs_sparsely_and_keeps_count(caplog) -> N
     ]
     # attempt 1 与每第 10 次为 INFO，其余降 DEBUG。
     assert len(info_events) == 2, [r.getMessage() for r in info_events]
-    assert len(debug_events) == mr._RETIRED_SANDBOX_LOG_EVERY - 1
+    assert len(debug_events) == managed_client_module._RETIRED_SANDBOX_LOG_EVERY - 1
 
 
 @pytest.mark.asyncio
@@ -6606,11 +6860,11 @@ async def test_sandbox_observability_loop_reports_baseline_then_only_changes(cap
     manager = AgentManager()
     client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), manager)
     # 缩短周期，避免测试等待 5 分钟。
-    from agent_gateway.southbound.orchestration.managed import router as managed_router_module
+    from agent_gateway.southbound.orchestration.managed import client as managed_client_module
     try:
         with caplog.at_level(logging.INFO):
             with patch.object(
-                managed_router_module, "_SANDBOX_INVENTORY_INTERVAL_SECONDS", 0.02
+                managed_client_module, "_SANDBOX_INVENTORY_INTERVAL_SECONDS", 0.02
             ):
                 task = asyncio.create_task(client._sandbox_observability_loop())
                 await asyncio.sleep(0.12)
@@ -7035,7 +7289,7 @@ async def test_orphan_inventory_reports_replacement_with_same_count(caplog) -> N
     一个孤儿消失同时另一个出现，数量不变；只比较数量会让新孤儿及其
     时长从未进入日志，上一行仍在描述已消失的那个。
     """
-    from agent_gateway.southbound.orchestration.managed import router as managed_router_module
+    from agent_gateway.southbound.orchestration.managed import client as managed_client_module
 
     manager = AgentManager()
     client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), manager)
@@ -7048,9 +7302,9 @@ async def test_orphan_inventory_reports_replacement_with_same_count(caplog) -> N
     try:
         with caplog.at_level(logging.INFO):
             with patch.object(
-                managed_router_module, "_SANDBOX_INVENTORY_INTERVAL_SECONDS", 0.02
+                managed_client_module, "_SANDBOX_INVENTORY_INTERVAL_SECONDS", 0.02
             ), patch.object(
-                managed_router_module, "_ORPHAN_REPORT_EVERY_PASSES", 1000
+                managed_client_module, "_ORPHAN_REPORT_EVERY_PASSES", 1000
             ):
                 task = asyncio.create_task(client._sandbox_observability_loop())
                 first = await _wait_for_events(caplog, "sandbox.orphan.inventory", 1)
@@ -7082,7 +7336,7 @@ async def test_steady_orphan_is_reported_periodically(caplog) -> None:
     只在集合变化时输出会让时长永远是产生瞬间的 ≈0，与「暴露泄漏时长」目标
     相悖。周期重报用 INFO，不按 5 分钟节奏告警。
     """
-    from agent_gateway.southbound.orchestration.managed import router as managed_router_module
+    from agent_gateway.southbound.orchestration.managed import client as managed_client_module
 
     manager = AgentManager()
     client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), manager)
@@ -7094,9 +7348,9 @@ async def test_steady_orphan_is_reported_periodically(caplog) -> None:
     try:
         with caplog.at_level(logging.INFO):
             with patch.object(
-                managed_router_module, "_SANDBOX_INVENTORY_INTERVAL_SECONDS", 0.02
+                managed_client_module, "_SANDBOX_INVENTORY_INTERVAL_SECONDS", 0.02
             ), patch.object(
-                managed_router_module, "_ORPHAN_REPORT_EVERY_PASSES", 3
+                managed_client_module, "_ORPHAN_REPORT_EVERY_PASSES", 3
             ):
                 task = asyncio.create_task(client._sandbox_observability_loop())
                 lines = await _wait_for_events(caplog, "sandbox.orphan.inventory", 2)
@@ -7142,12 +7396,26 @@ async def test_pending_register_is_retried_and_cleared() -> None:
 
 
 @pytest.mark.asyncio
-async def test_pending_register_survives_registry_outage() -> None:
+async def test_pending_register_survives_registry_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """注册中心持续不可用时保留标记，恢复后补登成功。
 
     不能因一次重试失败就放弃：补登的代价是一次 HTTP 请求，而放弃意味着
     该沙箱在 Gateway 重启后永久无人清理。
     """
+    backoff_globals = AgentOSRouterClient._call_registry_with_backoff.__globals__
+    delays: list[float] = []
+    real_asyncio = backoff_globals["asyncio"]
+
+    class _AsyncioWithoutRealSleep:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_asyncio, name)
+
+        async def sleep(self, delay: float) -> None:
+            delays.append(delay)
+
+    monkeypatch.setitem(backoff_globals, "asyncio", _AsyncioWithoutRealSleep())
     registry = FakeRegistryClient()
     client = _router_client(FakeAdxControlClient(), registry, AgentManager())
     info = AgentInfo(user_id="u1", agent_type="jiuwenswarm", sandbox_id="sbx-1")
@@ -7165,6 +7433,7 @@ async def test_pending_register_survives_registry_outage() -> None:
         await client.shutdown()
 
     assert first == 0 and kept, (first, kept)
+    assert delays == [1, 2, 4, 8, 16], delays
     assert second == 1 and cleared, (second, cleared)
 
 

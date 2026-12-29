@@ -23,7 +23,7 @@ from agent_gateway.channel_manager.web.app_web_handlers import (
 )
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
 from agent_gateway.message_handler.message_handler import MessageHandler
-from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+from agent_gateway.southbound.data.websocket import WebSocketConnection
 from tests._support.null_session_login_bindings import NullSessionLoginBindings
 
 
@@ -120,7 +120,7 @@ def _connect(channel: WebChannel, port: int, user_id: str = "alice") -> _ClientS
 @asynccontextmanager
 async def _gateway_with_agent_server():
     """The Web forwarder, the production MessageHandler and E2A client, and an AgentServer the test answers."""
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     agent = _AgentServerSocket()
     client._ws = agent
     client._server_ready = True

@@ -15,8 +15,9 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-# 断连后同主体后继连接续投在途输出的宽限期。必须短于 MessageHandler 的 60s
-# 断连取消窗口，否则续投到的是一个已被取消的轮次。Web 与 TUI 共用同一取值。
+# 断连后同主体后继连接的认领宽限期：超过该窗口出现的连接不再被认作原连接的后继。
+# 已认领的后继在其保持在线且仍持有该会话期间可继续接收原请求的在途输出；该窗口
+# 同时短于 MessageHandler 的 60s 断连取消窗口。Web 与 TUI 共用同一取值。
 REATTACH_GRACE_SECONDS = 55.0
 
 

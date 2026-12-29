@@ -18,6 +18,8 @@ import pytest
 from unittest.mock import AsyncMock
 from e2a.models import E2AEnvelope
 
+from agent_gateway.southbound.orchestration.delegated.router import default_http_base
+
 _EXT_DIR = (
     Path(__file__).resolve().parents[3]
     / "agent_gateway"
@@ -45,7 +47,7 @@ def _reload_routed():
 
 
 @pytest.mark.parametrize("module_name", [
-    "agent_gateway.southbound.orchestration.delegated.router",
+    "agent_gateway.southbound.orchestration.delegated.client",
     "agent_gateway.southbound.control.runtime",
     "agent_gateway.extensions.runtime_management_extension.agent_authorization",
 ])
@@ -63,7 +65,7 @@ import sys
 import agent_gateway.extensions.runtime_management_extension
 
 assert 'agent_gateway.extensions.runtime_management_extension.extension' not in sys.modules
-assert 'agent_gateway.southbound.orchestration.delegated.router' not in sys.modules
+assert 'agent_gateway.southbound.orchestration.delegated.client' not in sys.modules
 assert 'agent_gateway.southbound.control.runtime' not in sys.modules
 """
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
@@ -72,10 +74,10 @@ assert 'agent_gateway.southbound.control.runtime' not in sys.modules
 
 def test_legacy_runtime_modules_are_aliases():
     from agent_gateway.extensions.runtime_management_extension import runtime_routed_client, session_route_client
-    from agent_gateway.southbound.orchestration.delegated import router as delegated_router
+    from agent_gateway.southbound.orchestration.delegated import client as delegated_client
     from agent_gateway.southbound.control import runtime
 
-    assert issubclass(runtime_routed_client.RuntimeRoutedAgentClient, delegated_router.DelegatedRouter)
+    assert issubclass(runtime_routed_client.RuntimeRoutedAgentClient, delegated_client.DelegatedAgentClient)
     assert session_route_client is runtime
 
 
@@ -86,40 +88,39 @@ def test_legacy_runtime_modules_are_aliases():
 
 def test_no_target_configured_returns_none(clean_env):
     """独立 Pod 部署且未配置目标时，不返回回环地址。"""
-    module = _reload_routed()
-    assert module._default_http_base() is None
+    assert default_http_base() is None
 
 
-def test_routeless_without_target_fails_fast(clean_env):
+@pytest.mark.asyncio
+async def test_routeless_without_target_fails_fast(clean_env):
     """缺目标时抛明确的配置错误，而不是等 HTTP 连接超时。"""
+    clean_env.setenv("JIUWENSWARM_EDITION", "enterprise")
     module = _reload_routed()
+    client = module.RuntimeRoutedAgentClient(route_client=AsyncMock(), http_client=AsyncMock())
+    client._connected = True
     with pytest.raises(module.RoutelessTargetMissing) as caught:
-        module._routeless_base_or_raise("agent.reload_config")
+        await client.send_request(E2AEnvelope(method="agent.reload_config", request_id="r", channel="web"))
     assert caught.value.code == "SERVICE_UNAVAILABLE"
     assert "GATEWAY_RUNTIME_DEFAULT_HTTP_BASE" in str(caught.value)
 
 
 def test_explicit_base_wins_and_is_normalised(clean_env):
     clean_env.setenv("GATEWAY_RUNTIME_DEFAULT_HTTP_BASE", "http://agent:8766/")
-    module = _reload_routed()
-    assert module._default_http_base() == "http://agent:8766"
+    assert default_http_base() == "http://agent:8766"
 
 
 def test_explicit_host_or_port_builds_target(clean_env):
     clean_env.setenv("AGENT_SERVER_HOST", "agent-host")
-    module = _reload_routed()
-    assert module._default_http_base() == "http://agent-host:8766"
+    assert default_http_base() == "http://agent-host:8766"
 
     clean_env.setenv("AGENT_HTTP_PORT", "9000")
-    module = _reload_routed()
-    assert module._default_http_base() == "http://agent-host:9000"
+    assert default_http_base() == "http://agent-host:9000"
 
 
 def test_colocated_flag_allows_loopback(clean_env):
     """同机部署需显式确认，而不是默认假设。"""
     clean_env.setenv("GATEWAY_RUNTIME_COLOCATED_AGENT", "1")
-    module = _reload_routed()
-    assert module._default_http_base() == "http://127.0.0.1:8766"
+    assert default_http_base() == "http://127.0.0.1:8766"
 
 
 @pytest.mark.asyncio
@@ -214,7 +215,7 @@ def test_runtime_exception_identity():
     assert agent_authorization.FatalRouteError is session_route_client.FatalRouteError is runtime.FatalRouteError
 
 
-def test_delegated_router_import_does_not_require_runtime_extension():
+def test_delegated_client_import_does_not_require_runtime_extension():
     code = """
 import sys
 
@@ -224,7 +225,7 @@ class BlockRuntimeExtension:
             raise ModuleNotFoundError(fullname)
 
 sys.meta_path.insert(0, BlockRuntimeExtension())
-from agent_gateway.southbound.orchestration.delegated.router import DelegatedRouter
+from agent_gateway.southbound.orchestration.delegated.client import DelegatedAgentClient
 """
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr

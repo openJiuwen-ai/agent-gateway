@@ -21,10 +21,6 @@ from agent_gateway.app_gateway import _normalize_gateway_message
 from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
 from agent_gateway.message_handler.message_handler import MessageHandler
-from agent_gateway.routing.agent_client import (
-    DuplicateRequestIdError,
-    WebSocketAgentServerClient,
-)
 from agent_gateway.routing.agent_request_timeout import (
     AGENT_SERVER_TIMEOUT_CODE,
     AGENT_SERVER_TIMEOUT_ERROR,
@@ -36,6 +32,8 @@ from agent_gateway.routing.e2a_proxy import (
     fetch_agent_unary,
     proxy_unary_request,
 )
+from agent_gateway.southbound.data.websocket import DuplicateRequestIdError, WebSocketConnection
+from agent_gateway.southbound.orchestration.static.client import build_static_client
 
 
 class FakeChannel:
@@ -200,7 +198,7 @@ async def test_proxy_agent_unavailable() -> None:
 @pytest.mark.asyncio
 async def test_proxy_does_not_substitute_front_control_methods(monkeypatch) -> None:
     """session.list is Front Control; Gateway must not run a local adapter."""
-    local_client = WebSocketAgentServerClient()  # server_ready defaults to False
+    local_client = build_static_client("ws://localhost", shared_directory_layout=True)
     channel = FakeChannel()
 
     await _invoke(channel, local_client)
@@ -213,7 +211,7 @@ async def test_proxy_does_not_substitute_front_control_methods(monkeypatch) -> N
 @pytest.mark.asyncio
 async def test_proxy_forwards_control_methods_after_failed_ack(monkeypatch) -> None:
     """FAILED ack keeps transport up so Front control RPCs are not blocked."""
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     client._apply_connection_ack(
         {
             "type": "event",
@@ -248,7 +246,7 @@ async def test_proxy_forwards_control_methods_after_failed_ack(monkeypatch) -> N
 @pytest.mark.asyncio
 async def test_proxy_offline_session_delete_is_unavailable() -> None:
     """Gateway must not load Runtime adapters when AgentServer is unreachable."""
-    local_client = WebSocketAgentServerClient()  # server_ready defaults to False
+    local_client = build_static_client("ws://localhost", shared_directory_layout=True)
     channel = FakeChannel()
 
     await _invoke(
@@ -267,7 +265,7 @@ async def test_proxy_offline_session_delete_is_unavailable() -> None:
 @pytest.mark.asyncio
 async def test_proxy_offline_permissions_is_unavailable() -> None:
     """Permissions are execution-plane; offline Gateway does not substitute them."""
-    local_client = WebSocketAgentServerClient()  # server_ready defaults to False
+    local_client = build_static_client("ws://localhost", shared_directory_layout=True)
     channel = FakeChannel()
 
     await _invoke(channel, local_client, req_method=ReqMethod.PERMISSIONS_TOOLS_GET)

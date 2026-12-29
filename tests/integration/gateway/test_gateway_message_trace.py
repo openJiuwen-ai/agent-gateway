@@ -1,6 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
+import base64
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +17,7 @@ from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExport
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from e2a.agent_models import AgentResponse, AgentResponseChunk
@@ -28,12 +30,16 @@ from agent_gateway.application import inbound
 from agent_gateway.application.inbound import MessagePreprocessor
 from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.channel_manager import ChannelManager
+from agent_gateway.channel_manager.web.app_web_handlers import WebHandlersBindParams, _register_web_handlers
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+from agent_gateway.channel_manager.web.webui_handlers import register_webui_handlers
 from agent_gateway.common.log_sanitize import mask_sensitive
 from agent_gateway.message_handler.message_handler import MessageHandler
-from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+from agent_gateway.routing import agent_http_bridge
+from agent_gateway.southbound.data.websocket import WebSocketConnection
 from agent_gateway.routing.e2a_proxy import proxy_unary_request
 from agent_gateway.routing.keys import AgentRef, RoutingKey
+from agent_gateway.routing.ws_outbound_buffer import OutboundBudget, WsOutboundBuffer
 from tests._support.null_session_login_bindings import NullSessionLoginBindings
 
 
@@ -223,18 +229,25 @@ async def wait_finished(operation):
         await asyncio.sleep(0)
 
 
+_BROWSER_PARENT = {"traceparent": "00-11111111111111111111111111111111-2222222222222222-01"}
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("response_ok", [True, False])
-@pytest.mark.parametrize("req_method", [
-    ReqMethod.MODELS_LIST, ReqMethod.SESSION_LIST, ReqMethod.CONFIG_GET, ReqMethod.MODELS_GET,
-])
-@pytest.mark.parametrize("incoming", [
-    {"traceparent": "00-11111111111111111111111111111111-2222222222222222-01"},
-    {"trace_id": "11111111-1111-1111-1111-111111111111"},
-    None,
+@pytest.mark.parametrize("req_method,action,sampled,incoming,response_ok", [
+    (method, None, method == ReqMethod.MODELS_GET, incoming, ok)
+    for method in (ReqMethod.MODELS_LIST, ReqMethod.SESSION_LIST, ReqMethod.CONFIG_GET, ReqMethod.MODELS_GET)
+    for incoming in (_BROWSER_PARENT, {"trace_id": "1" * 32}, None)
+    for ok in (True, False)
+] + [
+    # The delivery matrix above covers success and failure. Exercise each sampling decision once.
+    (ReqMethod.WEBUI_DISPATCH, "ui.ready", False, _BROWSER_PARENT, True),
+    (ReqMethod.WEBUI_DISPATCH, "ui.click", True, None, True),
+    (ReqMethod.PLUGIN_PACKAGES_LIST, None, False, None, True),
+    (ReqMethod.COMMAND_MCP, "show", False, _BROWSER_PARENT, True),
+    (ReqMethod.COMMAND_MCP, "connect", True, None, False),
 ])
 async def test_registered_unary_exports_after_actual_client_write(
-    collector, agent_tracer, monkeypatch, response_ok, req_method, incoming,
+    collector, agent_tracer, monkeypatch, response_ok, req_method, action, sampled, incoming,
 ):
     endpoint, requests = collector
     monkeypatch.delenv("OTEL_ENABLED", raising=False)
@@ -245,7 +258,7 @@ async def test_registered_unary_exports_after_actual_client_write(
         {"telemetry": {"enabled": True, "exporter": "otlp", "protocol": "http", "endpoint": endpoint}},
         user_id_formatter=lambda value: mask_sensitive(f"user_id={value}").removeprefix("user_id="),
     )
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     agent = UnaryAgentSocket(client, agent_tracer, response_ok)
     client._ws = agent
     client._server_ready = True
@@ -265,10 +278,21 @@ async def test_registered_unary_exports_after_actual_client_write(
             req_method=req_method,
         )
 
-    channel.register_method(req_method.value, proxy_request)
+    params = {}
+    if req_method == ReqMethod.WEBUI_DISPATCH:
+        register_webui_handlers(channel, lambda: client)
+        params = {
+            "session_id": "session", "event": action,
+            "target": {"slot_id": "message.assistant.meta", "instance_key": "turn"},
+            "payload": {} if action == "ui.ready" else {"value": "private input"},
+        }
+    else:
+        if req_method == ReqMethod.COMMAND_MCP:
+            params = {"action": action}
+        channel.register_method(req_method.value, proxy_request)
     await channel.ensure_extensions()
     task = asyncio.create_task(channel._handle_raw_message(socket, json.dumps({
-        "type": "req", "id": "rpc-example", "method": req_method.value, "params": {},
+        "type": "req", "id": "rpc-example", "method": req_method.value, "params": params,
         "trace_context": incoming,
     }), {}))
     try:
@@ -284,14 +308,14 @@ async def test_registered_unary_exports_after_actual_client_write(
         assert operation.delivery_pending and not operation.finished
         runtime.provider.force_flush(timeout_millis=5000)
         assert not any(span.name == "gw.session.message" for span in spans(requests))
-        assert sum(s.name == "gw.e2a.request" for s in spans(requests)) == int(req_method == ReqMethod.MODELS_GET)
+        assert sum(s.name == "gw.e2a.request" for s in spans(requests)) == int(sampled)
 
         socket.release.set()
         await asyncio.wait_for(wait_finished(operation), 5)
         runtime.provider.force_flush(timeout_millis=5000)
         found = spans(requests)
-        # Control RPCs finish locally too, but only the business request is exported.
-        sampled = req_method == ReqMethod.MODELS_GET
+        if req_method == ReqMethod.WEBUI_DISPATCH:
+            assert "private input" not in str(found)
         assert_delivery_chain(
             found, operation, agent.requests[0].traceparent, sampled=sampled,
             stream=False, outcome="success" if response_ok else "failed",
@@ -337,6 +361,93 @@ async def test_registered_unary_exports_after_actual_client_write(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method,incoming,size,failed_call,chunks", [
+    pytest.param("media.persist", None, 150, None, 3, id="image-chunked"),
+    pytest.param("document.persist", _BROWSER_PARENT, 150, None, 3, id="document-chunked"),
+    pytest.param("document.persist", None, 8, None, 0, id="inline"),
+    pytest.param("media.persist", _BROWSER_PARENT, 150, 2, 2, id="chunk-fallback"),
+    pytest.param("document.persist", None, 150, 4, 3, id="persist-failed"),
+])
+async def test_attachment_pre_upload_trace(monkeypatch, method, incoming, size, failed_call, chunks):
+    """Pre-upload chunks and final persistence must share the browser request's span."""
+    monkeypatch.setattr(agent_http_bridge, "E2A_PAYLOAD_MAX_BYTES", 128)
+    monkeypatch.setattr(agent_http_bridge, "_E2A_UPLOAD_CHUNK_BYTES", 64)
+    client = WebSocketConnection()
+    calls = []
+
+    class UploadSocket:
+        closed = False
+
+        async def send(self, value):
+            req = E2AEnvelope.from_dict(json.loads(value))
+            calls.append(req)
+            ok = len(calls) != failed_call
+            response = AgentResponse(
+                request_id=req.request_id, channel_id="web", ok=ok,
+                payload={"path": "uploads/saved"} if ok else {"error": "upload rejected"},
+            )
+            client._message_queues[req.request_id].put_nowait(
+                encode_agent_response_for_wire(response, response_id=req.request_id),
+            )
+
+    client._ws = UploadSocket()
+    client._server_ready = True
+    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel.on_message(lambda message: False)
+    _register_web_handlers(WebHandlersBindParams(channel=channel, agent_client=client))
+    socket = ClientSocket()
+    channel._resolve_connection_user_id({"user_id": "alice"}, socket)
+    if method == "media.persist":
+        field, item = "media_items", {"type": "image", "mimeType": "image/png", "filename": "example.png"}
+    else:
+        field, item = "documents", {"type": "document", "filename": "example.txt"}
+    item["base64Data"] = base64.b64encode(b"x" * size).decode("ascii")
+    frame = {
+        "type": "req", "id": "save", "method": method, "trace_context": incoming,
+        "params": {"session_id": "session", field: [item]},
+    }
+
+    monkeypatch.delenv("OTEL_ENABLED", raising=False)
+    monkeypatch.delenv("OTEL_TRACES_SAMPLER", raising=False)
+    monkeypatch.setattr(telemetry, "_runtime", None)
+    runtime = telemetry.configure_gateway_telemetry({"telemetry": {"enabled": True, "exporter": "none"}})
+    exporter = InMemorySpanExporter()
+    runtime.provider.add_span_processor(SimpleSpanProcessor(exporter))
+    try:
+        await channel.register_ws(socket, None)
+        await channel.ensure_extensions()
+        await channel._handle_raw_message(socket, json.dumps(frame), {})
+    finally:
+        await channel.unregister_ws(socket)
+        await telemetry.shutdown_gateway_telemetry()
+
+    assert [req.method for req in calls] == ["file.upload_chunk"] * chunks + [method]
+    persisted = failed_call != len(calls)
+    reply, = [frame for frame in socket.sent if frame.get("type") == "res"]
+    assert reply["ok"] is persisted
+    finished = exporter.get_finished_spans()
+    root, = [s for s in finished if s.name == "gw.session.message"]
+    if incoming:
+        assert root.context.trace_id == int("1" * 32, 16)
+        assert root.parent.span_id == int("2" * 16, 16)
+    else:
+        assert root.parent is None
+    assert root.attributes["gateway.outcome"] == ("success" if persisted else "failed")
+    assert any(event.name == "client.written" for event in root.events)
+    children = [s for s in finished if s.name in ("gw.agent.request", "gw.e2a.request")]
+    assert [s.name for s in children] == ["gw.agent.request"] * chunks + ["gw.e2a.request"]
+    for index, (req, child) in enumerate(zip(calls, children), start=1):
+        assert child.parent.span_id == root.context.span_id
+        assert child.context.trace_id == root.context.trace_id
+        assert child.attributes["request_id"] == req.request_id
+        assert child.attributes["gateway.outcome"] == ("failed" if index == failed_call else "success")
+        context = TraceContextTextMapPropagator().extract({"traceparent": req.traceparent})
+        wire = trace.get_current_span(context).get_span_context()
+        assert wire.trace_flags.sampled
+        assert (wire.trace_id, wire.span_id) == (child.context.trace_id, child.context.span_id)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('method,action', [
     ('chat.send', None), ('history.get', None), ('command.goal', 'set'), ('command.goal', 'resume'),
 ])
@@ -367,7 +478,7 @@ async def test_stream_trace_waits_for_producer_and_web_writer(
         {'telemetry': {'enabled': True, 'exporter': 'otlp', 'protocol': 'http', 'endpoint': endpoint}},
         user_id_formatter=lambda value: mask_sensitive(f'user_id={value}').removeprefix('user_id='),
     )
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     agent = AgentSocket(client, agent_tracer)
     client._ws = agent
     client._server_ready = True
@@ -481,10 +592,13 @@ async def test_stream_trace_waits_for_producer_and_web_writer(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('method,action', [
-    ('chat.send', None), ('command.goal', 'set'), ('history.get', None),
-])
-@pytest.mark.parametrize('failure', ['send', 'cancel', 'writer', 'queue_full'])
+@pytest.mark.parametrize('method,action,failure', [
+    (method, action, failure)
+    for method, action in [('chat.send', None), ('command.goal', 'set'), ('history.get', None)]
+    for failure in ('send', 'cancel', 'writer', 'queue_full')
+] + [('chat.send', None, close) for close in (
+    'close_final', 'close_delta', 'close_team', 'close_stop', 'close_timeout', 'close_cancel',
+)])
 async def test_stream_trace_finishes_on_failure_or_cancellation(
     collector, agent_tracer, monkeypatch, failure, method, action,
 ):
@@ -508,7 +622,7 @@ async def test_stream_trace_finishes_on_failure_or_cancellation(
         {'telemetry': {'enabled': True, 'exporter': 'otlp', 'protocol': 'http', 'endpoint': endpoint}},
         user_id_formatter=lambda value: mask_sensitive(f'user_id={value}').removeprefix('user_id='),
     )
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     agent = AgentSocket(client, agent_tracer)
     agent.fail_send = failure == 'send'
     client._ws = agent
@@ -533,11 +647,16 @@ async def test_stream_trace_finishes_on_failure_or_cancellation(
     manager.register_channel_with_inbound(channel, forward)
     await handler.start_forwarding()
     await manager.start_dispatch()
+    await channel.ensure_extensions(socket)
     request = {
         'type': 'req', 'id': 'failed-stream', 'method': method,
         'params': {'session_id': 'session'},
         'trace_context': {'trace_id': '11111111-1111-1111-1111-111111111111'},
     }
+    if failure.startswith('close_'):
+        request['params']['content'] = 'hello'
+        if failure != 'close_final':  # Web defaults to single Agent when mode is absent.
+            request['params']['mode'] = 'team' if failure == 'close_team' else 'agent'
     if method == 'command.goal':
         request['is_stream'] = True
         request['params'] = {'session_id': 'session', 'action': action, 'mode': 'agent'}
@@ -550,10 +669,41 @@ async def test_stream_trace_finishes_on_failure_or_cancellation(
         assert operation is not None and not operation.finished
         if failure == 'cancel':
             handler._stream_tasks['failed-stream'].cancel()
+        elif failure.startswith('close_'):
+            event = 'chat.delta' if failure == 'close_delta' else 'chat.final'
+            agent.release.set()
+            agent.chunk({'event_type': event, 'content': 'reply'})
+            await wait_for(lambda: any(frame.get('event') == event for frame in socket.sent))
+            stop = {'event_type': 'chat.processing_status', 'is_processing': False}
+            if failure == 'close_stop':
+                socket.fail_send = True
+                agent.chunk(stop, sequence=1)
+                await wait_for(lambda: channel._writers[socket._jiuwen_ws_id].done())
+            if failure == 'close_timeout':
+                monkeypatch.setattr('agent_gateway.routing.base_ws_channel._FINAL_TRACE_GRACE_SECONDS', 0.05)
+            await channel.unregister_ws(socket)
+            if failure == 'close_timeout':
+                await wait_for(lambda: operation.finished)
+            else:
+                assert operation.finished == (failure in ('close_delta', 'close_team'))
+            if failure == 'close_final':
+                agent.chunk(stop, sequence=1)
+            if failure == 'close_cancel':
+                handler._stream_tasks['failed-stream'].cancel()
+            else:
+                sequence = 2 if failure in ('close_final', 'close_stop') else 1
+                agent.chunk({'is_complete': True}, complete=True, sequence=sequence)
+            await wait_for(lambda: 'failed-stream' not in handler._stream_tasks)
         elif failure == 'queue_full':
             socket.block = True
             queue = channel._send_queues[socket._jiuwen_ws_id]
-            queue._maxsize = 1
+            if isinstance(queue, WsOutboundBuffer):
+                # The budget includes the blocked write as well as the next queued frame.
+                queue.budget = OutboundBudget(normal_events=2, reserve_events=0)
+                drop_reason = 'outbound_normal_budget_exhausted'
+            else:
+                queue._maxsize = 1
+                drop_reason = 'queue_full'
             agent.release.set()
             agent.chunk({'event_type': 'chat.delta', 'content': 'first'})
             await asyncio.wait_for(socket.entered.wait(), 5)
@@ -589,14 +739,24 @@ async def test_stream_trace_finishes_on_failure_or_cancellation(
             assert call.parent_span_id == roots[0].span_id
             assert call.span_id.hex() == agent.envelope.traceparent.split('-')[2]
             outcome = next(a.value.string_value for a in call.attributes if a.key == 'gateway.outcome')
-            assert outcome == {'send': 'failed', 'cancel': 'cancelled'}.get(failure, 'success')
+            assert outcome == {'send': 'failed', 'cancel': 'cancelled', 'close_cancel': 'cancelled'}.get(failure, 'success')
         attributes = operation.span.attributes
-        expected = {'send': 'failed', 'cancel': 'cancelled', 'writer': 'incomplete', 'queue_full': 'incomplete'}
+        expected = {
+            'send': 'failed', 'cancel': 'cancelled', 'writer': 'incomplete', 'queue_full': 'incomplete',
+            'close_final': 'success', 'close_stop': 'success', 'close_cancel': 'cancelled',
+            'close_delta': 'incomplete', 'close_team': 'incomplete', 'close_timeout': 'incomplete',
+        }
         assert attributes['gateway.outcome'] == expected[failure]
+        assert operation.close_timer is None and not channel._request_traces
+        if failure in ('close_delta', 'close_team', 'close_timeout'):
+            assert attributes['gateway.reason'] == 'writer_stopped'
+        elif failure in ('close_final', 'close_stop'):
+            assert 'client.final_written' in {e.name for e in operation.span.events}
+            assert 'gateway.reason' not in attributes
         if failure == 'writer':
             assert attributes['gateway.reason'] in {'send_failed', 'writer_stopped'}
         elif failure == 'queue_full':
-            assert attributes['gateway.reason'] == 'queue_full'
+            assert attributes['gateway.reason'] == drop_reason
         assert not client._message_queues
         assert telemetry.current_request_trace() is None
     finally:
@@ -634,7 +794,7 @@ async def test_stream_business_delivery_without_tracing(collector, monkeypatch, 
         {'telemetry': {'enabled': False, 'exporter': 'otlp', 'protocol': 'http', 'endpoint': endpoint}},
         user_id_formatter=lambda value: mask_sensitive(f'user_id={value}').removeprefix('user_id='),
     )
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     agent = AgentSocket(client)
     client._ws = agent
     client._server_ready = True
@@ -727,7 +887,7 @@ async def test_three_provider_wire_acceptance_and_request_isolation(collector, m
     runtime = telemetry.configure_gateway_telemetry({'telemetry': {
         'enabled': mode != 'disabled', 'exporter': 'otlp', 'protocol': 'http', 'endpoint': endpoint,
     }})
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     captured = {}
 
     class AgentSocket:
@@ -865,7 +1025,7 @@ async def test_collector_failure_does_not_block_web_messages(monkeypatch, failur
         'enabled': True, 'exporter': 'otlp', 'protocol': 'http',
         'endpoint': f'http://127.0.0.1:{server.server_port}',
     }})
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
 
     class AgentSocket:
         closed = False
@@ -947,7 +1107,7 @@ async def test_real_websocket_wire_has_sdk_parent(monkeypatch, stream):
         await ws.wait_closed()
     server = await serve(handler, '127.0.0.1', 0)
     port = server.sockets[0].getsockname()[1]
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     client._ws = await connect(f'ws://127.0.0.1:{port}')
     client._server_ready = True
     client._running = True

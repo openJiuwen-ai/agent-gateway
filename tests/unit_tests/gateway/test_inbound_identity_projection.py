@@ -14,10 +14,26 @@ from agent_gateway.common.request_identity import (
     build_message_metadata,
     parse_cookie_value,
     read_cookie_value,
+    read_gateway_user_id,
     read_header_value,
     resolve_auth_session,
 )
 from tests.unit_tests.gateway.test_app_gateway_acp import FakeWebSocket, build_server
+
+
+@pytest.mark.parametrize(
+    ("ws", "expected"),
+    [
+        (SimpleNamespace(_gateway_user_id=" owner "), "owner"),
+        (SimpleNamespace(_gateway_user_id=" \t "), None),
+        (SimpleNamespace(_gateway_user_id=""), None),
+        (SimpleNamespace(_gateway_user_id=None), None),
+        (SimpleNamespace(), None),
+        (SimpleNamespace(_gateway_user_id=0), "0"),
+    ],
+)
+def test_read_gateway_user_id(ws: SimpleNamespace, expected: str | None) -> None:
+    assert read_gateway_user_id(ws) == expected
 
 
 def test_no_identity_keeps_original_shape() -> None:

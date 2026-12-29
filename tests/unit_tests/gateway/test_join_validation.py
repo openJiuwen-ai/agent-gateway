@@ -81,6 +81,7 @@ def _make_handler(
     resp: AgentResponse,
     registry: SessionSharingRegistry,
     notice_infos: list[dict] | None = None,
+    background_tasks: list[tuple[object, str]] | None = None,
 ):
     client = _FakeClient(resp)
     notices: list[str] = []
@@ -94,11 +95,18 @@ def _make_handler(
     async def _publish_robot_messages(msg):
         published.append(msg)
 
+    def spawn_background_task(coro, *, name):
+        if background_tasks is not None:
+            background_tasks.append((coro, name))
+        coro.close()
+        return None
+
     host = SimpleNamespace(
         agent_client=client,
         get_session_sharing_registry=lambda: registry,
         send_channel_notice=_send_channel_notice,
         publish_robot_messages=_publish_robot_messages,
+        spawn_background_task=spawn_background_task,
         extract_session_id_from_ref=MessageHandler.extract_session_id_from_ref,
         extract_team_name_from_ref=MessageHandler.extract_team_name_from_ref,
         resolve_app_id=lambda _msg: "default",
@@ -143,6 +151,26 @@ async def test_base_team_name_reaches_register() -> None:
     assert subs[0].routing_key.session_id == sid
     assert subs[0].routing_key.agent_ref.id == "报数游戏小队"
     assert any("已加入 session" in n for n in notices)
+
+
+@pytest.mark.anyio
+async def test_join_history_uses_handler_owned_background_task() -> None:
+    sid = "sess_join_history"
+    resp = AgentResponse(
+        request_id="r", channel_id="feishu", ok=True,
+        payload={"members": [{"member_id": "player-1", "role": "human_agent"}]},
+    )
+    registry = SessionSharingRegistry()
+    background_tasks: list[tuple[object, str]] = []
+    handler, _ = _make_handler(resp, registry, background_tasks=background_tasks)
+
+    await handler.join_slash_handler(
+        {}, "feishu", _make_msg(),
+        _join_parsed(f"team_报数游戏小队_session_{sid}", "player-1"),
+    )
+
+    assert len(background_tasks) == 1
+    assert background_tasks[0][1] == "join-history"
 
 
 @pytest.mark.anyio

@@ -11,12 +11,13 @@ from agent_gateway.config.enterprise.repository import EnterpriseRecordRepositor
 from agent_gateway.config.enterprise.tables.template_models import MODEL_TEMPLATE_TABLE_DEF
 
 from ...infrastructure.repository_access import require_enterprise_repository
-from ...infrastructure.utils import utc_now
 from ...schemas.template_schemas import ModelTemplateUpdateRequest
 from .persistence import (
+    apply_template_update,
+    create_template_via_service,
     delete_template_row,
-    get_template_row,
-    upsert_template_row,
+    finish_template_update,
+    prepare_template_update,
 )
 from .template_id import normalize_template_id
 
@@ -56,31 +57,16 @@ async def update_model_template(
     *,
     existing: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    tid = normalize_template_id(template_id)
-    row = existing if existing is not None else await get_template_row(repo, tid)
-    if row is None:
-        return None
+    def _normalize_updates(updates: dict[str, Any]) -> None:
+        if "model_type" in updates and updates["model_type"] is not None:
+            updates["model_type"] = _normalize_model_types(updates["model_type"])
+        for field in ("template_name", "api_base", "model_id", "model_provider"):
+            if field in updates and updates[field] is not None:
+                updates[field] = updates[field].strip()
 
-    updates = request.model_dump(exclude_unset=True)
-    if "model_type" in updates and updates["model_type"] is not None:
-        updates["model_type"] = _normalize_model_types(updates["model_type"])
-    if "template_name" in updates and updates["template_name"] is not None:
-        updates["template_name"] = updates["template_name"].strip()
-    if "api_base" in updates and updates["api_base"] is not None:
-        updates["api_base"] = updates["api_base"].strip()
-    if "model_id" in updates and updates["model_id"] is not None:
-        updates["model_id"] = updates["model_id"].strip()
-    if "model_provider" in updates and updates["model_provider"] is not None:
-        updates["model_provider"] = updates["model_provider"].strip()
-
-    if not updates:
-        raise ValueError("请求未包含任何可更新的业务字段")
-
-    updates["updated_at"] = utc_now()
-    updated = await repo.update({"template_id": tid}, updates)
-    if updated is None:
-        return None
-    return {"template_id": str(updated.get("template_id", tid))}
+    return await apply_template_update(
+        repo, template_id, request, existing=existing, normalize_updates=_normalize_updates,
+    )
 
 
 def _build_row_from_template(
@@ -102,7 +88,7 @@ def _build_row_from_template(
         "parameters": template.get("parameters"),
         "timeout": int(template.get("timeout", 60)),
         "retry_count": int(template.get("retry_count", 3)),
-        "verify_ssl": bool(template.get("verify_ssl", False)),
+        "verify_ssl": bool(template.get("verify_ssl", True)),
         "enabled": bool(template.get("enabled", True)),
         "data": template.get("data"),
         "created_at": now,
@@ -119,39 +105,24 @@ class ModelTemplateService:
         if not isinstance(template, dict):
             raise ValueError("model_templates.create requires template object")
         repo = require_enterprise_repository(_TABLE)
-        await upsert_template_row(
+        return await create_template_via_service(
             repo,
-            template.get("template_id"),
-            lambda now: _build_row_from_template(template, now=now),
+            template,
+            build_row=_build_row_from_template,
+            logger=logger,
         )
-        result = {
-            "template_id": normalize_template_id(template.get("template_id")),
-        }
-        logger.info(
-            "[ManagerConfigReceiver] model_templates create template_id=%s",
-            result["template_id"],
-        )
-        return result
 
     async def update(
         self,
         template_id: str,
         updates: dict[str, Any],
     ) -> None:
-        if template_id is None:
-            raise ValueError("model_templates.update requires template_id")
-        if not isinstance(updates, dict) or not updates:
-            raise ValueError("model_templates.update requires non-empty updates")
-        req = ModelTemplateUpdateRequest.model_validate(updates)
-        tid = normalize_template_id(template_id)
+        tid, req = prepare_template_update(
+            _TABLE, template_id, updates, ModelTemplateUpdateRequest.model_validate,
+        )
         repo = require_enterprise_repository(_TABLE)
         row = await update_model_template(repo, tid, req)
-        if row is None:
-            raise ValueError(f"model template template_id={tid!r} not found")
-        logger.info(
-            "[ManagerConfigReceiver] model_templates update template_id=%s",
-            tid,
-        )
+        finish_template_update(_TABLE, tid, row, logger=logger)
 
     async def delete(self, template_id: str) -> None:
         if template_id is None:

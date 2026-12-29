@@ -9,11 +9,13 @@ import json
 import sys
 import types
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from shutil import rmtree
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.extension import ExtensionFailure
@@ -2081,6 +2083,56 @@ def _prepared_store(tmp_path: Path) -> ExtensionInstallState:
         schema_version=2, packages=[], conflicts={"domains": {}}, last_active_version={}, builtin_conflicts=[],
     ))
     return state
+
+
+@pytest.mark.parametrize("with_report", [False, True])
+@pytest.mark.parametrize("keep_enabled", [False, True])
+async def test_bundle_release_preserves_member_choice(
+    tmp_path: Path, with_report: bool, keep_enabled: bool,
+) -> None:
+    state = _prepared_store(tmp_path)
+    runtime = GatewayRuntime(channel=Channel(), config=GatewayExtensionConfig(
+        install_dir=tmp_path / "extension_pkgs", recovery_data_dir=tmp_path / "extension",
+        report_path=_report_path(tmp_path) if with_report else None,
+    ))
+    package_id = "demo.gateway"
+    root = _installed_bundle_member(runtime.packages, tmp_path, package_id=package_id, domain="gateway")
+    manifest = root / "manifest.json"
+    original = manifest.read_bytes()
+    try:
+        await runtime.start()
+        assert runtime.user_handler_count == 1
+        # The peer stops the whole bundle but keeps each member's individual choice.
+        bundle = state.get_bundle("demo.bundle")
+        state.deactivate_bundle(bundle.bundle_id, bundle.version)
+        state.upsert_bundle(replace(bundle, active=False, status="disabled"))
+        state.mark_bundle_member(
+            bundle.bundle_id, bundle.version, package_id, enabled=keep_enabled, active=False, status="disabled",
+        )
+        await runtime.sync_container_members()
+        await runtime.sync_container_members()
+        assert runtime.user_handler_count == 0
+        assert runtime.active_record(package_id) is None
+        if with_report:
+            report = yaml.safe_load(_report_path(tmp_path).read_text(encoding="utf-8"))
+            assert package_id not in report["packages"]
+
+        stopped = state.get_bundle("demo.bundle")
+        member = stopped.member_records[0]
+        assert (member.enabled, member.active, member.status) == (keep_enabled, False, "disabled")
+        # Re-enable only the members selected in the shared state.
+        state.upsert_bundle(replace(stopped, active=True, status="partial"))
+        if member.enabled:
+            state.mark_bundle_member(stopped.bundle_id, stopped.version, package_id, active=True, status="pending")
+        await runtime.sync_container_members()
+        assert runtime.user_handler_count == int(keep_enabled)
+        assert runtime.is_active_package(package_id) is keep_enabled
+        if with_report:
+            report = yaml.safe_load(_report_path(tmp_path).read_text(encoding="utf-8"))
+            assert (package_id in report["packages"]) is keep_enabled
+        assert manifest.read_bytes() == original
+    finally:
+        await runtime.shutdown()
 
 
 @pytest.mark.parametrize("operation", ["enable", "install", "upgrade"])

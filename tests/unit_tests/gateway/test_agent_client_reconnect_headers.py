@@ -8,7 +8,7 @@ from websockets.exceptions import ConnectionClosedError
 from e2a.models import E2AEnvelope
 from e2a.wire_codec import encode_agent_response_for_wire
 from e2a.agent_models import AgentResponse
-from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+from agent_gateway.southbound.data.websocket import WebSocketConnection
 
 
 class Socket:
@@ -57,7 +57,7 @@ async def drop(client, socket):
 
 async def test_reconnect_reuses_headers_without_replaying_business_request(monkeypatch):
     calls, sockets = transport(monkeypatch)
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     headers = {'Authorization': 'Bearer original', 'X-Session-Context': 'user-context'}
     try:
         await client.connect('wss://ingress/agent/ws?target=binding', extra_headers=headers)
@@ -77,7 +77,7 @@ async def test_reconnect_reuses_headers_without_replaying_business_request(monke
 @pytest.mark.parametrize('replacement', [None, {'Authorization': 'Bearer rotated'}])
 async def test_explicit_new_connection_replaces_saved_reconnect_headers(monkeypatch, replacement):
     calls, sockets = transport(monkeypatch)
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     try:
         await client.connect('wss://old-host/ws', extra_headers={'Authorization': 'Bearer old'})
         await client.connect('wss://new-host/ws', extra_headers=replacement)
@@ -124,7 +124,7 @@ async def test_real_authenticated_server_accepts_automatic_reconnect(monkeypatch
 
     async with serve(server, '127.0.0.1', 0, process_request=authenticate) as listener:
         port = listener.sockets[0].getsockname()[1]
-        client = WebSocketAgentServerClient()
+        client = WebSocketConnection()
         try:
             await client.connect(f'ws://127.0.0.1:{port}/agent/ws', extra_headers={
                 'Authorization': 'Bearer authenticated',

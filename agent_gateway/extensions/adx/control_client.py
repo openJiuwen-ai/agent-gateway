@@ -9,9 +9,11 @@ import hashlib
 import json
 import logging
 import math
+import re
 import ssl
 import uuid
 from collections import OrderedDict
+from collections.abc import Callable
 from functools import lru_cache
 from typing import Any
 from urllib.parse import quote, urljoin
@@ -27,7 +29,7 @@ from agent_gateway.extensions.agentos.agentos_router.backend import (
     AgentGenerationMismatchError, AgentFailedError, AgentCreateUncertainError,
     TRACE_ID_HEADER, bind_southbound_trace_id,
 )
-from agent_gateway.telemetry import TraceOperation, current_request_trace, trace_operation
+from agent_gateway.telemetry import TraceOperation, current_request_trace, record_cleanup_result, trace_operation
 from agent_gateway.trace_context import outbound_trace_headers, resolve_trace_id
 
 
@@ -45,6 +47,13 @@ def trace_headers(headers: dict[str, str], trace_id: str | None = None) -> dict[
 
 def _resolve_trace_id(trace_id: str | None = None) -> str:
     return bind_southbound_trace_id(resolve_trace_id(trace_id))
+
+
+def _detached_trace_context(trace_id: str | None) -> dict[str, str] | None:
+    # Pin a detached caller's root to its business ID so ADX receives the real span as parent.
+    if trace_id and current_request_trace() is None:
+        return {'x-trace-id': trace_id}
+    return None
 
 
 class AdxControlError(AgentApiError):
@@ -113,15 +122,16 @@ class AdxControlClient:
     async def _request(self, method: str, path: str, *, body: dict | None = None,
                        request_id: str | None = None, operation_id: str | None = None, params: dict | None = None,
                        missing_ok: bool = False, trace_id: str | None = None) -> Any:
-        # Detached callers may already have resolved a business ID before this
-        # span exists. Pin its root so the wire parent is this actual span.
-        detached = trace_id and current_request_trace() is None
+        # DELETE and network updates embed the environment name in the URL.
+        trace_path = re.sub(r'/environments/[^/]+', '/environments/{environment}', path, count=1)
         with trace_operation(
             'adx.control.request',
-            trace_context={'x-trace-id': trace_id} if detached else None,
-            attributes={'http.request.method': method, 'adx.path': path},
+            trace_context=_detached_trace_context(trace_id),
+            attributes={'http.request.method': method, 'adx.path': trace_path},
         ) as operation:
             if operation is not None:
+                if method == 'GET' and not request_id:
+                    request_id = 'query-' + uuid.uuid4().hex
                 if request_id:
                     operation.set_attribute('adx.request_id', str(request_id))
                 if operation_id:
@@ -173,16 +183,25 @@ class AdxControlClient:
             if correlation_id:
                 detail = f'{detail} (request ID: {correlation_id})'
             raise AdxControlError(detail, code=code, outcome=outcome, status_code=status)
+        result = value
         if isinstance(value, dict) and 'data' in value and 'code' in value:
             if value['code'] not in (200, 201):
                 raise AdxControlError('ADX operation failed')
             if value['data'] is None:
-                return None
-            try:
-                return json.loads(base64.b64decode(value['data'], validate=True))
-            except (ValueError, TypeError) as exc:
-                raise AdxControlError('Invalid ADX response envelope') from exc
-        return value
+                result = None
+            else:
+                try:
+                    result = json.loads(base64.b64decode(value['data'], validate=True))
+                except (ValueError, TypeError) as exc:
+                    raise AdxControlError('Invalid ADX response envelope') from exc
+        # ADX confirms deletion with an empty success envelope. A tolerated
+        # 404 or an asynchronous 202 must not satisfy the cleanup owner.
+        if method == 'DELETE' and status == 200 and isinstance(value, dict):
+            if (value.get('code') == 200 and result is None) or (
+                isinstance(result, dict) and result.get('success') is True
+            ):
+                record_cleanup_result('frontend.delete', 'success')
+        return result
 
     async def _lookup(self, instance: str, *, trace_id: str | None = None,
                       wait_op: TraceOperation | None = None) -> dict | None:
@@ -213,7 +232,7 @@ class AdxControlClient:
 
     async def get_agent_info(self, instance_id: str, *, trace_id: str | None = None,
                              wait_op: TraceOperation | None = None) -> dict:
-        trace_id = _resolve_trace_id(trace_id)
+        # Let the GET span supply an implicit ID even if the original Web writer has finished.
         value = await self._lookup(instance_id, trace_id=trace_id, wait_op=wait_op)
         if value is None:
             raise AdxEnvironmentNotFoundError('ADX Environment not found', code='NOT_FOUND')
@@ -253,6 +272,8 @@ class AdxControlClient:
             'adx.environment.wait', trace_context={'x-trace-id': trace_id},
             attributes={'adx.poll.interval_ms': self.config.router.probes.wait_running_interval_seconds * 1000},
         ) as wait_op:
+            if wait_op is not None:
+                wait_op.set_environment(instance_id)
             return await self._poll_until_running(
                 instance_id, trace_id=trace_id, expires=expires, expected_generation=expected_generation,
                 confirmed_runtime_id=confirmed_runtime_id, wait_op=wait_op,
@@ -512,7 +533,8 @@ class AdxControlClient:
     async def create_sandbox(self, *, namespace: str, name: str, workspace: str, runtime_spec: dict,
                              env_vars: dict | None = None, mounts: list | None = None,
                              trace_id: str | None = None, builtin: bool | None = None,
-                             web_port: int | None = None) -> SandboxInfo:
+                             web_port: int | None = None,
+                             trace_env: Callable[[str], dict[str, str]] | None = None) -> SandboxInfo:
         trace_id = _resolve_trace_id(trace_id)
         instance = f'{namespace}-{name}'
         existing = await self._lookup(instance, trace_id=trace_id)
@@ -529,13 +551,15 @@ class AdxControlClient:
         if instance in self._deletes:
             # Confirmed absence permits a fresh create after an uncertain delete.
             self._forget_environment(instance)
+        previous_attempt = self._creates.get(instance)
+        operation = previous_attempt[0] if previous_attempt is not None else 'create-' + uuid.uuid4().hex
+        if trace_env is not None:
+            env_vars = {**(env_vars or {}), **trace_env(operation)}
         body = self._creation_body(namespace, name, workspace, runtime_spec, env_vars, mounts,
                                    builtin=builtin, web_port=web_port)
         digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-        previous_attempt = self._creates.get(instance)
-        attempt = self._creates.setdefault(instance, ('create-' + uuid.uuid4().hex, digest))
-        operation, original_digest = attempt
-        if digest != original_digest:
+        attempt = self._creates.setdefault(instance, (operation, digest))
+        if digest != attempt[1]:
             raise AdxControlError('Create specification changed while its outcome is unknown', code='CONFLICT')
         try:
             result = await self._request('POST', '/api/environment/v1/environments', body=body,
@@ -596,6 +620,7 @@ class AdxControlClient:
         rid = 'invoke-' + uuid.uuid4().hex
         with trace_operation(
             'adx.control.invoke',
+            trace_context=_detached_trace_context(trace_id),
             attributes={'adx.action': action, 'adx.environment': environment},
         ) as operation:
             if operation is not None:

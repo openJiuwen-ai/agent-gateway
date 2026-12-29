@@ -34,6 +34,8 @@ AG-UI is enabled by default on WebChannel and accepts any origin by default. Set
 
 With origin checks off and no authentication configured, any webpage that can reach Gateway can invoke the agent anonymously and read its SSE responses. Configure authentication in production. Use the shared origin check or a reverse proxy to restrict browser origins as needed. Require valid credentials when exposing the endpoint to public or untrusted networks.
 
+WebChannel binds to `--host` or `WEB_HOST`. Dynamic ports use `channels.web_proxy.listen_host`. When Web TLS is enabled, Gateway opens no additional plaintext listener. AgentOS deployment scripts set both addresses to `127.0.0.1` for HTTPS/WSS access through Nginx. Deployments without certificates keep their existing HTTP/WS settings.
+
 | Variable | Default | Description |
 | --- | --- | --- |
 | `WEB_HOST` | `127.0.0.1` | WebChannel bind host |
@@ -53,6 +55,24 @@ With origin checks off and no authentication configured, any webpage that can re
 | `A2A_SERVER_PROTOCOL_VERSION` | `1.0.0` | A2A protocol version |
 | `A2A_SERVER_REQUEST_TIMEOUT_SEC` | `600` | Idle timeout in seconds while waiting for messages of one A2A request; every non-terminal message restarts the countdown and the task ends as failed on timeout. Invalid or non-positive values fall back to the default |
 
+#### AG-UI shared threads
+
+WebChannel selects thread storage automatically at startup. Personal keeps the original `agent/.checkpoint/ag_ui.sqlite3` file. Standalone Enterprise uses that file when Gateway uses SQLite and reuses the Gateway database when configured for MariaDB or PostgreSQL. If the deployment requires shared storage, WebChannel rejects SQLite before listening.
+
+Install the Enterprise dependencies with `uv sync --extra enterprise`. Point every replica of the same Gateway at the same writable database and schema. Use `GATEWAY_DB_TYPE=mysql` for MariaDB or `GATEWAY_DB_TYPE=postgresql` for PostgreSQL. Shared storage is mandatory if `gateway.deployment_mode` or `DEPLOYMENT_MODE` declares `distributed` or `active-standby`, or if `GATEWAY_REPLICAS` exceeds one. These modes still require the shared database with one Pod or a degraded Redis connection. WebChannel checks both AG-UI tables and primary keys before listening. Database failures never trigger a fallback to local storage.
+
+Before the first cutover, drain requests and back up each original `agent/.checkpoint/ag_ui.sqlite3` file. Migrate and verify active conversations, outstanding approvals and run records separately. Keep old and new backends from serving the same threads concurrently. Once the shared database receives writes, use only a compatible image for rollback.
+
+After `RUN_FINISHED`, another replica can continue with the same thread and a new run ID. Running SSE connections cannot move between replicas. An unknown outcome keeps the claim until it can be reconciled. A storage failure returns HTTP 503 before streaming or `RUN_ERROR` during streaming when possible. If the first Runtime lookup fails before any host dispatch, Gateway releases the thread before sending `RUN_ERROR` and preserves pending tool results for a new run ID. If a claim times out after commit, Gateway checks ownership and the original snapshot before releasing the thread. Committed run IDs remain reserved. Verify any uncertain execution before retrying.
+
+If a claim commits but Gateway loses the reply and cannot verify ownership, the request returns `503 STORE_UNAVAILABLE` without dispatching to the host. The shared database retains the claim across Gateway restarts. A new run ID on the same thread may receive `409 THREAD_BUSY`. Use `owner_pod`, `active_request_id` and `claimed_at` to check the host's execution records. Claims do not expire automatically.
+
+When both `JIUWENSWARM_EDITION=enterprise` and `GATEWAY_AGENT_CLIENT_MODE=runtime` are set, send a current platform Bearer token, `X-Group-Id` and `X-Bot-Id` on each POST, including tool results. Users without an organization explicitly select `__none__`. Same-origin clients can send the `openjiuwen_user_access_token` cookie with JSON when Authorization is absent. Preflight additionally accepts these scope headers and optional `X-User-Id`. The platform session determines the user. Header, query and top-level body declarations must agree.
+
+Gateway checks top-level `user_id`, `group_id` and `bot_id` in the original body, then removes them and the untrusted `gateway_id` before validating `RunAgentInput`. Fields with these names inside `state` or `forwardedProps` remain application data and cannot override the verified routing identity.
+
+WebChannel verifies membership, instance access and Agent execution access before claiming the thread. HTTP 401, 403 or 503 at this step leaves the pending batch and run ID untouched. The same group, bot and user can resume after a token refresh. Other scopes cannot resume that thread. User-only and anonymous records are never consulted in Enterprise runtime mode. Other modes retain their existing handshake and storage keys.
+
 ### Workspace and runtime
 
 | Variable | Default | Description |
@@ -60,16 +80,17 @@ With origin checks off and no authentication configured, any webpage that can re
 | `AGENT_GATEWAY_HOME` | user home | User home; the instance root is `.jiuwenswarm` under it. |
 | `AGENT_GATEWAY_DATA_DIR` | unset | Directly sets the instance root; takes priority over `AGENT_GATEWAY_HOME`. |
 | `AGENT_GATEWAY_RUNTIME_WORKSPACE_READY` | unset | Internal marker; set by parent processes such as the desktop app to skip duplicate workspace initialization |
-| `AGENT_GATEWAY_CONFIG_DIR` | unset | Gateway-only config directory; the file name is always `config.yaml`, defaulting to `<config_dir>/config.yaml`; relative paths resolve against the config directory; must be set before the Gateway process starts. |
+| `JIUWEN_HARMONY_RUNTIME` | unset | The HarmonyOS launcher sets this to `1` before starting the process. It must enforce one instance per workspace and serialize config initialization. Keep this flag out of `.env`. |
+| `AGENT_GATEWAY_CONFIG_DIR` | unset | Gateway config directory for `config-gateway.yaml`. Relative paths resolve against the default config directory. Set before starting Gateway. |
 | `BROWSER_PROFILE_NAME` | `jiuwenclaw` | Profile name for browser-related features |
 
 ### Health check / heartbeat
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `HEALTH_CHECK_INTERVAL` / `HEARTBEAT_INTERVAL` | `health_check.every` from `config.yaml`, else `60` | Check interval in seconds |
+| `HEALTH_CHECK_INTERVAL` / `HEARTBEAT_INTERVAL` | `health_check.every` from `config-gateway.yaml`, else `60` | Check interval in seconds |
 | `HEALTH_CHECK_TIMEOUT` | unset | Timeout per check in seconds |
-| `HEALTH_CHECK_RELAY_CHANNEL_ID` / `HEARTBEAT_RELAY_CHANNEL_ID` | `health_check.target` from `config.yaml`, else `web` | Channel that receives the result |
+| `HEALTH_CHECK_RELAY_CHANNEL_ID` / `HEARTBEAT_RELAY_CHANNEL_ID` | `health_check.target` from `config-gateway.yaml`, else `web` | Channel that receives the result |
 
 ### Compatibility
 
@@ -84,13 +105,15 @@ For existing deployments, Gateway still reads the legacy variable names; new dep
 
 ## Configuration file
 
-Default path: `$AGENT_GATEWAY_DATA_DIR/config/config.yaml`; when `AGENT_GATEWAY_DATA_DIR` is unset, `$AGENT_GATEWAY_HOME/.jiuwenswarm/config/config.yaml`.
+Gateway reads `<root>/config/config-gateway.yaml` by default. AgentServer uses a separate `config.yaml` file.
 
-Gateway can point at a dedicated config directory with `AGENT_GATEWAY_CONFIG_DIR`; the file name is always `config.yaml`. A missing file is initialized from the bundled `config.yaml` template, and an existing file is never overwritten. `logging.yaml` is still read from the config directory and does not follow this variable.
+Use `AGENT_GATEWAY_CONFIG_DIR` to select a dedicated config directory. Gateway still reads `logging.yaml` from the default config directory.
 
 Set this variable before the Gateway process starts (a systemd drop-in, the launch command, or an early `--dotenv`). `agent_gateway.common.config` binds the config path at import time, so changing the variable while the process runs is not supported and can make reads and writes disagree.
 
-If the file is missing, configuration reads fall back to Gateway’s bundled template. A standalone start installs that template without overwriting existing configuration. Common settings:
+When the config file is missing, Gateway reads the bundled `config.yaml` template. A standalone start installs this template only if the file is missing. If the managed HarmonyOS sandbox rejects hard links, Gateway checks the destination again before moving the completed temporary file into place. The launcher must allow only one process to initialize this file at a time.
+
+The following example shows common settings.
 
 ```yaml
 channels: {}          # Only IM channels present here are initialized
@@ -103,10 +126,10 @@ health_check:
 
 | Path | Content |
 | --- | --- |
-| `<root>/config/config.yaml` | Gateway / channel configuration |
+| `<root>/config/config-gateway.yaml` | Gateway / channel configuration |
 | `<root>/profile/agent/sessions/` | Session data (written by the AgentServer) |
-| `<root>/logs/agent/` | Gateway, AgentServer, and combined logs |
-| `<root>/.gateway.lock` | Workspace singleton lock |
+| `<root>/logs/gateway/` | Logs of the gateway process; the gateway package's own log handlers write under `logs/gateway/agent_gateway/` |
+| `<root>/.gateway.lock` | Gateway process metadata. Desktop deployments hold an OS lock on `.gateway.lock.lock`. The HarmonyOS launcher enforces single-instance execution in managed mode. |
 | `<root>/profile/gateway/cron/cron_jobs.json` | Cron job store (maintained by the gateway) |
 
 `<root>` is `AGENT_GATEWAY_DATA_DIR` when set, otherwise `AGENT_GATEWAY_HOME/.jiuwenswarm`.
@@ -115,11 +138,11 @@ Enterprise deployments mount only `<root>/profile/` on shared PVC/NFS storage; s
 paths such as `config/`, `logs/`, `auth/`, and `runtime/` stay in the flat data root and
 remain Pod-local. Do not mount the entire data root. Personal deployments use the same
 paths as ordinary directories. Runtime logs, including `context_usage.jsonl`, belong in
-`logs/agent/` and are collected through stdout in enterprise deployments.
+`logs/gateway/` and are collected through stdout in enterprise deployments.
 
 On upgrade from the earlier flat layout, known durable business directories are moved
 under `profile/`; their former paths are kept as symlinks when the platform permits.
-System directories remain in place. The unreleased intermediate `domain/infra` layout is not a supported upgrade path.
+System directories and existing logs remain in place; logs are neither moved nor linked. The unreleased intermediate `domain/infra` layout is not a supported upgrade path.
 
 ## Exit behavior
 

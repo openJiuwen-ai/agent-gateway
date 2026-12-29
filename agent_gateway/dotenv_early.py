@@ -28,6 +28,7 @@ import sys
 from pathlib import Path
 
 from agent_gateway.common import env_names
+from agent_gateway.common.runtime_platform import HARMONY_RUNTIME_ENV
 
 # gRPC C-core hygiene — must be set BEFORE grpc initializes (it is imported
 # lazily by the OTLP/otel exporter and chromadb). Gateway entry points import
@@ -123,6 +124,8 @@ def load_dotenv_runtime(dotenv_path: str | Path | None, *, override: bool = True
     """
     from dotenv import load_dotenv
 
+    from agent_gateway.common.agentos_runtime import RUNTIME_PROFILE_ENV, is_agentos_runtime
+
     preserve = _should_preserve_session_ports()
     preserved_keys = DESKTOP_PRESERVED_ENV_KEYS
     if os.environ.get(ELECTRON_ENV_FLAG) == "1":
@@ -133,10 +136,26 @@ def load_dotenv_runtime(dotenv_path: str | Path | None, *, override: bool = True
         else {}
     )
     # Prefer deploy-injected feature flags over .env defaults when already set.
-    deploy_saved = {
-        k: os.environ[k] for k in DEPLOY_PRESERVED_ENV_KEYS if k in os.environ
-    }
-    loaded = load_dotenv(dotenv_path=dotenv_path, override=override)
+    deploy_keys = DEPLOY_PRESERVED_ENV_KEYS
+    # The shared .env can still contain pre-TLS settings. Keep the service's
+    # listener configuration, including explicit empty values on rollback.
+    if is_agentos_runtime():
+        deploy_keys += (
+            RUNTIME_PROFILE_ENV, "WEB_HOST", "WEB_PORT",
+            "AGENT_GATEWAY_WEB_TLS_CERT_FILE", "AGENT_GATEWAY_WEB_TLS_KEY_FILE",
+            "AGENT_GATEWAY_WEB_TLS_CA_FILE", "AGENT_GATEWAY_WEB_TLS_CLIENT_AUTH",
+        )
+    deploy_saved = {k: os.environ[k] for k in deploy_keys if k in os.environ}
+    # Only the launcher can delegate singleton enforcement. A workspace .env
+    # must neither opt a desktop into this mode nor undo the launcher's choice.
+    harmony = os.getenv(HARMONY_RUNTIME_ENV)
+    try:
+        loaded = load_dotenv(dotenv_path=dotenv_path, override=override)
+    finally:
+        if harmony is None:
+            os.environ.pop(HARMONY_RUNTIME_ENV, None)
+        else:
+            os.environ[HARMONY_RUNTIME_ENV] = harmony
     if saved:
         os.environ.update(saved)
     if deploy_saved:

@@ -1,9 +1,6 @@
 """CronController create/update 项目绑定规则（A3g：本地反查删除后）。
 
-绑定统一由入口在目标 AgentServer 解析（web/tui 经 PROJECT_CRON_RESOLVE_BINDING，
-agent 工具经 server 侧 CronTools），controller 把 marker 标记的结果作为不透明值
-持久化。marker 缺失时仅放行无项目字段/默认项目；真实 project_id/project_dir
-必须先经 AgentServer 解析。
+默认项目编号决定工作模式。真实项目和非空目录必须先经目标 AgentServer 解析。
 """
 from __future__ import annotations
 
@@ -14,6 +11,7 @@ import pytest
 
 from agent_gateway.cron.controller import CronController
 from agent_gateway.cron.proactive_cron_sync import PROACTIVE_JOB_ID
+from agent_gateway.cron.storage.store import FileCronJobStore
 
 
 @pytest.mark.asyncio
@@ -396,14 +394,20 @@ class _FakeScheduler:
 
     def __init__(self, **methods) -> None:
         self.hiding_projects: set[str] = set()
+        self.revisions: dict[str, int] = {}
         for name, func in methods.items():
             setattr(self, name, func)
 
     def close_project_admission(self, project_id: str) -> None:
         self.hiding_projects.add(project_id)
+        self.revisions[project_id] = self.revisions.get(project_id, 0) + 1
 
-    def reopen_project_admission(self, project_id: str) -> None:
+    def reopen_project_admission(self, project_id: str, *, removed: bool = False) -> None:
         self.hiding_projects.discard(project_id)
+        if removed:
+            self.revisions.pop(project_id, None)
+            return
+        self.revisions[project_id] = self.revisions.get(project_id, 0) + 1
 
     async def project_execution_allowed(self, project_id, user_id=None, group_id=None, bot_id=None) -> bool:
         return True
@@ -501,6 +505,7 @@ async def test_create_job_without_marker_allows_default_project_and_no_fields() 
         }
     )
     assert job_default["project_id"] == "default_code"
+    assert job_default["work_mode"] == "code"
 
 
 @pytest.mark.asyncio
@@ -523,13 +528,72 @@ async def test_update_job_tolerates_user_side_project_id() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("binding", "error"),
+    [
+        ({"project_id": "default", "work_mode": "design"}, "work_mode"),
+        ({"project_id": "", "work_mode": "invalid"}, "work_mode"),
+        ({"project_id": False}, "strings or null"),
+        ({"project_dir": []}, "strings or null"),
+    ],
+)
+async def test_update_invalid_default_binding_does_not_write(binding, error) -> None:
+    cc = _make_controller()
+    with pytest.raises(ValueError, match=error):
+        await cc.update_job("job-1", binding)
+    assert not cc.store.update_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verified", [False, True])
+async def test_explicit_default_project_determines_mode(tmp_path, verified) -> None:
+    path = tmp_path / "cron_jobs.json"
+    cc = CronController(store=FileCronJobStore(path), scheduler=_FakeScheduler())
+    job = await cc.create_job({
+        "name": "daily", "cron_expr": "0 9 * * *", "description": "test", "targets": "web",
+        "project_id": "default_code", "work_mode": "work", "_agentos_project_binding_verified": verified,
+    })
+    assert (job["project_id"], job["work_mode"]) == ("default_code", "code")
+
+    await cc.update_job(job["id"], {
+        "project_id": "default", "work_mode": "code", "_agentos_project_binding_verified": verified,
+    })
+
+    saved = await FileCronJobStore(path).get_job(job["id"])
+    assert (saved.project_id, saved.work_mode) == ("default", "work")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("patch", "expected_project"),
+    [({}, "proj_1"), ({"project_dir": ""}, "default_code"), ({"project_id": None}, "default_code")],
+)
+async def test_rename_preserves_project_unless_explicitly_cleared(tmp_path, patch, expected_project) -> None:
+    path = tmp_path / "cron_jobs.json"
+    store = FileCronJobStore(path)
+    cc = CronController(store=store, scheduler=_FakeScheduler())
+    job = await store.create_job(
+        name="daily", cron_expr="0 9 * * *", timezone="Asia/Shanghai", description="test",
+        targets="web", project_id="proj_1", work_mode="code",
+    )
+
+    await cc.update_job(job.id, {"name": "renamed", **patch})
+
+    saved = await FileCronJobStore(path).get_job(job.id)
+    assert (saved.name, saved.project_id, saved.work_mode) == ("renamed", expected_project, "code")
+
+
+@pytest.mark.asyncio
 async def test_update_job_rejects_unresolved_project_fields() -> None:
-    """marker 缺失 + 项目字段：必须先经目标 AgentServer 解析。"""
+    """真实项目或非空目录必须先经目标 AgentServer 解析，即使同时传了默认编号。"""
     cc = _make_controller()
     with pytest.raises(ValueError, match="resolved by the target AgentServer"):
         await cc.update_job("job-1", {"project_id": "proj_user_side"})
     with pytest.raises(ValueError, match="resolved by the target AgentServer"):
         await cc.update_job("job-1", {"project_dir": "/home/user/project"})
+    with pytest.raises(ValueError, match="resolved by the target AgentServer"):
+        await cc.update_job("job-1", {"project_id": "default", "project_dir": "/work"})
+    assert not cc.store.update_calls
 
 
 @pytest.mark.asyncio
@@ -610,7 +674,7 @@ async def test_enterprise_create_job_requires_three_identities(monkeypatch) -> N
 async def test_enterprise_create_job_keeps_identity_and_skips_login_binding(
     monkeypatch,
 ) -> None:
-    """企业版原样保存三个身份，只校验模型名，不绑凭据、不存 MCP。"""
+    """企业版原样保存三个身份，只校验模型名，不绑凭据，并保留 MCP。"""
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
     monkeypatch.setenv("GATEWAY_DB_HOST", "db.example")
     monkeypatch.setattr(
@@ -641,7 +705,7 @@ async def test_enterprise_create_job_keeps_identity_and_skips_login_binding(
     assert create_call["bot_id"] == "bot-1"
     assert create_call["user_id"] == "alice"
     assert create_call["credential_ref"] == ""
-    assert create_call["mcp"] is None
+    assert create_call["mcp"] == ["files"]
     assert create_call["model_selection"] is None
     assert create_call["model_name"] == "some-model"
     assert create_call["project_id"] == "proj_user_side"
@@ -738,6 +802,33 @@ async def test_hide_commit_rejection_restores_original_enabled_jobs():
     assert jobs["disabled"].enabled is False
     assert scheduler.reload.await_count == 2
     assert "project" not in scheduler.hiding_projects
+    assert scheduler.revisions == {"project": 2}
+
+
+@pytest.mark.asyncio
+async def test_hide_commit_releases_project_admission_state():
+    scheduler = _FakeScheduler(reload=AsyncMock(), stop_project_runs=AsyncMock())
+    controller = CronController(
+        store=SimpleNamespace(list_jobs=AsyncMock(return_value=[])), scheduler=scheduler
+    )
+
+    await controller.hide_project_jobs("project", commit=AsyncMock())
+
+    assert scheduler.revisions == {}
+    assert scheduler.hiding_projects == set()
+
+
+@pytest.mark.asyncio
+async def test_hide_without_commit_keeps_admission_revision_fence():
+    scheduler = _FakeScheduler(reload=AsyncMock(), stop_project_runs=AsyncMock())
+    controller = CronController(
+        store=SimpleNamespace(list_jobs=AsyncMock(return_value=[])), scheduler=scheduler
+    )
+
+    await controller.hide_project_jobs("project")
+
+    # 只隐藏、可恢复的项目仍需版本号作废跨隐藏窗口的在途判定。
+    assert scheduler.revisions == {"project": 2}
 
 
 @pytest.mark.asyncio
@@ -851,7 +942,7 @@ async def test_personal_update_rejects_a_different_user() -> None:
 
 
 @pytest.mark.asyncio
-async def test_enterprise_update_requires_identity_and_drops_mcp(monkeypatch) -> None:
+async def test_enterprise_update_requires_identity_and_keeps_mcp(monkeypatch) -> None:
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
     monkeypatch.setattr(
         "agent_gateway.cron.enterprise_model.resolve_enterprise_cron_model",
@@ -866,7 +957,7 @@ async def test_enterprise_update_requires_identity_and_drops_mcp(monkeypatch) ->
         {
             "name": "kept",
             "model_name": "m",
-            "mcp": ["files"],
+            "mcp": [" files ", "files", ""],
             "credential_ref": "secret",
             "group_id": "hacked",
             "_agentos_project_binding_verified": True,
@@ -878,7 +969,7 @@ async def test_enterprise_update_requires_identity_and_drops_mcp(monkeypatch) ->
     _, patch = cc._store.update_calls[0]
     assert patch["name"] == "kept"
     assert patch["model_name"] == "ok-model"
-    assert "mcp" not in patch
+    assert patch["mcp"] == ["files"]
     assert "credential_ref" not in patch
     assert "group_id" not in patch
 

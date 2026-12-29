@@ -1,5 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import asyncio
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +17,25 @@ from agent_gateway.extensions_v2.business_models import (
 )
 from agent_gateway.extensions_v2.business_runtime import current_invocation, invoke_business, run_business_handler
 from agent_gateway.extensions_v2.business_streams import wrap_stream
+
+
+def test_standalone_stream_does_not_load_business_dispatch():
+    script = """
+import asyncio
+import sys
+from agent_gateway.extensions_v2.business_streams import wrap_stream
+
+async def source():
+    yield 'chunk'
+
+async def consume():
+    return [item async for item in wrap_stream(source())]
+
+assert asyncio.run(consume()) == ['chunk']
+assert 'agent_gateway.extensions_v2.business_runtime' not in sys.modules
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
 
 
 async def test_wrapper_closes_declared_source_on_early_stop():
@@ -153,6 +175,66 @@ async def test_invocation_transfers_native_stream_when_extensions_disabled():
     assert closed == ["native"]
 
 
+async def test_nested_cleanup_cancellation_restores_outer_stream_owner():
+    closed = []
+    runtime = SimpleNamespace(config=SimpleNamespace(enabled=False))
+    event_type = "gateway.southbound_dispatch"
+    value = DispatchInput(BusinessContext("http", "request"), "stream", {})
+
+    class CancellingSource(ClosingSource):
+        async def aclose(self):
+            await super().aclose()
+            raise asyncio.CancelledError
+
+    async def inner(current):
+        wrap_stream(ClosingSource("inner", closed))
+        wrap_stream(CancellingSource("cancel", closed))
+        return Rejected("DENIED")
+
+    async def outer(current):
+        owner = current_invocation()
+        wrap_stream(ClosingSource("before", closed))
+        with pytest.raises(asyncio.CancelledError):
+            await invoke_business(event_type, current, inner, runtime=runtime)
+        assert current_invocation() is owner
+        assert closed == ["cancel", "inner"]
+        wrap_stream(ClosingSource("after", closed))
+        return EventStreamResult(wrap_stream(ClosingSource("returned", closed)))
+
+    result = await invoke_business(event_type, value, outer, runtime=runtime)
+    assert current_invocation() is None
+    assert closed == ["cancel", "inner", "after", "before"]
+    await result.stream.aclose()
+    assert closed[-1] == "returned"
+
+
+async def test_child_task_cannot_register_streams_after_invocation_ends():
+    closed = []
+    resume = asyncio.Event()
+    runtime = SimpleNamespace(config=SimpleNamespace(enabled=False))
+    value = DispatchInput(BusinessContext("http", "request"), "stream", {})
+
+    async def late_stream():
+        await resume.wait()
+        return wrap_stream(ClosingSource("late", closed))
+
+    async def native(current):
+        nonlocal owner, task
+        owner = current_invocation()
+        task = asyncio.create_task(late_stream())
+        wrap_stream(ClosingSource("discarded", closed))
+        return Rejected("DENIED")
+
+    owner = task = None
+    await invoke_business("gateway.southbound_dispatch", value, native, runtime=runtime)
+    resume.set()
+    stream = await task
+    assert not owner.active and not owner.streams
+    assert closed == ["discarded"]
+    await stream.aclose()
+    assert closed == ["discarded", "late"]
+
+
 async def test_stream_cleanup_failure_does_not_skip_dependencies_or_finalizers():
     closed = []
     first = wrap_stream(ClosingSource("first", closed, fail=True))
@@ -253,7 +335,6 @@ async def test_discarded_stream_cannot_start_or_create_source_iterator(claimed):
 ])
 async def test_loaded_activation_drains_result_streams(tmp_path, file_result, mode):
     import json
-    import sys
 
     from agent_gateway.extensions_v2.config import GatewayExtensionConfig
     from agent_gateway.extensions_v2.loader import load_gateway_package

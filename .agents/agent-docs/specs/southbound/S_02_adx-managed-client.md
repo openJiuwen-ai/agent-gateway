@@ -1,0 +1,62 @@
+---
+id: S_02_adx-managed-client
+title: 一体机 ADX 托管客户端规约
+type: S
+author: zhuyutong
+author_email: zhuyutong8@huawei.com
+modules: [extensions/adx, extensions/agentos, southbound/orchestration, southbound/orchestration/managed, extensions_v2/handler_ops]
+files:
+  - agent_gateway/application/channel_mount.py
+  - agent_gateway/extensions/adx/router_client.py
+  - agent_gateway/extensions/agentos/agentos_router/router_client.py
+  - agent_gateway/southbound/orchestration/route_policy.py
+  - agent_gateway/southbound/orchestration/managed/client.py
+  - agent_gateway/southbound/orchestration/managed/router.py
+  - agent_gateway/extensions_v2/handler_ops/gateway_ops.py
+  - agent_gateway/southbound/orchestration/managed/channel_sync.py
+---
+
+# 一体机 ADX 托管客户端规约
+
+修订于 2026-12-29。适用于 `agentos_router` 扩展装配的 ADX 客户端。见[客户端合并](../../features/F_20261221_1037_adx-managed-client.md)、[托管连接解耦](../../features/F_20261223_1552_adx-websocket-connection.md)和[渠道边界设计](../../designs/active/D-20261225-1045-managed-router-channel-boundary/design.md)。
+
+## 装配与职责
+
+- `AgentOSRouter.get_client()` 返回 `AdxRouterClient`，模式标识为 `adx_router`。它继承 `AdxFileMixin` 和 `ManagedAgentClient`。后者在 `orchestration/managed/client.py` 中直接继承 `SouthboundAgentClient`。每个客户端只有一份实例管理器、连接池和生命周期状态。
+- `extensions.agentos.agentos_router.router_client` 与 `southbound.orchestration.managed.client` 指向同一模块，保留包级 `AgentOSRouterClient` 的按需导出及构造适配。`managed.router.ManagedRouter` 负责选址和流式请求的实例引用，不提供旧客户端接口。
+- `ManagedAgentClient` 管理实例、连接与请求编排。`AdxControl` 将托管控制操作适配到 `AdxControlClient`。ADX 客户端负责工作区校验、沙箱命名、内置实例网络更新和入口 TLS，`AdxFileMixin` 提供文件操作。
+- `ManagedWebSocketPool` 按沙箱复用 `WebSocketConnection`。默认连接只承担数据面职责，不继承 `SouthboundAgentClient`。ADX 创建连接时提供入口 TLS 上下文和握手追踪函数。
+- 装配时选择可选的出站预处理函数。`ManagedAgentClient` 在单次、流式、初次渠道配置同步和配置广播时按信封调用。企业版按当前机器人的绑定覆盖专家包，无绑定时写空列表。连接预热和本地健康检查不触发预处理。
+
+## 渠道运行时绑定
+
+- Web/TUI 注册完成后，应用装配层通过 `application/channel_mount.py` 中的 `bind_channel_runtime()` 为客户端安装交互通道握手认证，并绑定渠道订阅与快照函数。
+- `ManagedAgentClient` 仅从 `channel_manager` 导入 `base.ChannelType`，沿用 Web/TUI 连接预热规则，不直接导入渠道管理器或 Web 快照函数。
+- `ManagedAgentClient.bind_channel_runtime()` 只接收事件订阅函数和渠道快照的选择/合并函数，不引入额外策略类型或模块。快照选择与合并规则仍由渠道模块维护，托管客户端只负责按注入函数发送、失败计数、配置代次和 sandbox 标记。
+- ADX 通过独立的 `attach_web_channel()` 挂载容器文件能力，不再覆盖渠道管理器 setter。
+- 只实现旧 `set_channel_manager()` 的扩展客户端继续由应用装配层回退调用；同时实现新旧能力的客户端只走新入口，避免重复订阅。
+
+## 托管实例的渠道同步
+
+- 每个客户端持有一个 `ManagedChannelSync`。客户端保留配置副本、事件订阅、信封预处理和连接获取，组件使用应用层传入的筛选与合并函数。未绑定规则时跳过首次下发，配置广播返回 `False`。
+- 单次和流式业务发送前，`ensure_current` 复用当前连接向未同步的内置沙箱发送完整快照。同步请求本身跳过此步。首次同步连续失败三次后暂停尝试，普通同步失败不拦截业务请求，取消继续向上传递。
+- `sync_channel_config` 仅向就绪的内置实例并发发送筛选后的变更。所有目标成功或无目标时保存合并后的完整快照。部分失败时保留上一份快照并撤销失败目标的同步标记。同步成功清除该沙箱的失败次数。
+- 每次保存非空全局配置时递增代次，重置快照、同步标记和失败次数。在途旧代结果不能写回新代状态。沙箱退役时只清理对应实例的标记和计数。
+
+## 请求与资源边界
+
+- 普通单次和流式请求各进入一次 `gateway.southbound_dispatch`。ADX 单次健康检查在客户端本地响应，关闭状态返回 `ADX_ROUTER_CLOSED` 错误。健康检查不进入业务分发，不激活用户实例。
+- `ManagedAgentClient` 持有的 `ManagedRouter` 与客户端共享同一 `AgentManager`。普通单次请求与 SSH 通过 `resolve_or_create` 获取实例，调用时传入创建回调、会话键、引用要求和追踪标识。信封中的实例类型优先取 `params`，缺省时取 `channel_context`，沿用 `AgentRuntime` 的归一规则。
+- `ManagedRouter` 显式继承 `RoutePolicy[ManagedRouteRequest, AgentRuntime]`。流式请求通过 `resolve` 以 `acquire=True` 取得实例，持有到流结束、提前关闭、出错或取消。获取失败时不释放。退出时按实例键和 `expected_agent_id` 释放本次引用一次，同键新实例不受影响。
+- 中断和仅清理请求通过 `resolve_existing` 只查已有实例。只有 READY 实例会被持有。未找到或尚未就绪时，客户端直接返回相应的成功结果。缺必需键时，中断透传 `ValueError`，Web 关闭通知仍成功，定时任务会话删除返回路由错误以便调度器重试。
+- `ManagedAgentClient` 取得新建或复用的实例后，先恢复 WebSocket 就绪上下文，再调用 `_prepare_runtime`。默认不做额外准备。ADX 仅在内置实例配置了 `network` 时检查网络。中断、仅清理等只查询已有实例的路径不进入准备流程。
+- 取实例阶段，ADX 仅将透出的 `AdxControlError` 转为 `AgentCreateFailed`。网络准备阶段的 `AdxControlError` 由 ADX 映射为 `NETWORK_UPDATE_FAILED`，阶段为 `network_update`。两者均保留原始异常链，其他错误和取消原样传递。
+- 准备失败或被取消时，客户端保护已取得引用的释放操作。流式路径在返回准备错误分片前关闭选址上下文，释放异常不覆盖原准备错误。准备成功后，普通单次请求与 SSH 仍由调用方在请求或会话结束时释放。SSH 中继透传 `trace_id`，中继期间持有引用。关闭未连接过的客户端也要释放 ADX 控制端 HTTP 资源。
+- V2 的 `ops.targets()` 按当前已验证用户读取本进程中已有且带实例 ID 的记录，逐条核对归属。仅声明身份或匿名访问被拒绝。每条结果仅暴露 `instance_id`、`agent_type`、`status`，跨用户筛选返回空页。查询不创建实例、不触发连接。
+
+## 验证入口
+
+- 装配、文件挂载与健康检查见 `tests/unit_tests/extensions/test_adx_router.py`、`test_adx_control_files.py`。
+- 连接复用、推送、断线、预处理和渠道同步见 `tests/unit_tests/extensions/test_adx_router_network.py`、`test_agentos_router.py` 和 `tests/unit_tests/gateway/test_channel_sync.py`。
+- 分发与资源查询见 `tests/unit_tests/gateway/test_business_southbound_dispatch.py`、`extensions_v2/test_resource_queries.py`。
+- SSH 与网络异常释放见 `tests/unit_tests/extensions/test_adx_ssh_relay.py`、`test_adx_live_network_policy.py`。

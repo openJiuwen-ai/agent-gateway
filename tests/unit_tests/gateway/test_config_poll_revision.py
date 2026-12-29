@@ -247,25 +247,11 @@ async def test_channel_merge_creates_missing_row_then_keeps_other_fields(tmp_pat
     await handler.disconnect()
 
 
-class _HideFirstList:
-    """第一次 list 假装还没有行，用来覆盖「插入和更新撞在一起」。"""
-
-    def __init__(self, inner: DbPersistentBackend) -> None:
-        self._inner = inner
-        self.lists = 0
-
-    async def list(self, name: str, **kwargs: object) -> list[dict]:
-        self.lists += 1
-        if self.lists == 1:
-            return []
-        return await self._inner.list(name, **kwargs)
-
-    def __getattr__(self, name: str) -> object:
-        return getattr(self._inner, name)
-
-
 @pytest.mark.asyncio
-async def test_logging_merge_retries_when_row_appears_before_update(tmp_path) -> None:
+@pytest.mark.parametrize("recreate", [False, True], ids=["insert", "recreate"])
+async def test_logging_merge_retries_when_row_appears_before_update(
+    tmp_path, monkeypatch, recreate
+) -> None:
     from agent_gateway.config.logging.repository import (
         LOGGING_LEVEL_FIELDS,
         LoggingConfigRepository,
@@ -299,20 +285,31 @@ async def test_logging_merge_retries_when_row_appears_before_update(tmp_path) ->
         StoreLayout(db=DbLayout(table="logging_config")),
     )
     store = DbPersistentBackend(_HandlerConnection(handler), registry)
-    await store.create(
-        "logging_config",
-        {"level": "INFO", "console_level": "WARNING"},
-    )
-    repo = LoggingConfigRepository(
-        _HideFirstList(store),
-        DbFlatSectionCodec(LOGGING_LEVEL_FIELDS),
-    )
+    original_list = store.list
+
+    async def change_after_read(name, **kwargs):
+        rows = await original_list(name, **kwargs)
+        monkeypatch.setattr(store, "list", original_list)
+        if recreate:
+            assert await store.delete(name, {"id": 1})
+        # The replacement has a different primary key but the same initial revision.
+        await store.create(name, {"id": 2, "level": "INFO", "console_level": "WARNING"})
+        return rows
+
     try:
+        if recreate:
+            await store.create(
+                "logging_config", {"id": 1, "level": "INFO", "console_level": "ERROR"}
+            )
+        monkeypatch.setattr(store, "list", change_after_read)
+        repo = LoggingConfigRepository(store, DbFlatSectionCodec(LOGGING_LEVEL_FIELDS))
         saved = await repo.merge_levels({"level": "DEBUG"})
         assert saved.body["level"] == "DEBUG"
         assert saved.body["console_level"] == "WARNING"
-        current = await store.get("logging_config", {})
-        assert current is not None
+        [current] = await original_list("logging_config")
+        assert current["id"] == 2
         assert current["revision"] == 2
+        assert current["level"] == "DEBUG"
+        assert current["console_level"] == "WARNING"
     finally:
         await handler.disconnect()

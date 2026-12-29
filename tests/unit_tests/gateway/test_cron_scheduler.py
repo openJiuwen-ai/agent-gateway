@@ -3,20 +3,23 @@ from __future__ import annotations
 
 import asyncio
 import heapq
+import logging
 import tempfile
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.message import EventType, ReqMethod
-from agent_gateway.runtime.cron.models import CronJob, CronRunState
+from agent_gateway.cron.domain.models import CronJob, CronRunState
+from agent_gateway.cron.planning import keep_due, scheduled_times
 from agent_gateway.cron.scheduler import (
     CRON_INTERRUPT_RESULT_TEXT,
     CronSchedulerService,
@@ -27,7 +30,7 @@ from agent_gateway.common.cron_team_completion import (
     new_cron_team_round_state,
 )
 from agent_gateway.cron import scheduler as cron_scheduler_module
-from agent_gateway.runtime.cron.store import CronJobStore
+from agent_gateway.cron.storage.store import CronJobStore
 from agent_gateway.message_handler.message_handler import MessageHandler
 
 
@@ -145,6 +148,24 @@ class _TestableScheduler(CronSchedulerService):
         return self._events
 
     @property
+    def pending_wakes(self):
+        return self._pending_wakes
+
+    @property
+    def background_tasks(self):
+        return self._background_tasks
+
+    @property
+    def crash_skipped_runs(self):
+        return self._crash_recovery_skipped_runs
+
+    def enqueue_event(self, ev):
+        return self._enqueue_event(ev)
+
+    async def next_run_from_db(self, job):
+        return await self._next_run_from_db(job)
+
+    @property
     def local_job_ids(self):
         """Expose the locally schedulable subset for ownership assertions."""
         return self._local_job_ids
@@ -199,6 +220,18 @@ class _TestableScheduler(CronSchedulerService):
 
     def mark_permission_resume(self, session_id):
         self.mark_permission_resume_succeeded(session_id)
+
+    def schedule_permission_hold_write(self, job_id, session_id, ttl):
+        self._schedule_hold_redis_write(job_id, session_id, ttl)
+
+    @property
+    def background_tasks(self):
+        return self._background_tasks
+
+    @property
+    def store(self):
+        """Expose _store for shutdown-order assertions (G.CLS.11: subclass property)."""
+        return self._store
 
     async def run_team_stream_job(
         self,
@@ -333,11 +366,75 @@ class FailingAgentClient(FakeAgentClient):
 
 
 @pytest.mark.asyncio
+async def test_stop_cancels_and_drains_scheduler_background_tasks(
+    tmp_path, monkeypatch,
+):
+    svc = _make_scheduler(CronJobStore(path=tmp_path / "jobs.json"))
+    started = asyncio.Event()
+
+    async def blocked_write(_job_id, _session_id, _ttl):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(svc, "_redis_write_permission_hold", blocked_write)
+    svc.schedule_permission_hold_write("job-1", "session-1", 60)
+    await started.wait()
+    task = next(iter(svc.background_tasks))
+
+    await svc.stop()
+
+    assert task.cancelled()
+    assert svc.background_tasks == set()
+
+    svc.schedule_permission_hold_write("job-2", "session-2", 60)
+    assert svc.background_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_stop_gives_up_on_background_tasks_that_ignore_cancellation(
+    tmp_path, monkeypatch, caplog,
+):
+    """A cancel-resistant side effect must not hold shutdown hostage."""
+    svc = _make_scheduler(CronJobStore(path=tmp_path / "jobs.json"))
+    started = asyncio.Event()
+    release = asyncio.Event()
+    store_closed: list[bool] = []
+
+    async def stubborn_write(_job_id, _session_id, _ttl):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await release.wait()
+
+    async def recording_aclose():
+        store_closed.append(True)
+
+    monkeypatch.setattr(svc, "_redis_write_permission_hold", stubborn_write)
+    monkeypatch.setattr(cron_scheduler_module, "_BACKGROUND_DRAIN_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(svc.store, "aclose", recording_aclose, raising=False)
+    svc.schedule_permission_hold_write("job-1", "session-1", 60)
+    await started.wait()
+    task = next(iter(svc.background_tasks))
+
+    with caplog.at_level(logging.WARNING, logger="agent_gateway.cron.scheduler"):
+        await asyncio.wait_for(svc.stop(), 5)
+
+    assert not task.done()
+    assert svc.background_tasks == set()
+    assert store_closed == [True]
+    assert "still running after" in caplog.text
+
+    release.set()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_web_cron_allocation_failure_publishes_no_notification(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock
 
     from agent_gateway.common.cron_events import cron_notification_scope
-    from agent_gateway.cron import live_bus
+    from agent_gateway.cron.delivery import live_bus
 
     monkeypatch.setattr(live_bus, "_redis_client", lambda: None)
     bus = live_bus.CronLiveBus()
@@ -548,6 +645,39 @@ async def test_web_cron_stream_broadcasts_final_result(tmp_path, mode):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("first", "suffix", "push_ts"), [("push", "bad", 1800), ("wake", "1234", 1234)])
+async def test_wake_and_push_reuse_the_first_event_run_state(tmp_path, first, suffix, push_ts):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    job = await store.create_job(
+        name="job", cron_expr="0 0 9 * * ? *", timezone="Asia/Shanghai", wake_offset_seconds=120,
+        description="reminder", targets="web", user_id="owner", mode="agent",
+    )
+    scheduler = _make_scheduler(store, now_fn=lambda: 1800.75)
+    await scheduler.reload()
+    run_id = f"{job.id}:{suffix}"
+    push = cron_scheduler_module._Event(at_ts=1800, seq=1, kind="push", job_id=job.id, run_id=run_id)
+    if first == "push":
+        await scheduler.handle_event(push)
+        state = scheduler.runs[run_id]
+        assert state.placeholder_sent
+        await scheduler.on_wake(job, run_id)
+    else:
+        await scheduler.on_wake(job, run_id)
+        state = scheduler.runs[run_id]
+        await scheduler.run_tasks[run_id]
+        await scheduler.handle_event(push)
+
+    assert scheduler.runs[run_id] is state
+    expected = datetime.fromtimestamp(push_ts, tz=ZoneInfo(job.timezone))
+    assert state.push_at_iso == expected.isoformat()
+    assert state.wake_at_iso == (expected - timedelta(seconds=120)).isoformat()
+    assert state.exec_user_id == "owner"
+    if first == "push":
+        await scheduler.run_tasks[run_id]
+        assert state.placeholder_sent
+
+
+@pytest.mark.asyncio
 async def test_web_cron_placeholder_stays_silent(tmp_path):
     """A web run without a result yet must not broadcast the running hint."""
     store = CronJobStore(path=tmp_path / "jobs.json")
@@ -693,6 +823,48 @@ def _make_scheduler(store, handler=None, agent_client=None, now_fn=None):
     )
 
 
+@pytest.mark.asyncio
+async def test_cron_session_activity_and_cancellation_share_live_owner_scope(tmp_path):
+    svc = _make_scheduler(CronJobStore(path=tmp_path / "jobs.json"))
+    gate = asyncio.Event()
+    for rid in ("first", "second", "other_user", "other_session", "finished", "pending", "missing", "done"):
+        svc.runs[rid] = CronRunState(
+            run_id=rid, job_id="job", wake_at_iso="", push_at_iso="",
+            exec_user_id="bob" if rid == "other_user" else " alice ",
+            exec_session_id="elsewhere" if rid == "other_session" else " session ",
+            status="pending" if rid == "pending" else "running",
+            finished_at=0.0 if rid == "finished" else None,
+        )
+        if rid != "missing":
+            svc.run_tasks[rid] = asyncio.create_task(asyncio.sleep(0) if rid == "done" else gate.wait())
+    try:
+        await svc.run_tasks["done"]
+        assert not svc.is_session_processing("session")
+        assert await svc.finish_cancelled_session_runs("session") == 0
+        assert svc.is_session_processing(" session", user_id="alice ")
+        assert await svc.finish_cancelled_session_runs("session ", user_id=" alice") == 2
+        assert {rid for rid, task in svc.run_tasks.items() if task.cancelled()} == {"first", "second"}
+        assert not svc.is_session_processing("session", user_id="alice")
+        assert await svc.finish_cancelled_session_runs("session", user_id="alice") == 0
+        assert svc.is_session_processing("session", user_id="bob")
+        assert svc.is_session_processing("elsewhere", user_id="alice")
+    finally:
+        gate.set()
+        await asyncio.gather(*svc.run_tasks.values(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cron_session_activity_counts_current_run_but_cancel_skips_it(tmp_path):
+    svc = _make_scheduler(CronJobStore(path=tmp_path / "jobs.json"))
+    svc.runs["run"] = CronRunState(
+        run_id="run", job_id="job", wake_at_iso="", push_at_iso="",
+        exec_session_id="session", status="running",
+    )
+    svc.run_tasks["run"] = asyncio.current_task()
+    assert svc.is_session_processing("session")
+    assert await svc.finish_cancelled_session_runs("session") == 0
+
+
 # ── project_execution_allowed ────────────────────────────────────────────────
 
 
@@ -715,6 +887,44 @@ class TestProjectExecutionAllowed:
 
 
 class TestDropRunEvents:
+    def test_only_pending_wakes_are_unique_per_run(self, tmp_path):
+        svc = _make_scheduler(CronJobStore(path=tmp_path / "cron_jobs.json"))
+        now = datetime.now(tz=ZoneInfo("UTC"))
+        for kind in ("wake", "push", "push_update"):
+            svc.schedule_event(now, kind, "job", "first")
+            svc.schedule_event(now - timedelta(seconds=1), kind, "job", "first")
+        svc.schedule_event(now, "wake", "job", "second")
+        assert [ev.kind for _, _, ev in sorted(svc.events)] == [
+            "push", "push_update", "wake", "push", "push_update", "wake",
+        ]
+
+        assert svc.drop_run_events({"first"}) == 5
+        for run_id in ("first", "second"):
+            svc.schedule_event(now, "wake", "job", run_id)
+        assert [ev.run_id for _, _, ev in sorted(svc.events)] == ["second", "first"]
+
+    async def test_consumed_wake_can_be_requeued_during_dispatch(self, tmp_path):
+        handled = asyncio.Event()
+        now = datetime.now(tz=ZoneInfo("UTC"))
+        later = now + timedelta(hours=1)
+
+        class RequeueScheduler(_TestableScheduler):
+            async def _handle_event(self, ev):
+                self.schedule_event(later, ev.kind, ev.job_id, ev.run_id)
+                handled.set()
+
+        svc = RequeueScheduler(
+            store=CronJobStore(path=tmp_path / "cron_jobs.json"), agent_client=FakeAgentClient(),
+            message_handler=FakeMessageHandler(), now_fn=now.timestamp,
+        )
+        await svc.start()
+        try:
+            svc.schedule_event(now, "wake", "job", "run")
+            await asyncio.wait_for(handled.wait(), timeout=2)
+            assert [(ts, ev.run_id) for ts, _, ev in svc.events] == [(later.timestamp(), "run")]
+        finally:
+            await svc.stop()
+
     def test_drops_only_matching_runs_and_keeps_heap_order(self, tmp_path):
         """停止在途执行后其排队事件必须一并丢弃,否则隐藏后仍会推送结果。"""
         store = CronJobStore(path=tmp_path / "cron_jobs.json")
@@ -1459,6 +1669,8 @@ class TestReloadKeepsDueUnconsumedEvents:
 
         kept = [ev for _, _, ev in svc.events if ev.run_id == due_run_id]
         assert sorted(ev.kind for ev in kept) == ["push", "wake"]
+        svc.schedule_event(due_dt, "wake", job.id, due_run_id)
+        assert [ev for _, _, ev in svc.events if ev.run_id == due_run_id] == kept
 
     @pytest.mark.asyncio
     async def test_preserved_due_wake_still_triggers_run_after_reload(self, tmp_path):
@@ -1505,6 +1717,8 @@ class TestReloadKeepsDueUnconsumedEvents:
         await svc.reload()
 
         assert all(ev.run_id != stale_run_id for _, _, ev in svc.events)
+        svc.schedule_event(future_dt, "wake", job.id, stale_run_id)
+        assert any(ev.run_id == stale_run_id for _, _, ev in svc.events)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("edition", ["personal", "enterprise"])
@@ -3485,9 +3699,9 @@ class _MemoryCronStore:
 class TestCrashRecoverySkip:
     @pytest.mark.asyncio
     async def test_skips_wake_when_offset_already_passed(self):
-        from agent_gateway.runtime.cron.cron_job_mutations import build_new_cron_job
+        from agent_gateway.cron.domain.cron_job_mutations import build_cron_job
 
-        job = build_new_cron_job(
+        job = build_cron_job(
             name="past-wake",
             cron_expr="* * * * *",
             timezone="UTC",
@@ -3511,9 +3725,9 @@ class TestCrashRecoverySkip:
 
     @pytest.mark.asyncio
     async def test_future_wake_is_scheduled(self):
-        from agent_gateway.runtime.cron.cron_job_mutations import build_new_cron_job
+        from agent_gateway.cron.domain.cron_job_mutations import build_cron_job
 
-        job = build_new_cron_job(
+        job = build_cron_job(
             name="future-wake",
             cron_expr="0 0 9 * * ? *",
             timezone="UTC",
@@ -3533,7 +3747,7 @@ class TestCrashRecoverySkip:
 
 @pytest.mark.asyncio
 async def test_crash_recovery_skip_after_etcd_full_load(tmp_path, monkeypatch):
-    from agent_gateway.runtime.cron.etcd_store import EtcdCronJobStore
+    from agent_gateway.cron.storage.etcd_store import EtcdCronJobStore
     from tests.unit_tests.gateway.test_cron_etcd_store import FakeEtcdJsonClient
 
     # etcd 后端没有本地 cron 文件，生命周期归属记录会退化到默认本地路径：
@@ -3612,6 +3826,71 @@ async def test_project_gate_discards_response_crossing_hide(tmp_path, monkeypatc
     pending = asyncio.create_task(svc.project_execution_allowed("p"))
     await entered.wait()
     svc._project_admission_revisions["p"] = 2
+    release.set()
+    assert await pending is False
+
+
+@pytest.mark.asyncio
+async def test_reopen_removed_project_releases_revision_and_hide_flag(tmp_path):
+    svc = _make_scheduler(CronJobStore(path=tmp_path / "cron_jobs.json"))
+    initial_revision = svc._project_admission_revision("p")
+    svc.close_project_admission("p")
+    assert "p" in svc._project_admission_revisions
+
+    svc.reopen_project_admission("p", removed=True)
+
+    assert "p" not in svc._project_admission_revisions
+    assert "p" not in svc._hiding_projects
+    assert svc._project_admission_revision("p") > initial_revision
+
+
+@pytest.mark.asyncio
+async def test_removed_project_tombstone_does_not_change_other_projects(tmp_path):
+    svc = _make_scheduler(CronJobStore(path=tmp_path / "cron_jobs.json"))
+    other_revision = svc._project_admission_revision("other")
+
+    svc.reopen_project_admission("other", removed=True)
+    removed_revision = svc._project_admission_revision("other")
+
+    assert removed_revision != other_revision
+    assert svc._project_admission_revision("unrelated") == other_revision
+
+
+def test_removed_project_tombstone_expires(tmp_path, monkeypatch):
+    svc = _make_scheduler(CronJobStore(path=tmp_path / "cron_jobs.json"))
+    now = [100.0]
+    monkeypatch.setattr(cron_scheduler_module.time, "monotonic", lambda: now[0])
+
+    svc.close_project_admission("p")
+    svc.reopen_project_admission("p", removed=True)
+    removed_revision = svc._project_admission_revision("p")
+    assert removed_revision > 0
+
+    now[0] += cron_scheduler_module._PROJECT_ADMISSION_TOMBSTONE_TTL_SECONDS
+
+    assert svc._project_admission_revision("p") == 0
+    assert "p" not in svc._project_admission_tombstones
+
+
+@pytest.mark.asyncio
+async def test_project_gate_discards_response_crossing_removal(tmp_path, monkeypatch):
+    import asyncio
+    from agent_gateway.routing import e2a_proxy
+
+    svc = _make_scheduler(CronJobStore(path=tmp_path / "cron_jobs.json"))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def stale_response(**kwargs):
+        entered.set()
+        await release.wait()
+        return True, {"exists": True, "hidden": False, "execution_blocked": False}
+
+    monkeypatch.setattr(e2a_proxy, "fetch_agent_unary", stale_response)
+    # 项目从未隐藏过：在飞判定捕获的是删除前的默认版本号，而不是某个条目。
+    pending = asyncio.create_task(svc.project_execution_allowed("p"))
+    await entered.wait()
+    svc.close_project_admission("p")
+    svc.reopen_project_admission("p", removed=True)
     release.set()
     assert await pending is False
 
@@ -3772,7 +4051,7 @@ async def test_personal_claim_wake_skips_database(tmp_path, monkeypatch):
         called.append(job.id)
         return False
 
-    monkeypatch.setattr("agent_gateway.cron.db_schedule.claim_periodic_run", _claim)
+    monkeypatch.setattr("agent_gateway.cron.storage.db_schedule.claim_periodic_run", _claim)
     store = CronJobStore(path=tmp_path / "jobs.json")
     svc = _make_scheduler(store)
     job = await _create_one_job(store, name="home")
@@ -3791,7 +4070,7 @@ async def test_enterprise_claim_miss_skips_wake_and_push(tmp_path, monkeypatch):
         claims.append(job.id)
         return False
 
-    monkeypatch.setattr("agent_gateway.cron.db_schedule.claim_periodic_run", _claim)
+    monkeypatch.setattr("agent_gateway.cron.storage.db_schedule.claim_periodic_run", _claim)
     store = CronJobStore(path=tmp_path / "jobs.json")
     svc = _make_scheduler(store)
     job = await _create_one_job(store, name="shared")
@@ -3814,7 +4093,7 @@ async def test_enterprise_manual_run_now_skips_claim(tmp_path, monkeypatch):
         called.append(job.id)
         return False
 
-    monkeypatch.setattr("agent_gateway.cron.db_schedule.claim_periodic_run", _claim)
+    monkeypatch.setattr("agent_gateway.cron.storage.db_schedule.claim_periodic_run", _claim)
     store = CronJobStore(path=tmp_path / "jobs.json")
     svc = _make_scheduler(store)
     job = await _create_one_job(store, name="now")
@@ -3852,7 +4131,7 @@ async def test_stream_cron_publishes_thinking_and_deltas_on_the_live_bus(tmp_pat
                     is_complete=payload["event_type"] == "chat.final",
                 )
 
-    from agent_gateway.cron.live_bus import cron_live_bus
+    from agent_gateway.cron.delivery.live_bus import cron_live_bus
 
     session_id = "__cron___live_test"
     cron_live_bus.clear_session(session_id)
@@ -3893,7 +4172,7 @@ async def test_stream_cron_publishes_thinking_and_deltas_on_the_live_bus(tmp_pat
 
 def test_mirror_exec_session_live_event_forwards_chat_file(tmp_path):
     """server_push 的 chat.file 经 mirror API 进入执行会话 live（企业版无会话 WS）。"""
-    from agent_gateway.cron.live_bus import cron_live_bus
+    from agent_gateway.cron.delivery.live_bus import cron_live_bus
 
     session_id = "__cron___live_file"
     cron_live_bus.clear_session(session_id)
@@ -3935,7 +4214,7 @@ def test_mirror_exec_session_live_event_forwards_chat_file(tmp_path):
 
 def test_message_handler_mirrors_cron_chat_file_push(tmp_path):
     """MessageHandler 收到 cron 会话上的 chat.file push 时抄进 live。"""
-    from agent_gateway.cron.live_bus import cron_live_bus
+    from agent_gateway.cron.delivery.live_bus import cron_live_bus
     from e2a.message import Message
 
     session_id = "__cron___mh_file"
@@ -3985,7 +4264,7 @@ def test_message_handler_mirrors_cron_chat_file_push(tmp_path):
 
 def test_message_handler_mirrors_web_uuid_exec_session_chat_file(tmp_path):
     """web 立即执行：AgentServer 返回的 UUID session_id 也要能抄进 live。"""
-    from agent_gateway.cron.live_bus import cron_live_bus
+    from agent_gateway.cron.delivery.live_bus import cron_live_bus
     from e2a.message import Message
 
     session_id = "550e8400-e29b-41d4-a716-446655440000"
@@ -4330,7 +4609,7 @@ def test_real_cron_file_keeps_the_lifecycle_note_beside_it(tmp_path):
     assert _cron_lifecycle_source(SimpleNamespace()) != jobs
 
 
-@pytest.mark.parametrize("package", ["agent_gateway.runtime.cron", "agent_gateway.runtime.cron"])
+@pytest.mark.parametrize("package", ["agent_gateway.cron.domain"])
 def test_cron_store_rejects_groups_on_create_and_update(package):
     mutations = import_module(f"{package}.cron_job_mutations")
     params = {
@@ -4342,8 +4621,8 @@ def test_cron_store_rejects_groups_on_create_and_update(package):
     }
     group = {"type": "model_group", "id": "group"}
     with pytest.raises(ValueError, match="only support a single model"):
-        mutations.build_new_cron_job(**params, model_selection=group)
-    job = mutations.build_new_cron_job(**params, model_name="configured-model")
+        mutations.build_cron_job(**params, model_selection=group)
+    job = mutations.build_cron_job(**params, model_name="configured-model")
     assert job.model_name == "configured-model"
     with pytest.raises(ValueError, match="only support a single model"):
         mutations.apply_cron_job_patch(job, {"model_selection": group})
@@ -4527,6 +4806,269 @@ class TestCronTeamIdlePublish:
         frames = _cron_status_frames(handler, state.run_id)
         assert len(frames) == 1
         assert frames[0].payload["is_processing"] is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("idle_first", [True, False])
+    async def test_enterprise_team_web_drains_reply_before_settling(self, tmp_path, monkeypatch, idle_first, caplog):
+        monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+        state = _team_idle_state()
+        envelope = SimpleNamespace(
+            request_id="req-web", channel="web", channel_context={}, params={}, user_id="owner",
+        )
+        drained = False
+
+        def status(revision, busy):
+            return AgentResponseChunk(
+                request_id=envelope.request_id,
+                channel_id="web",
+                payload={"event_type": "chat.processing_status", "is_processing": busy},
+                metadata={"runtime_state_revision": revision},
+                is_complete=False,
+            )
+
+        class TeamReply(FakeAgentClient):
+            async def send_request_stream(self, envelope):
+                nonlocal drained
+                yield status(1, True)
+                yield status("8", False)
+                yield status(8, "false")
+                yield status(None, False)
+                yield status(2, False)
+                yield status(3, True)
+                if idle_first:
+                    yield status(4, False)
+                yield AgentResponseChunk(
+                    request_id=envelope.request_id,
+                    channel_id="web",
+                    payload={"event_type": "chat.final", "role": "leader", "content": "team result"},
+                    is_complete=False,
+                )
+                if not idle_first:
+                    yield status(4, False)
+                yield status(3, True)
+                yield status(4, False)
+                drained = True
+
+        handler = _RecordingNowaitHandler()
+        client = TeamReply()
+        svc = _RecordingLiveScheduler(
+            store=CronJobStore(path=tmp_path / "cron_jobs.json"),
+            agent_client=client,
+            message_handler=handler,
+        )
+        result = await svc.run_team_stream_job(
+            envelope=envelope,
+            exec_session_id=state.exec_session_id,
+            cron_meta={"job_id": state.job_id, "run_id": state.run_id},
+            mode="team",
+            timeout_seconds=1,
+            state=state,
+        )
+
+        assert result == ("team result", True)
+        assert drained
+        assert caplog.text.count("invalid team status") == 3
+        assert [(name, frame.get("runtime_state_revision")) for name, frame in svc.live_frames] == [
+            ("chat.processing_status", 1),
+            ("chat.processing_status", 3),
+            ("chat.final", None),
+            ("chat.processing_status", 4),
+        ]
+        assert svc.live_frames[-1][1]["is_processing"] is False
+        assert not _cron_status_frames(handler, state.run_id)
+
+        assert [
+            (msg.payload["runtime_state_revision"], msg.payload["is_processing"])
+            for msg in handler.published if msg.payload.get("event_type") == "chat.processing_status"
+        ] == [(1, True), (3, True), (4, False)]
+        assert not client.unary_requests
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("revision", [None, 2])
+    async def test_manual_team_status_waits_for_approval(self, tmp_path, monkeypatch, revision):
+        monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+
+        class WaitingClient(FakeAgentClient):
+            async def send_request_stream(self, envelope):
+                yield AgentResponseChunk(
+                    request_id=envelope.request_id, channel_id="web", is_complete=False,
+                    payload={"event_type": "chat.processing_status", "is_processing": False,
+                             "awaiting_user_input": True, "runtime_state_revision": revision},
+                )
+                pytest.fail("approval must pause consumption")
+
+        state = _team_idle_state()
+        state.manually_triggered = True
+        client = WaitingClient()
+        handler = _RecordingNowaitHandler()
+        svc = _RecordingLiveScheduler(
+            store=CronJobStore(path=tmp_path / "cron_jobs.json"), agent_client=client, message_handler=handler,
+        )
+        result = await svc.run_team_stream_job(
+            envelope=SimpleNamespace(request_id="req-web", channel="web", channel_context={}, params={}, user_id="owner"),
+            exec_session_id=state.exec_session_id, cron_meta={}, mode="team", timeout_seconds=1, state=state,
+        )
+        assert result == ("", True)
+        assert state.status == "awaiting_approval"
+        assert not client.unary_requests
+        assert not svc.live_frames and not handler.published and not handler.nowait_published
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ending, cached_revision", [
+        ("eof", None), ("timeout", None), ("exception", None), ("error", None), ("interrupt", None),
+        ("timeout", 2), ("exception", 2), ("error", 4), ("interrupt", 2),
+    ])
+    async def test_team_rechecks_idle_after_cleanup(self, tmp_path, monkeypatch, ending, cached_revision):
+        monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+        state = _team_idle_state()
+
+        class InterruptedClient(FakeAgentClient):
+            async def send_request_stream(self, envelope):
+                yield AgentResponseChunk(
+                    request_id=envelope.request_id, channel_id="web", is_complete=False,
+                    payload={"event_type": "chat.processing_status", "is_processing": True, "runtime_state_revision": 1},
+                )
+                if cached_revision is not None:
+                    yield AgentResponseChunk(
+                        request_id=envelope.request_id, channel_id="web", is_complete=False,
+                        payload={"event_type": "chat.processing_status", "is_processing": False,
+                                 "runtime_state_revision": cached_revision},
+                    )
+                if ending == "timeout":
+                    await asyncio.Event().wait()
+                if ending == "exception":
+                    raise ConnectionError("test disconnect")
+                if ending in ("error", "interrupt"):
+                    yield AgentResponseChunk(
+                        request_id=envelope.request_id, channel_id="web", is_complete=False,
+                        payload={"event_type": "team.error" if ending == "error" else "chat.ask_user_question"},
+                    )
+
+            async def send_request(self, envelope):
+                self.unary_requests.append(envelope)
+                return SimpleNamespace(ok=True, payload={
+                    "session_id": state.exec_session_id, "runtime": {"revision": 4, "is_processing": False},
+                })
+
+        client = InterruptedClient()
+        handler = _RecordingNowaitHandler()
+        svc = _RecordingLiveScheduler(
+            store=CronJobStore(path=tmp_path / "cron_jobs.json"), agent_client=client, message_handler=handler,
+        )
+        task = svc.run_team_stream_job(
+            envelope=SimpleNamespace(
+                request_id="req-web", channel="web", params={}, user_id="owner",
+                channel_context={"app_id": "app", "routing": {"group_id": "group", "bot_id": "bot"}},
+            ),
+            exec_session_id=state.exec_session_id, cron_meta={}, mode="team",
+            timeout_seconds=0.05 if ending == "timeout" else 1, state=state,
+        )
+        if ending == "exception":
+            with pytest.raises(ConnectionError):
+                await task
+        else:
+            _, ok = await task
+            assert not ok
+        methods = [request.method for request in client.unary_requests]
+        assert methods == ([ReqMethod.CHAT_CANCEL.value] if ending != "eof" else []) + ["session.get_metadata"]
+        query = client.unary_requests[-1]
+        assert query.user_id == "owner" and query.channel_context["app_id"] == "app"
+        assert query.params == {"session_id": state.exec_session_id}
+        assert query.channel_context["routing"] == {"group_id": "group", "bot_id": "bot"}
+        for frames in ([p for _, p in svc.live_frames], [msg.payload for msg in handler.published]):
+            assert [p["runtime_state_revision"] for p in frames if p.get("is_processing") is False] == [4]
+        assert not handler.nowait_published
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["busy", "unfinished", "retry"])
+    async def test_team_cached_idle_requires_confirmation_after_failed_cancel(self, tmp_path, monkeypatch, case):
+        monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+        state = _team_idle_state()
+
+        class InterruptedClient(FakeAgentClient):
+            async def send_request_stream(self, envelope):
+                yield AgentResponseChunk(
+                    request_id=envelope.request_id, channel_id="web", is_complete=False,
+                    payload={"event_type": "chat.processing_status", "is_processing": False,
+                             "runtime_state_revision": 2},
+                )
+                raise ConnectionError("stream lost")
+
+            async def send_request(self, envelope):
+                self.unary_requests.append(envelope)
+                if envelope.method == ReqMethod.CHAT_CANCEL.value:
+                    raise ConnectionError("cancel failed")
+                attempt = len(self.unary_requests) - 1
+                if case == "retry":
+                    if attempt == 1:
+                        raise ConnectionError("metadata unavailable")
+                    if attempt == 2:
+                        await asyncio.sleep(3)
+                        pytest.fail("a stalled query must leave time for the last attempt")
+                # A newer busy observation must also invalidate subsequent stale snapshots.
+                busy = case == "busy" and attempt == 1
+                return SimpleNamespace(ok=True, payload={"runtime": {
+                    "revision": 3 if busy or case == "retry" else 2,
+                    "is_processing": busy, "has_unfinished": case == "unfinished",
+                }})
+
+        client = InterruptedClient()
+        handler = _RecordingNowaitHandler()
+        svc = _RecordingLiveScheduler(
+            store=CronJobStore(path=tmp_path / "cron_jobs.json"), agent_client=client, message_handler=handler,
+        )
+        with pytest.raises(ConnectionError, match="stream lost"):
+            await svc.run_team_stream_job(
+                envelope=SimpleNamespace(request_id="req", channel="web", channel_context={}, params={}, user_id="owner"),
+                exec_session_id=state.exec_session_id, cron_meta={}, mode="team", timeout_seconds=1, state=state,
+            )
+        methods = [req.method for req in client.unary_requests]
+        assert methods == [ReqMethod.CHAT_CANCEL.value] + ["session.get_metadata"] * 3
+        expected = [(3, False)] if case == "retry" else []
+        for frames in ([p for _, p in svc.live_frames], [msg.payload for msg in handler.published]):
+            assert [(p["runtime_state_revision"], p["is_processing"]) for p in frames] == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["busy", "stale", "pending", "other", "unavailable", "waiting"])
+    async def test_team_recovery_never_invents_idle(self, tmp_path, monkeypatch, case):
+        monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+        state = _team_idle_state()
+
+        class BusyClient(FakeAgentClient):
+            async def send_request_stream(self, envelope):
+                for revision, busy in [(2, False), (3, True)]:
+                    yield AgentResponseChunk(
+                        request_id=envelope.request_id, channel_id="web", is_complete=False,
+                        payload={"event_type": "chat.processing_status", "is_processing": busy,
+                                 "runtime_state_revision": revision},
+                    )
+
+            async def send_request(self, envelope):
+                self.unary_requests.append(envelope)
+                if case == "unavailable":
+                    raise ConnectionError("no metadata")
+                return SimpleNamespace(ok=True, payload={"runtime": {
+                    "session_id": "other" if case == "other" else state.exec_session_id,
+                    "revision": 3 if case == "stale" else 4,
+                    "is_processing": case == "busy", "recovery_pending": case == "pending",
+                    "execution_state": "waiting_for_control" if case == "waiting" else "succeeded",
+                }})
+
+        client = BusyClient()
+        handler = _RecordingNowaitHandler()
+        svc = _RecordingLiveScheduler(
+            store=CronJobStore(path=tmp_path / "cron_jobs.json"), agent_client=client, message_handler=handler,
+        )
+        _, ok = await svc.run_team_stream_job(
+            envelope=SimpleNamespace(request_id="req-web", channel="web", channel_context={}, params={}, user_id="owner"),
+            exec_session_id=state.exec_session_id, cron_meta={}, mode="team", timeout_seconds=1, state=state,
+        )
+        assert not ok
+        assert len(client.unary_requests) == 3
+        assert all(req.method == "session.get_metadata" for req in client.unary_requests)
+        assert [p["is_processing"] for _, p in svc.live_frames] == [True]
+        assert [msg.payload["is_processing"] for msg in handler.published] == [True]
+        assert not handler.nowait_published
 
     @pytest.mark.asyncio
     async def test_paused_team_stream_keeps_the_session_busy(self, tmp_path, monkeypatch):
@@ -4977,3 +5519,588 @@ class TestWorkspaceOwnershipFiltering:
             assert scheduler.local_job_ids == {job.id}
         finally:
             await scheduler.stop()
+
+
+@pytest.mark.asyncio
+async def test_reload_db_missing_time_backfill_write_outcomes(tmp_path, monkeypatch):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    job = await store.create_job(
+        name="db-job",
+        cron_expr="*/5 * * * *",
+        timezone="Asia/Shanghai",
+        description="db",
+        targets="web",
+        wake_offset_seconds=60,
+    )
+    gate_calls: list[str] = []
+    flag = Mock(side_effect=lambda: gate_calls.append("flag") or True)
+    monkeypatch.setattr("agent_gateway.cron.storage.db_schedule.should_use_db_schedule", flag)
+    original_list = store.list_jobs
+    list_calls = []
+
+    async def counted_list(*args, **kwargs):
+        list_calls.append(1)
+        return await original_list(*args, **kwargs)
+
+    monkeypatch.setattr(store, "list_jobs", counted_list)
+
+    for write_ok in (True, False):
+        writes: list[tuple[str, datetime]] = []
+
+        async def fake_update(job_id: str, push_dt: datetime) -> bool:
+            writes.append((job_id, push_dt))
+            return write_ok
+
+        monkeypatch.setattr(
+            "agent_gateway.cron.storage.db_schedule._update_next_run_at_only", fake_update
+        )
+        gate_calls.clear()
+        list_calls.clear()
+        svc = _make_scheduler(store)
+        await svc.reload()
+        assert len(writes) == 1 and writes[0][0] == job.id
+        push_dt = writes[0][1]
+        run_id = f"{job.id}:{int(push_dt.timestamp())}"
+        events = {
+            ev.kind: (at_ts, ev)
+            for at_ts, _, ev in svc.events
+            if ev.run_id == run_id
+        }
+        assert set(events) == {"wake", "push"}
+        assert events["wake"][0] == events["push"][0] - 60
+        assert gate_calls == ["flag"] and list_calls == [1]
+        stored_job = svc.jobs[job.id]
+        if write_ok:
+            assert stored_job.next_run_at == push_dt.timestamp()
+        else:
+            assert stored_job.next_run_at is None
+
+    # 已有可用时间时不触发 ensure，直接按现有 next_run_at 排期
+    existing_job = svc.jobs[job.id]
+    future_ts = time.time() + 600
+    existing_job.next_run_at = future_ts
+    ensure_spy = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        "agent_gateway.cron.storage.db_schedule.ensure_job_next_run_at", ensure_spy
+    )
+    push, wake, run_id = await svc.next_run_from_db(existing_job)
+    assert abs(push.timestamp() - future_ts) < 1e-3
+    assert abs(wake.timestamp() - (future_ts - 60)) < 1e-3
+    assert run_id == f"{job.id}:{int(future_ts)}" and ensure_spy.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_reload_db_empty_plan_keeps_due_event_without_expiry_write(tmp_path, monkeypatch):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    job = await store.create_job(
+        name="db-empty",
+        cron_expr="*/5 * * * *",
+        timezone="Asia/Shanghai",
+        description="db",
+        targets="web",
+    )
+    monkeypatch.setattr(
+        "agent_gateway.cron.storage.db_schedule.should_use_db_schedule", lambda: True
+    )
+    ensure_spy = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        "agent_gateway.cron.storage.db_schedule.ensure_job_next_run_at", ensure_spy
+    )
+    update_spy = AsyncMock(wraps=store.update_job)
+    monkeypatch.setattr(store, "update_job", update_spy)
+
+    svc = _make_scheduler(store)
+    loaded = (await store.list_jobs())[0]
+    assert await svc.next_run_from_db(loaded) == (None, None, "")
+
+    due = _Event(time.time() - 20, 5, "wake", job.id, f"{job.id}:due")
+    svc.enqueue_event(due)
+    await svc.reload()
+
+    assert ensure_spy.call_count == 2
+    assert len(svc.events) == 1 and svc.events[0][2] is due
+    assert svc.pending_wakes[due.run_id] is due
+    assert svc.jobs[job.id].enabled and not svc.jobs[job.id].expired
+    update_spy.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reload_maintains_wake_index_and_event_identity_across_reloads(tmp_path):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    job = await _create_one_job(store, name="keep", targets="web")
+    svc = _make_scheduler(store)
+    now_ts = time.time()
+    due_wake = _Event(now_ts - 60, 11, "wake", job.id, "keep-due-wake")
+    old_future = _Event(now_ts + 3600, 12, "wake", job.id, "old-future-wake")
+    keep_pu = _Event(now_ts + 30, 13, "push_update", job.id, "keep-pu")
+    ghost_wake = _Event(now_ts - 30, 14, "wake", "deleted-job", "ghost-wake")
+    ghost_pu = _Event(now_ts - 10, 15, "push_update", "deleted-job", "ghost-pu")
+    for ev in (due_wake, old_future, keep_pu, ghost_wake, ghost_pu):
+        svc.enqueue_event(ev)
+    svc._seq = 13
+    ghost_rid = "ghost-run-no-task"
+    svc.runs[ghost_rid] = CronRunState(
+        run_id=ghost_rid, job_id="deleted-job", wake_at_iso="", push_at_iso="", status="running"
+    )
+
+    for _ in range(2):
+        await svc.reload()
+        new_seqs = [seq for _, seq, ev in svc.events if ev not in (due_wake, keep_pu)]
+        assert new_seqs and min(new_seqs) > 13
+        wakes = [(at_ts, seq, ev) for at_ts, seq, ev in svc.events if ev.kind == "wake"]
+        wake_ids = [ev.run_id for _, _, ev in wakes]
+        assert set(svc.pending_wakes) == set(wake_ids)
+        assert len(wake_ids) == len(set(wake_ids))
+        for _, _, ev in wakes:
+            assert svc.pending_wakes[ev.run_id] is ev
+        remaining = {ev.run_id: (seq, ev) for _, seq, ev in svc.events}
+        assert remaining["keep-due-wake"][0] == 11
+        assert remaining["keep-due-wake"][1] is due_wake
+        assert remaining["keep-pu"][0] == 13
+        assert remaining["keep-pu"][1] is keep_pu
+        assert "old-future-wake" not in remaining
+        assert "ghost-wake" not in remaining and "ghost-pu" not in remaining
+        assert ghost_rid not in svc.runs
+
+
+@pytest.mark.asyncio
+async def test_reload_ghost_remote_cancel_tracked_without_blocking_reload(tmp_path, monkeypatch):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    await _create_one_job(store, name="alive", targets="web")
+    svc = _make_scheduler(store)
+    ghost_rid = "ghost-blocked-run"
+    ghost_state = CronRunState(
+        run_id=ghost_rid, job_id="deleted-job", wake_at_iso="", push_at_iso="", status="running"
+    )
+    svc.runs[ghost_rid] = ghost_state
+    run_task = asyncio.create_task(asyncio.sleep(30))
+    svc.run_tasks[ghost_rid] = run_task
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def blocked_cancel(_state):
+        started.set()
+        await gate.wait()
+
+    monkeypatch.setattr(svc, "_cancel_agent_session", blocked_cancel)
+    try:
+        await asyncio.wait_for(svc.reload(), timeout=2.0)
+        assert started.is_set() and not gate.is_set()
+        assert run_task.cancelling() > 0
+        assert ghost_rid not in svc.runs and ghost_rid not in svc.run_tasks
+        owned = list(svc.background_tasks)
+        assert len(owned) == 1 and owned[0].get_name() == "cron-ghost-cancel-deleted-job"
+        task = owned[0]
+        gate.set()
+        await asyncio.wait_for(task, timeout=2.0)
+        await asyncio.sleep(0)
+        assert task not in svc.background_tasks
+    finally:
+        gate.set()
+        if not run_task.done():
+            run_task.cancel()
+        for bg in list(svc.background_tasks):
+            if not bg.done():
+                bg.cancel()
+        await asyncio.gather(run_task, *svc.background_tasks, return_exceptions=True)
+
+
+def test_planning_pure_helpers_preserve_offset_and_due_filter():
+    base = datetime(2026, 12, 26, 12, 0, tzinfo=ZoneInfo("UTC"))
+    normal = SimpleNamespace(id="j1", mode=None, wake_offset_seconds=90)
+    tick = SimpleNamespace(id="j1", mode="proactive.tick", wake_offset_seconds=90)
+    negative = SimpleNamespace(id="j1", mode="work", wake_offset_seconds=-5)
+    assert scheduled_times(normal, base) == (
+        base, base - timedelta(seconds=90), f"j1:{int(base.timestamp())}"
+    )
+    assert scheduled_times(tick, base) == (base, base, f"j1:{int(base.timestamp())}")
+    assert scheduled_times(negative, base)[1] == base
+    ids = {"j1"}
+    now_ts = base.timestamp()
+    assert keep_due("wake", "j1", now_ts, ids, now_ts)
+    assert not keep_due("push_update", "j1", now_ts - 1, ids, now_ts)
+    assert not keep_due("push", "gone", now_ts - 1, ids, now_ts)
+    assert not keep_due("push", "j1", now_ts + 1, ids, now_ts)
+
+
+@pytest.mark.asyncio
+async def test_reload_shares_second_plan_time_and_keeps_moved_job_suppression(tmp_path, monkeypatch):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    jobs = [
+        await store.create_job(
+            name=f"job-{i}",
+            cron_expr="*/5 * * * *",
+            timezone="Asia/Shanghai",
+            description="t",
+            targets="web",
+            wake_offset_seconds=60,
+        )
+        for i in range(3)
+    ]
+    j1, j2, moved = jobs
+    t0 = time.time()
+    t1 = t0 + 0.5
+    scripted = [t0, t1]
+
+    def fake_now() -> float:
+        return scripted.pop(0) if scripted else t1
+
+    svc = _make_scheduler(store)
+    monkeypatch.setattr(svc, "_now_fn", fake_now)
+    monkeypatch.setattr(
+        svc, "_resolve_local_job_ids", AsyncMock(return_value={j1.id, j2.id})
+    )
+    flag_spy = Mock(return_value=False)
+    monkeypatch.setattr(
+        "agent_gateway.cron.storage.db_schedule.should_use_db_schedule", flag_spy
+    )
+    original_compute = svc._compute_next_run
+    planned_now_ts: list[float] = []
+    computed_jobs: list[str] = []
+
+    def wrapped_compute(job, *, now_ts):
+        computed_jobs.append(job.id)
+        planned_now_ts.append(now_ts)
+        return original_compute(job, now_ts=now_ts)
+
+    monkeypatch.setattr(svc, "_compute_next_run", wrapped_compute)
+    monkeypatch.setattr(
+        svc,
+        "_crash_recovery_skipped_runs",
+        {f"{moved.id}:old-run": moved.id, "deleted-run:1": "deleted-job"},
+    )
+    due = _Event(t0 - 10, 1, "wake", j1.id, "due-before-reload")
+    svc.enqueue_event(due)
+
+    with patch("agent_gateway.cron.scheduler.keep_due", wraps=keep_due) as keep_due_spy:
+        await svc.reload()
+
+    assert keep_due_spy.called
+    assert all(call.args[4] == t0 for call in keep_due_spy.call_args_list)
+    assert set(computed_jobs) == {j1.id, j2.id} and len(computed_jobs) == 2
+    assert len(planned_now_ts) == 2 and set(planned_now_ts) == {t1}
+    assert flag_spy.call_count == 1
+    assert f"{moved.id}:old-run" in svc.crash_skipped_runs
+    assert "deleted-run:1" not in svc.crash_skipped_runs
+    assert svc.pending_wakes[due.run_id] is due
+
+
+@pytest.mark.asyncio
+async def test_push_update_ownership_retry_uses_fresh_state_and_skips_recheck(tmp_path, monkeypatch):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    job = await _create_one_job(store, user_id="alice", targets="web")
+    clock = 1_700_000_000.0
+
+    for mode in ("replaced_final", "still_pending", "other_owner"):
+        svc = _make_scheduler(store, now_fn=lambda: clock)
+        svc.jobs[job.id] = job
+        run_id = f"{job.id}:1700000000"
+        state = CronRunState(
+            run_id=run_id,
+            job_id=job.id,
+            wake_at_iso="",
+            push_at_iso="",
+            exec_user_id="alice",
+            status="succeeded",
+            result_text="done",
+            pushed_final=False,
+        )
+        svc.runs[run_id] = state
+        ev = _Event(clock - 10, 1, "push_update", job.id, run_id)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def fake_owner_allowed(_owner, _mode=mode):
+            if _mode == "other_owner":
+                return False
+            entered.set()
+            await release.wait()
+            return None
+
+        store_get = AsyncMock(wraps=store.get_job)
+        schedule_spy = Mock(wraps=svc._schedule_event)
+        push_allowed = Mock(return_value=True)
+        on_push_update = AsyncMock()
+        monkeypatch.setattr(svc, "_workspace_owner_allowed", fake_owner_allowed)
+        monkeypatch.setattr(svc._store, "get_job", store_get)
+        monkeypatch.setattr(svc, "_schedule_event", schedule_spy)
+        monkeypatch.setattr(svc, "_push_allowed", push_allowed)
+        monkeypatch.setattr(svc, "_on_push_update", on_push_update)
+
+        task = asyncio.create_task(svc.handle_event(ev))
+        if mode == "other_owner":
+            await asyncio.wait_for(task, timeout=1)
+        else:
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            if mode == "replaced_final":
+                svc.runs[run_id] = replace(state, pushed_final=True)
+            release.set()
+            await asyncio.wait_for(task, timeout=1)
+
+        expected_retries = 1 if mode == "still_pending" else 0
+        assert schedule_spy.call_count == expected_retries
+        assert store_get.await_count == 0
+        assert push_allowed.call_count == 0
+        assert on_push_update.await_count == 0
+        assert len(svc.events) == expected_retries
+        if expected_retries:
+            at_dt, kind, job_id, retried_run_id = schedule_spy.call_args.args
+            assert (kind, job_id, retried_run_id) == ("push_update", job.id, run_id)
+            assert at_dt.timestamp() - clock == pytest.approx(
+                    svc._workspace_ownership_refresh_interval, rel=0, abs=1e-6
+                )
+
+
+@pytest.mark.asyncio
+async def test_wake_recheck_uses_first_loaded_job_and_reloads_when_deleted(tmp_path, monkeypatch):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    job = await _create_one_job(store, targets="web")
+    ev = _Event(time.time(), 1, "wake", job.id, f"{job.id}:1700000000")
+
+    for second_read in (replace(job, enabled=False), None):
+        svc = _make_scheduler(store)
+        store_get = AsyncMock(side_effect=[job, second_read])
+        claim = AsyncMock(return_value=True)
+        on_wake = AsyncMock()
+        reload_mock = AsyncMock()
+        monkeypatch.setattr(svc._store, "get_job", store_get)
+        monkeypatch.setattr(svc, "_claim_wake", claim)
+        monkeypatch.setattr(svc, "_on_wake", on_wake)
+        monkeypatch.setattr(svc, "reload", reload_mock)
+
+        await svc.handle_event(ev)
+
+        assert store_get.await_count == 2
+        if second_read is not None:
+            assert claim.await_count == 1
+            claim_args = claim.await_args
+            assert claim_args is not None
+            claimed_job = claim_args.args[0]
+            assert claimed_job is job and claimed_job.enabled is True
+            assert on_wake.await_count == 1
+            assert reload_mock.await_count == 0
+        else:
+            assert claim.await_count == 0
+            assert on_wake.await_count == 0
+            assert reload_mock.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_push_update_rebuilds_route_without_recheck_and_respects_push_gate(tmp_path, monkeypatch):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    job = await _create_one_job(store, name="store-name", user_id="alice", targets="web")
+    svc = _make_scheduler(store)
+    run_id = f"{job.id}:1700000000"
+    state = CronRunState(
+        run_id=run_id,
+        job_id=job.id,
+        wake_at_iso="",
+        push_at_iso="",
+        job_name="state-name",
+        targets="web",
+        timezone=job.timezone,
+        exec_user_id="alice",
+        result_text="done",
+    )
+    svc.runs[run_id] = state
+    ev = _Event(time.time(), 1, "push_update", job.id, run_id)
+    proj_allowed = AsyncMock(return_value=True)
+    on_push_update = AsyncMock()
+    push_allowed = Mock(return_value=False)
+    monkeypatch.setattr(svc, "project_execution_allowed", proj_allowed)
+    monkeypatch.setattr(svc, "_on_push_update", on_push_update)
+    monkeypatch.setattr(svc, "_push_allowed", push_allowed)
+
+    for allowed in (False, True):
+        push_allowed.reset_mock()
+        on_push_update.reset_mock()
+        push_allowed.return_value = allowed
+        store_get = AsyncMock(side_effect=[None, job])
+        monkeypatch.setattr(svc._store, "get_job", store_get)
+
+        await svc.handle_event(ev)
+
+        push_allowed.assert_called_once_with(run_id)
+        assert store_get.await_count == 2
+        assert proj_allowed.await_count == 0
+        assert svc.runs[run_id] is state
+        if allowed:
+            on_push_update.assert_awaited_once()
+            update_args = on_push_update.await_args
+            assert update_args is not None
+            rebuilt_job = update_args.args[0]
+            assert rebuilt_job.id == job.id and rebuilt_job.enabled is False
+            assert rebuilt_job.name == "state-name"
+        else:
+            on_push_update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_local_following_expiry_fields_and_write_failure_no_requeue(tmp_path, monkeypatch, caplog):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    target_ts = 1_700_000_000.0
+
+    for ev_kind, is_tick in (("push", False), ("wake", True)):
+        job = await _create_one_job(
+            store, name=f"exp-{ev_kind}", mode="proactive.tick" if is_tick else None, targets="web"
+        )
+        stage = ["compute"]
+        compute_now_args = []
+
+        def now_fn():
+            return target_ts - 1 if stage[0] == "compute" else target_ts
+
+        def fake_compute(j, *, now_ts):
+            compute_now_args.append(now_ts)
+            stage[0] = "compare"
+            return (
+                datetime.fromtimestamp(target_ts, tz=ZoneInfo("UTC")),
+                datetime.fromtimestamp(target_ts - 60, tz=ZoneInfo("UTC")),
+                f"{j.id}:{int(target_ts)}",
+            )
+
+        svc = _make_scheduler(store, now_fn=now_fn)
+        svc.jobs[job.id] = job
+        update_job = AsyncMock(side_effect=RuntimeError("expire write boom"))
+        monkeypatch.setattr(svc, "_compute_next_run", fake_compute)
+        monkeypatch.setattr(svc._store, "update_job", update_job)
+        monkeypatch.setattr(svc, "_on_push", AsyncMock())
+        monkeypatch.setattr(svc, "_claim_wake", AsyncMock(return_value=True))
+        monkeypatch.setattr(svc, "_push_allowed", Mock(return_value=True))
+        caplog.clear()
+
+        run_id = f"{job.id}:{int(target_ts)}"
+        await svc.handle_event(_Event(target_ts, 1, ev_kind, job.id, run_id))
+
+        assert compute_now_args == [target_ts - 1]
+        assert svc.events == []
+        if is_tick:
+            update_job.assert_awaited_once_with(job.id, {"expired": True})
+            assert job.expired is True and job.enabled is True
+            assert any("proactive.tick" in r.getMessage() for r in caplog.records)
+        else:
+            update_job.assert_awaited_once_with(job.id, {"enabled": False, "expired": True})
+            assert job.expired is True and job.enabled is False
+            assert any("after push" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_db_following_reload_exception_propagates(tmp_path, monkeypatch):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+
+    for kind in ("push", "wake"):
+        job = await _create_one_job(
+            store, name=f"db-{kind}", mode="proactive.tick" if kind == "wake" else None, targets="web"
+        )
+        svc = _make_scheduler(store)
+        svc.jobs[job.id] = job
+        boom = RuntimeError("db reload failed")
+        reload_mock = AsyncMock(side_effect=boom)
+        monkeypatch.setattr(svc, "_use_db_schedule", lambda: True)
+        monkeypatch.setattr(svc, "reload", reload_mock)
+        monkeypatch.setattr(svc, "_on_push", AsyncMock())
+        monkeypatch.setattr(svc, "_claim_wake", AsyncMock(return_value=True))
+        monkeypatch.setattr(svc, "_push_allowed", Mock(return_value=True))
+
+        run_id = f"{job.id}:1700000000"
+        with pytest.raises(RuntimeError, match="db reload failed") as exc_info:
+            await svc.handle_event(_Event(1700000000, 1, kind, job.id, run_id))
+
+        assert exc_info.value is boom
+        assert reload_mock.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_schedule_following_future_enqueues_wake_then_push_with_two_reads(tmp_path, monkeypatch):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    job = await _create_one_job(store, targets="web")
+    vals = []
+    now_reads = []
+    enqueue_read_counts = []
+    enqueued_kinds = []
+    compute_now_args = []
+    push_dt = datetime.fromtimestamp(1005.0, tz=ZoneInfo("UTC"))
+    wake_dt = datetime.fromtimestamp(945.0, tz=ZoneInfo("UTC"))
+
+    def now_fn():
+        value = vals.pop(0) if vals else 1004.0
+        now_reads.append(value)
+        return value
+
+    def fake_compute(j, *, now_ts):
+        compute_now_args.append(now_ts)
+        return push_dt, wake_dt, f"{j.id}:1005"
+
+    svc = _make_scheduler(store, now_fn=now_fn)
+    real_schedule = svc._schedule_event
+
+    def tracking_schedule(at_dt, kind, job_id, run_id):
+        enqueue_read_counts.append(len(now_reads))
+        enqueued_kinds.append(kind)
+        return real_schedule(at_dt, kind, job_id, run_id)
+
+    monkeypatch.setattr(svc, "_use_db_schedule", lambda: False)
+    monkeypatch.setattr(svc, "_compute_next_run", fake_compute)
+    monkeypatch.setattr(svc, "_schedule_event", tracking_schedule)
+
+    now_reads.clear()
+    vals.extend([1000.0, 1004.0])
+    await svc._schedule_following(job)
+
+    assert compute_now_args == [1000.0]
+    assert now_reads[:2] == [1000.0, 1004.0]
+    assert enqueued_kinds == ["wake", "push"]
+    assert min(enqueue_read_counts) >= 2
+
+
+@pytest.mark.asyncio
+async def test_following_helper_called_once_only_at_expected_triggers(tmp_path, monkeypatch):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    cases = [
+        ("push", None, True, False, 1),
+        ("push", "manual", True, False, 1),
+        ("push", None, False, False, 0),
+        ("push", None, True, True, 0),
+        ("wake", "proactive.tick", True, False, 1),
+        ("push", "proactive.tick", True, False, 0),
+        ("push_update", None, True, False, 0),
+    ]
+
+    for ev_kind, mode, gate_ok, del_after, expected in cases:
+        job = await _create_one_job(
+            store, name=f"c-{ev_kind}-{mode}-{del_after}", mode=None if mode == "manual" else mode, targets="web"
+        )
+        job.delete_after_run = del_after
+        svc = _make_scheduler(store)
+        svc.jobs[job.id] = job
+        run_id = f"{job.id}:1700000000"
+        if mode == "manual":
+            svc.runs[run_id] = CronRunState(
+                run_id=run_id, job_id=job.id, wake_at_iso="", push_at_iso="", manually_triggered=True
+            )
+        follow_mock = AsyncMock()
+        monkeypatch.setattr(svc, "_schedule_following", follow_mock)
+        monkeypatch.setattr(svc, "_use_db_schedule", lambda: False)
+        monkeypatch.setattr(svc, "_on_push", AsyncMock())
+        monkeypatch.setattr(svc, "_on_push_update", AsyncMock())
+        monkeypatch.setattr(svc, "_claim_wake", AsyncMock(return_value=True))
+        monkeypatch.setattr(svc, "_push_allowed", Mock(return_value=gate_ok))
+
+        await svc.handle_event(_Event(1700000000, 1, ev_kind, job.id, run_id))
+
+        assert follow_mock.await_count == expected, (ev_kind, mode, gate_ok, del_after)
+        if del_after:
+            assert job.expired is True and job.enabled is False
+
+    job = await _create_one_job(store, name="db-normal", targets="web")
+    svc = _make_scheduler(store)
+    svc.jobs[job.id] = job
+    reload_mock = AsyncMock()
+    monkeypatch.setattr(svc, "_use_db_schedule", lambda: True)
+    monkeypatch.setattr(svc, "reload", reload_mock)
+    monkeypatch.setattr(svc, "_on_push", AsyncMock())
+    monkeypatch.setattr(svc, "_push_allowed", Mock(return_value=True))
+
+    await svc.handle_event(_Event(1700000000, 1, "push", job.id, f"{job.id}:1700000000"))
+
+    assert reload_mock.await_count == 1

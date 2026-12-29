@@ -85,6 +85,7 @@ _ROUTE_ROWS: tuple[tuple[str, str, str], ...] = (
     ("chat.swarmflow_reply", "POST", "/chat/{session_id}/actions/swarmflow-reply"),
     ("command.session", "POST", "/sessions/{session_id}/commands"),
     ("command.compact", "POST", "/sessions/{session_id}/commands/compact"),
+    ("command.compact.status", "GET", "/sessions/{session_id}/commands/compact/{operation_id}"),
     ("command.compact_partial", "POST", "/sessions/{session_id}/commands/compact-partial"),
     ("command.model", "POST", "/sessions/{session_id}/commands/model"),
     ("command.mcp", "POST", "/sessions/{session_id}/commands/mcp"),
@@ -224,6 +225,7 @@ _ROUTE_ROWS: tuple[tuple[str, str, str], ...] = (
     # assets.stage_local 有意不声明：桌面本机路径暂存为 WS 专用入口。
     ("assets.export", "POST", "/assets/export"),
     ("assets.import", "POST", "/assets/import"),
+    ("assets.stage_url", "POST", "/assets/actions/stage-url"),
     ("schedule.check_config", "GET", "/schedule/config"),
     ("schedule.update_config", "PATCH", "/schedule/config"),
     ("schedule.list", "GET", "/schedule/tasks"),
@@ -261,7 +263,6 @@ _ROUTE_ROWS: tuple[tuple[str, str, str], ...] = (
     ("permissions.file_guard.workspace.access.get", "GET", "/permissions/file-guard/workspace/access"),
     ("permissions.file_guard.workspace.access.set", "PUT", "/permissions/file-guard/workspace/access"),
     ("config.cache_clear", "POST", "/config/actions/cache-clear"),
-    ("hub.expert_packages.catalog", "GET", "/hub/expert-packages/catalog"),
     ("agent.reload_config", "POST", "/config/actions/agent-reload"),
     ("sync_agents_configs", "POST", "/config/actions/sync-agents"),
     ("agent.prewarm_sync", "POST", "/config/actions/prewarm-sync"),
@@ -318,6 +319,7 @@ _ROUTE_ROWS: tuple[tuple[str, str, str], ...] = (
     ("workspace.entries.delete", "DELETE", "/workspace/entries"),
     ("workspace.preview", "GET", "/workspace/preview"),
     ("workspace.download", "GET", "/workspace/download"),
+    ("workspace.quota_policy.refresh", "POST", "/workspace/quota-policies/refresh"),
     # 项目数据在 AgentServer 的 ProjectAdapter 里。路径与北向 Gateway 路由一致。
     # 固定路径要排在 {project_id} 前面，避免被路径参数抢走。
     ("project.list", "GET", "/projects"),
@@ -399,7 +401,7 @@ def identity_headers(envelope: E2AEnvelope, *, accept: str) -> dict[str, str]:
     - ``channel_context.targets`` → ``X-Cron-Targets`` → ``metadata["targets"]``
     - ``channel_context.cron`` → ``X-Cron-Meta`` → ``metadata["cron"]``
 
-    企业版另附 ``X-Jiuwenswarm-Package-Allowlist``。值来自发送前读到的库行，
+    企业版另附 ``X-Jiuwenswarm-Expert-Packages``。值来自发送前按模板展开并绑定的专家包，
     不采用 ``channel_context`` 里客户端自带的名单。
 
     ``gateway_id`` 仅透传保留；Agent 业务（如企业配置 ``RoutingContext``）当前不消费。
@@ -502,6 +504,20 @@ def _attach_package_allowlist_header(headers: dict[str, str]) -> None:
     attach_expert_packages_header(headers)
 
 
+# team.list 目录态（TeamPanel）：params 无业务 session_id。会话选择器仍走
+# /sessions/{session_id}/teams（复用 REST_ROUTES 里的路径，避免两处维护）。
+_TEAM_LIST_CATALOG_ROUTE: tuple[str, str] = ("GET", "/teams")
+_TEAM_LIST_SESSION_ROUTE: tuple[str, str] = REST_ROUTES["team.list"]
+
+# 无 {session_id} 占位符的 team.* 路由（/teams、/teams/{team_name}、
+# /teams/templates、/teams/bindings、/teams/actions/* 等）：前端团队面板
+# 发起这些请求时携带的当前 UI 亲和会话号（信封顶层 session_id）可能指向
+# 已删除的共享会话；回填进 query/body 会被 AgentServer 团队控制面的会话
+# 存活 guard 当成显式业务 session_id 误拦（"session was permanently deleted"，
+# 毫秒级拒绝且不触碰 runtime）。这里仅阻断信封回填：params 显式携带的
+# 业务 session_id 原样保留。
+
+
 def declared_http_routes() -> tuple[tuple[str, str, str], ...]:
     """本仓声明的南向网址清单：``(方法名, 动词, 路径)``。
 
@@ -512,6 +528,8 @@ def declared_http_routes() -> tuple[tuple[str, str, str], ...]:
     同一条网址的别名方法取先声明的规范名（键序即优先级）。
     """
     chosen: dict[tuple[str, str], str] = {}
+    # 目录态与会话态两条 URL 都要挂上；表里的 team.list 只保留会话路径。
+    chosen.setdefault(_TEAM_LIST_CATALOG_ROUTE, "team.list")
     for method, (verb, path) in REST_ROUTES.items():
         key = (verb, path)
         if key not in chosen:
@@ -522,12 +540,21 @@ def declared_http_routes() -> tuple[tuple[str, str, str], ...]:
     return tuple((method, verb, path) for (verb, path), method in chosen.items())
 
 
-def _lookup_route(method: str, *, is_stream: bool) -> tuple[str, str]:
+def _lookup_route(
+    method: str,
+    *,
+    is_stream: bool,
+    params: Mapping[str, Any] | None = None,
+) -> tuple[str, str]:
     if method in {"chat.send", "chat.resume"}:
         path = "/chat/completions" if method == "chat.send" else "/chat/resume"
         return "POST", path
     if method == "history.get" and is_stream:
         return "GET", "/sessions/{session_id}/history/stream"
+    if method == "team.list":
+        # 业务 params 有 session_id → 会话选择器；否则目录态（勿用信封亲和号分路）。
+        sid = str((params or {}).get("session_id") or "").strip()
+        return _TEAM_LIST_SESSION_ROUTE if sid else _TEAM_LIST_CATALOG_ROUTE
     found = None
     if method not in TEAM_CONTROL_METHODS or is_enterprise():
         found = REST_ROUTES.get(method) or _enterprise_pod_route(method)
@@ -607,12 +634,30 @@ def assemble_rest_request(envelope: E2AEnvelope, *, base_url: str) -> AssembledR
     if not method:
         raise RestAssemblyError("envelope.method 为空，无法组装 REST")
 
-    verb, template = _lookup_route(method, is_stream=bool(envelope.is_stream))
     values: dict[str, Any] = dict(envelope.params or {})
+    verb, template = _lookup_route(
+        method,
+        is_stream=bool(envelope.is_stream),
+        params=values,
+    )
+    is_team_list_catalog = (
+        method == "team.list" and template == _TEAM_LIST_CATALOG_ROUTE[1]
+    )
     if method in _METHODS_WITHOUT_PARAM_SESSION_ID:
         # 勿 setdefault 信封 session_id；并剥掉 params 里误带的客户端临时 id。
         values.pop("session_id", None)
+    elif is_team_list_catalog:
+        # 目录态不带业务会话号：清掉空串/空白等占位值，也不回填信封亲和号。
+        values.pop("session_id", None)
+    elif method.startswith("team.") and "{session_id}" not in template:
+        # 无 {session_id} 占位符的 team.* 路由：信封亲和号不回填进 query/body
+        # （params 显式业务 session_id 保留原值）。X-Session-Id 头仍由
+        # identity_headers 透传，AgentServer 侧信封 session_id 供日志与
+        # 内部路由使用。
+        pass
     elif envelope.session_id and not values.get("session_id"):
+        # 仅目录态 team.list 与无 {session_id} 占位符的 team.* 路由例外；
+        # 其余路由保持原有信封回填行为（含无占位符路由）。
         values["session_id"] = envelope.session_id
     if method == "project.lifecycle" and (
         values.get("events") or values.get("inventory")
@@ -629,6 +674,9 @@ def assemble_rest_request(envelope: E2AEnvelope, *, base_url: str) -> AssembledR
 
     accept = "text/event-stream" if envelope.is_stream else "application/json"
     headers = identity_headers(envelope, accept=accept)
+    if is_team_list_catalog:
+        # 目录态不把信封亲和号透传给 AgentServer；信封自身仍留给网关内部路由。
+        headers.pop("X-Session-Id", None)
     if (
         method in ASSET_PUBLISH_PATHS
         and (envelope.channel_context or {}).get("transport") == "web-http"

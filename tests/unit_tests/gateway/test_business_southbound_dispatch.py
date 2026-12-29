@@ -10,15 +10,22 @@ import pytest
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 
+from agent_gateway.extensions.adx.router_client import AdxRouterClient
 from agent_gateway.extensions_v2.business_models import EventStreamResult, Rejected, UnaryResult
 from agent_gateway.extensions_v2.business_streams import wrap_stream
 from agent_gateway.southbound import client as client_module
-from agent_gateway.southbound.orchestration.delegated.router import DelegatedRouter
-from agent_gateway.southbound.orchestration.managed.router import ManagedRouter
+from agent_gateway.southbound.orchestration.delegated.client import DelegatedAgentClient
+from agent_gateway.southbound.orchestration.managed.client import ManagedAgentClient
 from agent_gateway.southbound.orchestration.static.client import StaticAgentClient
 
 
-CLIENTS = (StaticAgentClient, ManagedRouter, DelegatedRouter)
+CLIENTS = (StaticAgentClient, ManagedAgentClient, AdxRouterClient, DelegatedAgentClient)
+
+
+def test_only_orchestration_clients_require_native_dispatch_methods():
+    native = {"_send_request_native", "_send_request_stream_native"}
+    assert native <= client_module.SouthboundAgentClient.__abstractmethods__
+    assert native.isdisjoint(client_module.AgentServerClient.__abstractmethods__)
 
 
 def envelope():
@@ -345,7 +352,7 @@ async def test_native_rejects_unapplied_dispatch_overrides(monkeypatch, client_t
 
 
 async def test_delegated_retry_dispatches_once(monkeypatch):
-    client = object.__new__(DelegatedRouter)
+    client = object.__new__(DelegatedAgentClient)
     client._connected = True
     client._authorize = AsyncMock(return_value=("group", "bot", "user"))
 
@@ -353,7 +360,9 @@ async def test_delegated_retry_dispatches_once(monkeypatch):
         return None
 
     client._prepare_envelope = prepare_envelope
-    client._route_with_retry = AsyncMock(side_effect=[("http://one", "r1"), ("http://two", "r2")])
+    client._pod_router = SimpleNamespace(
+        resolve=AsyncMock(side_effect=[("http://one", "r1"), ("http://two", "r2")]),
+    )
     client._ensure_pod_push = AsyncMock()
     client._touch_quiet = AsyncMock()
     client._rebind_after_create = AsyncMock()

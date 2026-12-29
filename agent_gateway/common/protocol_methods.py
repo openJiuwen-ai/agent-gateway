@@ -50,15 +50,17 @@ def ensure_team_control_req_methods() -> None:
         _ensure_req_method(name, value)
 
 
-def register_edition_req_methods() -> None:
+def register_edition_req_methods(*, enterprise: bool | None = None) -> None:
     """按当前 edition 补齐协议包缺失的方法成员。
 
     必须在 dotenv 已加载之后调用（``JIUWENSWARM_EDITION`` 决定企业版语义），
     因此由启动流程（``apply_group_environment`` 之后）显式触发，不在 import 期执行。
     """
-    from agent_gateway.enterprise.edition import is_enterprise
+    if enterprise is None:
+        from agent_gateway.enterprise.edition import is_enterprise
 
-    if is_enterprise():
+        enterprise = is_enterprise()
+    if enterprise:
         ensure_team_control_req_methods()
 
 
@@ -90,11 +92,13 @@ _ensure_req_method("TRAJECTORY_BLOB_CLOSE", "trajectory.blob.close")
 _ensure_req_method("FILE_READ_UPLOAD_CHUNK", "file.read_upload_chunk")
 _ensure_req_method("SKILLS_UPLOAD_STAGE", SKILL_UPLOAD_STAGE)
 _ensure_req_method("SKILLS_UPLOAD_FINALIZE", SKILL_UPLOAD_FINALIZE)
+_ensure_req_method("ASSETS_STAGE_URL", "assets.stage_url")
 _ensure_req_method("WORKSPACE_TREE", "workspace.tree")
 _ensure_req_method("WORKSPACE_PREVIEW", "workspace.preview")
 _ensure_req_method("WORKSPACE_USAGE", "workspace.usage")
 _ensure_req_method("WORKSPACE_ENTRIES_DELETE", "workspace.entries.delete")
 _ensure_req_method("WORKSPACE_DOWNLOAD", "workspace.download")
+_ensure_req_method("WORKSPACE_QUOTA_POLICY_REFRESH", "workspace.quota_policy.refresh")
 _ensure_req_method("VIDEO_CONVERSATION_APPEND", "video.conversation.append")
 # 企业技能广场 / 技能源 SPI：与 Agent 侧 message.py 对齐。缺失时 HTTP
 # /skills/sources* 会在 Gateway 被映射成 skills.source.* 后直接 METHOD_NOT_FOUND。
@@ -106,3 +110,9 @@ _ensure_req_method("SKILLS_UPDATE", "skills.update")
 # 企业连接器广场多源：与 Agent 侧 message.py 的 MCP_SOURCES_PROVIDERS 对齐。
 # 缺失时 mcp.sources.providers 在转发门禁被 METHOD_NOT_FOUND，前端显示「加载连接器源失败」。
 _ensure_req_method("MCP_SOURCES_PROVIDERS", "mcp.sources.providers")
+# /compact 异步任务状态查询：与 Agent 侧 message.py 的 COMMAND_COMPACT_STATUS 对齐。
+# 缺失时 command.compact.status 在转发门禁被 METHOD_NOT_FOUND，前端轮询拿不到结果。
+_ensure_req_method("COMMAND_COMPACT_STATUS", "command.compact.status")
+# 专家团编辑：与 Agent 侧 message.py 的 AGENT_GROUPS_UPDATE 对齐（协议包尚未发布）。
+# 缺失时 agent_groups.update 在转发门禁被 METHOD_NOT_FOUND，企业 web/TUI 无法保存团编辑。
+_ensure_req_method("AGENT_GROUPS_UPDATE", "agent_groups.update")

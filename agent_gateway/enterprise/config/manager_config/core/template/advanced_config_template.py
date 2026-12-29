@@ -22,9 +22,11 @@ from ...schemas.advanced_config_fields import (
 from ...schemas.template_schemas import AdvancedConfigTemplateUpdateRequest
 from .persistence import (
     apply_template_update,
-    delete_template_row,
+    create_template_via_service,
+    delete_template_via_service,
+    finish_template_update,
     get_template_row,
-    upsert_template_row,
+    prepare_template_update,
 )
 from .template_id import normalize_template_id
 
@@ -97,42 +99,21 @@ class AdvancedConfigTemplateService:
         if name_raw is None or not str(name_raw).strip():
             raise ValueError("advanced_config_templates.create requires template_name")
         repo = require_enterprise_repository(_TABLE)
-        await upsert_template_row(
+        return await create_template_via_service(
             repo,
-            template.get("template_id"),
-            lambda now: _build_row_from_template(template, now=now),
+            template,
+            build_row=_build_row_from_template,
+            logger=logger,
         )
-        result = {"template_id": normalize_template_id(template.get("template_id"))}
-        logger.info(
-            "[ManagerConfigReceiver] advanced_config_templates create template_id=%s",
-            result["template_id"],
-        )
-        return result
 
     async def update(self, template_id: str, updates: dict[str, Any]) -> None:
-        if template_id is None:
-            raise ValueError("advanced_config_templates.update requires template_id")
-        if not isinstance(updates, dict) or not updates:
-            raise ValueError("advanced_config_templates.update requires non-empty updates")
-        req = AdvancedConfigTemplateUpdateRequest.model_validate(updates)
-        tid = normalize_template_id(template_id)
+        tid, req = prepare_template_update(
+            _TABLE, template_id, updates, AdvancedConfigTemplateUpdateRequest.model_validate,
+        )
         repo = require_enterprise_repository(_TABLE)
         existing = await get_template_row(repo, tid)
         row = await update_advanced_config_template(repo, tid, req, existing=existing)
-        if row is None:
-            raise ValueError(f"advanced config template template_id={tid!r} not found")
-        logger.info(
-            "[ManagerConfigReceiver] advanced_config_templates update template_id=%s",
-            tid,
-        )
+        finish_template_update(_TABLE, tid, row, logger=logger)
 
     async def delete(self, template_id: str) -> None:
-        if template_id is None:
-            raise ValueError("advanced_config_templates.delete requires template_id")
-        tid = normalize_template_id(template_id)
-        repo = require_enterprise_repository(_TABLE)
-        await delete_template_row(repo, tid)
-        logger.info(
-            "[ManagerConfigReceiver] advanced_config_templates delete template_id=%s",
-            tid,
-        )
+        await delete_template_via_service(_TABLE, template_id, logger=logger)

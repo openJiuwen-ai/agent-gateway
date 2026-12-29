@@ -73,20 +73,40 @@ async def install_gateway_extensions(
             return None
         try:
             await assembly.runtime.start()
-        except Exception:  # noqa: BLE001 - extensions must not block the Gateway
-            logger.exception("[GatewayExtensions] assembly failed; extension features are unavailable")
-            await assembly.runtime.shutdown()
-            return None
-        _hook_disconnect(channel)
-        _ASSEMBLY = assembly
-        try:
-            from agent_gateway.extensions_v2.management.local_cli import start_local_cli
+            _hook_disconnect(channel)
+            _ASSEMBLY = assembly
+            try:
+                from agent_gateway.extensions_v2.management.local_cli import start_local_cli
 
-            _LOCAL_CLI = await start_local_cli(assembly.runtime)
-        except Exception:  # noqa: BLE001 - CLI unavailability must not disable the Gateway
-            logger.exception("[GatewayExtensions] local CLI unavailable")
+                _LOCAL_CLI = await start_local_cli(assembly.runtime)
+            except Exception:  # noqa: BLE001 - CLI unavailability must not disable the Gateway
+                logger.exception("[GatewayExtensions] local CLI unavailable")
+        except (Exception, asyncio.CancelledError) as exc:
+            # The channel takes ownership only after installation returns.
+            _ASSEMBLY = None
+            cancelled = exc if isinstance(exc, asyncio.CancelledError) else None
+            if cancelled is None:
+                logger.exception("[GatewayExtensions] assembly failed; extension features are unavailable")
+            await _rollback_install(assembly.runtime, cancelled)
+            return None
         logger.info("[GatewayExtensions] assembly ready")
         return assembly
+
+
+async def _rollback_install(runtime: GatewayRuntime, cancelled: asyncio.CancelledError | None) -> None:
+    """Keep the assembly lock until shutdown finishes, even on repeated cancellation."""
+    closing = asyncio.gather(runtime.shutdown(), return_exceptions=True)
+    while not closing.done():
+        try:
+            await asyncio.shield(closing)
+        except asyncio.CancelledError as exc:
+            if cancelled is None:
+                cancelled = exc
+    (error,) = closing.result()
+    if isinstance(error, BaseException):
+        logger.warning("[GatewayExtensions] install rollback failed", exc_info=error)
+    if cancelled is not None:
+        raise cancelled
 
 
 async def shutdown_gateway_extensions() -> None:

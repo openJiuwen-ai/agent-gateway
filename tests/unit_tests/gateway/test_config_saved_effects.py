@@ -286,7 +286,6 @@ assert 'agent_gateway.channel_manager.web.app_web_handlers' not in sys.modules
 async def test_personal_registered_config_routes_only_to_as(effects, monkeypatch, channel_id, method, params):
     from agent_gateway.channel_manager.tui.tui_connect import CliHandlersBindParams, register_cli_handlers
     from agent_gateway.channel_manager.web.app_web_handlers import WebHandlersBindParams, _register_web_handlers
-    from agent_gateway.routing.agent_client import WebSocketAgentServerClient
 
     class Channel:
         def __init__(self):
@@ -310,11 +309,9 @@ async def test_personal_registered_config_routes_only_to_as(effects, monkeypatch
             self.responses.append(response)
 
     monkeypatch.setattr('agent_gateway.enterprise.is_enterprise', lambda: False)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({'payload': {'readiness': 'AGENT_READY'}})
     response = {'updated': ['permissions_enabled'], 'applied_without_restart': True}
     send = AsyncMock(return_value=SimpleNamespace(ok=True, payload=response))
-    monkeypatch.setattr(client, 'send_request', send)
+    client = SimpleNamespace(server_ready=True, agent_ready=True, shared_directory_layout=True, send_request=send)
     channel = Channel()
     if channel_id == 'web':
         _register_web_handlers(WebHandlersBindParams(

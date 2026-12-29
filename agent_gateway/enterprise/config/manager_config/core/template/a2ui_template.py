@@ -15,18 +15,22 @@ from agent_gateway.config.enterprise.tables.template_models import (
 from ...infrastructure.repository_access import require_enterprise_repository
 from ...schemas.a2ui_fields import (
     A2UI_BOOL_FIELDS,
+    A2UI_FIXED_INTERNAL_SWITCHES,
     DEFAULT_A2UI_PROTOCOL_VERSION,
     DEFAULT_A2UI_SWITCHES,
     normalize_a2ui_protocol_version,
     normalize_a2ui_switches,
+    pin_fixed_a2ui_switches,
     validate_a2ui_data,
 )
 from ...schemas.template_schemas import A2UITemplateUpdateRequest
 from .persistence import (
     apply_template_update,
-    delete_template_row,
+    create_template_via_service,
+    delete_template_via_service,
+    finish_template_update,
     get_template_row,
-    upsert_template_row,
+    prepare_template_update,
 )
 from .template_id import normalize_template_id
 
@@ -61,6 +65,11 @@ async def update_a2ui_template(
         if "data" in updates:
             updates["data"] = validate_a2ui_data(updates["data"])
 
+        # 改名等无关更新不能塞入内部开关，否则会破坏共享更新契约。
+        # 仅当请求显式带上这两项时，才回写成固定默认值。
+        if any(key in updates for key in A2UI_FIXED_INTERNAL_SWITCHES):
+            pin_fixed_a2ui_switches(updates)
+
     return await apply_template_update(
         repo, template_id, request, existing=existing, normalize_updates=_normalize_updates,
     )
@@ -71,7 +80,9 @@ def _merge_switches_for_create(template: dict[str, Any]) -> dict[str, bool]:
     for key in A2UI_BOOL_FIELDS:
         if key in template:
             payload[key] = template[key]
-    return normalize_a2ui_switches(payload, require_all=True)
+    switches = normalize_a2ui_switches(payload, require_all=True)
+    pin_fixed_a2ui_switches(switches)
+    return switches
 
 
 def _build_row_from_template(
@@ -106,42 +117,21 @@ class A2UITemplateService:
         if name_raw is None or not str(name_raw).strip():
             raise ValueError("a2ui_templates.create requires template_name")
         repo = require_enterprise_repository(_TABLE)
-        await upsert_template_row(
+        return await create_template_via_service(
             repo,
-            template.get("template_id"),
-            lambda now: _build_row_from_template(template, now=now),
+            template,
+            build_row=_build_row_from_template,
+            logger=logger,
         )
-        result = {"template_id": normalize_template_id(template.get("template_id"))}
-        logger.info(
-            "[ManagerConfigReceiver] a2ui_templates create template_id=%s",
-            result["template_id"],
-        )
-        return result
 
     async def update(self, template_id: str, updates: dict[str, Any]) -> None:
-        if template_id is None:
-            raise ValueError("a2ui_templates.update requires template_id")
-        if not isinstance(updates, dict) or not updates:
-            raise ValueError("a2ui_templates.update requires non-empty updates")
-        req = A2UITemplateUpdateRequest.model_validate(updates)
-        tid = normalize_template_id(template_id)
+        tid, req = prepare_template_update(
+            _TABLE, template_id, updates, A2UITemplateUpdateRequest.model_validate,
+        )
         repo = require_enterprise_repository(_TABLE)
         existing = await get_template_row(repo, tid)
         row = await update_a2ui_template(repo, tid, req, existing=existing)
-        if row is None:
-            raise ValueError(f"a2ui template template_id={tid!r} not found")
-        logger.info(
-            "[ManagerConfigReceiver] a2ui_templates update template_id=%s",
-            tid,
-        )
+        finish_template_update(_TABLE, tid, row, logger=logger)
 
     async def delete(self, template_id: str) -> None:
-        if template_id is None:
-            raise ValueError("a2ui_templates.delete requires template_id")
-        tid = normalize_template_id(template_id)
-        repo = require_enterprise_repository(_TABLE)
-        await delete_template_row(repo, tid)
-        logger.info(
-            "[ManagerConfigReceiver] a2ui_templates delete template_id=%s",
-            tid,
-        )
+        await delete_template_via_service(_TABLE, template_id, logger=logger)

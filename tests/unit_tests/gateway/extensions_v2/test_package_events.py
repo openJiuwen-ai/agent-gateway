@@ -539,9 +539,12 @@ async def test_gateway_member_install_skips_core_dependency_wait(tmp_path: Path)
 
 
 @pytest.mark.asyncio
-async def test_sync_does_not_load_a_member_of_an_inactive_bundle(tmp_path: Path) -> None:
+@pytest.mark.parametrize("prepared", [False, True])
+async def test_sync_does_not_load_a_member_of_an_inactive_bundle(tmp_path: Path, prepared: bool) -> None:
     install_dir = tmp_path / "extension_pkgs"
     store = ExtensionInstallState.for_install_dir(install_dir)
+    if prepared:
+        store.shared.update(lambda data: data.update(schema_version=2, packages=[]))
     manager = FakeManager()
     manager.install_dir = install_dir
     root = _bundle_member(store, install_dir, "demo.gw")
@@ -551,8 +554,70 @@ async def test_sync_does_not_load_a_member_of_an_inactive_bundle(tmp_path: Path)
 
     assert ("install", "demo.gw") not in manager.calls
     member = store.get_bundle_member("demo.bundle", "2.0.0", "demo.gw")
-    assert member is not None and member.active is False and member.status == "standby"
+    assert member is not None and member.enabled and not member.active
+    assert member.status == ("disabled" if prepared else "standby")
+    assert store.active_instance("demo.gw") is None
     assert root.is_dir()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "enabled"), [("pending", True), ("active", False)])
+async def test_sync_clears_unclaimed_runtime_state_of_a_stopped_bundle(
+    tmp_path: Path, status: str, enabled: bool,
+) -> None:
+    from agent_gateway.extensions_v2.runtime import _has_pending_gateway_work
+
+    install_dir = tmp_path / "extension_pkgs"
+    store = ExtensionInstallState.for_install_dir(install_dir)
+    store.shared.update(lambda data: data.update(schema_version=2, packages=[]))
+    _bundle_member(store, install_dir, "demo.gw", status=status, enabled=enabled, active=False)
+    store.deactivate_bundle("demo.bundle", "2.0.0")
+    manager = FakeManager()
+    manager.install_dir = install_dir
+
+    await containers.sync_members(manager, store, _trigger(manager, store))
+
+    member = store.get_bundle_member("demo.bundle", "2.0.0", "demo.gw")
+    assert member is not None and not member.active and member.status == "disabled"
+    assert member.enabled is enabled
+    assert ("install", "demo.gw") not in manager.calls
+    assert not _has_pending_gateway_work(store)
+    assert containers.frontend_status(store, store.get_bundle("demo.bundle")) == "disabled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent_active", [False, True])
+async def test_member_release_does_not_overwrite_a_concurrent_bundle_enable(
+    tmp_path: Path, parent_active: bool,
+) -> None:
+    install_dir = tmp_path / "extension_pkgs"
+    state = ExtensionInstallState.for_install_dir(install_dir)
+    state.shared.update(lambda data: data.update(schema_version=2, packages=[]))
+    root = _bundle_member(state, install_dir, "demo.gw", active=False, status="pending")
+    state.deactivate_bundle("demo.bundle", "2.0.0")
+    bundle = state.get_bundle("demo.bundle", "2.0.0")
+    assert bundle is not None and not bundle.active and not bundle.member_records[0].active
+
+    class ReopeningManager(FakeManager):
+        async def disable_version(self, package_id: str, version: str) -> SimpleNamespace:
+            result = await super().disable_version(package_id, version)
+            # A second host publishes a new claim while the old handlers are being released.
+            peer = ExtensionInstallState.for_install_dir(install_dir)
+            peer.upsert_bundle(replace(bundle, active=parent_active, status="partial" if parent_active else "pending"))
+            peer.mark_bundle_member(bundle.bundle_id, bundle.version, package_id, active=True, status="pending")
+            return result
+
+    manager = ReopeningManager()
+    manager.install_dir = install_dir
+    manager.active.append(SimpleNamespace(package_id="demo.gw", version="1.0.0", root=root))
+    await containers.sync_members(manager, state, _trigger(manager, state))
+
+    assert ("disable_version", "demo.gw", "1.0.0") in manager.calls
+    member = state.get_bundle_member(bundle.bundle_id, bundle.version, "demo.gw")
+    assert member.active and member.enabled and member.status == "pending"
+    await containers.sync_members(manager, state, _trigger(manager, state))
+    assert ("install", "demo.gw") in manager.calls
+    assert state.get_bundle_member(bundle.bundle_id, bundle.version, "demo.gw").status == "active"
 
 
 @pytest.mark.asyncio
@@ -722,6 +787,63 @@ def test_adjust_management_reports_marks_a_failed_gateway_copy(tmp_path: Path) -
     assert adjusted["reports"][0]["status"] == "FAILED"
     assert adjusted["reports"][0]["error"]["message"] == "boom"
     assert adjusted["installed_packages"] == []
+
+
+def test_management_reports_share_one_version_choice_per_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = ExtensionInstallState.for_install_dir(tmp_path / "extension_pkgs")
+    record = {"package_id": "demo", "domain": "gateway", "active": False}
+    packages = [
+        dict(record, version="2", status="failed", error="not loaded"), dict(record, version="10"),
+        dict(record, package_id="other", version="1", active=True),
+    ]
+    reads: list[str] = []
+
+    def read() -> dict[str, Any]:
+        # Another host selects version 10 after the first snapshot.
+        selected = "10" if reads else "2"
+        reads.append(selected)
+        return {"schema_version": 2, "packages": packages, "last_active_version": {"demo": selected}}
+
+    monkeypatch.setattr(store.shared, "read", read)
+    payload = {
+        "reports": [{"package_id": key, "status": "SUCCESS"} for key in ("demo", "other", "demo")],
+        "installed_packages": [{"package_id": "demo"}, {"package_id": "other"}],
+    }
+
+    adjusted = containers.adjust_management_reports(store, payload)
+    assert [item["status"] for item in adjusted["reports"]] == ["FAILED", "SUCCESS", "FAILED"]
+    assert adjusted["installed_packages"] == [{"package_id": "other"}]
+    assert containers.adjust_management_reports(store, payload) is payload
+    assert reads == ["2", "10"]
+
+
+def test_management_reports_preserve_legacy_selection_and_bundle_exclusions(tmp_path: Path) -> None:
+    store = ExtensionInstallState.for_install_dir(tmp_path / "extension_pkgs")
+    failed = ExtensionInstallRecord("demo", "2", "user", domain="gateway", status="failed", installed_at="2026-02")
+    store.upsert_many([
+        failed, replace(failed, version="10", installed_at="2026-01", status="active"),
+        replace(failed, package_id="member"), replace(failed, package_id="peer", domain="agentserver"),
+    ])
+    bundle = ExtensionBundleRecord(
+        "suite", "1", "user", members=(ExtensionBundleMember("member", "2", "gateway"),),
+        status="uninstalling", error="locked",
+    )
+    store.upsert_bundle(bundle)
+    store.upsert_bundle(replace(bundle, version="2"))
+    payload = {"reports": [{"package_id": key, "status": "SUCCESS"} for key in ("demo", "member", "peer", "suite")]}
+
+    adjusted = containers.adjust_management_reports(store, payload)
+    assert adjusted["reports"][0]["error"]["message"] == "package did not load"
+    assert adjusted["reports"][1:] == payload["reports"][1:]
+
+
+def test_management_reports_skip_read_without_a_successful_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = ExtensionInstallState.for_install_dir(tmp_path / "extension_pkgs")
+    monkeypatch.setattr(store.shared, "read", lambda: pytest.fail("unexpected install state read"))
+    payload = {"reports": [None, {"status": "SUCCESS"}, {"status": "FAILED", "package_id": "demo"}]}
+    assert containers.adjust_management_reports(store, payload) is payload
 
 
 def test_adjust_management_reports_ignores_bundle_members(tmp_path: Path) -> None:

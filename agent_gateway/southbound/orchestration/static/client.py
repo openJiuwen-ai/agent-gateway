@@ -1,9 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Fixed-target requests and optional recovery for personal AgentServer."""
+"""Fixed-target requests with optional envelope preparation and personal process recovery."""
 
-import asyncio
-import logging
 import ssl
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing, asynccontextmanager
@@ -11,7 +9,6 @@ from typing import Any
 
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
-from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
 from agent_gateway.southbound.contracts import (
     ConnectionTarget,
@@ -28,131 +25,13 @@ from agent_gateway.southbound.control.local import (
 from agent_gateway.southbound.data.transport import StaticWebSocketTransport
 from agent_gateway.southbound.data.websocket import RequestNotSentError
 from agent_gateway.southbound.client import SouthboundAgentClient
+from agent_gateway.southbound.orchestration.route_policy import RoutePolicy
+from agent_gateway.southbound.orchestration.static.recovery import _PersonalRecovery
 from agent_gateway.southbound.orchestration.static.router import (
-    RoutePolicy,
     RouteRequest,
+    RouteSelection,
     StaticRouter,
 )
-
-logger = logging.getLogger(__name__)
-
-
-def _handshake_status(exc: InvalidHandshake) -> int | None:
-    """Read the HTTP status from either WebSocket client implementation."""
-    status = getattr(exc, "status_code", None)
-    if status is None:
-        status = getattr(getattr(exc, "response", None), "status_code", None)
-    return status if isinstance(status, int) else None
-
-
-class _PersonalRecovery:
-    def __init__(self, transport: StaticWebSocketTransport, target: ConnectionTarget,
-                 control: PersonalRecoveryControl, *, timeout: float = 60.0,
-                 retry_interval: float = 0.25) -> None:
-        self._transport = transport
-        self._target = target
-        self._control = control
-        self._timeout = timeout
-        self._retry_interval = retry_interval
-        self._task: asyncio.Task[None] | None = None
-        self._closed = False
-        self._phase: str | None = None
-        self._snapshot: dict[str, Any] = {}
-        transport.set_runtime_state_handler(self._observe, lambda: self.available)
-
-    @property
-    def available(self) -> bool:
-        return not self._closed and self._phase not in {"restarting", "recovery_failed"}
-
-    def status(self) -> dict[str, Any]:
-        connected = self._transport.server_ready
-        ready = self.available and self._transport.agent_ready
-        phase = self._phase
-        if phase is None and ready:
-            phase = "ready"
-        return {
-            "agentserver_connected": connected,
-            "runtime_ready": ready,
-            "runtime_state": (
-                self._snapshot.get("runtime_state", self._snapshot.get("readiness")) if connected else None
-            ),
-            "instance_state": self._snapshot.get("instance_state") if connected else None,
-            "recovery_state": phase,
-        }
-
-    def _observe(self, payload: dict[str, Any], new_connection: bool) -> None:
-        if self._closed:
-            return
-        if new_connection:
-            self._snapshot.clear()
-        if payload.get("instance_state") != "terminal_failed":
-            self._snapshot.update(payload)
-            return
-        # Synchronous observation fences new calls before scheduling recovery.
-        if self._snapshot.get("instance_state") == "terminal_failed":
-            return
-        self._snapshot.update(payload)
-        if self._task is not None and not self._task.done():
-            return
-        instance = self._snapshot.get("agentserver_instance_id")
-        self._phase = "restarting"
-        self._task = asyncio.create_task(
-            self._recover(instance if isinstance(instance, str) else None),
-            name="personal-agentserver-recovery",
-        )
-
-    async def _recover(self, instance: str | None) -> None:
-        try:
-            async with asyncio.timeout(self._timeout):
-                await self._control.recover(instance)
-                await self._reconnect(instance)
-                return
-        except Exception:
-            self._phase = "recovery_failed"
-            logger.warning("Personal AgentServer recovery failed", exc_info=True)
-
-        # A failed restart request can still have reached Swarm. Keep checking
-        # the data plane without issuing another process operation.
-        delay = 1.0
-        while True:
-            await asyncio.sleep(delay)
-            try:
-                async with asyncio.timeout(self._timeout):
-                    await self._reconnect(instance)
-                return
-            except TimeoutError:
-                delay = min(delay * 2, 30.0)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Personal AgentServer reconnect failed; retrying with backoff: %s", type(exc).__name__)
-                delay = min(delay * 2, 30.0)
-
-    async def _reconnect(self, instance: str | None) -> None:
-        # Keep the current socket if it already belongs to a ready replacement.
-        while True:
-            while self._transport.socket_connected:
-                current = self._snapshot.get("agentserver_instance_id")
-                if (self._transport.agent_ready
-                        and self._snapshot.get("instance_state") != "terminal_failed"
-                        and (instance is None or (isinstance(current, str) and current != instance))):
-                    self._phase = None
-                    return
-                await asyncio.sleep(self._retry_interval)
-            await self._transport.disconnect(self._target)
-            try:
-                await self._transport.connect(self._target)
-            except InvalidHandshake as exc:
-                status = _handshake_status(exc)
-                if status is not None and status < 500:
-                    raise  # Leave the fast retry loop; recovery will back off.
-                await asyncio.sleep(self._retry_interval)
-            except (OSError, ConnectionClosed):
-                await asyncio.sleep(self._retry_interval)
-
-    async def close(self) -> None:
-        self._closed = True
-        if self._task is not None:
-            self._task.cancel()
-            await asyncio.gather(self._task, return_exceptions=True)
 
 
 class StaticAgentClient(SouthboundAgentClient):
@@ -161,12 +40,20 @@ class StaticAgentClient(SouthboundAgentClient):
     agent_client_mode = "websocket"
     requires_initial_connection = True
 
-    def __init__(self, control: StaticControl, router: RoutePolicy, transport: StaticWebSocketTransport,
-                 *, shared_directory_layout: bool = False,
-                 restart_agentserver: RestartAgentServer | None = None) -> None:
+    def __init__(
+        self,
+        control: StaticControl,
+        router: RoutePolicy[RouteRequest, RouteSelection],
+        transport: StaticWebSocketTransport,
+        *,
+        shared_directory_layout: bool = False,
+        restart_agentserver: RestartAgentServer | None = None,
+        prepare_envelope: Callable[[E2AEnvelope], Awaitable[None]] | None = None,
+    ) -> None:
         self._control = control
         self._router = router
         self._transport = transport
+        self._prepare_envelope = prepare_envelope
         self.shared_directory_layout = shared_directory_layout
         self._lifecycle = (
             _PersonalRecovery(transport, control.get_target(), PersonalRecoveryControl(restart_agentserver))
@@ -193,6 +80,9 @@ class StaticAgentClient(SouthboundAgentClient):
         async with self._router.resolve(
             RouteRequest(envelope, allow_create=False)
         ) as route:
+            # Prepare only the final envelope that business dispatch sends to the fixed target.
+            if self._prepare_envelope is not None:
+                await self._prepare_envelope(envelope)
             try:
                 yield route.targets[0]
             except TransportError as exc:
@@ -264,10 +154,12 @@ def build_static_client(
     uri: str, *, shared_directory_layout: bool = False,
     ssl_context: ssl.SSLContext | None = None,
     restart_agentserver: RestartAgentServer | None = None,
+    prepare_envelope: Callable[[E2AEnvelope], Awaitable[None]] | None = None,
 ) -> SouthboundAgentClient:
     target = ConnectionTarget(TransportKind.WEBSOCKET, uri)
     control = FixedTargetControl(target)
     return StaticAgentClient(
         control, StaticRouter(control), StaticWebSocketTransport(target, ssl_context=ssl_context),
         shared_directory_layout=shared_directory_layout, restart_agentserver=restart_agentserver,
+        prepare_envelope=prepare_envelope,
     )

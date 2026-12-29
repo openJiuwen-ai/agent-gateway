@@ -13,8 +13,9 @@ import time
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from agent_gateway.auth.credential_access import CredentialUpdateSink
-    from agent_gateway.auth.service import AuthService
+    from agent_gateway.application.services import GatewayServices
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
+    from agent_gateway.startup.startup_context import StartupContext
 
 from e2a.message import (
     Message, PROMPT_SUGGESTION_READY_EVENT,
@@ -22,68 +23,15 @@ from e2a.message import (
 )
 from agent_gateway.channel_manager.web.media import normalize_chat_media_attachments
 from agent_gateway.channel_manager.web.req_method_routing import UNKNOWN_METHOD_FORWARD
+from agent_gateway.application.channel_runtime import ChannelSpec, constant_factory
 from agent_gateway.application.inbound import MessagePreprocessor
+from agent_gateway.routing.keys import ChannelKey
 
 logger = logging.getLogger("gateway")
 
 
-def assemble_web(
-    *,
-    agent_client: Any,
-    message_handler: Any,
-    channel_manager: Any,
-    extension_registry: Any,
-    on_config_saved: Callable[..., Any],
-    heartbeat_service: Any,
-    cron_controller: Any,
-    heartbeat_controller: Any,
-    updater_service: Any,
-    host: str,
-    port: int,
-    path: str,
-    ws_permessage_deflate: bool,
-    preprocessor: MessagePreprocessor,
-    log_stage: Callable[[str], None],
-    auth_service_provider: Callable[[], AuthService] | None = None,
-    credential_update_sink: CredentialUpdateSink | None = None,
-    ssl_context: ssl.SSLContext | None = None,
-    web_proxy_listener_ssl_context: ssl.SSLContext | None = None,
-) -> tuple[Any, asyncio.Event]:
-    from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import register_3rdagent_web_method
-    from agent_gateway.channel_manager.web.app_web_handlers import (
-        _FORWARD_NO_LOCAL_HANDLER_METHODS, _FORWARD_REQ_METHODS,
-        WebHandlersBindParams, _DummyBus, _register_web_handlers,
-    )
-    from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
-
-    client = agent_client
-    web_host, web_port, web_path = host, port, path
-    web_ws_deflate = ws_permessage_deflate
-    web_config = WebChannelConfig(
-        enabled=True,
-        host=web_host,
-        port=web_port,
-        path=web_path,
-        ws_permessage_deflate=web_ws_deflate,
-        ssl_context=ssl_context,
-        web_proxy_listener_ssl_context=web_proxy_listener_ssl_context,
-    )
-    from agent_gateway.application.client_policies import (
-        select_attachment_overwrite,
-        select_web_handler_policies,
-        select_web_frame_projector,
-    )
-
-    web_channel = WebChannel(
-        web_config, _DummyBus(), agent_client=client,
-        auth_service_provider=auth_service_provider, credential_update_sink=credential_update_sink,
-        frame_projector=select_web_frame_projector(client),
-        attachment_overwrite=select_attachment_overwrite(client),
-    )
-    register_3rdagent_web_method(web_channel)
-
+def _bind_web_notifications(message_handler: Any, web_channel: Any) -> None:
     async def show_prompt_suggestion(session_id: str, request_id: str, payload: dict[str, Any]) -> None:
-        """Forward a suggestion AgentServer already checked and recorded."""
         if payload.get("event_type") != PROMPT_SUGGESTION_READY_EVENT:
             return
         await web_channel.send(Message(
@@ -104,19 +52,15 @@ def assemble_web(
     message_handler.on_prompt_suggestion = show_prompt_suggestion
     message_handler.on_recommendation_event = show_recommendation_event
 
-    # 注入 Git diff 监控注册表(设计文档阶段10):
-    # 1. 让 ``_mark_git_watcher_dirty`` 能通过 ``channel.git_watcher_registry`` 唤醒轮询
-    # 2. 通过 ``set_channel`` 让 registry 拿到 send_event 的发送句柄
-    from agent_gateway.channel_manager.web.git_diff_watcher import (
-        get_git_diff_watcher_registry,
-    )
-    _git_watcher_registry = get_git_diff_watcher_registry()
-    web_channel.git_watcher_registry = _git_watcher_registry
-    _git_watcher_registry.set_channel(web_channel)
 
-    # Git watch 状态计算委托：diff 状态、项目解析与工作目录访问都在目标
-    # AgentServer 注入目录完成，Gateway 只做指纹比对与事件推送（方案 §10.6 C）。
-    async def _git_diff_status_fetcher(request: dict):
+def _bind_git_watcher(web_channel: Any, client: Any) -> None:
+    from agent_gateway.channel_manager.web.git_diff_watcher import get_git_diff_watcher_registry
+
+    registry = get_git_diff_watcher_registry()
+    web_channel.git_watcher_registry = registry
+    registry.set_channel(web_channel)
+
+    async def _git_diff_status_fetcher(request: dict) -> Any:
         from agent_gateway.routing.e2a_proxy import fetch_git_diff_status
 
         hunk_paths = request.get("hunk_paths")
@@ -131,7 +75,66 @@ def assemble_web(
             channel_id="web",
         )
 
-    _git_watcher_registry.set_diff_status_fetcher(_git_diff_status_fetcher)
+    registry.set_diff_status_fetcher(_git_diff_status_fetcher)
+
+
+def assemble_web(
+    *,
+    profile: DeploymentProfile,
+    services: GatewayServices,
+    ctx: StartupContext,
+    on_config_saved: Callable[..., Any],
+    ssl_context: ssl.SSLContext | None = None,
+    web_proxy_listener_ssl_context: ssl.SSLContext | None = None,
+) -> tuple[Any, asyncio.Event]:
+    from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import register_3rdagent_web_method
+    from agent_gateway.channel_manager.web.app_web_handlers import (
+        _FORWARD_NO_LOCAL_HANDLER_METHODS, _FORWARD_REQ_METHODS,
+        WebHandlersBindParams, _DummyBus, _register_web_handlers,
+    )
+    from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+
+    client = services.client
+    message_handler = services.message_handler
+    channel_manager = services.channel_manager
+    extension_registry = services.extension_registry
+    heartbeat_service = services.heartbeat_service
+    cron_controller = services.cron_controller
+    heartbeat_controller = services.heartbeat_controller
+    auth_service_provider = services.auth_service_provider
+    credential_update_sink = services.credential_update_sink
+    preprocessor = ctx.preprocessor
+    log_stage = ctx.log_stage
+    web_config = WebChannelConfig(
+        enabled=True,
+        host=ctx.web_host,
+        port=ctx.web_port,
+        path=ctx.web_path,
+        ws_permessage_deflate=ctx.web_ws_deflate,
+        ssl_context=ssl_context,
+        web_proxy_listener_ssl_context=web_proxy_listener_ssl_context,
+    )
+    from agent_gateway.application.client_policies import (
+        select_attachment_overwrite,
+        select_web_handler_policies,
+        select_web_frame_projector,
+    )
+
+    # 连接索引同时服务于 WebSocket 入口和 web_proxy 入口：登记连接、按账户复核失效。
+    # 没有装配账户吊销时为 None，入口的行为不变。
+    revocation = services.revocation
+    web_channel = WebChannel(
+        web_config, _DummyBus(), agent_client=client,
+        auth_service_provider=auth_service_provider, credential_update_sink=credential_update_sink,
+        frame_projector=select_web_frame_projector(profile),
+        attachment_overwrite=select_attachment_overwrite(profile),
+        revocation_gate=revocation.gate if revocation is not None else None,
+    )
+    web_channel.deployment_profile = profile
+    register_3rdagent_web_method(web_channel)
+
+    _bind_web_notifications(message_handler, web_channel)
+    _bind_git_watcher(web_channel, client)
 
     _register_web_handlers(
         WebHandlersBindParams(
@@ -143,8 +146,7 @@ def assemble_web(
             heartbeat_service=heartbeat_service,
             cron_controller=cron_controller,
             heartbeat_controller=heartbeat_controller,
-            updater_service=updater_service,
-            handler_policies=select_web_handler_policies(client),
+            handler_policies=select_web_handler_policies(profile),
         )
     )
 
@@ -171,10 +173,9 @@ def assemble_web(
         local_methods=web_channel.registered_methods(),
         unknown_method=UNKNOWN_METHOD_FORWARD,
     )
-    channel_manager.register_channel_with_inbound(web_channel, web_norm_and_forward)
-
-    async def _mark_homepage_request_dispatched(callback, msg: Message):
-        result = callback(msg) if callback is not None else None
+    async def _web_inbound(msg: Message) -> Any:
+        # 先完成原回调派发再置首页事件，保持可选通道延迟装配的触发时机不变。
+        result = web_norm_and_forward(msg)
         if inspect.isawaitable(result):
             result = await result
         if not homepage_request_dispatched.is_set():
@@ -184,5 +185,10 @@ def assemble_web(
             )
         return result
 
-    web_channel.wrap_message_callback(_mark_homepage_request_dispatched)
+    web_channel.mount_spec = ChannelSpec(
+        key=ChannelKey(web_channel.channel_id, "default"),
+        config={},
+        factory=constant_factory(web_channel),
+        on_message=_web_inbound,
+    )
     return web_channel, homepage_request_dispatched

@@ -364,6 +364,16 @@ def test_main_rejects_a_lock_held_by_another_process_without_releasing_it(
         pytest.fail("a second Gateway must not start while another process holds the lock")
 
     _patch_main_boundaries(monkeypatch, tmp_path, run)
+    real_acquire = GatewayLock.acquire
+
+    def acquire_with_short_timeout(
+        lock: GatewayLock,
+        timeout: float = 0.2,
+    ) -> bool:
+        assert timeout == 0.2, f"unexpected lock acquire timeout: {timeout}"
+        return real_acquire(lock, timeout=timeout)
+
+    monkeypatch.setattr(GatewayLock, "acquire", acquire_with_short_timeout)
     monkeypatch.setattr(
         app_gateway.sys,
         "argv",

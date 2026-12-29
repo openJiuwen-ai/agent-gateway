@@ -20,7 +20,9 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -35,6 +37,7 @@ except ImportError:
     _psutil = None  # type: ignore[assignment]
     _HAS_PSUTIL = False
 from agent_gateway.enterprise.edition import is_enterprise as _is_enterprise_edition
+from agent_gateway.channel_manager.base import ChannelType
 from agent_gateway.channel_manager.web.channel_sync import schedule_channel_config
 from agent_gateway.channel_manager.web.task_asr import (
     TaskAsrError,
@@ -46,6 +49,7 @@ from agent_gateway.channel_manager.web.cron_access import (
     owned_job_or_none,
     ownership_request,
 )
+from agent_gateway.common.attachment_safety import is_forbidden_document
 from agent_gateway.common.config import (
     get_config,
     get_config_raw,
@@ -55,7 +59,6 @@ from agent_gateway.common.config import (
     update_channel_in_config,
     update_health_check_in_config,
     update_preferred_language_in_config,
-    update_updater_in_config,
 )
 from agent_gateway.common.config_panel import models_handlers
 from agent_gateway.common.enterprise_methods import ENTERPRISE_TEAM_CONTROL_METHODS
@@ -87,9 +90,9 @@ from agent_gateway.common.work_mode import (
     is_default_project_id,
     resolve_default_project_id,
 )
-from agent_gateway.common.updater import DEFAULT_SOURCE_CONFIG, UpdaterService
 from agent_gateway.dotenv_early import load_dotenv_runtime
 from agent_gateway.lifecycle_errors import LifecycleError
+from agent_gateway.routing.route_binding import resolve_handler_ref as _resolve
 
 _OPENAI_ACCOUNT_SDK_NAMES = frozenset({
     "OpenAIAccountAuthError", "OpenAIAccountAuthManager", "OpenAIAccountDeviceCode",
@@ -439,6 +442,34 @@ def _openai_account_auth_error_payload(exc: OpenAIAccountAuthError) -> dict[str,
     }
 
 
+async def _openai_account_respond(
+        channel: Any,
+        ws: Any,
+        req_id: Any,
+        action: str,
+        build_payload: Callable[[], dict[str, Any]],
+) -> None:
+    """Run one account payload builder off the event loop and map its failures."""
+    try:
+        payload = await asyncio.to_thread(build_payload)
+        await channel.send_response(ws, req_id, ok=True, payload=payload)
+    except LifecycleError as exc:
+        await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
+    except _openai_account_error_types("OpenAIAccountAuthError") as exc:
+        logger.warning("[%s] %s", action, exc)
+        await channel.send_response(
+            ws,
+            req_id,
+            ok=False,
+            error=str(exc),
+            code=exc.code,
+            payload=_openai_account_auth_error_payload(exc),
+        )
+    except _OPENAI_ACCOUNT_LOCAL_ERRORS as exc:
+        logger.warning("[%s] %s", action, exc)
+        await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
+
+
 # 仅满足 Channel 构造所需，不入队、不路由；仅用 channel_manager + message_handler 做入站/出站
 class _DummyBus:
     async def publish_user_messages(self, msg):  # noqa: ANN001, ARG002
@@ -503,9 +534,8 @@ _JIUWENMATE_FORWARD_METHODS = frozenset({
     "jiuwenmate.welink_office.status",
 })
 
-# 强制转发到 AgentServer 的 Web method。本地已注册同名 handler 时仍以转发为准；
-# 未登记的方法按“本地白名单 + 默认透传”处理，新增方法无需改动网关。
-_FORWARD_REQ_METHODS = frozenset({
+# 强制转发且转发后无需继续执行本地 handler 的方法。
+_PASSTHROUGH_METHODS = frozenset({
     *_JIUWENMATE_FORWARD_METHODS,
     'group.create',
     'group.delete',
@@ -540,17 +570,12 @@ _FORWARD_REQ_METHODS = frozenset({
     "command.goal",
     "command.btw",
     "command.compact",
+    "command.compact.status",
     "command.mcp",
-    "chat.send",
-    "chat.interrupt",
-    "chat.resume",
-    "chat.user_answer",
-    "chat.swarmflow_reply",
     "swarmflow.pause",
     "swarmflow.resume",
     "swarmflow.stop",
     "command.workflows",
-    "history.get",
     # "tts.synthesize",
     "skills.marketplace.list",
     "skills.list",
@@ -572,12 +597,6 @@ _FORWARD_REQ_METHODS = frozenset({
     "skills.marketplace.remove",
     "skills.marketplace.toggle",
     "skills.uninstall",
-    "agent_templates.list",
-    "agent_templates.show",
-    "agent_templates.file.list",
-    "agent_templates.file.read",
-    "agent_templates.install",
-    "agent_templates.uninstall",
     "skills.online_search.search",
     "skills.online_search.install",
     "skills.source.providers",
@@ -655,6 +674,7 @@ _FORWARD_REQ_METHODS = frozenset({
     "agent_groups.file.list",
     "agent_groups.file.read",
     "agent_groups.create",
+    "agent_groups.update",
     "agent_groups.import_local",
     "agent_groups.install",
     "agent_groups.uninstall",
@@ -721,6 +741,23 @@ _FORWARD_REQ_METHODS = frozenset({
     "agents.enable",
     "agents.disable",
     "agents.tools_list",
+    # 主动推荐反馈（点赞/点踩）：经 E2A 转发到 AgentServer 的
+    # _handle_proactive_feedback，写入 recommendation.json 的 feedback_buffer。
+    "proactive.feedback",
+})
+
+if not _is_enterprise_edition():
+    _PASSTHROUGH_METHODS = _PASSTHROUGH_METHODS - ENTERPRISE_TEAM_CONTROL_METHODS
+
+# 强制转发到 AgentServer 的 Web method。本地已注册同名 handler 时仍以转发为准；
+# 未登记的方法按“本地白名单 + 默认透传”处理，新增方法无需改动网关。
+_FORWARD_REQ_METHODS = _PASSTHROUGH_METHODS | {
+    "chat.send",
+    "chat.interrupt",
+    "chat.resume",
+    "chat.user_answer",
+    "chat.swarmflow_reply",
+    "history.get",
     # Schedule task management
     "schedule.check_config",
     "schedule.update_config",
@@ -735,229 +772,13 @@ _FORWARD_REQ_METHODS = frozenset({
     "issue.state.list",
     "issue.matrix",
     "issue.delete",
-    # 主动推荐反馈（点赞/点踩）：经 E2A 转发到 AgentServer 的
-    # _handle_proactive_feedback，写入 recommendation.json 的 feedback_buffer。
-    "proactive.feedback",
-})
+}
 
-_FORWARD_NO_LOCAL_HANDLER_METHODS = frozenset({
-    *_JIUWENMATE_FORWARD_METHODS,
-    'group.create',
-    'group.delete',
-    'group.get',
-    'group.history.get',
-    "group.execution.list",
-    "group.execution.get",
-    "group.file.rename",
-    "group.file.delete",
-    "group.history.clear",
-    'group.list',
-    'group.member.add',
-    'group.update',
-    'session.assets.list',
-    'session.assets.register',
-    'session.assets.rename',
-
-    "initialize",
-    "session.switch",
-    "session.input.intent",
-    "session.fork",
-    "mode.set",
-    "mode.get",
-    "acp.tool_response",
-    "client.attach",
-    "client.renew",
-    "client.list",
-    "client.conversation.messages",
-    "client.conversations",
-    "team.templates.list",
-    "team.bindings.list",
-    "team.binding.create",
-    "team.binding.generate",
-    "team.session.bind",
-    "team.delete",
-    "command.goal",
-    "command.btw",
-    "command.compact",
-    "command.mcp",
-    "team.snapshot",
-    "team.history.get",
-    "team.mq.publish",
-    "command.workflows",
-    "swarmflow.pause",
-    "swarmflow.resume",
-    "swarmflow.stop",
-    "team.list",
-    "team.create",
-    "team.get",
-    "team.stop",
-    "team.member.join",
-    "team.member.leave",
-    "team.members.list",
-    "team.quota.get",
-    "org.snapshot",
-    "skills.marketplace.list",
-    "skills.list",
-    "skills.installed",
-    "skills.get",
-    "skills.versions.list",
-    "skills.files.list",
-    "skills.files.get",
-    "skills.rebuild",
-    "skills.toggle",
-    "skills.install",
-    "skills.pack_member.install",
-    "skills.import_local",
-    "skills.import_upload",
-    SKILL_UPLOAD_STAGE,
-    SKILL_UPLOAD_FINALIZE,
-    "skills.create_from_knowledge",
-    "skills.marketplace.add",
-    "skills.marketplace.remove",
-    "skills.marketplace.toggle",
-    "skills.uninstall",
-    "agent_templates.list",
-    "agent_templates.show",
-    "agent_templates.file.list",
-    "agent_templates.file.read",
-    "agent_templates.install",
-    "agent_templates.uninstall",
-    "skills.online_search.search",
-    "skills.online_search.install",
-    "skills.source.providers",
-    "skills.source.search",
-    "skills.source.install",
-    "skills.updates.check",
-    "skills.update",
-    "skills.skillnet.search",
-    "skills.skillnet.install",
-    "skills.skillnet.install_status",
-    "skills.skillnet.evaluate",
-    "skills.clawhub.get_token",
-    "skills.clawhub.set_token",
-    "skills.clawhub.search",
-    "skills.clawhub.download",
-    "skills.teamskillshub.info",
-    "skills.teamskillshub.init",
-    "skills.teamskillshub.validate",
-    "skills.teamskillshub.pack",
-    *SKILL_HUB_PUBLISH_METHODS,
-    "skills.teamskillshub.search",
-    "skills.swarmskillshub.recommend",
-    "skills.teamskillshub.install",
-    "skills.teamskillshub.delete",
-    "skills.swarmskillshub.detail",
-    "skills.retrieval.status",
-    "skills.retrieval.index_build",
-    "skills.retrieval.index_cancel",
-    "skills.retrieval.search",
-    "skills.retrieval.tree",
-    "skills.evolution.status",
-    "skills.evolution.get",
-    "skills.evolution.save",
-    "skills.graph.build",
-    "skills.graph.status",
-    "skills.graph.get",
-    "skills.graph.cancel",
-    "skills.experience.list",
-    "skills.experience.request",
-    "session.assets.remove",
-    "personal_context.runtime.status",
-    "personal_context.runtime.start_collection",
-    "personal_context.runtime.stop_collection",
-    "personal_context.runtime.start_agent_use",
-    "personal_context.runtime.stop_agent_use",
-    "personal_context.runtime.set_master_enabled",
-    "personal_context.runtime.get_config",
-    "personal_context.runtime.patch_config",
-    "personal_context.runtime.select_model",
-    "personal_context.fetch.list_services",
-    "personal_context.fetch.create_service",
-    "personal_context.fetch.delete_service",
-    "personal_context.fetch.patch_service",
-    "personal_context.fetch.start_service",
-    "personal_context.fetch.stop_service",
-    "personal_context.fetch.run_all",
-    "personal_context.fetch.run_one",
-    "personal_context.fetch.stop_run",
-    "personal_context.fetch.get_run_status",
-    "personal_context.fetch.get_authorization_status",
-    "personal_context.fetch.authorize_provider",
-    "personal_context.context.stream_graph",
-    "personal_context.context.stream_tree",
-    "personal_context.context.search_pages",
-    "personal_context.context.get_node",
-    "personal_context.context.get_source",
-    "plugins.list",
-    "plugins.install",
-    "plugins.uninstall",
-    "plugins.enable",
-    "plugins.disable",
-    "plugins.reload",
-    "agent_groups.list",
-    "agent_groups.show",
-    "agent_groups.file.list",
-    "agent_groups.file.read",
-    "agent_groups.create",
-    "agent_groups.import_local",
-    "agent_groups.install",
-    "agent_groups.uninstall",
-    "agent_templates.list",
-    "agent_templates.show",
-    "agent_templates.file.list",
-    "agent_templates.file.read",
-    "agent_templates.create",
-    "agent_templates.update",
-    "agent_templates.delete",
-    "agent_templates.import_local",
-    "agent_templates.install",
-    "agent_templates.uninstall",
-    "plugin_packages.list",
-    "plugin_packages.show",
-    "plugin_packages.create",
-    "plugin_packages.import_local",
-    "plugin_packages.install",
-    "plugin_packages.uninstall",
-    "mcp.list",
-    "mcp.show",
-    "mcp.install",
-    "mcp.uninstall",
-    "mcp.connect",
-    "mcp.wait_auth",
-    "mcp.oauth.start",
-    "mcp.cancel_connect",
-    "mcp.disconnect",
-    "mcp.register_custom",
-    "mcp.delete_custom",
-    "mcp.import_local",
-    "mcp.save_credentials",
-    "mcp.sources.providers",
-    "mcp_app.list_tools",
-    "mcp_app.read_resource",
-    "mcp_app.call_tool",
-    "extensions.list",
-    "extensions.import",
-    "extensions.delete",
-    "extensions.toggle",
-    # Agent configuration
-    "agents.list",
-    "agents.get",
-    "agents.create",
-    "agents.update",
-    "agents.delete",
-    "agents.enable",
-    "agents.disable",
-    "agents.tools_list",
+# 两个 external_cli 方法已注册本地 handler，不属于强制转发清单。
+_FORWARD_NO_LOCAL_HANDLER_METHODS = _PASSTHROUGH_METHODS | {
     "external_cli.detect",
     "external_cli.codex_install_status",
-    "proactive.feedback",
-})
-
-if not _is_enterprise_edition():
-    _FORWARD_REQ_METHODS = _FORWARD_REQ_METHODS - ENTERPRISE_TEAM_CONTROL_METHODS
-    _FORWARD_NO_LOCAL_HANDLER_METHODS = (
-        _FORWARD_NO_LOCAL_HANDLER_METHODS - ENTERPRISE_TEAM_CONTROL_METHODS
-    )
+}
 
 # 微信通道数值参数的取值范围：(下限, 上限, 是否必须为整数)。均为秒，必须为有限正数。
 # 用于 channel.wechat.set_conf 写盘前校验，拒绝负数 / 0 / 极大值 / 浮点越界 / 非数字，
@@ -970,6 +791,17 @@ _WECHAT_NUMERIC_BOUNDS: dict[str, tuple[float, float, bool]] = {
 }
 
 
+def _finite_config_number(value: object) -> float | None:
+    """仅接受能转换为有限浮点数的 JSON 数字。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _validate_wechat_numeric_params(params: dict) -> str | None:
     """校验微信通道四个数值参数。合法返回 None，非法返回中文错误描述。
 
@@ -978,17 +810,10 @@ def _validate_wechat_numeric_params(params: dict) -> str | None:
     ``backoff_base_sec``（两者同时出现时才校验此跨字段约束）。
     仅校验存在的键，缺省字段交由默认值处理。
     """
-    def _as_number(value: Any) -> float | None:
-        # bool 是 int 的子类，需显式排除，避免 True/False 被当作 1/0 通过。
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return None
-        val = float(value)
-        return val if math.isfinite(val) else None
-
     for key, (lo, hi, is_int) in _WECHAT_NUMERIC_BOUNDS.items():
         if key not in params:
             continue
-        val = _as_number(params[key])
+        val = _finite_config_number(params[key])
         if val is None:
             return f"{key} 需为有限数值"
         if is_int and val != int(val):
@@ -996,8 +821,8 @@ def _validate_wechat_numeric_params(params: dict) -> str | None:
         if not (lo <= val <= hi):
             return f"{key} 需在 {lo}–{hi} 之间"
 
-    base = _as_number(params.get("backoff_base_sec"))
-    mx = _as_number(params.get("backoff_max_sec"))
+    base = params.get("backoff_base_sec")
+    mx = params.get("backoff_max_sec")
     if base is not None and mx is not None and mx < base:
         return "backoff_max_sec 不得小于 backoff_base_sec"
     return None
@@ -1905,7 +1730,6 @@ class WebHandlersBindParams:
     heartbeat_service: Any = None
     cron_controller: Any = None
     heartbeat_controller: Any = None
-    updater_service: UpdaterService | None = None
     topic_starter_service: Any = None
     topic_history_store: Any = None
     topic_prepare_service: Any = None
@@ -1945,14 +1769,13 @@ async def _upload_document_item_via_http(
     上传失败返回 ``None``（调用方保留原 base64 项）。
     """
     from agent_gateway.common.attachment_safety import (
-        is_forbidden_document,
         safe_session_dirname,
         safe_upload_filename,
     )
     from agent_gateway.routing.agent_http_bridge import upload_file_bytes_via_e2a
 
     filename = safe_upload_filename(
-        str(item.get("filename") or f"document-{index + 1}"),
+        str(item.get("filename") or item.get("name") or ""),
         fallback=f"document-{index + 1}",
     )
     if is_forbidden_document(filename=filename):
@@ -1988,80 +1811,74 @@ async def _upload_document_item_via_http(
     }
 
 
-async def _pre_persist_large_documents(
-    params: dict[str, Any], *, session_id: str | None, agent_client: Any, user_id: str | None
+async def _pre_upload_attachments(
+    params: dict[str, Any],
+    *,
+    fields: dict[str, Callable[[dict[str, Any]], bool] | None],
+    upload: Callable[..., Awaitable[dict[str, Any] | None]],
 ) -> dict[str, Any]:
-    """转发 document.persist 前，把超预算的 base64 文档改为 HTTP bridge 上传。
-
-    小文档保留 base64 走 E2A（AgentServer 注入目录落盘）；大文档在 Gateway 侧
-    解码后经 HTTP 上传并标记 ``_persisted``，AgentServer 侧直接透传落盘记录，
-    避免超内部 WS 帧限制。返回处理后的 params（原对象就地修改）。
-
-    扫描范围与 AgentServer 侧 ``_collect_document_items`` 对齐：同时处理
-    ``documents`` 列表和 ``media_items`` 中 ``type == "document"`` 的 base64 项，
-    否则走 media_items 通道的大文档不会被 HTTP 预上传，原 base64 随 E2A 转发
-    可能超内部 WS 帧限制。
-    """
-    from agent_gateway.common.attachment_safety import (
-        strip_data_uri_prefix as _strip_data_uri_prefix,
-    )
+    """按字段顺序共享内联预算；未指定筛选函数的字段处理所有字典项。"""
+    from agent_gateway.common.attachment_safety import strip_data_uri_prefix
     from agent_gateway.routing.agent_http_bridge import E2A_PAYLOAD_MAX_BYTES
 
     try:
-        base_payload = {k: v for k, v in params.items() if k not in ("documents", "media_items")}
+        base_payload = {k: v for k, v in params.items() if k not in fields}
         overhead = len(json.dumps(base_payload, ensure_ascii=False, default=str))
     except Exception:  # noqa: BLE001
         overhead = 4096
     remaining = E2A_PAYLOAD_MAX_BYTES - overhead
 
     async def _maybe_upload(item: dict[str, Any], index: int) -> dict[str, Any]:
-        """超预算的 base64 文档走 HTTP 上传；否则原样返回并扣减预算。"""
         nonlocal remaining
         raw = item.get("base64Data") or item.get("base64_data")
         if not isinstance(raw, str) or not raw.strip():
             return item
         try:
-            data = base64.b64decode(_strip_data_uri_prefix(raw), validate=True)
+            data = base64.b64decode(strip_data_uri_prefix(raw), validate=True)
         except Exception:  # noqa: BLE001
             return item
         if not data:
             return item
-        if len(data) > remaining:
-            persisted = await _upload_document_item_via_http(
-                item,
-                data,
-                session_id=session_id,
-                index=index,
-                agent_client=agent_client,
-                user_id=user_id,
-            )
-            if persisted is not None:
-                return persisted
-            # 上传失败：保留原 base64（若仍超帧限制，由下游链路返回可重试错误）
+        if len(data) <= remaining:
+            remaining -= len(data)
             return item
-        remaining -= len(data)
-        return item
+        persisted = await upload(item, data, index=index)
+        # 上传失败时保留原 base64，由下游处理，不扣减后续条目的预算。
+        return persisted if persisted is not None else item
 
-    items = params.get("documents")
-    if isinstance(items, list):
+    for field, matches in fields.items():
+        items = params.get(field)
+        if not isinstance(items, list):
+            continue
         new_items: list[Any] = []
         for index, item in enumerate(items):
-            if isinstance(item, dict):
-                new_items.append(await _maybe_upload(item, index))
-            else:
-                new_items.append(item)
-        params["documents"] = new_items
-
-    media_items = params.get("media_items")
-    if isinstance(media_items, list):
-        new_media: list[Any] = []
-        for index, item in enumerate(media_items):
-            if isinstance(item, dict) and item.get("type") == "document":
-                new_media.append(await _maybe_upload(item, index))
-            else:
-                new_media.append(item)
-        params["media_items"] = new_media
+            if isinstance(item, dict) and (matches is None or matches(item)):
+                item = await _maybe_upload(item, index)
+            new_items.append(item)
+        params[field] = new_items
     return params
+
+
+def _is_document_media_item(item: dict[str, Any]) -> bool:
+    """与 AgentServer 的 _collect_document_items 对齐，仅在 type 缺省时按文件名判断。"""
+    item_type = item.get("type")
+    if item_type is not None:
+        return item_type == "document"
+    name = Path(str(item.get("filename") or item.get("name") or item.get("path") or "")).name.strip()
+    return name not in {"", ".", ".."} and not is_forbidden_document(filename=name)
+
+
+async def _pre_persist_large_documents(
+    params: dict[str, Any], *, session_id: str | None, agent_client: Any, user_id: str | None
+) -> dict[str, Any]:
+    """分块上传 documents 和 media_items 中超预算的文档。"""
+    return await _pre_upload_attachments(
+        params,
+        fields={"documents": None, "media_items": _is_document_media_item},
+        upload=partial(
+            _upload_document_item_via_http, session_id=session_id, agent_client=agent_client, user_id=user_id,
+        ),
+    )
 
 
 async def _upload_media_item_via_http(
@@ -2125,64 +1942,16 @@ async def _upload_media_item_via_http(
 async def _pre_persist_large_media(
     params: dict[str, Any], *, session_id: str | None, agent_client: Any, user_id: str | None
 ) -> dict[str, Any]:
-    """转发 media.persist 前，把超预算的 base64 图片改为 HTTP bridge 上传。
-
-    小图保留 base64 走 E2A（AgentServer 注入目录落盘）；大图在 Gateway 侧
-    解码后经 HTTP 上传并标记 ``_persisted``，AgentServer 侧直接透传落盘记录，
-    不重复解码。返回处理后的 params（原对象就地修改 media_items）。
-    """
-    items = params.get("media_items")
-    if not isinstance(items, list):
+    """转发 media.persist 前，分块上传 media_items 中超预算的图片。"""
+    if not isinstance(params.get("media_items"), list):
         return params
-    import json as _json
-
-    from agent_gateway.common.attachment_safety import (
-        strip_data_uri_prefix as _strip_data_uri_prefix,
+    return await _pre_upload_attachments(
+        params,
+        fields={"media_items": lambda item: item.get("type") == "image"},
+        upload=partial(
+            _upload_media_item_via_http, session_id=session_id, agent_client=agent_client, user_id=user_id,
+        ),
     )
-    from agent_gateway.routing.agent_http_bridge import E2A_PAYLOAD_MAX_BYTES
-
-    try:
-        base_payload = {k: v for k, v in params.items() if k != "media_items"}
-        overhead = len(_json.dumps(base_payload, ensure_ascii=False, default=str))
-    except Exception:  # noqa: BLE001
-        overhead = 4096
-    remaining = E2A_PAYLOAD_MAX_BYTES - overhead
-    new_items: list[Any] = []
-    for index, item in enumerate(items):
-        if not isinstance(item, dict) or item.get("type") != "image":
-            new_items.append(item)
-            continue
-        raw = item.get("base64Data") or item.get("base64_data")
-        if not isinstance(raw, str) or not raw.strip():
-            new_items.append(item)
-            continue
-        try:
-            data = base64.b64decode(_strip_data_uri_prefix(raw), validate=True)
-        except Exception:  # noqa: BLE001
-            new_items.append(item)
-            continue
-        if not data:
-            new_items.append(item)
-            continue
-        if len(data) > remaining:
-            persisted = await _upload_media_item_via_http(
-                item,
-                data,
-                session_id=session_id,
-                index=index,
-                agent_client=agent_client,
-                user_id=user_id,
-            )
-            if persisted is not None:
-                new_items.append(persisted)
-                continue
-            # 上传失败：保留原 base64（若仍超帧限制，由下游链路返回可重试错误）
-            new_items.append(item)
-            continue
-        remaining -= len(data)
-        new_items.append(item)
-    params["media_items"] = new_items
-    return params
 
 
 def _bind_session_close_release(channel: Any, message_handler: Any) -> None:
@@ -2211,26 +1980,19 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     heartbeat_service = bind.heartbeat_service
     cron_controller = bind.cron_controller
     heartbeat_controller = bind.heartbeat_controller
-    updater_service = bind.updater_service
 
     from e2a.message import EventType, Message
 
-    def _resolve(ref, key="value"):
-        """若为 ref 字典则取 key（无则返回 None），否则返回自身。"""
-        if isinstance(ref, dict):
-            return ref.get(key)
-        return ref
-
-    from agent_gateway.application.client_policies import select_web_handler_policies
+    from agent_gateway.application.client_policies import select_web_handler_policies_from_client
 
     # A mutable legacy reference can be filled after handler registration.
     # Normal application assembly injects a fixed policy for the bound client.
     fixed_policies = bind.handler_policies
     if fixed_policies is None and not isinstance(agent_client, dict):
-        fixed_policies = select_web_handler_policies(agent_client)
+        fixed_policies = select_web_handler_policies_from_client(agent_client)
 
     def policies(client: Any) -> WebHandlerPolicies:
-        return fixed_policies if fixed_policies is not None else select_web_handler_policies(client)
+        return fixed_policies if fixed_policies is not None else select_web_handler_policies_from_client(client)
 
     def _config_use_local_handler(resolved_client: Any, *, enterprise: bool | None = None) -> bool:
         from agent_gateway.enterprise import is_enterprise
@@ -2241,7 +2003,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         return (is_enterprise() if enterprise is None else enterprise) and owner
 
     def _schedule_clear_agent_config_cache(name: str) -> None:
-        asyncio.create_task(
+        spawn_background_task(
             _clear_agent_config_cache(_resolve(agent_client)),
             name=f"{name}.clear_agent_config_cache",
         )
@@ -2286,7 +2048,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             except Exception as exc:  # noqa: BLE001 - maintenance is non-blocking
                 logger.warning("[Project] agent.prewarm.sync failed: %s", exc)
 
-        asyncio.create_task(_sync(), name=f"{name}.agent_prewarm_sync")
+        spawn_background_task(_sync(), name=f"{name}.agent_prewarm_sync")
 
     def _resolve_env_vars(value: Any) -> Any:
         """Recursively resolve environment variables in config values."""
@@ -2879,7 +2641,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 headers["Authorization"] = f"Bearer {api_key}"
 
             # 同步 httpx.get 通过 asyncio.to_thread 卸载到线程池,避免阻塞事件循环
-            # (与同文件 _openai_account_*_payload / _updater_* 的 to_thread 模式一致)。
+            # (与同文件 _openai_account_*_payload 的 to_thread 模式一致)。
             remote_ids, remote_reason = await asyncio.to_thread(
                 _fetch_remote_sync, endpoint, headers, model_domain,
             )
@@ -2931,71 +2693,21 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
 
     async def _openai_account_auth_status(ws, req_id, params, session_id):
         del params, session_id
-        try:
-            payload = await asyncio.to_thread(_openai_account_auth_status_payload)
-            await channel.send_response(ws, req_id, ok=True, payload=payload)
-        except LifecycleError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
-        except _openai_account_error_types("OpenAIAccountAuthError") as exc:
-            logger.warning("[openai_account.auth.status] %s", exc)
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error=str(exc),
-                code=exc.code,
-                payload=_openai_account_auth_error_payload(exc),
-            )
-        except _OPENAI_ACCOUNT_LOCAL_ERRORS as exc:
-            logger.warning("[openai_account.auth.status] %s", exc)
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
+        await _openai_account_respond(
+            channel, ws, req_id, "openai_account.auth.status", _openai_account_auth_status_payload
+        )
 
     async def _openai_account_auth_start_login(ws, req_id, params, session_id):
         del params, session_id
-        try:
-            payload = await asyncio.to_thread(_openai_account_start_login_payload)
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=True,
-                payload=payload,
-            )
-        except LifecycleError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
-        except _openai_account_error_types("OpenAIAccountAuthError") as exc:
-            logger.warning("[openai_account.auth.start_login] %s", exc)
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error=str(exc),
-                code=exc.code,
-                payload=_openai_account_auth_error_payload(exc),
-            )
-        except _OPENAI_ACCOUNT_LOCAL_ERRORS as exc:
-            logger.warning("[openai_account.auth.start_login] %s", exc)
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
+        await _openai_account_respond(
+            channel, ws, req_id, "openai_account.auth.start_login", _openai_account_start_login_payload
+        )
 
     async def _openai_account_auth_pending_login(ws, req_id, params, session_id):
         del params, session_id
-        try:
-            payload = await asyncio.to_thread(_openai_account_pending_login_payload)
-            await channel.send_response(ws, req_id, ok=True, payload=payload)
-        except LifecycleError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
-        except _openai_account_error_types("OpenAIAccountAuthError") as exc:
-            logger.warning("[openai_account.auth.pending_login] %s", exc)
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error=str(exc),
-                code=exc.code,
-                payload=_openai_account_auth_error_payload(exc),
-            )
-        except _OPENAI_ACCOUNT_LOCAL_ERRORS as exc:
-            logger.warning("[openai_account.auth.pending_login] %s", exc)
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
+        await _openai_account_respond(
+            channel, ws, req_id, "openai_account.auth.pending_login", _openai_account_pending_login_payload
+        )
 
     async def _openai_account_auth_poll_login(ws, req_id, params, session_id):
         del session_id
@@ -3006,55 +2718,19 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         if not login_id:
             await channel.send_response(ws, req_id, ok=False, error="login_id is required", code="BAD_REQUEST")
             return
-        try:
-            payload = await asyncio.to_thread(_openai_account_poll_login_payload, login_id)
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=True,
-                payload=payload,
-            )
-        except LifecycleError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
-        except _openai_account_error_types("OpenAIAccountAuthError") as exc:
-            logger.warning("[openai_account.auth.poll_login] %s", exc)
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error=str(exc),
-                code=exc.code,
-                payload=_openai_account_auth_error_payload(exc),
-            )
-        except _OPENAI_ACCOUNT_LOCAL_ERRORS as exc:
-            logger.warning("[openai_account.auth.poll_login] %s", exc)
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
+        await _openai_account_respond(
+            channel,
+            ws,
+            req_id,
+            "openai_account.auth.poll_login",
+            lambda: _openai_account_poll_login_payload(login_id),
+        )
 
     async def _openai_account_auth_logout(ws, req_id, params, session_id):
         del params, session_id
-        try:
-            payload = await asyncio.to_thread(_openai_account_logout_payload)
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=True,
-                payload=payload,
-            )
-        except LifecycleError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
-        except _openai_account_error_types("OpenAIAccountAuthError") as exc:
-            logger.warning("[openai_account.auth.logout] %s", exc)
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error=str(exc),
-                code=exc.code,
-                payload=_openai_account_auth_error_payload(exc),
-            )
-        except _OPENAI_ACCOUNT_LOCAL_ERRORS as exc:
-            logger.warning("[openai_account.auth.logout] %s", exc)
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
+        await _openai_account_respond(
+            channel, ws, req_id, "openai_account.auth.logout", _openai_account_logout_payload
+        )
 
     async def _openai_account_models_list(ws, req_id, params, session_id):
         del params, session_id
@@ -3084,98 +2760,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         except _OPENAI_ACCOUNT_LOCAL_ERRORS as exc:
             logger.warning("[openai_account.models.list] %s", exc)
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
-
-    async def _updater_get_status(ws, req_id, params, session_id):
-        service = updater_service or UpdaterService()
-        await channel.send_response(ws, req_id, ok=True, payload=service.get_status())
-
-    async def _updater_check(ws, req_id, params, session_id):
-        service = updater_service or UpdaterService()
-        manual = bool((params or {}).get("manual", False)) if isinstance(params, dict) else False
-        payload = await asyncio.to_thread(service.check, manual)
-        await channel.send_response(ws, req_id, ok=True, payload=payload)
-
-    async def _updater_download(ws, req_id, params, session_id):
-        service = updater_service or UpdaterService()
-        payload = service.start_download()
-        await channel.send_response(ws, req_id, ok=True, payload=payload)
-
-    async def _updater_upgrade(ws, req_id, params, session_id):
-        service = updater_service or UpdaterService()
-        payload = await asyncio.to_thread(service.start_upgrade)
-        await channel.send_response(ws, req_id, ok=True, payload=payload)
-
-    async def _updater_get_conf(ws, req_id, params, session_id):
-        service = updater_service or UpdaterService()
-        await channel.send_response(ws, req_id, ok=True, payload=service.get_runtime_config())
-
-    async def _updater_reset_source(ws, req_id, params, session_id):
-        try:
-            update_updater_in_config(dict(DEFAULT_SOURCE_CONFIG))
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("[updater.reset_source] 写回 config.yaml 失败: %s", exc)
-            await channel.send_response(ws, req_id, ok=False,
-                                        error=str(exc), code="INTERNAL_ERROR")
-            return
-
-        service = updater_service or UpdaterService()
-        await channel.send_response(ws, req_id, ok=True, payload=service.get_runtime_config())
-
-    async def _updater_set_conf(ws, req_id, params, session_id):
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-
-        updates: dict[str, Any] = {}
-        if "enabled" in params:
-            updates["enabled"] = bool(params.get("enabled"))
-        for key in ("repo_owner", "repo_name", "release_api_url", "asset_name_pattern",
-                "release_api_type", "pypi_mirror"):
-            if key in params:
-                updates[key] = str(params.get(key) or "").strip()
-        for plat in ("windows", "macos", "linux"):
-            key = f"asset_name_pattern_{plat}"
-            if key in params:
-                updates[key] = str(params.get(key) or "").strip()
-        if "timeout_seconds" in params:
-            try:
-                updates["timeout_seconds"] = max(5, int(params.get("timeout_seconds")))
-            except (TypeError, ValueError):
-                await channel.send_response(ws, req_id, ok=False,
-                                            error="timeout_seconds must be integer", code="BAD_REQUEST")
-                return
-
-        try:
-            update_updater_in_config(updates)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("[updater.set_conf] 写回 config.yaml 失败: %s", exc)
-            await channel.send_response(ws, req_id, ok=False,
-                                        error=str(exc), code="INTERNAL_ERROR")
-            return
-
-        service = updater_service or UpdaterService()
-        await channel.send_response(ws, req_id, ok=True, payload=service.get_runtime_config())
-
-    async def _session_list(ws, req_id, params, session_id, user_id=None):
-        """返回会话列表，包含完整的会话管理信息。
-
-        经统一薄代理 E2A 转发目标 AgentServer（SessionAdapter 处理），
-        AgentServer 输出与迁移前 Web fallback 投影（to_session_info）完全一致。
-        """
-        from e2a.message import ReqMethod
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params,
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.SESSION_LIST,
-            label="session.list",
-        )
 
     async def _session_get_metadata(ws, req_id, params, session_id, user_id=None):
         """返回单个会话的元数据（mode / model / project_dir / last_user_message_at 等）。
@@ -3216,45 +2800,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             req_method=ReqMethod.SESSION_GET_METADATA,
             label="session.get_metadata",
             on_done=project_activity,
-        )
-
-    async def _session_message_continue_queued(ws, req_id, params, session_id, user_id=None):
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params,
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.SESSION_MESSAGE_CONTINUE_QUEUED,
-            label="session.message.continue_queued",
-        )
-
-    async def _session_plan_status(ws, req_id, params, session_id, user_id=None):
-        """查询会话当前是否处于计划模式（只读，刷新后恢复前端「计划」标签）。
-
-        转发 AgentServer ``SESSION_PLAN_STATUS``：单 agent 读 live
-        ``plan_mode``，集群 / 读不到 agent 状态时回退 metadata.mode。
-        """
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params,
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.SESSION_PLAN_STATUS,
-            label="session.plan_status",
         )
 
     async def _session_create(ws, req_id, params, session_id, user_id=None):
@@ -3299,50 +2844,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             default_error_code="SESSION_CREATE_FAILED",
         )
 
-    async def _session_rename(ws, req_id, params, session_id, user_id=None):
-        """重命名会话标题(查询/设置/清除三种语义)。
-
-        经统一薄代理 E2A 转发目标 AgentServer（SESSION_RENAME，
-        AgentServer 注入目录 session_metadata），不再 Gateway 本地直写——AgentOS
-        下重命名必须落在用户 AgentServer 的会话目录（方案 §10.3 契约）。
-        title 不传→查询、空串/纯空白→清除、非空→设置(截断 200 字符)。
-        """
-        from e2a.message import ReqMethod
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params,
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.SESSION_RENAME,
-            label="session.rename",
-        )
-
-    async def _session_pin(ws, req_id, params, session_id, user_id=None):
-        """置顶/取消置顶会话,操作后对所有置顶会话紧凑重编号为 1..N。幂等。
-
-        经统一薄代理 E2A 转发目标 AgentServer（SessionAdapter
-        SESSION_PIN，AgentServer 注入目录 session_metadata）。
-        """
-        from e2a.message import ReqMethod
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params,
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.SESSION_PIN,
-            label="session.pin",
-        )
-
     async def _project_list(ws, req_id, params, session_id, user_id=None):
         channel.ensure_lifecycle_watch(user_id, ws)
         """获取项目列表(含统计),已排序,包含默认项目。
@@ -3371,42 +2872,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             label="project.list",
         )
         return
-
-    async def _project_get_sessions(ws, req_id, params, session_id, user_id=None):
-        """获取项目下的非置顶普通会话列表（目标 AgentServer 执行）。"""
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params if isinstance(params, dict) else {},
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.PROJECT_GET_SESSIONS,
-            label="project.get_sessions",
-        )
-
-    async def _project_get_cron_sessions(ws, req_id, params, session_id, user_id=None):
-        """获取项目 cron 会话（目标 AgentServer 执行）。"""
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params if isinstance(params, dict) else {},
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.PROJECT_GET_CRON_SESSIONS,
-            label="project.get_cron_sessions",
-        )
 
     async def _project_create(ws, req_id, params, session_id, user_id=None):
         """Forward project creation to the target AgentServer.
@@ -3440,50 +2905,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             on_done=after_create,
         )
 
-    async def _project_rename(ws, req_id, params, session_id, user_id=None):
-        """重命名项目,仅修改展示名,不改动工作目录路径。
-
-        默认项目禁止重命名(``FORBIDDEN``)。``name`` 与已有项目(含隐藏)重复时返回 ``CONFLICT``。
-        ``name`` 含文件系统非法字符 / 为保留设备名时返回 ``BAD_REQUEST``。
-        """
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params if isinstance(params, dict) else {},
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.PROJECT_RENAME,
-            label="project.rename",
-        )
-
-    async def _project_pin(ws, req_id, params, session_id, user_id=None):
-        """置顶/取消置顶项目,操作后对所有置顶项目紧凑重编号为 1..N。幂等。
-
-        默认项目禁止置顶(``FORBIDDEN``)。新置顶项目 ``pin_order`` 默认 0,
-        重编号后置于置顶区顶部(与 ``session.pin`` 行为一致)。
-        """
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params if isinstance(params, dict) else {},
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.PROJECT_PIN,
-            label="project.pin",
-        )
-
     async def _broadcast_project_event(event: str, project_id: str, user_id) -> None:
         """Notify every connection of ``user_id`` that a project was hidden/restored.
 
@@ -3507,6 +2928,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         """Forward project soft-deletion; stop its cron jobs, clean Git watchers."""
         from e2a.message import ReqMethod
 
+        from agent_gateway.common.request_identity import apply_routing_metadata
         from agent_gateway.routing.e2a_proxy import fetch_agent_unary
 
         project_id = str((params or {}).get("project_id") or "").strip()
@@ -3561,6 +2983,10 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 req_method=ReqMethod.PROJECT_REMOVE,
                 channel_id="web",
                 label="project.remove",
+                # Enterprise routing picks the AgentServer from the trusted identity
+                # on channel_context. Unlike proxy_unary_request, fetch_agent_unary
+                # does not attach the Web connection identity by itself.
+                metadata=apply_routing_metadata(None, getattr(ws, "_web_routing", None)),
             )
             if not ok:
                 raise _RemoveCommitError(payload)
@@ -3612,52 +3038,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             req_method=ReqMethod.PROJECT_RESTORE,
             label="project.restore",
             on_done=_after_restore,
-        )
-
-    async def _project_info(ws, req_id, params, session_id, user_id=None):
-        """获取单个项目详情(含统计),支持虚拟默认项目。
-
-        ``project_id`` 为 ``"default"`` / ``"default_code"`` 时返回对应虚拟默认项目;
-        为真实 project_id 时返回该项目的详情。字段与 ``project.list`` 条目一致。
-
-        统计口径同 ``project.list``:仅统计该项目的非置顶普通会话(``cron_id`` 为空)。
-        """
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params if isinstance(params, dict) else {},
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.PROJECT_INFO,
-            label="project.info",
-        )
-
-    async def _project_pinned_sessions(ws, req_id, params, session_id, user_id=None):
-        """获取全部置顶会话,按 ``pin_order`` 升序排列。
-
-        置顶会话已从项目分组中剥离,通过本接口独立获取。``project_dir`` 仍指向
-        原归属项目。不接受任何参数。
-        """
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params if isinstance(params, dict) else {},
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.PROJECT_PINNED_SESSIONS,
-            label="project.pinned_sessions",
         )
 
     # ── Git RPC thin proxies ────────────────────────────────────────────────
@@ -4166,13 +3546,23 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                                     payload={"rss_mb": rss_mb, "total_mb": total_mb,
                                              "available_mb": available_mb})
 
-    async def _commands_list(ws, req_id, params, session_id):
-        """下发快捷面板命令清单（静态元数据，本地直接返回，不转发 AgentServer）。"""
+    async def _commands_list(ws, req_id, params, session_id, metadata=None):
+        """下发快捷面板命令清单（静态元数据，本地直接返回，不转发 AgentServer）。
+
+        企业版目录过滤的身份只取 dispatch 按签名注入的受信 metadata（与执行
+        门禁同一份判定）；客户端 params 里的身份键不参与过滤。
+        """
         try:
             from agent_gateway.message_handler.command_parser.slash_command import (
                 list_builtin_commands,
             )
             payload = list_builtin_commands(params if isinstance(params, dict) else {})
+            from agent_gateway.enterprise import is_enterprise
+            if is_enterprise():
+                from agent_gateway.channel_manager.web.slash_command_guard import (
+                    filter_commands_for_enterprise,
+                )
+                payload = await filter_commands_for_enterprise(payload, metadata)
             await channel.send_response(ws, req_id, ok=True, payload=payload)
         except Exception as e:
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
@@ -4185,16 +3575,20 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             payload={"accepted": True, "session_id": session_id},
         )
 
-    def _file_proxy(req_method):
+    def _register_unary_proxy(req_method: ReqMethod, *, normalize_params: bool = False) -> None:
+        """注册无本地副作用的透传方法；项目 RPC 将非对象参数视为空对象。"""
         async def handler(ws, req_id, params, session_id, user_id=None):
             from agent_gateway.routing.e2a_proxy import proxy_unary_request
 
+            if normalize_params and not isinstance(params, dict):
+                params = {}
             await proxy_unary_request(
                 channel=channel, agent_client=_resolve(agent_client), ws=ws,
                 req_id=req_id, params=params, session_id=session_id, user_id=user_id,
                 req_method=req_method, label=req_method.value,
             )
-        return handler
+
+        channel.register_method(req_method.value, handler)
 
     async def _media_persist(ws, req_id, params, session_id, user_id=None):
         """浏览器上传媒体附件落盘（E2A 转发 AgentServer 注入目录 uploads）。
@@ -4228,24 +3622,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             label="media.persist",
         )
 
-    async def _media_discard(ws, req_id, params, session_id, user_id=None):
-        """删除尚未发送的会话 uploads 副本（E2A 转发，路径边界在 AgentServer）。"""
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params,
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.MEDIA_DISCARD,
-            label="media.discard",
-        )
-
     async def _document_persist(ws, req_id, params, session_id, user_id=None):
         """文档附件落盘（E2A 转发；base64 小文档由 AgentServer 注入目录落盘，
         大文档在 Gateway 侧解码后经受认证 HTTP bridge 上传，避免超内部 WS 帧限制）。"""
@@ -4272,24 +3648,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             user_id=user_id,
             req_method=ReqMethod.DOCUMENT_PERSIST,
             label="document.persist",
-        )
-
-    async def _document_formats(ws, req_id, params, session_id, user_id=None):
-        """返回文档上传黑名单格式（E2A 转发 AgentServer）。"""
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params,
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.DOCUMENT_FORMATS,
-            label="document.formats",
         )
 
     async def _chat_resume(ws, req_id, params, session_id):
@@ -4560,7 +3918,9 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             target = params.get("target")
             active_hours = params.get("active_hours")
             if every is not None:
-                every = float(every)
+                every = _finite_config_number(every)
+                if every is None:
+                    raise ValueError("health_check 'every' must be a finite number")
             if target is not None:
                 target = str(target)
             if active_hours is not None:
@@ -4785,8 +4145,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             logger.exception("[channel.xiaoyi.set_conf] 异常, req_id=%s: %s", req_id, e)
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
 
-    async def _channel_telegram_get_conf(ws, req_id, params, session_id):
-        """返回 TelegramChannel 的当前配置（由 ChannelManager 管理）。"""
+    async def _channel_get_conf(channel_type: ChannelType, ws, req_id, params, session_id) -> None:
         cm = _resolve(channel_manager)
         if cm is None:
             await channel.send_response(
@@ -4798,14 +4157,14 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             )
             return
         try:
-            conf = cm.get_conf("telegram")
+            conf = cm.get_conf(channel_type.value)
             await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
         except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.telegram.get_conf] %s", e)
+            logger.exception(f"[channel.{channel_type.value}.get_conf] %s", e)
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
 
-    async def _channel_telegram_set_conf(ws, req_id, params, session_id):
-        """更新 TelegramChannel 的配置，并按新配置重新实例化通道。"""
+    async def _channel_set_conf(channel_type: ChannelType, ws, req_id, params, session_id):
+        """更新通道配置，将 ChannelManager 回读的配置写回并下发。"""
         cm = _resolve(channel_manager)
         if cm is None:
             await channel.send_response(
@@ -4825,18 +4184,28 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 code="BAD_REQUEST",
             )
             return
+        if channel_type is ChannelType.WECHAT:
+            numeric_error = _validate_wechat_numeric_params(params)
+            if numeric_error is not None:
+                await channel.send_response(ws, req_id, ok=False, error=numeric_error, code="BAD_REQUEST")
+                return
+
+        channel_name = channel_type.value
         try:
-            await cm.set_conf("telegram", params)
-            conf = cm.get_conf("telegram")
+            await cm.set_conf(channel_name, params)
+            conf = cm.get_conf(channel_name)
             try:
-                update_channel_in_config("telegram", conf)
+                update_channel_in_config(channel_name, conf)
                 await _clear_agent_config_cache(_resolve(agent_client))
             except Exception as e:  # noqa: BLE001
-                logger.warning("[channel.telegram.set_conf] 写回 config.yaml 失败: %s", e)
-            schedule_channel_config(_resolve(agent_client), "telegram", conf)
+                warning = (
+                    "failed to persist config.yaml" if channel_type is ChannelType.SLACK else "写回 config.yaml 失败"
+                )
+                logger.warning("[channel.%s.set_conf] %s: %s", channel_name, warning, e)
+            schedule_channel_config(_resolve(agent_client), channel_name, conf)
             await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
         except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.telegram.set_conf] %s", e)
+            logger.exception("[channel.%s.set_conf] %s", channel_name, e)
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
 
     async def _channel_dingtalk_get_conf(ws, req_id, params, session_id):
@@ -4889,277 +4258,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
         except Exception as e:  # noqa: BLE001
             logger.exception("[channel.dingtalk.set_conf] %s", e)
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-
-    async def _channel_whatsapp_get_conf(ws, req_id, params, session_id):
-        cm = _resolve(channel_manager)
-        if cm is None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="channel manager not available",
-                code="SERVICE_UNAVAILABLE",
-            )
-            return
-        try:
-            conf = cm.get_conf("whatsapp")
-            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-        except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.whatsapp.get_conf] %s", e)
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-
-    async def _channel_whatsapp_set_conf(ws, req_id, params, session_id):
-        cm = _resolve(channel_manager)
-        if cm is None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="channel manager not available",
-                code="SERVICE_UNAVAILABLE",
-            )
-            return
-        if not isinstance(params, dict):
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="params must be object",
-                code="BAD_REQUEST",
-            )
-            return
-        try:
-            await cm.set_conf("whatsapp", params)
-            conf = cm.get_conf("whatsapp")
-            try:
-                update_channel_in_config("whatsapp", conf)
-                await _clear_agent_config_cache(_resolve(agent_client))
-            except Exception as e:  # noqa: BLE001
-                logger.warning("[channel.whatsapp.set_conf] 写回 config.yaml 失败: %s", e)
-            schedule_channel_config(_resolve(agent_client), "whatsapp", conf)
-            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-        except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.whatsapp.set_conf] %s", e)
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-
-    async def _channel_discord_get_conf(ws, req_id, params, session_id):
-        cm = _resolve(channel_manager)
-        if cm is None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="channel manager not available",
-                code="SERVICE_UNAVAILABLE",
-            )
-            return
-        try:
-            conf = cm.get_conf("discord")
-            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-        except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.discord.get_conf] %s", e)
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-
-    async def _channel_discord_set_conf(ws, req_id, params, session_id):
-        cm = _resolve(channel_manager)
-        if cm is None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="channel manager not available",
-                code="SERVICE_UNAVAILABLE",
-            )
-            return
-        if not isinstance(params, dict):
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="params must be object",
-                code="BAD_REQUEST",
-            )
-            return
-        try:
-            await cm.set_conf("discord", params)
-            conf = cm.get_conf("discord")
-            try:
-                update_channel_in_config("discord", conf)
-                await _clear_agent_config_cache(_resolve(agent_client))
-            except Exception as e:  # noqa: BLE001
-                logger.warning("[channel.discord.set_conf] 写回 config.yaml 失败: %s", e)
-            schedule_channel_config(_resolve(agent_client), "discord", conf)
-            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-        except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.discord.set_conf] %s", e)
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-
-    async def _channel_slack_get_conf(ws, req_id, params, session_id):
-        cm = _resolve(channel_manager)
-        if cm is None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="channel manager not available",
-                code="SERVICE_UNAVAILABLE",
-            )
-            return
-        try:
-            conf = cm.get_conf("slack")
-            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-        except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.slack.get_conf] %s", e)
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-
-    async def _channel_slack_set_conf(ws, req_id, params, session_id):
-        cm = _resolve(channel_manager)
-        if cm is None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="channel manager not available",
-                code="SERVICE_UNAVAILABLE",
-            )
-            return
-        if not isinstance(params, dict):
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="params must be object",
-                code="BAD_REQUEST",
-            )
-            return
-        try:
-            await cm.set_conf("slack", params)
-            conf = cm.get_conf("slack")
-            try:
-                update_channel_in_config("slack", conf)
-                await _clear_agent_config_cache(_resolve(agent_client))
-            except Exception as e:  # noqa: BLE001
-                logger.warning("[channel.slack.set_conf] failed to persist config.yaml: %s", e)
-            schedule_channel_config(_resolve(agent_client), "slack", conf)
-            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-        except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.slack.set_conf] %s", e)
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-
-    async def _channel_wecom_get_conf(ws, req_id, params, session_id):
-        cm = _resolve(channel_manager)
-        if cm is None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="channel manager not available",
-                code="SERVICE_UNAVAILABLE",
-            )
-            return
-        try:
-            conf = cm.get_conf("wecom")
-            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-        except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.wecom.get_conf] %s", e)
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-
-    async def _channel_wecom_set_conf(ws, req_id, params, session_id):
-        cm = _resolve(channel_manager)
-        if cm is None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="channel manager not available",
-                code="SERVICE_UNAVAILABLE",
-            )
-            return
-        if not isinstance(params, dict):
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="params must be object",
-                code="BAD_REQUEST",
-            )
-            return
-        try:
-            await cm.set_conf("wecom", params)
-            conf = cm.get_conf("wecom")
-            try:
-                update_channel_in_config("wecom", conf)
-                await _clear_agent_config_cache(_resolve(agent_client))
-            except Exception as e:  # noqa: BLE001
-                logger.warning("[channel.wecom.set_conf] 写回 config.yaml 失败: %s", e)
-            schedule_channel_config(_resolve(agent_client), "wecom", conf)
-            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-        except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.wecom.set_conf] %s", e)
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-
-    async def _channel_wechat_get_conf(ws, req_id, params, session_id):
-        cm = _resolve(channel_manager)
-        if cm is None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="channel manager not available",
-                code="SERVICE_UNAVAILABLE",
-            )
-            return
-        try:
-            conf = cm.get_conf("wechat")
-            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-        except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.wechat.get_conf] %s", e)
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-
-    async def _channel_wechat_set_conf(ws, req_id, params, session_id):
-        cm = _resolve(channel_manager)
-        if cm is None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="channel manager not available",
-                code="SERVICE_UNAVAILABLE",
-            )
-            return
-        if not isinstance(params, dict):
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="params must be object",
-                code="BAD_REQUEST",
-            )
-            return
-        # 数值参数写盘前校验：拒绝负数 / 0 / 极大值 / 浮点越界 / 非数字，早于 set_conf 中断。
-        numeric_error = _validate_wechat_numeric_params(params)
-        if numeric_error is not None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error=numeric_error,
-                code="BAD_REQUEST",
-            )
-            return
-        try:
-            await cm.set_conf("wechat", params)
-            conf = cm.get_conf("wechat")
-            try:
-                update_channel_in_config("wechat", conf)
-                await _clear_agent_config_cache(_resolve(agent_client))
-            except Exception as e:  # noqa: BLE001
-                logger.warning("[channel.wechat.set_conf] 写回 config.yaml 失败: %s", e)
-            schedule_channel_config(_resolve(agent_client), "wechat", conf)
-            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-        except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.wechat.set_conf] %s", e)
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
 
     async def _channel_wechat_get_login_ui(ws, req_id, params, session_id):
@@ -5221,13 +4319,31 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     def _get_cron():
         return _resolve(cron_controller)
 
-    _default_cron_project_ids = {"default", "default_code"}
+    async def _require_cron_controller(ws, req_id):
+        cc = _get_cron()
+        if cc is None:
+            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
+        return cc
+
+    async def _require_cron_job_id(ws, req_id, params) -> tuple[Any, str] | None:
+        """按控制器、参数对象、任务 ID 的顺序检查；失败时已发送响应。"""
+        cc = await _require_cron_controller(ws, req_id)
+        if cc is None:
+            return None
+        if not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+            return None
+        job_id = str(params.get("id") or "").strip()
+        if not job_id:
+            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
+            return None
+        return cc, job_id
 
     def _cron_requests_real_project(params) -> bool:
         """选了具体项目才需要问 Agent。空编号和默认项目不用问。"""
         raw = params if isinstance(params, dict) else {}
         project_id = str(raw.get("project_id") or "").strip()
-        if project_id and project_id not in _default_cron_project_ids:
+        if not is_default_project_id(project_id):
             return True
         project_dir = raw.get("project_dir")
         return isinstance(project_dir, str) and bool(project_dir.strip())
@@ -5384,9 +4500,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         return app_ids
 
     async def _cron_job_list(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
+        cc = await _require_cron_controller(ws, req_id)
         if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
             return
         raw = params if isinstance(params, dict) else {}
         # 总表和侧边栏不带项目编号，要这个人在每个项目下的任务。
@@ -5457,24 +4572,16 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         await channel.send_response(ws, req_id, ok=True, payload={"jobs": jobs})
 
     async def _cron_job_meta(ws, req_id, params, session_id):
-        cc = _get_cron()
+        cc = await _require_cron_controller(ws, req_id)
         if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
             return
         await channel.send_response(ws, req_id, ok=True, payload=await cc.job_metadata())
 
     async def _cron_job_get(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
-        if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
+        target = await _require_cron_job_id(ws, req_id, params)
+        if target is None:
             return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        job_id = str(params.get("id") or "").strip()
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return
+        cc, job_id = target
         try:
             job = await _get_owned_cron_job(cc, job_id, user_id, params, ws=ws)
         except ValueError as e:
@@ -5486,9 +4593,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         await channel.send_response(ws, req_id, ok=True, payload={"job": job})
 
     async def _cron_job_create(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
+        cc = await _require_cron_controller(ws, req_id)
         if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
             return
         if not isinstance(params, dict):
             await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
@@ -5562,18 +4668,11 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
 
     async def _cron_job_update(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
-        if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
+        target = await _require_cron_job_id(ws, req_id, params)
+        if target is None:
             return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        job_id = str(params.get("id") or "").strip()
+        cc, job_id = target
         patch = params.get("patch") or {}
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return
         if not isinstance(patch, dict):
             await channel.send_response(ws, req_id, ok=False, error="patch must be object", code="BAD_REQUEST")
             return
@@ -5582,6 +4681,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
                 return
             patch = dict(patch)
+            # 验证标记只能由下方的 AgentServer 解析结果设置，不能由客户端提供。
+            patch.pop("_agentos_project_binding_verified", None)
             # 仅当 patch 涉及 project 字段且选了具体项目时才解析绑定（避免
             # 只改时间、名称时被整体拒绝）。A3g：经 _bind_cron_project_on_agent
             # 走目标 AgentServer，并带上企业路由 metadata。
@@ -5630,17 +4731,10 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
 
     async def _cron_job_delete(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
-        if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
+        target = await _require_cron_job_id(ws, req_id, params)
+        if target is None:
             return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        job_id = str(params.get("id") or "").strip()
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return
+        cc, job_id = target
         # proactive.tick job 由主动推荐开关自动创建/删除，禁止面板删除。
         try:
             existing = await _get_owned_cron_job(cc, job_id, user_id, params, ws=ws)
@@ -5675,18 +4769,11 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         await channel.send_response(ws, req_id, ok=True, payload={"deleted": True})
 
     async def _cron_job_toggle(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
-        if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
+        target = await _require_cron_job_id(ws, req_id, params)
+        if target is None:
             return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        job_id = str(params.get("id") or "").strip()
+        cc, job_id = target
         enabled = params.get("enabled", None)
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return
         # 与 heartbeat toggle 一致：只接受真正的 JSON boolean。
         # bool({"not":"boolean"}) 为 True，会把禁用任务误启用（TC_SDS_CR_079）。
         if not isinstance(enabled, bool):
@@ -5719,18 +4806,11 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
 
     async def _cron_job_preview(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
-        if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
+        target = await _require_cron_job_id(ws, req_id, params)
+        if target is None:
             return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        job_id = str(params.get("id") or "").strip()
+        cc, job_id = target
         count = params.get("count", 5)
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return
         try:
             if await _get_owned_cron_job(cc, job_id, user_id, params, ws=ws) is None:
                 await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
@@ -5747,17 +4827,10 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
 
     async def _cron_job_run_now(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
-        if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
+        target = await _require_cron_job_id(ws, req_id, params)
+        if target is None:
             return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        job_id = str(params.get("id") or "").strip()
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return
+        cc, job_id = target
         try:
             # 先取 job 拿 last_session_id（回退值），再触发 run_now 取 run_id
             # 对齐 chat.send 的 {accepted, session_id} 语义；首次执行 last_session_id
@@ -6103,13 +5176,13 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     channel.register_method("openai_account.auth.logout", _openai_account_auth_logout)
     channel.register_method("openai_account.models.list", _openai_account_models_list)
 
-    channel.register_method("session.list", _session_list)
+    _register_unary_proxy(ReqMethod.SESSION_LIST)
     channel.register_method("session.create", _session_create)
     channel.register_method("session.get_metadata", _session_get_metadata)
-    channel.register_method("session.message.continue_queued", _session_message_continue_queued)
-    channel.register_method("session.plan_status", _session_plan_status)
-    channel.register_method("session.rename", _session_rename)
-    channel.register_method("session.pin", _session_pin)
+    _register_unary_proxy(ReqMethod.SESSION_MESSAGE_CONTINUE_QUEUED)
+    _register_unary_proxy(ReqMethod.SESSION_PLAN_STATUS)
+    _register_unary_proxy(ReqMethod.SESSION_RENAME)
+    _register_unary_proxy(ReqMethod.SESSION_PIN)
 
     from agent_gateway.channel_manager.web.designer_handlers import (
         register_designer_handlers,
@@ -6117,12 +5190,12 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     register_designer_handlers(channel, lambda: _resolve(agent_client))
 
     channel.register_method("project.list", _project_list)
-    channel.register_method("project.info", _project_info)
-    channel.register_method("project.get_sessions", _project_get_sessions)
-    channel.register_method("project.get_cron_sessions", _project_get_cron_sessions)
+    _register_unary_proxy(ReqMethod.PROJECT_INFO, normalize_params=True)
+    _register_unary_proxy(ReqMethod.PROJECT_GET_SESSIONS, normalize_params=True)
+    _register_unary_proxy(ReqMethod.PROJECT_GET_CRON_SESSIONS, normalize_params=True)
     channel.register_method("project.create", _project_create)
-    channel.register_method("project.rename", _project_rename)
-    channel.register_method("project.pin", _project_pin)
+    _register_unary_proxy(ReqMethod.PROJECT_RENAME, normalize_params=True)
+    _register_unary_proxy(ReqMethod.PROJECT_PIN, normalize_params=True)
     channel.register_method("project.remove", _project_remove)
     channel.register_method("project.restore", _project_restore)
     from agent_gateway.channel_manager.web.lifecycle_handlers import (
@@ -6137,7 +5210,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             lambda: _resolve(message_handler)
         ),
     )
-    channel.register_method("project.pinned_sessions", _project_pinned_sessions)
+    _register_unary_proxy(ReqMethod.PROJECT_PINNED_SESSIONS, normalize_params=True)
 
     # Git RPC handlers (设计文档 §4.1.11-§4.1.15)
     channel.register_method("project.git.status", _project_git_status)
@@ -6157,56 +5230,10 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     channel.register_method("path.select_files", _path_select_files)
     channel.register_method("path.select_file", _path_select_file)
 
-    async def _hooks_list(ws, req_id, params, session_id, user_id=None):
-        """Return Gateway session hooks plus AgentServer tool hooks."""
-        from e2a.message import ReqMethod
-
-        from agent_gateway.common.hooks_config import (
-            load_hooks_config,
-            merge_hook_summaries,
-        )
-        from agent_gateway.routing.e2a_proxy import fetch_agent_unary
-
-        try:
-            gateway_hooks = load_hooks_config(get_config())
-            gateway_summary = gateway_hooks.get_event_summary()
-        except Exception as e:  # noqa: BLE001
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-            return
-
-        resolved_client = _resolve(agent_client)
-        ok, agent_payload = await fetch_agent_unary(
-            agent_client=resolved_client,
-            req_method=ReqMethod.HOOKS_LIST,
-            params={},
-            session_id=session_id,
-            user_id=user_id,
-            channel_id=channel.channel_id,
-            label="hooks.list",
-        )
-        if not isinstance(agent_payload, dict):
-            agent_payload = {}
-            ok = False
-        agent_summary = (
-            agent_payload.get("events")
-            if ok and isinstance(agent_payload.get("events"), list)
-            else []
-        )
-        agent_disable_all_hooks = (
-            bool(agent_payload.get("disable_all_hooks", False)) if ok else False
-        )
-        payload = merge_hook_summaries(
-            gateway_summary=gateway_summary,
-            agent_summary=agent_summary,
-            gateway_disable_all_hooks=gateway_hooks.disable_all_hooks,
-            agent_disable_all_hooks=agent_disable_all_hooks,
-            degraded=not ok,
-        )
-        payload["source"] = "merged" if ok else "gateway"
-        await channel.send_response(ws, req_id, ok=True, payload=payload)
+    from agent_gateway.hooks.handler import make_hooks_list_handler
 
     channel.register_method("memory.compute", _memory_compute)
-    channel.register_method("hooks.list", _hooks_list)
+    channel.register_method("hooks.list", make_hooks_list_handler(channel, agent_client))
     # 注意：commands.list 是本地 handler，刻意不加入 _FORWARD_REQ_METHODS（否则会被
     # 转发到 AgentServer 与本地 handler 冲突）。静态元数据本地返回最快、依赖最少。
     channel.register_method("commands.list", _commands_list)
@@ -6243,12 +5270,12 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         register_workspace_web_methods,
     )
 
-    channel.register_method(_FileReq.FILE_IMPORT_URL.value, _file_proxy(_FileReq.FILE_IMPORT_URL))
+    _register_unary_proxy(_FileReq.FILE_IMPORT_URL)
     register_workspace_web_methods(channel, agent_client=lambda: _resolve(agent_client))
     channel.register_method("media.persist", _media_persist)
-    channel.register_method("media.discard", _media_discard)
+    _register_unary_proxy(ReqMethod.MEDIA_DISCARD)
     channel.register_method("document.persist", _document_persist)
-    channel.register_method("document.formats", _document_formats)
+    _register_unary_proxy(ReqMethod.DOCUMENT_FORMATS)
     channel.register_method("chat.resume", _chat_resume)
     channel.register_method("chat.interrupt", _chat_interrupt)
     channel.register_method("chat.user_answer", _chat_user_answer)
@@ -6266,13 +5293,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     channel.register_method("prompt_suggestion.get", _prompt_suggestion_get)
     channel.register_method("locale.get_conf", _locale_get_conf)
     channel.register_method("locale.set_conf", _locale_set_conf)
-    channel.register_method("updater.get_status", _updater_get_status)
-    channel.register_method("updater.check", _updater_check)
-    channel.register_method("updater.download", _updater_download)
-    channel.register_method("updater.upgrade", _updater_upgrade)
-    channel.register_method("updater.get_conf", _updater_get_conf)
-    channel.register_method("updater.reset_source", _updater_reset_source)
-    channel.register_method("updater.set_conf", _updater_set_conf)
     channel.register_method("health_check.get_conf", _health_check_get_conf)
     channel.register_method("health_check.set_conf", _health_check_set_conf)
     # Deprecated aliases for clients upgrading from the pre-split probe API.
@@ -6292,20 +5312,20 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     channel.register_method("channel.feishu.set_conf", _channel_feishu_set_conf)
     channel.register_method("channel.xiaoyi.get_conf", _channel_xiaoyi_get_conf)
     channel.register_method("channel.xiaoyi.set_conf", _channel_xiaoyi_set_conf)
-    channel.register_method("channel.telegram.get_conf", _channel_telegram_get_conf)
-    channel.register_method("channel.telegram.set_conf", _channel_telegram_set_conf)
+    channel.register_method("channel.telegram.get_conf", partial(_channel_get_conf, ChannelType.TELEGRAM))
+    channel.register_method("channel.telegram.set_conf", partial(_channel_set_conf, ChannelType.TELEGRAM))
     channel.register_method("channel.dingtalk.get_conf", _channel_dingtalk_get_conf)
     channel.register_method("channel.dingtalk.set_conf", _channel_dingtalk_set_conf)
-    channel.register_method("channel.whatsapp.get_conf", _channel_whatsapp_get_conf)
-    channel.register_method("channel.whatsapp.set_conf", _channel_whatsapp_set_conf)
-    channel.register_method("channel.discord.get_conf", _channel_discord_get_conf)
-    channel.register_method("channel.discord.set_conf", _channel_discord_set_conf)
-    channel.register_method("channel.slack.get_conf", _channel_slack_get_conf)
-    channel.register_method("channel.slack.set_conf", _channel_slack_set_conf)
-    channel.register_method("channel.wecom.get_conf", _channel_wecom_get_conf)
-    channel.register_method("channel.wecom.set_conf", _channel_wecom_set_conf)
-    channel.register_method("channel.wechat.get_conf", _channel_wechat_get_conf)
-    channel.register_method("channel.wechat.set_conf", _channel_wechat_set_conf)
+    channel.register_method("channel.whatsapp.get_conf", partial(_channel_get_conf, ChannelType.WHATSAPP))
+    channel.register_method("channel.whatsapp.set_conf", partial(_channel_set_conf, ChannelType.WHATSAPP))
+    channel.register_method("channel.discord.get_conf", partial(_channel_get_conf, ChannelType.DISCORD))
+    channel.register_method("channel.discord.set_conf", partial(_channel_set_conf, ChannelType.DISCORD))
+    channel.register_method("channel.slack.get_conf", partial(_channel_get_conf, ChannelType.SLACK))
+    channel.register_method("channel.slack.set_conf", partial(_channel_set_conf, ChannelType.SLACK))
+    channel.register_method("channel.wecom.get_conf", partial(_channel_get_conf, ChannelType.WECOM))
+    channel.register_method("channel.wecom.set_conf", partial(_channel_set_conf, ChannelType.WECOM))
+    channel.register_method("channel.wechat.get_conf", partial(_channel_get_conf, ChannelType.WECHAT))
+    channel.register_method("channel.wechat.set_conf", partial(_channel_set_conf, ChannelType.WECHAT))
     channel.register_method("channel.wechat.get_login_ui", _channel_wechat_get_login_ui)
     channel.register_method("channel.wechat.unbind", _channel_wechat_unbind)
     channel.register_method("cron.job.list", _cron_job_list)
@@ -6321,335 +5341,19 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     # ---- 新 Heartbeat 任务(线程续跑) Web/RPC handlers ----
     # 与旧探活 health_check.* 严格区分;heartbeat.job.* 只服务新心跳任务。
     # 响应壳 {ok, payload/error, code} 对齐 cron.job.*。
-    from agent_gateway.heartbeat import HeartbeatServiceUnavailableError
+    from agent_gateway.heartbeat.job_rpc import make_heartbeat_job_handlers
 
-    def _get_heartbeat():
-        return _resolve(heartbeat_controller)
-
-    async def _heartbeat_unavailable(ws, req_id, error="heartbeat not available"):
-        await channel.send_response(
-            ws, req_id, ok=False, error=str(error), code="SERVICE_UNAVAILABLE"
-        )
-
-    async def _hb_job_list(ws, req_id, params, session_id, user_id=None):
-        hc = _get_heartbeat()
-        if hc is None:
-            await _heartbeat_unavailable(ws, req_id)
-            return
-        try:
-            result = await hc.list_jobs(
-                params if isinstance(params, dict) else {},
-                access_session_id=session_id,
-                user_id=str(user_id or ""),
-            )
-        except PermissionError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="FORBIDDEN")
-            return
-        except ValueError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
-            return
-        except HeartbeatServiceUnavailableError as e:
-            await _heartbeat_unavailable(ws, req_id, e)
-            return
-        await channel.send_response(ws, req_id, ok=True, payload={"jobs": result.get("jobs", [])})
-
-    async def _hb_job_meta(ws, req_id, params, session_id, user_id=None):
-        hc = _get_heartbeat()
-        if hc is None:
-            await _heartbeat_unavailable(ws, req_id)
-            return
-        try:
-            result = await hc.get_meta(user_id=str(user_id or ""))
-        except HeartbeatServiceUnavailableError as e:
-            await _heartbeat_unavailable(ws, req_id, e)
-            return
-        await channel.send_response(ws, req_id, ok=True, payload=result)
-
-    async def _hb_job_get(ws, req_id, params, session_id, user_id=None):
-        hc = _get_heartbeat()
-        if hc is None:
-            await _heartbeat_unavailable(ws, req_id)
-            return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        job_id = str(params.get("id") or "").strip()
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return
-        try:
-            job = await hc.get_job(
-                job_id,
-                access_session_id=session_id,
-                user_id=str(user_id or ""),
-            )
-        except PermissionError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="FORBIDDEN")
-            return
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-            return
-        except HeartbeatServiceUnavailableError as e:
-            await _heartbeat_unavailable(ws, req_id, e)
-            return
-        if job is None:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-            return
-        await channel.send_response(ws, req_id, ok=True, payload={"job": job})
-
-    async def _hb_job_create(ws, req_id, params, session_id, user_id=None):
-        hc = _get_heartbeat()
-        if hc is None:
-            await _heartbeat_unavailable(ws, req_id)
-            return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        # 普通 Web RPC 只能绑定当前 session；跨 session 迁移需独立管理权限入口。
-        params = {**params, "channel_id": "web", "session_id": session_id, "source": "web_rpc"}
-        try:
-            job = await hc.create_job(params, user_id=str(user_id or ""))
-        except ValueError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
-            return
-        except HeartbeatServiceUnavailableError as e:
-            await _heartbeat_unavailable(ws, req_id, e)
-            return
-        except Exception as e:  # noqa: BLE001
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-            return
-        await channel.send_response(ws, req_id, ok=True, payload={"job": job})
-
-    async def _hb_job_update(ws, req_id, params, session_id, user_id=None):
-        hc = _get_heartbeat()
-        if hc is None:
-            await _heartbeat_unavailable(ws, req_id)
-            return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        job_id = str(params.get("id") or "").strip()
-        patch = params.get("patch")
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return
-        if not isinstance(patch, dict):
-            await channel.send_response(ws, req_id, ok=False, error="patch must be object", code="BAD_REQUEST")
-            return
-        try:
-            job = await hc.update_job(
-                job_id,
-                patch,
-                access_session_id=session_id,
-                user_id=str(user_id or ""),
-            )
-        except PermissionError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="FORBIDDEN")
-            return
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-            return
-        except ValueError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
-            return
-        except HeartbeatServiceUnavailableError as e:
-            await _heartbeat_unavailable(ws, req_id, e)
-            return
-        await channel.send_response(ws, req_id, ok=True, payload={"job": job})
-
-    async def _hb_job_delete(ws, req_id, params, session_id, user_id=None):
-        hc = _get_heartbeat()
-        if hc is None:
-            await _heartbeat_unavailable(ws, req_id)
-            return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        job_id = str(params.get("id") or "").strip()
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return
-        try:
-            result = await hc.delete_job(
-                job_id,
-                access_session_id=session_id,
-                user_id=str(user_id or ""),
-            )
-        except PermissionError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="FORBIDDEN")
-            return
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-            return
-        except RuntimeError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="CONFLICT")
-            return
-        except HeartbeatServiceUnavailableError as e:
-            await _heartbeat_unavailable(ws, req_id, e)
-            return
-        await channel.send_response(ws, req_id, ok=True, payload=result)
-
-    async def _hb_job_toggle(ws, req_id, params, session_id, user_id=None):
-        hc = _get_heartbeat()
-        if hc is None:
-            await _heartbeat_unavailable(ws, req_id)
-            return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        job_id = str(params.get("id") or "").strip()
-        enabled = params.get("enabled")
-        if not isinstance(enabled, bool):
-            await channel.send_response(ws, req_id, ok=False, error="enabled must be boolean", code="BAD_REQUEST")
-            return
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return
-        try:
-            job = await hc.toggle_job(
-                job_id,
-                enabled,
-                access_session_id=session_id,
-                user_id=str(user_id or ""),
-            )
-        except PermissionError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="FORBIDDEN")
-            return
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-            return
-        except ValueError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
-            return
-        except HeartbeatServiceUnavailableError as e:
-            await _heartbeat_unavailable(ws, req_id, e)
-            return
-        await channel.send_response(ws, req_id, ok=True, payload={"job": job})
-
-    async def _hb_job_preview(ws, req_id, params, session_id, user_id=None):
-        hc = _get_heartbeat()
-        if hc is None:
-            await _heartbeat_unavailable(ws, req_id)
-            return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        job_id = str(params.get("id") or "").strip()
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return
-        count = 5
-        raw_count = params.get("count")
-        if isinstance(raw_count, int) and raw_count > 0:
-            count = raw_count
-        try:
-            result = await hc.preview_job(
-                job_id,
-                count=count,
-                access_session_id=session_id,
-                user_id=str(user_id or ""),
-            )
-        except PermissionError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="FORBIDDEN")
-            return
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-            return
-        except ValueError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
-            return
-        except HeartbeatServiceUnavailableError as e:
-            await _heartbeat_unavailable(ws, req_id, e)
-            return
-        await channel.send_response(ws, req_id, ok=True, payload=result)
-
-    async def _hb_job_run_now(ws, req_id, params, session_id, user_id=None):
-        hc = _get_heartbeat()
-        if hc is None:
-            await _heartbeat_unavailable(ws, req_id)
-            return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        job_id = str(params.get("id") or "").strip()
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return
-        reschedule = params.get("reschedule", False)
-        if not isinstance(reschedule, bool):
-            await channel.send_response(ws, req_id, ok=False, error="reschedule must be boolean", code="BAD_REQUEST")
-            return
-        try:
-            result = await hc.run_now(
-                job_id,
-                reschedule=reschedule,
-                access_session_id=session_id,
-                user_id=str(user_id or ""),
-            )
-        except PermissionError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="FORBIDDEN")
-            return
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-            return
-        except ValueError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
-            return
-        except HeartbeatServiceUnavailableError as e:
-            await _heartbeat_unavailable(ws, req_id, e)
-            return
-        await channel.send_response(ws, req_id, ok=True, payload=result)
-
-    async def _hb_job_cancel(ws, req_id, params, session_id, user_id=None):
-        hc = _get_heartbeat()
-        if hc is None:
-            await _heartbeat_unavailable(ws, req_id)
-            return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        job_id = str(params.get("id") or "").strip()
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return
-        pause_schedule = params.get("pause_schedule", False)
-        if not isinstance(pause_schedule, bool):
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="pause_schedule must be boolean",
-                code="BAD_REQUEST",
-            )
-            return
-        try:
-            result = await hc.cancel_run(
-                job_id,
-                pause_schedule=pause_schedule,
-                access_session_id=session_id,
-                user_id=str(user_id or ""),
-            )
-        except PermissionError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="FORBIDDEN")
-            return
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-            return
-        except HeartbeatServiceUnavailableError as e:
-            await _heartbeat_unavailable(ws, req_id, e)
-            return
-        await channel.send_response(ws, req_id, ok=True, payload=result)
-
-    channel.register_method("heartbeat.job.list", _hb_job_list)
-    channel.register_method("heartbeat.job.meta", _hb_job_meta)
-    channel.register_method("heartbeat.job.get", _hb_job_get)
-    channel.register_method("heartbeat.job.create", _hb_job_create)
-    channel.register_method("heartbeat.job.update", _hb_job_update)
-    channel.register_method("heartbeat.job.delete", _hb_job_delete)
-    channel.register_method("heartbeat.job.toggle", _hb_job_toggle)
-    channel.register_method("heartbeat.job.preview", _hb_job_preview)
-    channel.register_method("heartbeat.job.run_now", _hb_job_run_now)
-    channel.register_method("heartbeat.job.cancel", _hb_job_cancel)
+    # Web：user_id 只取请求携带值；未预期异常除 create 外继续上抛给 WebChannel；
+    # toggle 先校验 enabled 再校验 id。
+    for method, handler in make_heartbeat_job_handlers(
+        channel,
+        heartbeat_controller,
+        channel_id="web",
+        source="web_rpc",
+        internal_error_actions=frozenset({"create"}),
+        toggle_checks_enabled_first=True,
+    ).items():
+        channel.register_method(method, handler)
 
     # 数字分身 — permissions.owner_scopes：A5 起统一经目标 AgentServer 的
     # ConfigAdapter 执行（写入后 server 侧 in-process reload）。

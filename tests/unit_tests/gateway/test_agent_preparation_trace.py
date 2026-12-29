@@ -15,8 +15,11 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from agent_gateway import telemetry
-from agent_gateway.extensions.agentos.agentos_router.agent_manager import AgentManager
-from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+from agent_gateway.common.log_masking.infra_utils import masked_with_fp
+from agent_gateway.extensions.agentos.agentos_router.agent_manager import (
+    AgentManager, AgentPreCreateError, AgentRebuildPending,
+)
+from agent_gateway.southbound.data.websocket import WebSocketConnection
 from e2a.models import E2AEnvelope
 from e2a.agent_models import AgentResponse
 from agent_gateway.extensions.agentos.agentos_router import router_client
@@ -490,6 +493,7 @@ async def test_message_finishes_before_background_registry_and_create(setup_rout
     create = named(exporter, 'gw.agent.create')[0]
     assert create.parent.span_id == root.span.get_span_context().span_id
     assert create.context.trace_id == root.span.get_span_context().trace_id
+    assert [event.name for event in create.events].count("agent.ready") == 1
     assert create.attributes['gateway.outcome'] == ('failed' if fail else 'success')
     assert registry.patches == (0 if fail == 'post' else 1)
     assert backend.waits == (1 if fail == 'post' else 2)
@@ -508,10 +512,31 @@ async def test_warmup_is_root_and_message_reuses_prepared_instance(setup_router)
     assert warmup.context.trace_id != caller.span.get_span_context().trace_id
     assert create.parent.span_id == warmup.context.span_id
     assert create.context.trace_id == warmup.context.trace_id
+    assert warmup.attributes["environment.id"] == create.attributes["environment.id"] == masked_with_fp("instance-1")
     with telemetry.bind_request_trace(caller):
         assert (await asyncio.wait_for(router.send_request(message('caller')), 5)).ok
     assert backend.creates == 1
     caller.finish('success')
+
+
+@pytest.mark.parametrize("failure,reason", [
+    (AgentRebuildPending, "rebuild_pending"),
+    (AgentPreCreateError, "precreate_retry"),
+])
+async def test_shared_wait_reports_incomplete_creation(setup_router, failure, reason):
+    router, *_, exporter = setup_router
+
+    async def create(info):
+        await asyncio.sleep(0)  # Let the second caller join the in-flight creation.
+        raise failure("creation deferred")
+
+    results = await asyncio.gather(*(
+        router._agent_manager.get_or_create_agent("alice", "jiuwenswarm", creator=create) for _ in range(2)
+    ), return_exceptions=True)
+    assert all(isinstance(result, failure) for result in results)
+    wait, = named(exporter, 'gw.agent.create.wait')
+    assert wait.attributes["gateway.outcome"] == "incomplete"
+    assert wait.attributes["gateway.reason"] == reason
 
 
 async def test_shared_create_and_cancelled_ws_waiter_keep_owners(setup_router):
@@ -615,8 +640,8 @@ async def test_ws_handshake_scope_is_not_inherited_by_receiver(monkeypatch):
         captured['receiver'] = telemetry.current_request_trace()
         receiver_ran.set()
     monkeypatch.setattr('websockets.legacy.client.connect', connect)
-    monkeypatch.setattr(WebSocketAgentServerClient, '_message_receiver_loop', receiver)
-    client = WebSocketAgentServerClient()
+    monkeypatch.setattr(WebSocketConnection, '_message_receiver_loop', receiver)
+    client = WebSocketConnection()
     with telemetry.bind_request_trace(parent):
         await client.connect('ws://localhost', extra_headers={'Authorization': 'secret', 'X-Trace-Id': 'legacy'})
         await receiver_ran.wait()
@@ -661,7 +686,7 @@ async def test_ws_cancel_records_cancelled_without_changing_exception(monkeypatc
         entered.set()
         await asyncio.Event().wait()
     monkeypatch.setattr('websockets.legacy.client.connect', connect)
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     with telemetry.bind_request_trace(parent):
         task = asyncio.create_task(client.connect('ws://localhost'))
         await entered.wait()
@@ -687,8 +712,8 @@ async def test_ws_reconnect_does_not_reuse_router_sdk_headers(monkeypatch):
     async def receiver(self):
         return None
     monkeypatch.setattr('websockets.legacy.client.connect', connect)
-    monkeypatch.setattr(WebSocketAgentServerClient, '_message_receiver_loop', receiver)
-    client = WebSocketAgentServerClient()
+    monkeypatch.setattr(WebSocketConnection, '_message_receiver_loop', receiver)
+    client = WebSocketConnection()
     with telemetry.bind_request_trace(parent):
         router_headers = telemetry.inject_request_headers({'Authorization': 'Bearer token'})
         await client.connect('ws://localhost', extra_headers=router_headers)

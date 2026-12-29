@@ -9,20 +9,6 @@ from agent_gateway.storage.revision import POLL_REVISION_TABLES
 
 logger = logging.getLogger(__name__)
 
-POLL_TABLES: tuple[str, ...] = (
-    "channel_config",
-    "logging_config",
-    "log_masking_rule",
-    "audit_log_config",
-    "cluster_identity",
-    "content_masking_config",
-)
-if frozenset(POLL_TABLES) != POLL_REVISION_TABLES:
-    raise RuntimeError(
-        f"[ConfigPoll] POLL_TABLES {list(POLL_TABLES)} != "
-        f"POLL_REVISION_TABLES {sorted(POLL_REVISION_TABLES)}"
-    )
-_POLL_TABLES = frozenset(POLL_TABLES)
 # 本进程 DB handler 未注册的表：只告警一次，避免每轮刷屏
 _skipped_uninitialized: set[str] = set()
 _warned_no_store = False
@@ -75,7 +61,7 @@ async def list_table_records(table: str) -> list[dict[str, Any]]:
     """
     global _warned_no_store
 
-    if table not in _POLL_TABLES:
+    if table not in POLL_REVISION_TABLES:
         raise ConfigPollReadError(f"unsupported poll table: {table}")
 
     from agent_gateway.storage.access import get_persistent_store

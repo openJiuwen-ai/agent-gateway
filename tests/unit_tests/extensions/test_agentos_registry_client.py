@@ -413,6 +413,7 @@ async def test_http_register_agent_maps_fields() -> None:
     await client.unregister_agent(agent.agent_id)
     delete = next(call for call in transport.calls if call[0] == "DELETE")
     assert delete[1].endswith(f"/api/instances/{instance_service_id('user-01', 'opencode')}")
+    assert delete[3] == {"instance_id": "sbx-1"}
     await client.close()
 
 
@@ -461,6 +462,40 @@ async def test_unregister_agent_resolves_service_id_without_local_map() -> None:
     assert delete[1].endswith(
         f"/api/instances/{instance_service_id('user-01', 'opencode')}"
     )
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_unregister_agent_passes_expected_instance_id_cas() -> None:
+    transport = _FakeRegistryTransport()
+    client = RegistryClient(RegistryConfig(endpoint="http://registry.test"))
+    client._http = httpx.AsyncClient(  # noqa: SLF001
+        base_url="http://registry.test/",
+        transport=transport,
+        timeout=5.0,
+    )
+    sid = instance_service_id("user-01", "opencode")
+    await client.register_instance(
+        service_id=sid,
+        kind="三方",
+        framework="opencode",
+        framework_version="v0.2.0",
+        node="192.168.0.12",
+        address="10.244.1.7:4096",
+        instance_id="sbx-new",
+        user="user-01",
+    )
+    await client.unregister_agent(
+        "old-agent",
+        user_id="user-01",
+        agent_type="opencode",
+        expected_instance_id="sbx-old",
+    )
+    delete = [call for call in transport.calls if call[0] == "DELETE"][-1]
+    assert delete[1].endswith(f"/api/instances/{sid}")
+    assert delete[3] == {"instance_id": "sbx-old"}
+    listed = await client.list_instances(include_unhealthy=True)
+    assert [row.instance_id for row in listed] == ["sbx-new"]
     await client.close()
 
 

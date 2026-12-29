@@ -4,52 +4,35 @@
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from typing import Any
 
+from agent_gateway.extensions_v2._business_invocation import Invocation, current_invocation
 from agent_gateway.extensions_v2.business_models import (
     EVENT_CONTRACTS,
     EVENT_MESSAGE_NORMALIZE,
+    AdmissionInput,
+    Admitted,
+    AnonymousPrincipal,
     BusinessContext,
     DirectResponse,
+    IdentityVerifyInput,
     NormalizedMessages,
     Rejected,
+    ResolvedPrincipal,
+    VerifiedEvidence,
 )
+from agent_gateway.extensions_v2.business_streams import release_invocation_streams
 
 logger = logging.getLogger(__name__)
 
 EVENT_IDENTITY_RESOLVE = "gateway.identity_resolve"
 
-
-@dataclass(eq=False)
-class Invocation:
-    event_type: str
-    native: Callable[[Any], Awaitable[Any]]
-    value: Any = None
-    trusted_context: Any = None
-    active: bool = True
-    task: asyncio.Task[Any] | None = None
-    bindings: dict[Any, Any] = field(default_factory=dict)
-    streams: list[Any] = field(default_factory=list)
-    operations: dict[str, tuple[Any, Callable[[Any], Awaitable[Any]]]] = field(default_factory=dict)
-    services: dict[str, Callable[[Any], Awaitable[Any]]] = field(default_factory=dict)
-
-    async def execute(self, value: Any) -> Any:
-        """Run the native conversion once, sharing the result with repeat next calls."""
-        if not self.active:
-            raise RuntimeError("business invocation has ended")
-        if self.task is None:
-            self.task = asyncio.create_task(self.native(value))
-        return await self.task
-
-
-_CURRENT: ContextVar[Invocation | None] = ContextVar("gateway_business_invocation", default=None)
 _HANDLER_OWNER: ContextVar[tuple[Any, Any] | None] = ContextVar("gateway_business_handler_owner", default=None)
 
 _NOTIFY_ACTIVE: ContextVar[bool] = ContextVar("gateway_notify_active", default=False)
@@ -57,10 +40,6 @@ _NOTIFY_ACTIVE: ContextVar[bool] = ContextVar("gateway_notify_active", default=F
 
 def _activation_released(activation: Any) -> bool:
     return bool(getattr(activation, "released", False) or getattr(activation, "_released", False))
-
-
-def current_invocation() -> Invocation | None:
-    return _CURRENT.get()
 
 
 def validate_input(event_type: str, value: Any) -> bool:
@@ -120,6 +99,71 @@ def register_business_events(bus: Any) -> None:
         bus.register_event_type(event_type, match_pattern_subset, core)
 
 
+def make_identity_verify(
+    *,
+    provider: str,
+    resolve: Callable[[], Awaitable[ResolvedPrincipal | AnonymousPrincipal | Rejected]],
+) -> Callable[[IdentityVerifyInput], Awaitable[VerifiedEvidence | Rejected]]:
+    """Bind verification to this invocation, leaving principal caching to the caller."""
+    async def identity_verify(value: IdentityVerifyInput) -> VerifiedEvidence | Rejected:
+        if value.provider != provider:
+            return Rejected("NOT_SUPPORTED", "identity provider is not configured for this request")
+        if value.credential_ref is not None:
+            return Rejected("FORBIDDEN", "credential reference does not belong to this invocation")
+        principal = await resolve()
+        if isinstance(principal, Rejected):
+            return principal
+        if not isinstance(principal, ResolvedPrincipal):
+            return Rejected("UNAUTHENTICATED", "current request has no verified identity")
+        return VerifiedEvidence(
+            provider=value.provider, subject=principal.principal_id,
+            claims=principal.attributes, provenance=principal.provenance,
+        )
+
+    return identity_verify
+
+
+def make_native_admission(
+    *,
+    intent: str,
+    attributes: Mapping[str, Any],
+    label: str,
+) -> Callable[[AdmissionInput], Awaitable[Admitted | Rejected]]:
+    """Compare against the entry point's original mapping or its explicit snapshot."""
+    async def native_admission(value: AdmissionInput) -> Admitted | Rejected:
+        if value.intent != intent or value.attributes != attributes:
+            return Rejected("NOT_SUPPORTED", f"native {label} admission does not support input changes")
+        return Admitted()
+
+    return native_admission
+
+
+def has_active_user_handler(event_type: str, *, runtime: Any = None) -> bool:
+    """True when a published USER handler may observe ``event_type``.
+
+    ``GatewayRuntime.active`` checks for USER handlers across all events;
+    ``has_user_handler`` narrows that check to this event. For older runtimes
+    or test doubles without the event check, an explicit ``active=False``
+    still skips the boundary. Otherwise, enabled and started runtimes without
+    that check fall back to the full business boundary.
+    """
+    if runtime is None:
+        from agent_gateway.extensions_v2.assembly import get_gateway_runtime
+
+        runtime = get_gateway_runtime()
+    if runtime is None:
+        return False
+    config = getattr(runtime, "config", None)
+    if not getattr(config, "enabled", True) or not getattr(runtime, "_started", True):
+        return False
+    if getattr(runtime, "active", None) is False:
+        return False
+    checker = getattr(runtime, "has_user_handler", None)
+    if callable(checker):
+        return bool(checker(event_type))
+    return True
+
+
 async def invoke_business(
     event_type: str,
     value: Any,
@@ -144,7 +188,7 @@ async def invoke_business(
             return Rejected("FORBIDDEN", "operation does not match the trusted invocation scope")
         invocation.operations[operation_type] = (deepcopy(operation_input), executor)
     invocation.services.update(services or {})
-    token = _CURRENT.set(invocation)
+    token = invocation.bind()
     result = None
     try:
         if runtime is None or not runtime.config.enabled or not runtime._started:
@@ -166,16 +210,11 @@ async def invoke_business(
             result = Rejected("INTERNAL_ERROR", "invalid business result")
         return result
     finally:
-        invocation.active = False
-        invocation.bindings.clear()
-        invocation.operations.clear()
-        invocation.services.clear()
+        invocation.deactivate()
         try:
-            from agent_gateway.extensions_v2.business_streams import release_invocation_streams
-
             await release_invocation_streams(invocation, result if validate_result(event_type, result) else None)
         finally:
-            _CURRENT.reset(token)
+            invocation.reset(token)
 
 
 async def execute_operation(ops: Any, event_type: str, changes: dict[str, Any]) -> Any:
@@ -221,9 +260,7 @@ async def execute_operation(ops: Any, event_type: str, changes: dict[str, Any]) 
 
 async def execute_service(ops: Any, service: str, changes: dict[str, Any]) -> Any:
     """Execute a host-bound output action without registering another event."""
-    from agent_gateway.extensions_v2.business_models import (
-        DeliveryInput, DeliveryReceipt, IdentityVerifyInput, VerifiedEvidence,
-    )
+    from agent_gateway.extensions_v2.business_models import DeliveryInput, DeliveryReceipt
 
     invocation = current_invocation()
     if invocation is None or not invocation.active:

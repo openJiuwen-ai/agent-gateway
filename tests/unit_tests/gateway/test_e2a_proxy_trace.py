@@ -42,3 +42,21 @@ def test_proxy_trace_reads_handshake_headers(monkeypatch, header_attr):
     span = next(s for s in exporter.get_finished_spans() if s.name == "gw.session.message")
     assert span.context.trace_id == int(TRACE_HEX, 16)
     assert span.parent.span_id == int(PARENT_HEX, 16)
+
+
+@pytest.mark.parametrize("method,params,sampled", [
+    ("command.mcp", {"action": "show"}, False),
+    ("command.mcp", {"action": "connect"}, True),
+    ("webui.dispatch", {"event": "ui.ready"}, False),
+    ("webui.dispatch", {"event": "ui.ready", "payload": {"preview": True}}, True),
+])
+def test_standalone_proxy_classifies_mixed_methods(monkeypatch, method, params, sampled):
+    monkeypatch.delenv("OTEL_TRACES_SAMPLER", raising=False)
+    monkeypatch.delenv("OTEL_ENABLED", raising=False)
+    telemetry.configure_gateway_telemetry({"telemetry": {"enabled": True, "exporter": "none"}})
+    ws = SimpleNamespace(headers={"traceparent": TRACEPARENT})
+    with _bind_proxy_request_trace(
+        SimpleNamespace(channel_id="web"), ws, "req", method, "session", "u1", params=params,
+    ) as operation:
+        assert operation.trace_id == TRACE_HEX
+        assert operation.span.get_span_context().trace_flags.sampled is sampled

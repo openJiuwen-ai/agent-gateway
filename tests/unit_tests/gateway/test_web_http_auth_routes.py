@@ -4,11 +4,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import ssl
 import time
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+import requests
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -192,6 +194,7 @@ def test_status_reports_the_campaign_state(client):
     body = client.get("/api/v1/auth/status").json()
     assert body["enabled"] is True and body["state"] == "active"
     assert body["accountCenterUrl"] == account_kit.DEFAULT_ACCOUNT_CENTER_URL
+    assert "errorStatus" not in body and "errorCode" not in body
 
 
 def test_status_reports_a_finished_campaign(client):
@@ -200,6 +203,147 @@ def test_status_reports_a_finished_campaign(client):
     remote_config.set_config_for_test(remote_config.parse_config({"is_effective": False}))
     body = client.get("/api/v1/auth/status").json()
     assert body["enabled"] is False and body["state"] == "ended"
+    assert "errorStatus" not in body and "errorCode" not in body
+
+
+@pytest.mark.parametrize(
+    ("side_effect", "expected_status", "expected_code"),
+    [
+        (requests.exceptions.ConnectionError("network down"), 0, "network_error"),
+        (requests.exceptions.Timeout("timed out"), 0, "network_error"),
+        (
+            requests.exceptions.SSLError(
+                OSError("wrapped", ssl.SSLCertVerificationError(1, "certificate verify failed")),
+            ),
+            526,
+            "ssl_error",
+        ),
+        (
+            requests.exceptions.SSLError(ssl.SSLError("EOF occurred in violation of protocol")),
+            0,
+            "network_error",
+        ),
+        (SimpleNamespace(status_code=503, json=lambda: {}), 503, "http_503"),
+        (SimpleNamespace(status_code=403, json=lambda: {}), 403, "http_403"),
+        (
+            SimpleNamespace(status_code=200, json=lambda: (_ for _ in ()).throw(ValueError("bad json"))),
+            None,
+            "invalid_config",
+        ),
+        (SimpleNamespace(status_code=200, json=lambda: ["not", "an", "object"]), None, "invalid_config"),
+        (SimpleNamespace(status_code=200, json=lambda: {"is_effective": "true"}), None, "invalid_config"),
+    ],
+)
+def test_status_forwards_remote_config_error_details(
+    client, monkeypatch, side_effect, expected_status, expected_code,
+):
+    from agent_gateway.auth import remote_config
+
+    remote_config.set_config_for_test(None)
+
+    def _fake_request(*args, **kwargs):
+        if isinstance(side_effect, Exception):
+            raise side_effect
+        return side_effect
+
+    monkeypatch.setattr(remote_config, "requests_request", _fake_request)
+
+    body = client.get("/api/v1/auth/status").json()
+    assert body["enabled"] is False
+    assert body["state"] == "unavailable"
+    assert body["errorCode"] == expected_code
+    if expected_status is None:
+        assert "errorStatus" not in body
+    else:
+        assert body["errorStatus"] == expected_status
+
+
+def test_get_last_error_reflects_recorded_failure_even_when_cached_present(monkeypatch):
+    from agent_gateway.auth import remote_config
+
+    cached = remote_config.parse_config({"is_effective": True})
+    remote_config.set_config_for_test(cached)
+    assert remote_config.get_last_error() is None
+
+    monkeypatch.setattr(
+        remote_config,
+        "requests_request",
+        lambda *args, **kwargs: (_ for _ in ()).throw(requests.exceptions.Timeout("timed out")),
+    )
+    assert remote_config._fetch("https://example.test/config", cached) is cached
+    last_error = remote_config.get_last_error()
+    assert last_error == remote_config.RemoteConfigError(status=0, code="network_error")
+
+
+def test_malformed_config_keeps_cached_config_and_records_invalid_config(monkeypatch):
+    from agent_gateway.auth import remote_config
+
+    cached = remote_config.parse_config({"is_effective": True})
+    remote_config.set_config_for_test(cached)
+    monkeypatch.setattr(
+        remote_config,
+        "requests_request",
+        lambda *args, **kwargs: SimpleNamespace(status_code=200, json=lambda: ["not", "an", "object"]),
+    )
+    assert remote_config._fetch("https://example.test/config", cached) is cached
+    assert remote_config.get_last_error() == remote_config.RemoteConfigError(status=None, code="invalid_config")
+
+
+@pytest.mark.parametrize("payload", [["not", "an", "object"], "text", None, 123, {}, {"v1.0": []}])
+def test_parse_config_rejects_non_object_payloads(payload):
+    from agent_gateway.auth import remote_config
+
+    with pytest.raises(ValueError):
+        remote_config.parse_config(payload)
+
+
+@pytest.mark.parametrize("value", ["true", "false", 1, 0, None, [], {}])
+def test_parse_config_rejects_non_boolean_is_effective(value):
+    from agent_gateway.auth import remote_config
+
+    with pytest.raises(ValueError):
+        remote_config.parse_config({"is_effective": value})
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"is_effective": True, "gateway": "https://apig.example.com"},
+        {"is_effective": True, "models": ["GLM-5"]},
+        {"v1.0": {"is_effective": "true"}},
+    ],
+)
+def test_parse_config_rejects_invalid_structure(payload):
+    from agent_gateway.auth import remote_config
+
+    with pytest.raises(ValueError):
+        remote_config.parse_config(payload)
+
+
+def test_status_clears_remote_config_error_after_recovery(client, monkeypatch):
+    from agent_gateway.auth import remote_config
+
+    remote_config.set_config_for_test(None)
+    monkeypatch.setattr(
+        remote_config,
+        "requests_request",
+        lambda *args, **kwargs: (_ for _ in ()).throw(requests.exceptions.ConnectionError("offline")),
+    )
+    failed = client.get("/api/v1/auth/status").json()
+    assert failed["state"] == "unavailable"
+    assert failed["errorStatus"] == 0
+    assert failed["errorCode"] == "network_error"
+
+    remote_config.set_config_for_test(None)
+    monkeypatch.setattr(
+        remote_config,
+        "requests_request",
+        lambda *args, **kwargs: SimpleNamespace(status_code=200, json=lambda: {"is_effective": True}),
+    )
+    recovered = client.get("/api/v1/auth/status").json()
+    assert recovered["state"] == "active"
+    assert "errorStatus" not in recovered
+    assert "errorCode" not in recovered
 
 
 def test_wrong_claim_token_is_rejected_without_burning_the_login(client):
@@ -361,3 +505,31 @@ def test_quota_requires_the_callers_session(client, monkeypatch):
     response = TestClient(client.app).get("/api/v1/auth/quota")
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "not_logged_in"
+
+
+@pytest.mark.parametrize(("status", "error", "expired"), [(504, None, False), (400, "invalid_grant", True)])
+def test_expired_token_is_only_a_lost_login_when_the_refresh_is_rejected(
+    client, token_endpoint, monkeypatch, status, error, expired,
+):
+    from agent_gateway.auth import model_catalog
+
+    _remote(monkeypatch, effective=True)
+    monkeypatch.setattr(model_catalog, "_memo", None)
+    started = _authorize(client)
+    _callback(client, started["state"], code="c")
+    store = service_mod.get_auth_service().store
+    session = store.list_sessions()[0]
+    model_catalog._write_cache([model_catalog.LoginModel("glm-5", "glm-5")], session.user_id)
+    store.update_credential(session.session_id, account_kit.Credential("old", "rt", time.time() - 10))
+    token_endpoint.status, token_endpoint.payload = status, {"error": error} if error else None
+
+    body = client.get("/api/v1/auth/status").json()
+    assert body.get("expired", False) is expired
+    assert body.get("credentialUnavailable", False) is not expired
+    assert body["islogin"] is not expired
+    models = client.get("/api/v1/auth/models").json()
+    assert models["islogin"] is not expired
+    assert [item["model_name"] for item in models["models"]] == ([] if expired else ["glm-5"])
+    quota = client.get("/api/v1/auth/quota")
+    assert quota.status_code == (401 if expired else 503)
+    assert quota.json()["error"]["code"] == ("session_expired" if expired else "login_unavailable")

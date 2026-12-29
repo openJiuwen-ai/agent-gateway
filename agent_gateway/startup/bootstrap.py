@@ -14,21 +14,27 @@ def initialize_early_environment(mark: StageMarker) -> None:
 
 
 def configure_process_logging(mark: StageMarker) -> None:
-    """Configure third-party logging before Gateway logging."""
-    import logging
+    """Set up console output while the control modules are loaded."""
     from agent_gateway.common.openjiuwen_logging import (
         configure_openjiuwen_runtime_logging,
     )
 
-    configure_openjiuwen_runtime_logging()
-    # Core logging is configured before the first SDK consumer. Importing it
-    # here imports the execution SDK before the Web control listener exists.
+    configure_openjiuwen_runtime_logging(console_only=True)
     mark("third_party_logging_pinned")
 
     from agent_gateway.common.logging_setup import setup_gateway_logger
 
-    setup_gateway_logger()
+    setup_gateway_logger(console_only=True)
     mark("logging_ready")
+
+
+def configure_process_file_logging() -> None:
+    """Attach the Core file handlers when the Gateway process starts."""
+    from agent_gateway.common.logging_setup import setup_gateway_logger
+    from agent_gateway.common.openjiuwen_logging import configure_openjiuwen_runtime_logging
+
+    configure_openjiuwen_runtime_logging()
+    setup_gateway_logger()
 
 
 def prepare_group_workspace(mark: StageMarker) -> None:

@@ -1,6 +1,6 @@
 ---
 name: gateway-release
-description: Agent-Gateway（仓库 agent-gateway，PyPI 发行名 openjiuwen-agent-gateway）的发版全流程。在 release 分支上把版本号与内核、协议包、运行时依赖改为 PyPI 版本并重新生成锁文件，提 WorkSwarm 基线，做发版前验证（uv lock --check、官方源同步、全量 UT、ST），构建并校验 wheel，逐项确认后上传 PyPI，最后核对 tag 与下游 swarm 的版本钉。凡是用户提到 gateway 或网关的发版、出发布包、准备 release 分支、把 git 依赖换成 PyPI 版本、上传 openjiuwen-agent-gateway、核对网关 tag 或版本对应关系，即使没有说“发版”二字也要使用。
+description: Agent-Gateway（仓库 agent-gateway，PyPI 发行名 openjiuwen-agent-gateway）的发版全流程。在 release 分支上把版本号与内核、协议包、运行时依赖改为 PyPI 版本并重新生成锁文件，做发版前验证（uv lock --check、官方源同步、全量 UT、ST），构建并校验 wheel，逐项确认后上传 PyPI，最后核对 tag 与下游 swarm 的版本钉。凡是用户提到 gateway 或网关的发版、出发布包、准备 release 分支、把 git 依赖换成 PyPI 版本、上传 openjiuwen-agent-gateway、核对网关 tag 或版本对应关系，即使没有说“发版”二字也要使用。
 ---
 
 # Agent-Gateway 发版流程
@@ -26,7 +26,6 @@ description: Agent-Gateway（仓库 agent-gateway，PyPI 发行名 openjiuwen-ag
 |---|---|
 | 目标版本和发布分支 | 例如 0.1.2 和 `release/0.1.2`。分支要在上游已经存在 |
 | 内核 `openjiuwen`、协议包 `openjiuwen-e2a`、运行时 `openjiuwen-runtime-foundation` 的版本 | 由用户给出。三个版本都必须已经在 PyPI 上，否则锁文件生成不出来 |
-| WorkSwarm 基线版本 | 随包发布的桌面端版本号，写在 `agent_gateway/common/_build_config.py` 里。由用户给出，不要拿举例的数字直接用 |
 | 是否只发 wheel | 先例（0.1.0、0.1.1）都是只发 wheel，默认沿用，上传前再确认 |
 
 缺少的项目只补问缺失的那几项。判断“某版本是否已发布”“某提交在哪个分支”之前先 `git fetch upstream`，一律按 upstream 引用取数，本地分支可能落后很多。
@@ -37,9 +36,9 @@ description: Agent-Gateway（仓库 agent-gateway，PyPI 发行名 openjiuwen-ag
 
 ### 1. 准备发布分支
 
-从上游的 release 分支开 worktree 和 fork 分支，改 `pyproject.toml`（包名、版本号、三个依赖改为 PyPI 版本号、删除 `[tool.uv.sources]`），重新生成 `uv.lock`，把 WorkSwarm 基线提到用户给的版本。依赖与版本号、WorkSwarm 基线分成两个提交，便于单独调整。
+从上游的 release 分支开 worktree 和 fork 分支，改 `pyproject.toml`（包名、版本号、三个依赖改为 PyPI 版本号、删除 `[tool.uv.sources]`），重新生成 `uv.lock`。
 
-关卡：`pyproject.toml` 里没有任何 git 仓库地址；`uv.lock` 里没有 git 来源；用户确认过 WorkSwarm 基线版本。
+关卡：`pyproject.toml` 里没有任何 git 仓库地址；`uv.lock` 里没有 git 来源。
 
 ### 2. 发版前验证
 

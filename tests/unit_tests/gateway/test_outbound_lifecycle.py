@@ -109,6 +109,23 @@ async def test_claimed_lineage_is_not_reclaimed_and_expires():
 
 
 @pytest.mark.asyncio
+async def test_expired_unclaimed_lineage_is_not_claimed():
+    """未认领的记录超过宽限期后不再可认领；过期只影响认领，不影响已认领谱系。"""
+    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    old = SimpleNamespace(closed=False, send=AsyncMock(), _web_connection_user_id="u1")
+    await channel.register_ws(old, _routing_key())
+    await channel.unregister_ws(old)
+    channel._detached_origins[old._jiuwen_ws_id].expires_at = 0.0
+
+    replacement = SimpleNamespace(closed=False, send=AsyncMock(), _web_connection_user_id="u1")
+    await channel.register_ws(replacement, _routing_key())
+
+    assert channel._detached_origins[old._jiuwen_ws_id].successor_ws_id == ""
+    await channel.unregister_ws(replacement)
+    await channel._shutdown_all_writers()
+
+
+@pytest.mark.asyncio
 async def test_web_reattach_requires_same_subject():
     channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
     old = SimpleNamespace(closed=False, send=AsyncMock(), _web_connection_user_id="u1")

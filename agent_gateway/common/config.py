@@ -33,8 +33,6 @@ logger = logging.getLogger(__name__)
 
 _CONFIG_MODULE_DIR = get_config_dir()
 CONFIG_YAML_PATH = get_config_file()
-SWARMFLOW_ENABLED_CONFIG_PATH = ("modes", "team", "jiuwen_team", "enable_swarmflow")
-SWARMFLOW_BUDGET_CONFIG_PATH = ("modes", "team", "jiuwen_team", "swarmflow_budget")
 EXTERNAL_CLI_AGENTS_CONFIG_PATH = ("modes", "team", "jiuwen_team", "external_cli_agents")
 EXTERNAL_CLI_PATH_HISTORIES_CONFIG_PATH = ("modes", "team", "jiuwen_team", "external_cli_path_histories")
 EXTERNAL_TRANSPORT_CONFIG_PATH = ("modes", "team", "jiuwen_team", "external_transport")
@@ -624,86 +622,6 @@ def update_browser_decision_in_config(updates: dict[str, Any]) -> None:
     dump_yaml_round_trip(CONFIG_YAML_PATH, data)
 
 
-
-def update_permissions_enabled_in_config(value: bool) -> None:
-    """Persist the legacy permission switch as a canonical manual profile."""
-    update_permissions_profile_in_config("default" if value else "full_access")
-
-
-def update_permissions_profile_in_config(profile: str) -> None:
-    """Atomically persist the Web permission profile to runtime fields."""
-    runtime_values = {
-        "default": (True, "manual"),
-        "automatic": (True, "auto"),
-        "full_access": (False, "manual"),
-    }
-    try:
-        enabled, mode = runtime_values[profile]
-    except KeyError as exc:
-        raise ValueError(f"invalid permissions_profile: {profile}") from exc
-
-    def _mutate(data: dict[str, Any]) -> dict[str, Any]:
-        permissions = data.get("permissions")
-        if not isinstance(permissions, dict):
-            permissions = {}
-            data["permissions"] = permissions
-        permissions["enabled"] = enabled
-        permissions["mode"] = mode
-        return data
-
-    update_config(_mutate)
-
-
-def update_rsi_enabled_in_config(value: bool) -> None:
-    """原子更新 rsi.enabled（Web RSI 实验入口开关）。"""
-    def mutator(data: dict[str, Any]) -> dict[str, Any]:
-        section = data.get("rsi")
-        if not isinstance(section, dict):
-            section = {}
-            data["rsi"] = section
-        section["enabled"] = value
-        return data
-
-    update_config(mutator)
-
-
-def update_trajectory_diagnosis_in_config(enabled: bool) -> None:
-    """Update the trajectory diagnosis feature switch and persist config.yaml.
-
-    The standalone trajectory UI switch and chat/trajectory tabs were removed;
-    the diagnosis switch drives the diagnosis entry and the data-plane
-    ``enabled`` flag so recording stays aligned with the single user-facing
-    control.
-    """
-    data = load_yaml_round_trip(CONFIG_YAML_PATH)
-    if "trajectory_ui" not in data or data["trajectory_ui"] is None:
-        data["trajectory_ui"] = {}
-    flag = bool(enabled)
-    data["trajectory_ui"]["diagnosis_enabled"] = flag
-    data["trajectory_ui"]["enabled"] = flag
-    dump_yaml_round_trip(CONFIG_YAML_PATH, data)
-
-
-def update_task_full_duplex_in_config(enabled: bool) -> None:
-    """Update the Task-chat Full-duplex entry switch in config.yaml."""
-    data = load_yaml_round_trip(CONFIG_YAML_PATH)
-    if "experimental" not in data or data["experimental"] is None:
-        data["experimental"] = {}
-    data["experimental"]["task_full_duplex_enabled"] = bool(enabled)
-    dump_yaml_round_trip(CONFIG_YAML_PATH, data)
-
-
-def update_updater_in_config(updates: dict[str, Any]) -> None:
-    """只更新 updater 段并写回。"""
-    data = load_yaml_round_trip(CONFIG_YAML_PATH)
-    if "updater" not in data:
-        data["updater"] = {}
-    section = data["updater"]
-    for key, value in updates.items():
-        section[key] = value
-    dump_yaml_round_trip(CONFIG_YAML_PATH, data)
-
-
 # ---------- 数字分身相关配置 ----------
 
 
@@ -736,53 +654,20 @@ def _parse_custom_headers(value: str | dict | None) -> dict[str, Any] | None:
         return None
 
 
-def _infer_is_default(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """为模型条目列表推断 is_default 字段。
-
-    规则：
-    - 同 model_name 组内仅一个条目 → is_default = True
-    - 同 model_name 组内多个条目 → 第一个为 True，其余为 False
-    - 已有 is_default 字段且为 True 的条目保留，同组内其余置 False
-    """
-    import copy
-    from collections import OrderedDict
-
-    result = copy.deepcopy(entries)
-
-    groups: OrderedDict[str, list[int]] = OrderedDict()
-    for i, entry in enumerate(result):
+def _infer_is_default_in_place(entries: list[dict[str, Any]]) -> None:
+    """在模型副本中按名称选取首个显式默认项，未指定时取组内首项。"""
+    groups: dict[str, list[int]] = {}
+    for i, entry in enumerate(entries):
         if not isinstance(entry, dict):
             # 非 dict 的脏条目不参与分组，但保留原位置以维持下标稳定
             continue
         name = (entry.get("model_client_config") or {}).get("model_name", "")
-        if name not in groups:
-            groups[name] = []
-        groups[name].append(i)
+        groups.setdefault(name, []).append(i)
 
-    for name, indices in groups.items():
-        if len(indices) == 1:
-            result[indices[0]]["is_default"] = True
-            continue
-
-        has_explicit = False
+    for indices in groups.values():
+        default_index = next((i for i in indices if entries[i].get("is_default") is True), indices[0])
         for idx in indices:
-            if result[idx].get("is_default") is True:
-                has_explicit = True
-                break
-
-        if has_explicit:
-            first_true = True
-            for idx in indices:
-                if result[idx].get("is_default") is True and first_true:
-                    result[idx]["is_default"] = True
-                    first_true = False
-                else:
-                    result[idx]["is_default"] = False
-        else:
-            for j, idx in enumerate(indices):
-                result[idx]["is_default"] = j == 0
-
-    return result
+            entries[idx]["is_default"] = idx == default_index
 
 
 def _normalize_legacy_model_nulls(models: dict[str, Any]) -> bool:
@@ -873,9 +758,7 @@ def _recover_existing_model_fields(models: dict[str, Any]) -> bool:
 
 def _decrypt_model_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """解密模型条目中的 api_key 字段，返回深拷贝不改变原始数据。同时推断 is_default。"""
-    import copy
-
-    result = copy.deepcopy(entries)
+    result = deepcopy(entries)
 
     crypto = None
     try:
@@ -907,7 +790,7 @@ def _decrypt_model_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]
             if "custom_headers" in mcc:
                 mcc["custom_headers"] = _parse_custom_headers(mcc["custom_headers"])
 
-    result = _infer_is_default(result)
+    _infer_is_default_in_place(result)
     return result
 
 
@@ -1112,7 +995,7 @@ def get_default_models(config: dict[str, Any] | None = None) -> list[dict[str, A
             "endpoint_profile": os.getenv("ENDPOINT_PROFILE", "") or "",
             "custom_headers": _parse_custom_headers(os.getenv("CUSTOM_HEADERS", None)),
             "timeout": 1800,
-            "verify_ssl": False,
+            "verify_ssl": True,
         },
         "model_config_obj": {},
     }
@@ -1146,9 +1029,10 @@ def get_available_models(
     # 登录送的模型始终叠加进列表（不再受 enable_free_models / Opencode Zen 开关约束；
     # Zen 已停用，免费模型来源就是登录）。
     try:
-        from agent_gateway.auth.model_catalog import list_login_model_entries
+        from agent_gateway.auth.model_catalog import list_login_model_entries_bounded
 
-        login_entries = list_login_model_entries(session_id)
+        # 等待必须有上限：登录服务或 APIG 卡住时，自配模型也会跟着列不出来
+        login_entries = list_login_model_entries_bounded(session_id)
     except Exception as exc:  # noqa: BLE001 — 登录模型拿不到不该影响已配置模型
         logger.debug("Skip login-provided models: %s", exc)
         return configured
@@ -1317,18 +1201,6 @@ def _ensure_config_object(parent: dict[str, Any], key: str, path: str) -> dict[s
     return value
 
 
-def update_swarmflow_enabled_in_config(enabled: bool) -> None:
-    """Update ``modes.team.jiuwen_team.enable_swarmflow`` in config.yaml."""
-    data = load_yaml_round_trip(CONFIG_YAML_PATH)
-    current = data
-    path_so_far: list[str] = []
-    for segment in SWARMFLOW_ENABLED_CONFIG_PATH[:-1]:
-        path_so_far.append(segment)
-        current = _ensure_config_object(current, segment, ".".join(path_so_far))
-    current[SWARMFLOW_ENABLED_CONFIG_PATH[-1]] = bool(enabled)
-    dump_yaml_round_trip(CONFIG_YAML_PATH, data)
-
-
 def _carry_over_builtin_models(agents: list[dict[str, Any]], existing: Any) -> None:
     """Keep the configured built-in model catalog of each CLI kind.
 
@@ -1452,315 +1324,6 @@ def update_external_cli_agents_in_config(agents: list[str | dict[str, Any]], pub
         current.pop(EXTERNAL_TRANSPORT_CONFIG_PATH[-1], None)
 
     dump_yaml_round_trip(CONFIG_YAML_PATH, data)
-
-
-def update_external_cli_builtin_models_in_config(catalogs: dict[str, list[dict[str, Any]]]) -> None:
-    """Replace the built-in model catalog of the named CLI kinds.
-
-    Args:
-        catalogs: ``cli_agent`` to its corrected catalog; an empty catalog
-            removes the key, leaving that kind on the CLI's default model.
-    """
-    if not catalogs:
-        return
-    data = load_yaml_round_trip(CONFIG_YAML_PATH)
-    current = data
-    for segment in EXTERNAL_CLI_AGENTS_CONFIG_PATH[:-1]:
-        nested = current.get(segment) if isinstance(current, dict) else None
-        if not isinstance(nested, dict):
-            return
-        current = nested
-    entries = current.get(EXTERNAL_CLI_AGENTS_CONFIG_PATH[-1])
-    if not isinstance(entries, list):
-        return
-
-    changed = False
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        catalog = catalogs.get(str(entry.get("cli_agent") or "").strip())
-        if catalog is None:
-            continue
-        if catalog:
-            entry["builtin_models"] = catalog
-        else:
-            entry.pop("builtin_models", None)
-        changed = True
-    if changed:
-        dump_yaml_round_trip(CONFIG_YAML_PATH, data)
-
-
-def update_swarmflow_budget_in_config(budget: str) -> None:
-    """Update ``modes.team.jiuwen_team.swarmflow_budget`` in config.yaml.
-
-    Pass an empty string or ``"none"`` to remove the budget ceiling.
-    """
-    clear_budget = not budget or budget.strip().lower() in ("none", "null")
-    if clear_budget:
-        data = load_yaml_round_trip(CONFIG_YAML_PATH)
-        current = data
-        for segment in SWARMFLOW_BUDGET_CONFIG_PATH[:-1]:
-            if segment not in current or not isinstance(current, dict):
-                return  # path doesn't exist, nothing to clear
-            current = current[segment]
-        current.pop(SWARMFLOW_BUDGET_CONFIG_PATH[-1], None)
-        dump_yaml_round_trip(CONFIG_YAML_PATH, data)
-        return
-
-    try:
-        value = int(budget)
-    except (ValueError, TypeError):
-        raise ValueError(f"swarmflow_budget must be a positive integer, got {budget!r}") from None
-    if value <= 0:
-        raise ValueError(f"swarmflow_budget must be a positive integer, got {value}")
-    data = load_yaml_round_trip(CONFIG_YAML_PATH)
-    current = data
-    for segment in SWARMFLOW_BUDGET_CONFIG_PATH[:-1]:
-        current = _ensure_config_object(current, segment, ".".join(SWARMFLOW_BUDGET_CONFIG_PATH))
-    current[SWARMFLOW_BUDGET_CONFIG_PATH[-1]] = value
-    dump_yaml_round_trip(CONFIG_YAML_PATH, data)
-
-
-def get_mcp_servers() -> list[dict[str, Any]]:
-    """合并 config.yaml mcp.servers（command.mcp/TUI 手填）+ mcp/state.json（连接器）。
-
-    两套事实源永久并存（非迁移期重叠）：
-    - config.yaml mcp.servers 是 command.mcp（TUI channel）手动管理 MCP 的
-      事实源；add/remove/enable/disable 经 agent_ws_server 的 command.mcp
-      handler 直接读写 config.yaml。这条链路不动。
-    - mcp/state.json 是MCP（marketplace + custom）的事实源；
-      connect/disconnect/enable/disable 经 mcp handler 写 state.json。
-    """
-    # A. config.yaml — 手填 MCP（raw, no env resolve）.
-    data = get_config_raw()
-    mcp_cfg = data.get("mcp", {})
-    if not isinstance(mcp_cfg, dict):
-        servers_yaml: list[dict[str, Any]] = []
-    else:
-        servers_yaml = [item for item in mcp_cfg.get("servers", [])
-                        if isinstance(item, dict)]
-
-    # B. mcp/state.json — 已连接 MCP（state==connected）.
-    state_mcps: list[dict[str, Any]] = []
-    try:
-        from agent_gateway.common.external_providers import provider
-        from e2a.provider_domains import (
-            PROVIDER_DOMAIN_MCP_REGISTRY,
-            PROVIDER_DOMAIN_MCP_STATE,
-        )
-
-        mcp_state = provider(PROVIDER_DOMAIN_MCP_STATE)
-        mcp_registry = provider(PROVIDER_DOMAIN_MCP_REGISTRY)
-        for rec in mcp_state.list_connected_mcps():
-            name = rec.get("name", "")
-            if not name or mcp_registry.is_stale_marketplace_record(name, rec):
-                continue
-            entry = mcp_state.record_to_mcp_entry(name, rec)
-            # skill-only MCPs return None
-            if entry is not None:
-                state_mcps.append(entry)
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("[config] failed to merge mcp state.json: %s", exc)
-
-    # Merge: state.json wins on name conflict (dedup by name, state first).
-    state_names = {s["name"] for s in state_mcps}
-    merged = [s for s in servers_yaml if s.get("name") not in state_names]
-    merged.extend(state_mcps)
-    return merged
-
-
-def get_config_yaml_mcp_servers() -> list[dict[str, Any]]:
-    """只读 config.yaml 的 mcp.servers（TUI/command.mcp 手配）。"""
-    data = get_config_raw()
-    mcp_cfg = data.get("mcp", {})
-    if not isinstance(mcp_cfg, dict):
-        return []
-    return [item for item in mcp_cfg.get("servers", []) if isinstance(item, dict)]
-
-
-def upsert_mcp_server_in_config(server: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-    """新增或更新 mcp.servers 条目，返回（条目, 是否创建）。"""
-    name = str(server.get("name", "")).strip()
-    if not name:
-        raise ValueError("MCP server name is required")
-    data = load_yaml_round_trip(CONFIG_YAML_PATH)
-    if "mcp" not in data or not isinstance(data["mcp"], dict):
-        data["mcp"] = {}
-    mcp_cfg = data["mcp"]
-    servers = mcp_cfg.get("servers")
-    if not isinstance(servers, list):
-        servers = []
-        mcp_cfg["servers"] = servers
-
-    created = True
-    for idx, item in enumerate(servers):
-        if not isinstance(item, dict):
-            continue
-        if str(item.get("name", "")).strip() != name:
-            continue
-        servers[idx] = server
-        created = False
-        break
-    else:
-        servers.append(server)
-    dump_yaml_round_trip(CONFIG_YAML_PATH, data)
-    return server, created
-
-
-def set_mcp_server_enabled_in_config(name: str, enabled: bool) -> dict[str, Any]:
-    """切换 mcp.servers 指定 name 的 enabled 状态并返回更新后的条目。"""
-    target = str(name or "").strip()
-    if not target:
-        raise ValueError("MCP server name is required")
-    data = load_yaml_round_trip(CONFIG_YAML_PATH)
-    if "mcp" not in data or not isinstance(data["mcp"], dict):
-        raise KeyError(f"MCP server '{target}' not found")
-    servers = data["mcp"].get("servers", [])
-    if not isinstance(servers, list):
-        raise KeyError(f"MCP server '{target}' not found")
-    for item in servers:
-        if not isinstance(item, dict):
-            continue
-        if str(item.get("name", "")).strip() != target:
-            continue
-        item["enabled"] = bool(enabled)
-        dump_yaml_round_trip(CONFIG_YAML_PATH, data)
-        return dict(item)
-    raise KeyError(f"MCP server '{target}' not found")
-
-
-def get_mcp_server_config(name: str) -> dict[str, Any] | None:
-    """按名称读取单个 mcp server 配置（原始结构）。"""
-    target = str(name or "").strip()
-    if not target:
-        return None
-    for item in get_mcp_servers():
-        if str(item.get("name", "")).strip() == target:
-            return item
-    return None
-
-
-def remove_mcp_server_in_config(name: str) -> dict[str, Any]:
-    """删除指定 mcp server 配置并返回被删除的条目。"""
-    target = str(name or "").strip()
-    if not target:
-        raise ValueError("MCP server name is required")
-    data = load_yaml_round_trip(CONFIG_YAML_PATH)
-    mcp_cfg = data.get("mcp")
-    if not isinstance(mcp_cfg, dict):
-        raise KeyError(f"MCP server '{target}' not found")
-    servers = mcp_cfg.get("servers", [])
-    if not isinstance(servers, list):
-        raise KeyError(f"MCP server '{target}' not found")
-    for idx, item in enumerate(servers):
-        if not isinstance(item, dict):
-            continue
-        if str(item.get("name", "")).strip() != target:
-            continue
-        removed = dict(item)
-        del servers[idx]
-        dump_yaml_round_trip(CONFIG_YAML_PATH, data)
-        return removed
-    raise KeyError(f"MCP server '{target}' not found")
-
-
-def _mcp_name_in_state(name: str) -> bool:
-    """Whether state.json has a record for ``name`` (any state)."""
-    try:
-        from agent_gateway.common.external_providers import provider
-        return provider("mcp_state").get_mcp_record(name) is not None
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def _mcp_name_in_config_yaml(name: str) -> bool:
-    """Whether config.yaml mcp.servers has an entry for ``name``."""
-    return any(str(s.get("name", "")).strip() == name
-               for s in get_config_yaml_mcp_servers())
-
-
-def upsert_mcp_server(
-    server: dict[str, Any], *, state: str = "connected"
-) -> tuple[dict[str, Any], bool]:
-    """Upsert a TUI-managed MCP by source: config.yaml (legacy stock) is
-    updated in place; otherwise the record is created/updated in state.json.
-
-    ``state`` defaults to ``connected``; the command.mcp add/update handlers
-    pass ``"connecting"`` so a live-connect probe can validate reachability
-    before the record is flipped to ``connected``. Returns ``(entry, created)``.
-    Raises ``ValueError`` if no name.
-    """
-    name = str(server.get("name", "")).strip()
-    if not name:
-        raise ValueError("MCP server name is required")
-    # config.yaml entries carry no connection_state (treated as live when
-    # present), so ``state`` only routes through to state.json.
-    if _mcp_name_in_config_yaml(name):
-        return upsert_mcp_server_in_config(server)
-    # Else state.json is the creation/update home for TUI MCPs.
-    from agent_gateway.common.external_providers import provider
-    mcp_state = provider("mcp_state")
-    prior = _mcp_name_in_state(name)
-    enabled = bool(server.get("enabled", True)) if "enabled" in server else None
-    rec = mcp_state.upsert_mcp_record(name, server, state=state,
-                            integration_type=_integration_type_for(server),
-                            enabled=enabled)
-    # Shape a config-like entry for the response (carries enabled through).
-    entry = dict(rec)
-    entry["name"] = name
-    if "enabled" not in entry:
-        entry["enabled"] = bool(server.get("enabled", True))
-    return entry, (not prior)
-
-
-def set_mcp_server_enabled(name: str, enabled: bool) -> dict[str, Any]:
-    """Flip a TUI-managed MCP's ``enabled`` flag, routing by source: state.json
-    first (TUI-created / web-connected), then config.yaml (legacy stock).
-
-    Only the TUI channel reads ``enabled``; web ignores it. Raises
-    ``KeyError`` if the name is in neither source.
-    """
-    target = str(name or "").strip()
-    if not target:
-        raise ValueError("MCP server name is required")
-    if _mcp_name_in_state(target):
-        from agent_gateway.common.external_providers import provider
-        mcp_state = provider("mcp_state")
-        mcp_state.set_mcp_enabled(target, enabled=enabled)
-        rec = mcp_state.get_mcp_record(target) or {}
-        entry = dict(rec)
-        entry["name"] = target
-        return entry
-    # Legacy stock in config.yaml.
-    return set_mcp_server_enabled_in_config(target, enabled)
-
-
-def remove_mcp_server(name: str) -> dict[str, Any]:
-    """Remove a TUI-managed MCP, routing by source: state.json first, then
-    config.yaml (legacy stock). Returns the removed entry. Raises
-    ``KeyError`` if the name is in neither source.
-    """
-    target = str(name or "").strip()
-    if not target:
-        raise ValueError("MCP server name is required")
-    if _mcp_name_in_state(target):
-        from agent_gateway.common.external_providers import provider
-        removed = provider("mcp_state").remove_mcp_record(target) or {}
-        entry = dict(removed)
-        entry["name"] = target
-        return entry
-    # Legacy stock in config.yaml.
-    return remove_mcp_server_in_config(target)
-
-
-def _integration_type_for(server: dict[str, Any]) -> str:
-    """Derive the state.json integration_type from a TUI payload's transport."""
-    t = str(server.get("transport", "")).strip().lower()
-    if t == "stdio":
-        return "stdio-mcp"
-    if t in {"sse", "http", "streamable-http", "streamable_http"}:
-        return "remote-mcp"
-    return "remote-mcp"
 
 
 # ---------------------------------------------------------------------------
