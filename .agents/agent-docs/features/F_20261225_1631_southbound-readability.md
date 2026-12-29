@@ -36,6 +36,7 @@ files:
   - tests/unit_tests/extensions/test_runtime_unary_resend_and_retry_budget.py
   - agent_gateway/southbound/orchestration/managed/channel_sync.py
   - tests/unit_tests/gateway/test_channel_sync.py
+  - tests/unit_tests/extensions/test_agentos_router.py
   - agent_gateway/southbound/orchestration/delegated/client.py
   - agent_gateway/extensions/runtime_management_extension/runtime_routed_client.py
   - tests/unit_tests/extensions/test_runtime_extension_packaging.py
@@ -194,6 +195,24 @@ WebSocket 就绪，因此普通路径先解析再调用 `resolve_or_create`。�
 - macOS、Python 3.11.18。基线 `develop@f9384dd1a`、R2 及与 [!1425](https://gitcode.com/openJiuwen/agent-gateway/pull/1425) 的 `f4f90cf52` 试合并版分别运行相同的 54 个测试文件，各 1836 项通过。
 - 仓外对照上述三版和独立安装的 wheel。34 组已有场景与 19 组流式场景结果一致，覆盖并发复用、按代次释放、提前关闭、准备时二次取消、释放失败与业务异常透传。
 - 本地 WSS 回环首次创建、再次复用，共一次握手、两次业务发包，每次三个分片。OpenTelemetry 记录的父子关系和报文追踪上下文一致。未跑全仓或部署真实一体机。
+
+## R3　普通单次请求复用流式选址和引用释放
+
+2026-12-29。普通单次请求原来与中断、清理共用一个 `finally`。接入 R2 后，如果继续无条件释放，
+一个普通请求就会归还两次引用，可能误减同一实例上另一个请求的计数。
+
+R2 在客户端用 `AsyncExitStack` 分开就绪追踪和实例引用的有效期。R3 将取实例时的追踪和错误转换移入
+`ManagedRouter._select_instance`。普通单次和流式入口都直接使用 `async with self._instance_router.resolve(request) as runtime`。
+Router 先恢复追踪上下文，再调用客户端提供的准备钩子。准备失败时，Router 在交出实例前保护引用释放。
+仅进入时的已知错误转成 `ManagedRouteEntryError`，避免把发送或退出时的同类异常误报为选址失败。
+
+`_send_existing` 单独处理只查就绪实例的中断与清理，命中后与普通单次请求共用 `_send_to_runtime`。
+SSH 中继复用选址和准备，成功后的引用仍由会话持有。每个普通请求绑定一次平台钩子，无新增远端调用或逐片选址。
+见[托管客户端规约](../specs/southbound/S_02_adx-managed-client.md)。
+
+- macOS、Python 3.11.18，基线 `develop@cbbb61efe` 与候选运行同一组 54 个测试文件，各 1847 项通过。测试文件只更新一处过时的入口说明，断言不变。
+- 基线、候选和独立安装的 wheel 在仓外对照 47 组单次、34 组既有及 19 组流式场景。结果一致，覆盖并发复用、实例替换、准备失败、二次取消、只查就绪实例及缺参分支。另验证准备时抛出含取消的异常组，引用释放一次，原异常组透传。
+- 本地 WSS 回环分别验证单次、流式和项目列表的首次创建与再次复用。每组一次握手、两次业务发包，结束后活动计数归零。OpenTelemetry 父子关系和报文采样标记与基线一致。未跑全仓或部署本次候选到真实一体机。
 
 ## P10　提取委托客户端的反向 RPC 来源表
 
