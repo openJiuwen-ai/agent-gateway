@@ -245,3 +245,21 @@ WebSocket 就绪，因此普通路径先解析再调用 `resolve_or_create`。�
 - 仓外 HTTP/SSE 回环对照以上版本和独立安装的 wheel。各有 12 次路由查询、13 次业务请求、9 次续租和
   2 次改绑，顺序一致。11 组反向 RPC 场景均未查询 Runtime。另对照 11 组单次发送与 20 组异常及清理场景。
   未跑全仓或连接真实企业 Runtime。
+
+## R5　企业版流式请求按发送尝试选址
+
+2026-12-29。延续 R4，`DelegatedAgentClient._send_request_stream_native` 将首次发送和一次可选重发
+合到同一个循环。每轮进入 `DelegatedRouter.resolve` 一次，选出的 Pod 和路由 ID 用于本轮完整的流迭代。
+中断和亲和恢复继续直接调用 `lookup`。Runtime 的查询预算不覆盖业务流。
+
+- 只有首次选址失败或取消才在选址阶段标记 AG-UI 请求尚未派发。鉴权取消沿用原路径。
+  首次尝试尚未交付分片且允许安全重发时，先清除旧流的取消标记，再换路由请求 ID。业务 ID 保持不变。
+  若重试也失败，首次错误仍有警告日志，不再隐式串入第二次异常链。
+- 只在成功进入 `resolve` 后更新路由 ID。重选失败仍给首条路由做收尾续租，重选成功只给新路由做收尾续租。
+  同会话共享的周期保活和团队后台任务的额外引用沿用 `_stream_with_touch` 的管理方式。
+- macOS、Python 3.11.18。[!1438](https://gitcode.com/openJiuwen/agent-gateway/pull/1438) 基线 `651120bc7`、
+  R5、`develop@dfc4d6d76` 叠加 [!1435](https://gitcode.com/openJiuwen/agent-gateway/pull/1435) 与 R4、R5 的版本
+  各跑相同的 78 个测试文件，均为 2387 项通过，覆盖固定直连、托管和委托场景。此步未改测试。
+- 仓外对照三版和独立安装的 wheel。19 组流式场景核对分片、派发标记、取消、重发、续租、共享保活和
+  OpenTelemetry 上下文。HTTP/SSE 回环每版 12 次查询、13 次业务请求、9 次续租和 2 次改绑，时序一致。
+  另对照 !1435 和合并版的托管 WSS 创建与复用，实例引用均归零，追踪关系一致。未跑全仓或连接真实企业 Runtime。

@@ -107,14 +107,18 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 要跟踪单次或流式发送，请看它的父类
 [`DelegatedAgentClient`](../../../agent_gateway/southbound/orchestration/delegated/client.py)。
 
-以 `session.list` 为例，从 `_send_routed_unary` 进入
+普通单次请求（如 `session.list`）走 `_send_routed_unary`，流式聊天走 `_send_request_stream_native`。两者都进入
 [`DelegatedRouter.resolve`](../../../agent_gateway/southbound/orchestration/delegated/router.py)。
 它按 [RoutePolicy](../../../agent_gateway/southbound/orchestration/route_policy.py) 的约定为一次发送选出 Pod 地址和路由 ID。
 内部的 `lookup` 只负责向 Runtime 查址和重试查询。查址超时不包括后续推送准备和 HTTP 发送。
 
 客户端判断业务请求能否安全重发。允许重发时只重新选址一次，沿用原业务请求 ID。
-收到响应后，客户端只给最后一次选中的路由续租，创建会话时再按需改绑。Runtime 负责创建和回收 Pod。
-流式发送、中断和保活恢复直接调用 `lookup`。中断优先尝试当前会话仍在推流的 Pod，工具应答只发回调用来源。
+单次请求收到响应后续租，创建会话时按需改绑。流式请求从选址到本次迭代结束都在同一个 `resolve` 中。
+一旦交付过分片就不再重发。流结束时，客户端给最后一次成功选中的路由续租。
+例如，从 Pod A 重选时如果查询失败，仍给 A 续租。流式期间的周期保活由 `_stream_with_touch` 管理。
+
+Runtime 负责创建和回收 Pod。中断和保活恢复直接调用 `lookup`。
+中断优先尝试当前会话仍在推流的 Pod，工具应答只发回调用来源。
 
 原先用 `delegated.router.DelegatedRouter` 发送请求的代码请改用 `delegated.client.DelegatedAgentClient`。
 同名的 `DelegatedRouter` 现在只负责选址，不提供发送接口。按模块名筛选日志时仍使用 `delegated.client`。

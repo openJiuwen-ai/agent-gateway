@@ -284,6 +284,24 @@ def _may_resend(exc: BaseException, method: str) -> bool:
     return str(method or "") in _IDEMPOTENT_RESEND_METHODS
 
 
+def _can_resend_stream(exc: Exception, envelope: E2AEnvelope, session_id: str) -> bool:
+    """首帧前断流也可能已执行 chat.send，沿用单次请求的安全重发条件。"""
+    if not _is_http_retryable(exc):
+        return False
+    if not _may_resend(exc, str(envelope.method or "")):
+        logger.warning(
+            "[RuntimeRouted] stream http failed but NOT resent "
+            "(may have executed): method=%s session=%s err=%s",
+            envelope.method, session_id, exc,
+        )
+        return False
+    logger.warning(
+        "[RuntimeRouted] stream http failed before first chunk, re-route: session=%s err=%s",
+        session_id, exc,
+    )
+    return True
+
+
 @dataclass
 class _StreamKeepalive:
     task: asyncio.Task[None]
@@ -629,64 +647,42 @@ class DelegatedAgentClient(SouthboundAgentClient):
         session_id, group_id, bot_id, request_id, user_id = identity_from_envelope(
             envelope, authorized_identity=authorized_identity,
         )
+        # 只有选址成功才更新 route_id。重选失败时仍需续租上次已选中的路由。
+        route_id = None
         try:
             request = TargetRequest(
                 session_id=session_id, group_id=group_id, bot_id=bot_id, request_id=request_id, user_id=user_id,
             )
-            base_url, route_id = await self._pod_router.lookup(request)
+            for attempt in range(2):
+                async with self._pod_router.resolve(request) as (base_url, route_id):
+                    yielded = False
+                    try:
+                        async for chunk in self._stream_with_touch(
+                            envelope,
+                            base_url=base_url,
+                            session_id=session_id,
+                            route_id=route_id,
+                            group_id=group_id,
+                            bot_id=bot_id,
+                            user_id=user_id,
+                        ):
+                            yielded = True
+                            yield chunk
+                        return
+                    except Exception as exc:
+                        if attempt == 1 or yielded or not _can_resend_stream(exc, envelope, session_id):
+                            raise
+
+                # 重发沿用业务 ID，先清除旧流的取消标记，防止丢弃新分片。
+                await self._http.clear_stream_cancelled(str(envelope.request_id or ""))
+                request = replace(request, request_id=uuid.uuid4().hex)
         except (Exception, asyncio.CancelledError) as exc:
-            _mark_undispatched(envelope, exc)
+            if route_id is None:
+                _mark_undispatched(envelope, exc)
             raise
-        yielded = 0
-        try:
-            async for chunk in self._stream_with_touch(
-                envelope,
-                base_url=base_url,
-                session_id=session_id,
-                route_id=route_id,
-                group_id=group_id,
-                bot_id=bot_id,
-                user_id=user_id,
-            ):
-                yielded += 1
-                yield chunk
-        except Exception as exc:
-            if yielded or not _is_http_retryable(exc):
-                raise
-            if not _may_resend(exc, str(envelope.method or "")):
-                # 与 unary 同口径：首帧前失败也不证明业务没执行。ReadError/
-                # ReadTimeout 可能意味着 Pod 已在跑 chat.send，重发会让同一会话
-                # 执行两次（模型调用成本翻倍、产生重复副作用）。
-                logger.warning(
-                    "[RuntimeRouted] stream http failed but NOT resent "
-                    "(may have executed): method=%s session=%s err=%s",
-                    envelope.method,
-                    session_id,
-                    exc,
-                )
-                raise
-            logger.warning(
-                "[RuntimeRouted] stream http failed before first chunk, re-route: session=%s err=%s",
-                session_id,
-                exc,
-            )
-            # 重试复用同一 envelope/request_id：上一次尝试的生成器 finally 已把
-            # 该 rid 标记「已取消」（TTL 2s），不清掉的话重试流的全部 chunk 会
-            # 被 _should_drop_stream_chunk 当残余帧丢弃——前端只看到空完成。
-            await self._http.clear_stream_cancelled(str(envelope.request_id or ""))
-            base_url, route_id = await self._pod_router.lookup(replace(request, request_id=uuid.uuid4().hex))
-            async for chunk in self._stream_with_touch(
-                envelope,
-                base_url=base_url,
-                session_id=session_id,
-                route_id=route_id,
-                group_id=group_id,
-                bot_id=bot_id,
-                user_id=user_id,
-            ):
-                yield chunk
         finally:
-            await self._touch_quiet(session_id, route_id)
+            if route_id is not None:
+                await self._touch_quiet(session_id, route_id)
 
     async def _stream_with_touch(
         self,
