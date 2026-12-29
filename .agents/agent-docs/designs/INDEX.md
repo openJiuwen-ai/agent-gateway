@@ -28,6 +28,7 @@ generated: true
 | [extensions/adx](#module-extensions-adx) |
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions/redis](#module-extensions-redis) |
+| [extensions_v2](#module-extensions_v2) |
 | [message_handler](#module-message_handler) |
 | [routing](#module-routing) |
 | [runtime/cron](#module-runtime-cron) |
@@ -191,6 +192,16 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261229-2247-redis-service-lifetime](active/D-20261229-2247-redis-service-lifetime/design.md) | 企业服务图的 Redis 生命周期设计方案 | in-development | mingo007 | storage | 2026-12-29 |
+
+<a id="module-extensions_v2"></a>
+
+## extensions_v2
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261229-2144-extension-shutdown-drain](active/D-20261229-2144-extension-shutdown-drain/design.md) | 扩展装配停机时完整收回本轮资源 | in-development | mingo007 | extensions | 2026-12-29 |
 
 <a id="module-message_handler"></a>
 
