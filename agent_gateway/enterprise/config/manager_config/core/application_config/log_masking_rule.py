@@ -18,6 +18,7 @@ from ...infrastructure.repository_access import require_enterprise_repository
 from ...infrastructure.utils import format_ts, parse_iso_datetime, utc_now
 from ...schemas.application_config_schemas import (
     LogMaskingRuleCreateRequest,
+    LogMaskingRuleReplaceRequest,
     LogMaskingRuleUpdateRequest,
 )
 
@@ -84,10 +85,7 @@ async def _upsert_log_masking_rule_from_sync(
     return await _upsert_log_masking_rule_once(repo, request)
 
 
-async def _upsert_log_masking_rule_once(
-    repo: EnterpriseRecordRepository,
-    request: LogMaskingRuleCreateRequest,
-) -> dict[str, Any]:
+def _normalized_rule_row(request: LogMaskingRuleCreateRequest) -> dict[str, Any]:
     from agent_gateway.common.log_masking.engine import (
         normalize_replacement,
         normalize_rule_id,
@@ -95,11 +93,9 @@ async def _upsert_log_masking_rule_once(
         validate_pattern,
     )
 
-    rule_id = normalize_rule_id(request.rule_id)
-    source = normalize_source(request.source)
     now = utc_now()
-    row_data: dict[str, Any] = {
-        "rule_id": rule_id,
+    return {
+        "rule_id": normalize_rule_id(request.rule_id),
         "rule_name": request.rule_name,
         "description": request.description,
         "pattern": validate_pattern(
@@ -110,24 +106,36 @@ async def _upsert_log_masking_rule_once(
         "replacement": normalize_replacement(request.replacement),
         "priority": int(request.priority),
         "with_fingerprint": bool(request.with_fingerprint),
-        "source": source,
+        "source": normalize_source(request.source),
         "enabled": bool(request.enabled),
         "data": request.data,
         "created_at": now,
         "updated_at": now,
     }
 
+
+async def _upsert_log_masking_rule_once(
+    repo: EnterpriseRecordRepository,
+    request: LogMaskingRuleCreateRequest,
+    *,
+    check_priority: bool = True,
+) -> dict[str, Any]:
+    row_data = _normalized_rule_row(request)
+    rule_id = str(row_data["rule_id"])
+
     existing = await repo.get(rule_id=rule_id)
-    await _assert_unique_enabled_priority(
-        repo,
-        priority=int(row_data["priority"]),
-        enabled=bool(row_data["enabled"]),
-        exclude_rule_id=rule_id if existing is not None else None,
-    )
+    if check_priority:
+        await _assert_unique_enabled_priority(
+            repo,
+            priority=int(row_data["priority"]),
+            enabled=bool(row_data["enabled"]),
+            exclude_rule_id=rule_id if existing is not None else None,
+        )
     if existing is None:
         record = await repo.create(row_data)
         return _rule_row_to_dict(record)
 
+    now = utc_now()
     created_at = existing.get("created_at")
     if created_at is not None:
         # existing 可能是 ISO 字符串；asyncpg 要求 datetime
@@ -249,6 +257,48 @@ class LogMaskingRuleService:
         logger.info(
             "[ManagerConfigReceiver] log_masking_rule upsert rule_id=%s",
             result["rule_id"],
+        )
+        return result
+
+    async def replace(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """PUT 全量替换：先校验并规范化全部规则，再 upsert 目标集并删除多余规则。"""
+        if not isinstance(payload, dict):
+            raise ValueError("log_masking_rule.replace requires payload object")
+        req = LogMaskingRuleReplaceRequest.model_validate(payload)
+        seen_ids: set[str] = set()
+        seen_priorities: set[int] = set()
+        parsed: list[LogMaskingRuleCreateRequest] = []
+        wanted: set[str] = set()
+        for item in req.rules:
+            row = _normalized_rule_row(item)
+            rule_id = str(row["rule_id"])
+            if rule_id in seen_ids:
+                raise ValueError(f"duplicate log masking rule id={rule_id!r}")
+            seen_ids.add(rule_id)
+            if bool(row["enabled"]):
+                priority = int(row["priority"])
+                if priority in seen_priorities:
+                    raise ValueError(
+                        "priority already used by an enabled rule in this cluster"
+                    )
+                seen_priorities.add(priority)
+            parsed.append(item)
+            wanted.add(rule_id)
+
+        repo = require_enterprise_repository(_TABLE)
+        existing = await repo.list(limit=_LIST_ALL_CAP)
+        # 全量替换期间库内仍保留旧规则，priority 以目标集为准，避免中间态误判冲突。
+        for item in parsed:
+            await _upsert_log_masking_rule_once(repo, item, check_priority=False)
+        for row in existing:
+            rid = str(row.get("rule_id") or "").strip()
+            if rid and rid not in wanted:
+                await _delete_log_masking_rule_record(repo, rid)
+        await LogMaskingEngine.reload_log_masking_rule(db_authoritative=True)
+        result = {"synced": len(parsed)}
+        logger.info(
+            "[ManagerConfigReceiver] log_masking_rule replace synced=%s",
+            result["synced"],
         )
         return result
 

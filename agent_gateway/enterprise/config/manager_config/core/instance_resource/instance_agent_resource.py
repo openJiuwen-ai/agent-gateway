@@ -50,6 +50,7 @@ def _build_row_from_resource(
         "expires_at": req.expires_at,
         "enabled": bool(req.enabled),
         "data": req.data,
+        "reserve1": req.ref_version,
         "created_at": now,
         "updated_at": now,
     }
