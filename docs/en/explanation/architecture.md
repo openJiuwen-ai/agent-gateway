@@ -128,7 +128,10 @@ bot's bindings or an empty list. Handling or rejecting a request skips the defau
 Enterprise direct connections support reconnection without sharing local directories or restarting
 the AgentServer process.
 
-Trace target selection and request delivery in [static/client.py](../../../agent_gateway/southbound/orchestration/static/client.py).
+To check the fixed target and its origin, follow `_resolved_target` in [static/client.py](../../../agent_gateway/southbound/orchestration/static/client.py)
+to `StaticRouter.resolve` in [static/router.py](../../../agent_gateway/southbound/orchestration/static/router.py).
+The client follows [RoutePolicy](../../../agent_gateway/southbound/orchestration/routing.py) by keeping the `async with` block
+open until the unary request finishes or the response stream closes.
 In the personal edition, [static/recovery.py](../../../agent_gateway/southbound/orchestration/static/recovery.py) handles terminal instance failures when a `restart_agentserver` callback is configured.
 Each recovery attempt requests at most one restart. The client rejects new requests until the replacement is ready and does not replay them afterward.
 
