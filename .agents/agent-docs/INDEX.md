@@ -533,7 +533,9 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [D-20261229-2247-redis-service-lifetime](designs/active/D-20261229-2247-redis-service-lifetime/design.md) | D | 企业服务图的 Redis 生命周期设计方案 | mingo007 | — |
+| [F_20261229_2243_redis-subscription-lifetime](features/F_20261229_2243_redis-subscription-lifetime.md) | F | 内置 Redis 客户端覆盖订阅全程的连接回收 | mingo007 | 无独立 D：单一异步迭代器内配对资源的取得与释放，不改变接口、帧内容或重连决策。 |
 | [F_20261229_2254_redis-service-lifetime](features/F_20261229_2254_redis-service-lifetime.md) | F | 企业服务图接管 Redis 运行时的回滚与停止 | mingo007 | [D-20261229-2247-redis-service-lifetime](designs/active/D-20261229-2247-redis-service-lifetime/design.md) |
+| [B_20261229_2243_redis-subscription-lifetime](bugfix/extensions/B_20261229_2243_redis-subscription-lifetime.md) | B | 订阅或退订中断后 Redis 连接未归还 | mingo007 | 无独立 D：在内置客户端内修正已有订阅资源的释放边界，不修改 Redis 或实时流契约。 |
 | [B_20261229_2254_redis-service-lifetime](bugfix/application/B_20261229_2254_redis-service-lifetime.md) | B | 企业服务图退出后仍保留 Redis 客户端和健康任务 | mingo007 | [D-20261229-2247-redis-service-lifetime](designs/active/D-20261229-2247-redis-service-lifetime/design.md) |
 | [S_01_redis-service-lifetime](specs/application/S_01_redis-service-lifetime.md) | S | 服务图 Redis 生命周期规约 | mingo007 | — |
 

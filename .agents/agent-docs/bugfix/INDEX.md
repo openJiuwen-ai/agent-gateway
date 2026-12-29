@@ -231,6 +231,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [B_20261229_2243_redis-subscription-lifetime](extensions/B_20261229_2243_redis-subscription-lifetime.md) | B | 订阅或退订中断后 Redis 连接未归还 | mingo007 | 无独立 D：在内置客户端内修正已有订阅资源的释放边界，不修改 Redis 或实时流契约。 |
 | [B_20261229_2254_redis-service-lifetime](application/B_20261229_2254_redis-service-lifetime.md) | B | 企业服务图退出后仍保留 Redis 客户端和健康任务 | mingo007 | [D-20261229-2247-redis-service-lifetime](../designs/active/D-20261229-2247-redis-service-lifetime/design.md) |
 
 <a id="module-extensions_v2"></a>
