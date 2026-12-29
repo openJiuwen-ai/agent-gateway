@@ -1,7 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 """Gateway 进程内 Redis 生命周期：配置解析、连接、健康检查（§3.3.4）。
 
-``deployment_mode=standalone`` 或未成功连上 Redis 时，不创建客户端；业务模块可通过
+``deployment_mode=standalone`` 或未成功连上 Redis 时，不发布客户端；业务模块可通过
 ``get_gateway_redis_client()`` 判空后回退本地实现。
 """
 
@@ -59,13 +59,11 @@ _MAX_CONSECUTIVE_HEALTH_FAILURES = 3
 
 _redis_client: Any | None = None
 _declared_deployment_mode: str = "standalone"
-_effective_distributed_redis: bool = False
 _gateway_instance_id: str | None = None
 _redis_degraded: bool = False
 _consecutive_ping_failures: int = 0
 
 _health_task: asyncio.Task[None] | None = None
-_shutdown_sentinel: asyncio.Event | None = None
 
 
 def get_declared_deployment_mode() -> str:
@@ -73,8 +71,8 @@ def get_declared_deployment_mode() -> str:
 
 
 def get_effective_distributed_redis_active() -> bool:
-    """声明为 active-standby 且 Redis 已连接、未因健康检查标记为 degraded。"""
-    return _effective_distributed_redis and not _redis_degraded and _redis_client is not None
+    """分布式或主备模式下 Redis 已连接且未因健康检查降级。"""
+    return _redis_client is not None and not _redis_degraded
 
 
 def get_gateway_instance_id() -> str | None:
@@ -113,17 +111,15 @@ async def _ping_with_retries(client: Any, *, attempts: int) -> bool:
     return False
 
 
-async def _health_loop(interval_s: float) -> None:
+async def _health_loop(client: Any, interval_s: float) -> None:
     global _consecutive_ping_failures, _redis_degraded
-    client = _redis_client
-    while client is not None and (_shutdown_sentinel is None or not _shutdown_sentinel.is_set()):
+    while True:
         await asyncio.sleep(interval_s)
-        if _shutdown_sentinel is not None and _shutdown_sentinel.is_set():
-            break
-        client = _redis_client
-        if client is None:
-            break
+        if client is not _redis_client:
+            return
         ok = await client.ping()
+        if client is not _redis_client:
+            return
         if ok:
             _consecutive_ping_failures = 0
             if _redis_degraded:
@@ -144,11 +140,33 @@ async def _health_loop(interval_s: float) -> None:
             )
 
 
+async def _start_redis_health(client: Any, interval: int) -> asyncio.Task[None] | None:
+    """Only a successfully opened and probed client gets a health task."""
+    try:
+        await client.open()
+    except ImportError:
+        logger.exception(
+            "[GatewayRedis] Redis package missing; install optional extra redis (e.g. pip install 'jiuwenswarm[redis]')"
+        )
+        return None
+    if not await _ping_with_retries(client, attempts=_MAX_START_PINGS):
+        logger.error(
+            "[GatewayRedis] Redis unreachable after %s pings; degraded to no Redis (§3.3.6)",
+            _MAX_START_PINGS,
+        )
+        return None
+
+    health = _health_loop(client, float(interval))
+    try:
+        return asyncio.create_task(health, name="gateway-redis-health")
+    except BaseException:
+        health.close()
+        raise
+
+
 async def init_gateway_redis_from_config(full_cfg: dict[str, Any] | None) -> None:
     """在读取完整 ``get_config()`` 后调用；失败时按 §3.3.6 降级为无 Redis。"""
-    global _redis_client, _declared_deployment_mode, _effective_distributed_redis
-    global _gateway_instance_id, _redis_degraded, _consecutive_ping_failures
-    global _health_task, _shutdown_sentinel
+    global _redis_client, _declared_deployment_mode, _gateway_instance_id, _health_task
 
     await shutdown_gateway_redis()
 
@@ -191,31 +209,18 @@ async def init_gateway_redis_from_config(full_cfg: dict[str, Any] | None) -> Non
     redis_client_cls = _load_gateway_redis_client_class()
     client = redis_client_cls(r_cfg)
     try:
-        await client.open()
-    except ImportError:
-        logger.exception(
-            "[GatewayRedis] Redis package missing; install optional extra redis (e.g. pip install 'jiuwenswarm[redis]')"
-        )
+        task = await _start_redis_health(client, r_cfg.health_check_interval)
+    except BaseException:
+        try:
+            await client.close()
+        except Exception:
+            logger.exception("[GatewayRedis] failed to close uninitialized client")
+        raise
+    if task is None:
         await client.close()
-        _effective_distributed_redis = False
-        _redis_client = None
-        return
-    if not await _ping_with_retries(client, attempts=_MAX_START_PINGS):
-        logger.error(
-            "[GatewayRedis] Redis unreachable after %s pings; degraded to no Redis (§3.3.6)",
-            _MAX_START_PINGS,
-        )
-        await client.close()
-        _effective_distributed_redis = False
-        _redis_client = None
         return
 
-    _redis_client = client
-    _effective_distributed_redis = True
-    _redis_degraded = False
-    _consecutive_ping_failures = 0
-    _shutdown_sentinel = asyncio.Event()
-
+    _redis_client, _health_task = client, task
     logger.info(
         "[GatewayRedis] connected host=%s port=%s instance_id=%s",
         r_cfg.host,
@@ -223,35 +228,26 @@ async def init_gateway_redis_from_config(full_cfg: dict[str, Any] | None) -> Non
         _gateway_instance_id,
     )
 
-    interval = float(r_cfg.health_check_interval)
-    _health_task = asyncio.create_task(_health_loop(interval), name="gateway-redis-health")
-
 
 async def shutdown_gateway_redis() -> None:
     global _redis_client
-    global _effective_distributed_redis
     global _health_task
-    global _shutdown_sentinel
     global _redis_degraded
     global _consecutive_ping_failures
 
-    if _shutdown_sentinel is not None and not _shutdown_sentinel.is_set():
-        _shutdown_sentinel.set()
-
-    if _health_task is not None and not _health_task.done():
-        _health_task.cancel()
+    # Detach before awaiting so no consumer can borrow a closing client.
+    task, client = _health_task, _redis_client
+    _health_task = None
+    _redis_client = None
+    _redis_degraded = False
+    _consecutive_ping_failures = 0
+    if task is not None:
+        task.cancel()
         try:
-            await _health_task
+            await task
         except asyncio.CancelledError:
             pass
         except Exception as exc:  # noqa: BLE001
             logger.debug("[GatewayRedis] task join: %s", exc)
-    _health_task = None
-    _shutdown_sentinel = None
-
-    if _redis_client is not None:
-        await _redis_client.close()
-    _redis_client = None
-    _effective_distributed_redis = False
-    _redis_degraded = False
-    _consecutive_ping_failures = 0
+    if client is not None:
+        await client.close()
