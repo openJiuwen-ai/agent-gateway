@@ -59,6 +59,12 @@ See the [E2A protocol reference](../reference/e2a-protocol.md) for field definit
 5. Start the cron scheduler, heartbeat and health checks, WebChannel, and the TUI route.
 6. Lazily load IM channels and their dependencies for entries present under `channels`.
 
+On AgentOS appliances with account revocation enabled, Gateway reads the first set of deletion
+records before listening. The runtime reuses the snapshot store created by `assemble_revocation`
+across reconnects and closes it on shutdown or startup rollback. Calling `stop()` again is safe;
+assemble a new runtime to restart. Callers remain responsible for closing stores they inject
+directly into `RevocationRuntime`. No new configuration is required.
+
 ## Outbound target model
 
 For ordinary targeted delivery, interactive channels (Web / TUI / ACP) check **request >

@@ -17,9 +17,9 @@ files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gate
 | 类型 | spec |
 | 编号 / slug | S_02 / auth_revocation_subscription |
 | 关联模块 | `agent_gateway/extensions/agentos/auth_revocation` |
-| 最近一次修订日期 | 2026-12-29 |
-| 关联 feature | [订阅与装配](../../features/F_20261210_1341_agentos_auth_revocation_subscription.md)、[轮次隔离](../../features/F_20261229_1435_revocation-round-isolation.md) |
-| 设计依据 | [D-20261210-1341-agentos-auth-revocation](../../designs/active/D-20261210-1341-agentos-auth-revocation/design.md)、[D-20261229-1429-revocation-round-isolation](../../designs/active/D-20261229-1429-revocation-round-isolation/design.md) |
+| 最近一次修订日期 | 2026-12-31 |
+| 关联 feature | [订阅与装配](../../features/F_20261210_1341_agentos_auth_revocation_subscription.md)、[轮次隔离](../../features/F_20261229_1435_revocation-round-isolation.md)、[快照客户端生命周期](../../features/F_20261229_1810_revocation-store-lifecycle.md) |
+| 设计依据 | [D-20261210-1341-agentos-auth-revocation](../../designs/active/D-20261210-1341-agentos-auth-revocation/design.md)、[D-20261229-1429-revocation-round-isolation](../../designs/active/D-20261229-1429-revocation-round-isolation/design.md)、[D-20261229-1759-revocation-store-lifecycle](../../designs/active/D-20261229-1759-revocation-store-lifecycle/design.md) |
 
 本规约定义删除记录的格式、Gateway 订阅记录时的行为，订阅向调用方提供的判断依据，以及订阅在 Gateway 进程里的装配。订阅、两个入口的接线、关闭连接和清理定时任务的执行器、停止实例的处理器和分发器都已在仓库中，并由装配（4.2h）接到一起：在一体机运行时下，进程读完删除记录后才开始监听，收到记录后关闭连接、清理定时任务、停止实例；订阅中断超过 30 秒时停止处理请求，直到恢复。还没有验证或仍有限制的地方在第 6 章列出。
 
@@ -244,6 +244,8 @@ UUID 大小写与订阅一致（归一后比较）。失效标记的删除条件
 | 启动时读不到记录 | 30 秒内没有完成第一轮：记录错误（`revocation.start_timeout`，带等待时长和订阅给出的原因），停止订阅和执行器，`start()` 抛出 `RuntimeError`，进程启动失败。订阅自己会一直重试，这里的时限只决定启动流程等待多久 |
 | 关停 | `GatewayServices.stop()` 先停止吊销运行时，再停止定时任务和其余服务：清理会用到定时任务控制器和 AgentServer 客户端，它们此时都还在。顺序是：停止订阅（同步关闸，之后不再登记新的清理）；等待手头的清理，最多 5 秒（`SHUTDOWN_DRAIN_TIMEOUT_SECONDS`）；然后释放：取消还在进行的实例停止尝试，两个执行器的 `aclose()`。等待超时记录警告（`revocation.stop_timeout`），没有完成的清理不在这次关停里继续：记录还在 etcd 里，进程下次启动读到它时再做一遍 |
 | 关停时出错 | 吊销运行时的停止抛出异常时记录错误日志（`[App] revocation stop failed`），其余服务照常停止 |
+| 快照存储的归属 | `assemble_revocation` 自建的存储归运行时所有。每轮结束释放 Watch，暂停和重连复用快照客户端。直接传给 `RevocationRuntime` 的存储由调用方管理，即使它有 `aclose()` 也不代关 |
+| 自建存储的终止 | 正常关停、启动失败或取消、未启动即回滚时，先禁止新的快照读取和开流，丢弃迟到的快照。即使订阅或执行器收尾抛错，仍尝试关闭存储。重复或并发停止共用一次关闭任务；每次另等最多 5 秒，超时或等待者取消不取消该任务。关闭异常不覆盖原异常，超时或失败不保证资源已释放。终止后再调用运行时的 `start()` 抛出 `asyncio.InvalidStateError`，须重新装配；不改变订阅本身的重启规则 |
 
 | 日志事件 | 级别 | 含义 |
 | --- | --- | --- |
@@ -252,6 +254,10 @@ UUID 大小写与订阅一致（归一后比较）。失效标记的删除条件
 | `revocation.ready` | 信息 | 启动时第一轮已完成 |
 | `revocation.start_timeout` | 错误 | 启动时在时限内没有得到完整的记录视图，进程不启动 |
 | `revocation.stop_timeout` | 警告 | 关停时手头的清理没有在时限内结束，已放弃等待 |
+| `revocation.store_close_timeout` | 警告 | 自建快照存储的关闭仍在执行，已达到独立等待上限 |
+| `revocation.store_close_failed` | 错误 | 关闭自建快照存储抛出异常，记录异常类型，不重试 |
+
+装配所有权的选择与回归证据见[快照客户端实施记录](../../features/F_20261229_1810_revocation-store-lifecycle.md)。
 
 ### 4.2i 订阅暂停过久时的入口行为
 

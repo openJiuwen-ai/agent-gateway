@@ -28,6 +28,7 @@ import logging
 from typing import Any
 
 from agent_gateway.common.cron_settings import load_cron_store_settings
+from agent_gateway.common.etcd.client import EtcdRangeResult
 from agent_gateway.enterprise import is_enterprise
 from agent_gateway.extensions.agentos.agentos_router.logutil import log_agentos
 from agent_gateway.extensions.agentos.auth_revocation.close import (
@@ -46,7 +47,7 @@ from agent_gateway.extensions.agentos.auth_revocation.service import (
     RevocationSubscription,
     SubscriptionState,
 )
-from agent_gateway.extensions.agentos.auth_revocation.watch import EtcdRevocationStore
+from agent_gateway.extensions.agentos.auth_revocation.watch import EtcdRevocationStore, EtcdWatchStream
 
 #: How long startup waits for the first complete view of the deletion records.
 #: The subscription keeps retrying on its own; this only bounds how long the
@@ -65,8 +66,50 @@ PAUSE_TOLERANCE_SECONDS = 30.0
 logger = logging.getLogger(__name__)
 
 
+class _RuntimeStore:
+    """One snapshot client across reconnects, retired only at runtime shutdown."""
+
+    def __init__(self, endpoints: list[str]) -> None:
+        self._store = EtcdRevocationStore(endpoints=endpoints)
+        self.stopping = False
+        self._closing: asyncio.Task[None] | None = None
+
+    def _check_running(self) -> None:
+        # A subscription can outlive its bounded stop. Another range read
+        # would lazily reopen the HTTP client after it had been closed.
+        if self.stopping:
+            raise asyncio.CancelledError
+
+    async def snapshot(self, prefix: bytes) -> EtcdRangeResult:
+        self._check_running()
+        result = await self._store.snapshot(prefix)
+        self._check_running()
+        return result
+
+    def open_watch(self, prefix: bytes, *, start_revision: int) -> EtcdWatchStream:
+        self._check_running()
+        return self._store.open_watch(prefix, start_revision=start_revision)
+
+    async def aclose(self) -> None:
+        if self._closing is None:
+            self._closing = asyncio.create_task(self._close(), name="agentos-revocation-store-close")
+        # Cancelling one waiter must not interrupt the shared close.
+        _, pending = await asyncio.wait({self._closing}, timeout=SHUTDOWN_DRAIN_TIMEOUT_SECONDS)
+        if pending:
+            log_agentos(
+                logger, logging.WARNING, "revocation.store_close_timeout",
+                timeout_seconds=SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
+            )
+
+    async def _close(self) -> None:
+        try:
+            await self._store.aclose()
+        except Exception as exc:
+            log_agentos(logger, logging.ERROR, "revocation.store_close_failed", error=type(exc).__name__)
+
+
 class RevocationRuntime:
-    """The subscription of one process, with everything that acts on its records."""
+    """Own the subscription and its executors, borrowing any caller-supplied store."""
 
     def __init__(
         self,
@@ -75,6 +118,7 @@ class RevocationRuntime:
         agent_client: Any,
         cron_controller: Any,
     ) -> None:
+        self._owned_store: _RuntimeStore | None = None
         self._cron_cleaner = CronCleaner(cron_controller)
         self._instance_stopper = InstanceStopDispatcher(InstanceStopHandler(agent_client))
         self._subscription = RevocationSubscription(
@@ -89,6 +133,15 @@ class RevocationRuntime:
         self._pause_reason = ""  # Why the pause began; a retry in between must not blur it.
         self._closing_for_pause: asyncio.Task[None] | None = None
         self._serving = False  # Set by ``start``; the first round is not a pause.
+
+    @classmethod
+    def _from_endpoints(
+        cls, *, endpoints: list[str], agent_client: Any, cron_controller: Any,
+    ) -> RevocationRuntime:
+        store = _RuntimeStore(endpoints)
+        runtime = cls(store=store, agent_client=agent_client, cron_controller=cron_controller)
+        runtime._owned_store = store
+        return runtime
 
     @property
     def gate(self) -> ConnectionIndex[Any]:
@@ -107,19 +160,37 @@ class RevocationRuntime:
         start: it would serve requests without knowing which accounts are
         deleted. The first round is not a pause: the clock of a pause is
         armed only once the process has served, so a startup timeout never
-        doubles as a pause that has run out.
+        doubles as a pause that has run out. A stopped factory runtime must
+        be assembled again; restarting it raises ``asyncio.InvalidStateError``.
         """
-        await self._subscription.start()
-        if not await self._subscription.wait_until_ready(STARTUP_READY_TIMEOUT_SECONDS):
+        if self._owned_store is not None and self._owned_store.stopping:
+            raise asyncio.InvalidStateError("revocation runtime has stopped")
+        try:
+            await self._subscription.start()
+            ready = await self._subscription.wait_until_ready(STARTUP_READY_TIMEOUT_SECONDS)
+        except (Exception, asyncio.CancelledError):
+            if self._owned_store is not None:
+                await self._rollback_start()
+            raise
+        if not ready:
             reason = self._subscription.reason
             log_agentos(
                 logger, logging.ERROR, "revocation.start_timeout",
                 timeout_seconds=STARTUP_READY_TIMEOUT_SECONDS, reason=reason,
             )
-            await self.stop()
+            if self._owned_store is None:
+                await self.stop()
+            else:
+                await self._rollback_start()
             raise RuntimeError(f"revocation subscription is not ready: {reason}")
         self._serving = True  # From here on a round that fails is a pause of a serving process.
         log_agentos(logger, logging.INFO, "revocation.ready")
+
+    async def _rollback_start(self) -> None:
+        try:
+            await self.stop()
+        except Exception:
+            logger.exception("[Revocation] startup rollback failed")
 
     async def stop(self) -> None:
         """End the subscription, wait for the cleanup in flight, then release the rest.
@@ -130,10 +201,20 @@ class RevocationRuntime:
         tolerance does not stop serving on the way out. The marks it holds
         stay in effect, and the cleanup already scheduled still runs.
 
-        The wait is bounded by :data:`SHUTDOWN_DRAIN_TIMEOUT_SECONDS`. What
-        has not finished by then is released: the executors cancel it, and
-        its record is read again the next time the process starts.
+        The executors cancel unfinished work after the drain timeout. The
+        factory's snapshot store then has a separate wait of at most
+        :data:`SHUTDOWN_DRAIN_TIMEOUT_SECONDS`. Injected stores stay open.
         """
+        store = self._owned_store
+        if store is not None:
+            store.stopping = True
+        try:
+            await self._stop_subscription_and_executors()
+        finally:
+            if store is not None:
+                await store.aclose()
+
+    async def _stop_subscription_and_executors(self) -> None:
         # Ending the subscription notifies a last pause of its own; disarmed
         # here, that notification cannot arm a new clock, and one already
         # running cannot run out while the subscription's stop is awaited.
@@ -250,8 +331,8 @@ def assemble_revocation(
             reason="no etcd endpoints: deletion records cannot be read",
         )
         return None
-    runtime = RevocationRuntime(
-        store=EtcdRevocationStore(endpoints=list(endpoints)),
+    runtime = RevocationRuntime._from_endpoints(
+        endpoints=list(endpoints),
         agent_client=agent_client,
         cron_controller=cron_controller,
     )

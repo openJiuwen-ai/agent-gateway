@@ -59,6 +59,10 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 5. 启动 cron 调度器、心跳与健康检查、WebChannel 与 TUI 路由。
 6. 按 `channels` 中的条目惰性加载 IM 频道及其依赖。
 
+AgentOS 一体机启用账户吊销订阅时，Gateway 在监听前读完首轮删除记录。`assemble_revocation`
+创建的快照存储在重连期间复用，在停机或启动回滚时由运行时关闭。可重复调用 `stop()`；
+再次启动须重新装配。直接注入 `RevocationRuntime` 的存储仍由调用方关闭，无需新增配置。
+
 ## 出站目标模型
 
 交互式通道（Web / TUI / ACP）的普通定向投递按**请求级 > 连接级 > 会话级**解析，
