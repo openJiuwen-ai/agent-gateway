@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import aiohttp
+import pytest
 from fastapi import Request
 from fastapi.responses import JSONResponse
 from starlette.datastructures import Headers
@@ -434,6 +435,72 @@ async def test_a_live_account_tunnel_is_registered_for_exactly_its_duration() ->
     assert websocket.sent == ["one", "two"]
     assert gate.registered == [(ALICE, websocket)]
     assert gate.unregistered == [(ALICE, websocket)]
+
+
+@pytest.mark.parametrize("ending", ["cancel", "disconnect", "send_error"])
+async def test_tunnel_joins_both_directions_before_releasing_resources(
+    ending: str, caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("DEBUG", logger=web_proxy_listen.__name__)
+    gate = RecordingGate()
+    reading, writing, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    pumps = []
+    cleanup = []
+
+    class Browser(_WebSocket):
+        async def receive(self):
+            pumps.append(asyncio.current_task())
+            reading.set()
+            await finish.wait()
+            return {"type": "websocket.disconnect"}
+
+        async def send_text(self, data):
+            pumps.append(asyncio.current_task())
+            writing.set()
+            if ending == "send_error":
+                await reading.wait()
+                raise OSError("private message content")
+            await asyncio.Event().wait()
+
+        async def close(self, *args, **kwargs):
+            cleanup.append("browser")
+            await super().close(*args, **kwargs)
+
+    class Context(_Context):
+        async def __aexit__(self, *args):
+            cleanup.append(("upstream", sum(task.done() for task in pumps)))
+            await super().__aexit__(*args)
+
+    async def release(user_id, agent_type):
+        cleanup.append(("release", user_id, agent_type, len(gate.unregistered)))
+
+    context = Context(_UpstreamWebSocket(["one"]))
+    session = SimpleNamespace(ws_connect=lambda *args, **kwargs: context)
+    channel, _ = _channel(gate, ws=session)
+    channel.web_runtime_release = release
+    browser = Browser()
+    tunnel = asyncio.create_task(web_proxy_listen._handle_ws_proxy(_app(channel), browser, tail=""))
+    try:
+        await asyncio.wait_for(reading.wait(), timeout=2)
+        await asyncio.wait_for(writing.wait(), timeout=2)
+        if ending == "cancel":
+            tunnel.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(tunnel, timeout=2)
+        else:
+            if ending == "disconnect":
+                finish.set()
+            await asyncio.wait_for(tunnel, timeout=2)
+        assert cleanup == [("upstream", 2), "browser", ("release", "alice", "openclaw", 0)]
+        assert gate.unregistered == [(ALICE, browser)]
+        if ending == "send_error":
+            assert "OSError" in caplog.text
+            assert "private message content" not in caplog.text
+    finally:
+        for task in [tunnel, *pumps]:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(tunnel, *pumps, return_exceptions=True)
 
 
 async def test_a_tunnel_stops_forwarding_when_the_account_is_deleted() -> None:

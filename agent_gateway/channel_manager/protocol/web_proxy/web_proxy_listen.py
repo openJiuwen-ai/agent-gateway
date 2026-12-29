@@ -1035,11 +1035,17 @@ async def _proxy_ws(
                     )
                 ),
             ]
-            _done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+            try:
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                # Both pumps borrow the sockets, even when the tunnel itself is cancelled.
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, Exception):
+                        logger.debug("[WebProxy] WS pump stopped: %s", type(result).__name__)
         finally:
             try:
                 await ws_ctx.__aexit__(None, None, None)
