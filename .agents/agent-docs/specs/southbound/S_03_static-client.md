@@ -18,7 +18,9 @@ files:
 
 ## 选择与装配
 
-- `mode.py` 读取模式并校验配置和扩展注册。旧路径显式导入 `resolve_agent_server_client` 时按需转发到 `assembly.py`，单独读取模式不加载装配模块。
+- `mode.py` 的 `read_agent_client_mode()` 仍返回去除首尾空白、转成小写的字符串，保留未知值。旧路径显式导入 `resolve_agent_server_client` 时按需转发到 `assembly.py`，单独读取模式不加载装配模块。
+- 启动冲突校验和客户端装配使用 `DeploymentProfile.requested_mode`。每份画像从自己的 `client_mode` 派生并复用枚举，旧调用方仍可传字符串。Runtime 扩展注册、加载异常处理和企业用户面鉴权使用 `read_requested_mode()`，在原有调用时机读取环境。两条路径共用 `RequestedMode.parse`。
+- 空值、`websocket` 和未知值均优先使用已注册扩展。显式 `runtime` 仅允许企业版使用，加载扩展前拒绝与 `agentos_router`、`adx_router` 同时配置。独立 `http` 模式在装配时拒绝。
 - `assembly.py` 的 `assemble_client` 调用同文件的 `resolve_agent_server_client` 选择客户端。显式 Runtime 缺少合法扩展时启动失败。内置 WebSocket 工厂仅在选择固定目标时执行，两个版本都使用 `StaticAgentClient`。
 - 固定客户端按启动时的 `DeploymentProfile` 选择共享目录、进程恢复和预处理。个人版共享目录，有回调时可恢复本地进程，不查企业绑定。企业版不共享目录，不安装本地重启回调。
 - 两个版本保留首连、TLS、心跳、就绪状态、按需重连、服务端推送和取消清理。扩展返回的客户端保留原对象和声明的能力。部署画像读取客户端声明的 `shared_directory_layout`，缺省为不共享。装配不按客户端类型覆盖该属性。

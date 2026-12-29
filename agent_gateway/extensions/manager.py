@@ -4,7 +4,7 @@ import importlib.util
 from pathlib import Path
 from typing import Any
 
-from agent_gateway.southbound.orchestration.mode import AgentClientModeError, read_agent_client_mode
+from agent_gateway.southbound.orchestration.mode import AgentClientModeError, RequestedMode, read_requested_mode
 from agent_gateway.common.config import get_config
 from agent_gateway.common.paths import get_application_plugins_dir, logger
 from agent_gateway.common.security.link_tls import LinkTLSError
@@ -149,7 +149,7 @@ class ExtensionManager:
                 # 证书配置错误必须停止启动，不能吞掉后退回明文。
                 raise
             except Exception as e:
-                if read_agent_client_mode() == "runtime" and (
+                if read_requested_mode() is RequestedMode.REQUIRE_RUNTIME and (
                     path.name == "runtime_management_extension"
                     or manifest.get("id") == "openjiuwen_runtime_management"
                 ):
