@@ -13,9 +13,9 @@ import stat
 import time
 import uuid
 import urllib.parse
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
-from functools import lru_cache, partial
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, nullcontext
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Coroutine, Mapping
 from uuid import UUID
@@ -138,11 +138,13 @@ from agent_gateway.southbound.control.managed import ManagedSandboxControl, Sand
 from agent_gateway.southbound.data.managed_websocket import ManagedWebSocketPool
 from agent_gateway.southbound.data.websocket import WebSocketConnection
 from agent_gateway.southbound.orchestration.managed.router import (
-    InstanceRequest,
+    ManagedRouteEntryError,
     ManagedRouteRequest,
     ManagedRouter,
     UnsupportedAgentType as UnsupportedAgentType,
     extract_agent_type,
+    uses_websocket,
+    ws_readiness_required as _ws_readiness_required,
 )
 from agent_gateway.telemetry import (
     TraceOperation, bind_request_trace, current_request_trace, current_trace_env,
@@ -161,11 +163,6 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger("agent_gateway.extensions.agentos.agentos_router.router_client")
-
-_ws_readiness_required: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "agentos_ws_readiness_required", default=False,
-)
-
 
 _cleanup_trigger: contextvars.ContextVar[tuple[str, bool]] = contextvars.ContextVar(
     "agentos_cleanup_trigger", default=("explicit", False),
@@ -1319,7 +1316,7 @@ class ManagedAgentClient(SouthboundAgentClient):
             key_values = {"session_id": session_id}
 
         # Builtin jiuwenswarm: same as chat.send — create sandbox then use instance files API.
-        if self._uses_websocket(normalized_type):
+        if uses_websocket(normalized_type):
             try:
                 runtime = await self._agent_manager.get_or_create_agent(
                     uid,
@@ -1539,11 +1536,6 @@ class ManagedAgentClient(SouthboundAgentClient):
                 await self._agent_manager.release(held_runtime.key, expected_agent_id=held_runtime.info.agent_id)
 
 
-    @staticmethod
-    def _uses_websocket(agent_type: str) -> bool:
-        """Builtin swarm requests use the AgentServer WebSocket connection."""
-        return str(agent_type or "").strip().lower() == BUILTIN_AGENT_TYPE
-
     @property
     def max_instances_per_node(self) -> int:
         """单节点 agent 实例上限；0 = 不限制。创建前由生命周期逻辑读取。"""
@@ -1669,7 +1661,7 @@ class ManagedAgentClient(SouthboundAgentClient):
         # 仅当返回 endpoint 时，才把活动计数交给调用方；其余退出路径本次自行释放。
         held = bool(acquire and runtime is not None and runtime.is_ready())
         if runtime is None or not runtime.is_ready():
-            if self._uses_websocket(normalized):
+            if uses_websocket(normalized):
                 return None
             try:
                 runtime = await self._agent_manager.get_or_create_agent(
@@ -1710,7 +1702,7 @@ class ManagedAgentClient(SouthboundAgentClient):
         # 沙箱的请求都等到 running；确认后记入缓存，后续请求直接跳过。
         readiness_key = (sandbox_id, runtime.info.agent_id)
         if (
-            not self._uses_websocket(normalized)
+            not uses_websocket(normalized)
             and readiness_key not in self._web_ready_sandboxes
         ):
             try:
@@ -2022,7 +2014,7 @@ class ManagedAgentClient(SouthboundAgentClient):
         instance_id: str,
     ) -> None:
         """Schedule one best-effort background reconnect for an online sandbox."""
-        if self._closed or not instance_id or not self._uses_websocket(agent_type):
+        if self._closed or not instance_id or not uses_websocket(agent_type):
             return
         existing = self._pre_reconnect_tasks.get(instance_id)
         if existing is not None and not existing.done():
@@ -2171,6 +2163,15 @@ class ManagedAgentClient(SouthboundAgentClient):
         if self._envelope_preparer is not None:
             await self._envelope_preparer(envelope)
 
+    def _route_request(self, envelope: E2AEnvelope, trace_id: str | None = None) -> ManagedRouteRequest:
+        return ManagedRouteRequest(
+            envelope,
+            creator=self._create_agent,
+            prepare=self._prepare_runtime,
+            map_error=self._map_resolve_error,
+            trace_id=trace_id,
+        )
+
     async def _send_request_native(
         self,
         envelope: E2AEnvelope,
@@ -2183,177 +2184,173 @@ class ManagedAgentClient(SouthboundAgentClient):
             return await self._handle_ssh_relay(envelope)
         await self._inject_external_cli_agents(envelope)
 
-        # chat.interrupt（含断连延迟 cancel）不得冷启动沙箱：没有就绪的
-        # builtin 实例时直接视为成功 no-op，避免与断连清理竞态重建出孤儿沙箱。
-        if self._is_cancel_method(envelope):
-            runtime = await self._instance_router.resolve_existing(InstanceRequest.from_envelope(envelope))
-            if runtime is None:
-                return self._cancel_noop_response(envelope)
-        elif self._is_cleanup_only_method(envelope):
-            # webui.connection.closed 和 cron.sessions.delete 只清理已有 AgentServer
-            # 进程内的东西（连接级视图、定时任务的会话）；没有 READY 实例时直接成功
-            # no-op，不得为清理请求冷启动新沙箱，否则刚释放的沙箱会被重建。
-            try:
-                runtime = await self._instance_router.resolve_existing(InstanceRequest.from_envelope(envelope))
-                if runtime is None:
-                    return self._nothing_to_clean_response(envelope)
-            except ValueError as exc:
-                if not self._is_cron_sessions_delete(envelope):
-                    # Nothing names an instance to clean (no user, or a key
-                    # field such as the session is missing). The notification
-                    # has nothing left to do.
-                    return self._nothing_to_clean_response(envelope)
-                # The scheduler removes the cron job's record once this
-                # succeeds. A request that could not be answered must fail
-                # like any other, so that the job is tried again later.
-                self._log_route("route.error", envelope, level=logging.WARNING, error=str(exc))
-                return self._routing_error_response(envelope, str(exc))
-        else:
-            try:
-                runtime = await self._resolve_agent(envelope, acquire=True, ws_ready=True)
-            except (ValueError, AgentCreatingTimeout, AgentCreateFailed) as exc:
-                self._log_route("route.error", envelope, level=logging.WARNING, error=str(exc))
-                return self._routing_error_response(envelope, str(exc))
+        if self._is_cancel_method(envelope) or self._is_cleanup_only_method(envelope):
+            return await self._send_existing(envelope, timeout=timeout)
+
+        request = self._route_request(envelope)
         try:
-            runtime.attach_to_envelope(envelope)
-            if not self._uses_websocket(runtime.info.agent_type):
-                return self._routing_error_response(
-                    envelope,
-                    f"agent_type={runtime.info.agent_type} does not use websocket; "
-                    "use 3rdagent.switch / SSH",
-                )
-            await self._prepare_outbound_envelope(envelope)
-            # create 后通过 ADX Ingress WS 代理直连 instance，不走 invoke。
-            try:
-                ws_client = await self._get_ws_client(runtime)
-            except ValueError as exc:
-                self._log_route(
-                    "route.error",
-                    envelope,
-                    runtime,
-                    level=logging.WARNING,
-                    error=str(exc),
-                )
-                return self._routing_error_response(envelope, str(exc))
-            except AgentApiError as exc:
-                # wait_until_running 确认实例不存在/停止（管理面删除沙箱、实例残留
-                # stopped 等）：不属于网络错误 token，但同为"沙箱不可用"的硬证据，
-                # 走同款删除重建流程并打独立日志，避免 runtime 永久卡在死沙箱上。
-                error = f"agent instance unavailable: {exc}"
-                self._log_route(
-                    "route.error", envelope, runtime, level=logging.WARNING, error=error
-                )
-                await self._cleanup_agent_on_instance_unavailable(runtime, exc=exc)
-                return self._routing_error_response(envelope, error)
-            except Exception as exc:
-                if not _is_agent_network_error(exc):
-                    raise
-                error = f"agent server unreachable: {exc}"
-                self._log_route(
-                    "route.error", envelope, runtime, level=logging.WARNING, error=error
-                )
-                await self._cleanup_agent_on_network_failure(
-                    runtime, reason=type(exc).__name__
-                )
-                return self._routing_error_response(envelope, error)
-            if envelope.method != ReqMethod.JIUWENMATE_CHANNEL_CONFIG_SYNC.value:
-                await self._channel_sync.ensure_current(runtime, ws_client)
-            self._log_route("route.unary", envelope, runtime)
-            try:
-                return await ws_client.send_request(envelope, timeout=timeout)
-            except Exception as exc:
-                if not _is_agent_network_error(exc):
-                    raise
-                error = f"agent server request failed: {exc}"
-                self._log_route(
-                    "route.error", envelope, runtime, level=logging.WARNING, error=error
-                )
-                await self._cleanup_agent_on_network_failure(
-                    runtime, reason=type(exc).__name__
-                )
-                return self._routing_error_response(envelope, error)
+            async with self._instance_router.resolve(request) as runtime:
+                return await self._send_to_runtime(runtime, envelope, timeout=timeout)
+        except ManagedRouteEntryError as exc:
+            self._log_route("route.error", envelope, level=logging.WARNING, error=str(exc))
+            return self._routing_error_response(envelope, str(exc))
+
+    async def _send_existing(self, envelope: E2AEnvelope, *, timeout: float | None) -> AgentResponse:
+        """Interrupts and cleanup must never create or prepare an instance."""
+        try:
+            runtime = await self._instance_router.resolve_existing(envelope)
+        except ValueError as exc:
+            if self._is_cancel_method(envelope):
+                raise
+            # Web close is best effort. Cron must retry if the target key is invalid.
+            if not self._is_cron_sessions_delete(envelope):
+                return self._nothing_to_clean_response(envelope)
+            self._log_route("route.error", envelope, level=logging.WARNING, error=str(exc))
+            return self._routing_error_response(envelope, str(exc))
+        if runtime is None:
+            if self._is_cancel_method(envelope):
+                return self._cancel_noop_response(envelope)
+            return self._nothing_to_clean_response(envelope)
+
+        key, agent_id = runtime.key, runtime.info.agent_id
+        try:
+            return await self._send_to_runtime(runtime, envelope, timeout=timeout)
         finally:
-            await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
+            await self._agent_manager.release(key, expected_agent_id=agent_id)
+
+    async def _send_to_runtime(
+        self, runtime: AgentRuntime, envelope: E2AEnvelope, *, timeout: float | None,
+    ) -> AgentResponse:
+        runtime.attach_to_envelope(envelope)
+        if not uses_websocket(runtime.info.agent_type):
+            return self._routing_error_response(
+                envelope,
+                f"agent_type={runtime.info.agent_type} does not use websocket; "
+                "use 3rdagent.switch / SSH",
+            )
+        await self._prepare_outbound_envelope(envelope)
+        # create 后通过 ADX Ingress WS 代理直连 instance，不走 invoke。
+        try:
+            ws_client = await self._get_ws_client(runtime)
+        except ValueError as exc:
+            self._log_route(
+                "route.error",
+                envelope,
+                runtime,
+                level=logging.WARNING,
+                error=str(exc),
+            )
+            return self._routing_error_response(envelope, str(exc))
+        except AgentApiError as exc:
+            # wait_until_running 确认实例不存在/停止（管理面删除沙箱、实例残留
+            # stopped 等）：不属于网络错误 token，但同为"沙箱不可用"的硬证据，
+            # 走同款删除重建流程并打独立日志，避免 runtime 永久卡在死沙箱上。
+            error = f"agent instance unavailable: {exc}"
+            self._log_route(
+                "route.error", envelope, runtime, level=logging.WARNING, error=error
+            )
+            await self._cleanup_agent_on_instance_unavailable(runtime, exc=exc)
+            return self._routing_error_response(envelope, error)
+        except Exception as exc:
+            if not _is_agent_network_error(exc):
+                raise
+            error = f"agent server unreachable: {exc}"
+            self._log_route(
+                "route.error", envelope, runtime, level=logging.WARNING, error=error
+            )
+            await self._cleanup_agent_on_network_failure(
+                runtime, reason=type(exc).__name__
+            )
+            return self._routing_error_response(envelope, error)
+        if envelope.method != ReqMethod.JIUWENMATE_CHANNEL_CONFIG_SYNC.value:
+            await self._channel_sync.ensure_current(runtime, ws_client)
+        self._log_route("route.unary", envelope, runtime)
+        try:
+            return await ws_client.send_request(envelope, timeout=timeout)
+        except Exception as exc:
+            if not _is_agent_network_error(exc):
+                raise
+            error = f"agent server request failed: {exc}"
+            self._log_route(
+                "route.error", envelope, runtime, level=logging.WARNING, error=error
+            )
+            await self._cleanup_agent_on_network_failure(
+                runtime, reason=type(exc).__name__
+            )
+            return self._routing_error_response(envelope, error)
 
     async def _send_request_stream_native(
         self, envelope: E2AEnvelope
     ) -> AsyncIterator[AgentResponseChunk]:
         await self._inject_external_cli_agents(envelope)
-        async with AsyncExitStack() as route:
-            # Only acquisition needs the readiness context. Keep the hold through the last chunk.
-            try:
-                with self._selecting_instance(envelope, ws_ready=True) as instance:
-                    request = ManagedRouteRequest(instance, creator=self._create_agent)
-                    runtime = await route.enter_async_context(self._instance_router.resolve(request))
-                # Close before yielding a preparation error. aclose consumes the exit callback exactly once.
-                await self._prepare_or_release(runtime, route.aclose)
-            except (ValueError, AgentCreatingTimeout, AgentCreateFailed) as exc:
-                self._log_route("route.error", envelope, level=logging.WARNING, error=str(exc))
-                yield self._routing_error_chunk(envelope, str(exc))
-                return
-
-            runtime.attach_to_envelope(envelope)
-            if not self._uses_websocket(runtime.info.agent_type):
-                yield self._routing_error_chunk(
-                    envelope,
-                    f"agent_type={runtime.info.agent_type} does not use websocket; "
-                    "use 3rdagent.switch / SSH",
-                )
-                return
-            await self._prepare_outbound_envelope(envelope)
-            # create 后通过 ADX Ingress WS 代理直连 instance，不走 invoke。
-            try:
-                ws_client = await self._get_ws_client(runtime)
-            except ValueError as exc:
-                self._log_route(
-                    "route.error",
-                    envelope,
-                    runtime,
-                    level=logging.WARNING,
-                    error=str(exc),
-                )
-                yield self._routing_error_chunk(envelope, str(exc))
-                return
-            except AgentApiError as exc:
-                # wait_until_running 确认实例不存在/停止：同 send_request 分支，
-                # 走删除重建流程并打独立日志，避免 runtime 永久卡在死沙箱上。
-                error = f"agent instance unavailable: {exc}"
-                self._log_route(
-                    "route.error", envelope, runtime, level=logging.WARNING, error=error
-                )
-                await self._cleanup_agent_on_instance_unavailable(runtime, exc=exc)
-                yield self._routing_error_chunk(envelope, error)
-                return
-            except Exception as exc:
-                if not _is_agent_network_error(exc):
-                    raise
-                error = f"agent server unreachable: {exc}"
-                self._log_route(
-                    "route.error", envelope, runtime, level=logging.WARNING, error=error
-                )
-                await self._cleanup_agent_on_network_failure(
-                    runtime, reason=type(exc).__name__
-                )
-                yield self._routing_error_chunk(envelope, error)
-                return
-            if envelope.method != ReqMethod.JIUWENMATE_CHANNEL_CONFIG_SYNC.value:
-                await self._channel_sync.ensure_current(runtime, ws_client)
-            self._log_route("route.stream", envelope, runtime)
-            try:
-                async for chunk in ws_client.send_request_stream(envelope):
-                    yield chunk
-            except Exception as exc:
-                if not _is_agent_network_error(exc):
-                    raise
-                error = f"agent server request failed: {exc}"
-                self._log_route(
-                    "route.error", envelope, runtime, level=logging.WARNING, error=error
-                )
-                await self._cleanup_agent_on_network_failure(
-                    runtime, reason=type(exc).__name__
-                )
-                yield self._routing_error_chunk(envelope, error)
-                return
+        request = self._route_request(envelope)
+        try:
+            async with self._instance_router.resolve(request) as runtime:
+                runtime.attach_to_envelope(envelope)
+                if not uses_websocket(runtime.info.agent_type):
+                    yield self._routing_error_chunk(
+                        envelope,
+                        f"agent_type={runtime.info.agent_type} does not use websocket; "
+                        "use 3rdagent.switch / SSH",
+                    )
+                    return
+                await self._prepare_outbound_envelope(envelope)
+                # create 后通过 ADX Ingress WS 代理直连 instance，不走 invoke。
+                try:
+                    ws_client = await self._get_ws_client(runtime)
+                except ValueError as exc:
+                    self._log_route(
+                        "route.error",
+                        envelope,
+                        runtime,
+                        level=logging.WARNING,
+                        error=str(exc),
+                    )
+                    yield self._routing_error_chunk(envelope, str(exc))
+                    return
+                except AgentApiError as exc:
+                    # wait_until_running 确认实例不存在/停止：同 send_request 分支，
+                    # 走删除重建流程并打独立日志，避免 runtime 永久卡在死沙箱上。
+                    error = f"agent instance unavailable: {exc}"
+                    self._log_route(
+                        "route.error", envelope, runtime, level=logging.WARNING, error=error
+                    )
+                    await self._cleanup_agent_on_instance_unavailable(runtime, exc=exc)
+                    yield self._routing_error_chunk(envelope, error)
+                    return
+                except Exception as exc:
+                    if not _is_agent_network_error(exc):
+                        raise
+                    error = f"agent server unreachable: {exc}"
+                    self._log_route(
+                        "route.error", envelope, runtime, level=logging.WARNING, error=error
+                    )
+                    await self._cleanup_agent_on_network_failure(
+                        runtime, reason=type(exc).__name__
+                    )
+                    yield self._routing_error_chunk(envelope, error)
+                    return
+                if envelope.method != ReqMethod.JIUWENMATE_CHANNEL_CONFIG_SYNC.value:
+                    await self._channel_sync.ensure_current(runtime, ws_client)
+                self._log_route("route.stream", envelope, runtime)
+                try:
+                    async for chunk in ws_client.send_request_stream(envelope):
+                        yield chunk
+                except Exception as exc:
+                    if not _is_agent_network_error(exc):
+                        raise
+                    error = f"agent server request failed: {exc}"
+                    self._log_route(
+                        "route.error", envelope, runtime, level=logging.WARNING, error=error
+                    )
+                    await self._cleanup_agent_on_network_failure(
+                        runtime, reason=type(exc).__name__
+                    )
+                    yield self._routing_error_chunk(envelope, error)
+                    return
+        except ManagedRouteEntryError as exc:
+            self._log_route("route.error", envelope, level=logging.WARNING, error=str(exc))
+            yield self._routing_error_chunk(envelope, str(exc))
 
     async def broadcast_request(
         self,
@@ -2601,7 +2598,7 @@ class ManagedAgentClient(SouthboundAgentClient):
                 "code": "SSH_KEY_ISSUE_FAILED",
             }
         # Builtin swarm: no registry / create_sandbox; mark current type only.
-        if self._uses_websocket(normalized):
+        if uses_websocket(normalized):
             if self._closed:
                 return {
                     "ok": False,
@@ -2848,7 +2845,7 @@ class ManagedAgentClient(SouthboundAgentClient):
         self._apply_current_agent_type_for_ssh(envelope)
         try:
             agent_type = extract_agent_type(envelope)
-            if self._uses_websocket(agent_type):
+            if uses_websocket(agent_type):
                 ssh_relay.fail_session(
                     relay_session,
                     "builtin agent_type has no AgentOS sandbox for SSH; run "
@@ -2959,7 +2956,7 @@ class ManagedAgentClient(SouthboundAgentClient):
             return
         user_id = str(envelope.user_id or "").strip()
         current = self.get_current_agent_type(user_id)
-        if self._uses_websocket(current):
+        if uses_websocket(current):
             command = str(params.get("command") or "").strip()
             if not command:
                 ctx = envelope.channel_context
@@ -2994,37 +2991,9 @@ class ManagedAgentClient(SouthboundAgentClient):
         trace_id: str | None = None,
     ) -> AgentRuntime:
         """Hand off the activity hold to the caller only after platform preparation."""
-        with self._selecting_instance(envelope, ws_ready=ws_ready) as request:
-            runtime = await self._instance_router.resolve_or_create(
-                request, creator=self._create_agent, acquire=acquire, trace_id=trace_id,
-            )
-        if acquire:
-            release = partial(self._agent_manager.release, runtime.key, expected_agent_id=runtime.info.agent_id)
-            await self._prepare_or_release(runtime, release)
-        else:
-            await self._prepare_runtime(runtime)
-        return runtime
-
-    @contextmanager
-    def _selecting_instance(
-        self,
-        envelope: E2AEnvelope,
-        *,
-        ws_ready: bool,
-    ) -> Iterator[InstanceRequest]:
-        """Limit readiness tracing and platform error mapping to instance acquisition."""
-        try:
-            instance = InstanceRequest.from_envelope(envelope)
-            token = _ws_readiness_required.set(ws_ready and self._uses_websocket(instance.agent_type))
-            try:
-                yield instance
-            finally:
-                _ws_readiness_required.reset(token)
-        except Exception as exc:
-            mapped = self._map_resolve_error(exc)
-            if mapped is None:
-                raise
-            raise mapped from exc
+        return await self._instance_router.resolve_or_create(
+            self._route_request(envelope, trace_id), acquire=acquire, ws_ready=ws_ready,
+        )
 
     def _map_resolve_error(self, exc: Exception) -> AgentCreateFailed | None:
         """Return a platform-specific creation error, or None to propagate the original."""
@@ -3032,20 +3001,6 @@ class ManagedAgentClient(SouthboundAgentClient):
 
     async def _prepare_runtime(self, runtime: AgentRuntime) -> None:
         """Apply optional platform setup to both new and reused instances."""
-
-    async def _prepare_or_release(self, runtime: AgentRuntime, release: Callable[[], Awaitable[None]]) -> None:
-        try:
-            await self._prepare_runtime(runtime)
-        except (Exception, asyncio.CancelledError):
-            await asyncio.shield(self._release_after_prepare_failure(release))
-            raise
-
-    @staticmethod
-    async def _release_after_prepare_failure(release: Callable[[], Awaitable[None]]) -> None:
-        try:
-            await release()
-        except Exception:
-            logger.exception("Failed to release AgentServer activity after runtime preparation failed")
 
     # ---------- idle sandbox reclamation ----------
 
