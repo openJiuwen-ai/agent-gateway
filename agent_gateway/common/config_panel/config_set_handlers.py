@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import importlib.metadata
 import importlib.util
-import json
 import logging
 import os
 import re
@@ -41,6 +40,7 @@ from agent_gateway.common.config_panel.external_cli_read import (
 )
 from agent_gateway.common.moa_config import flatten_moa_for_config_panel
 from agent_gateway.common.paths import get_env_file
+from agent_gateway.common.runtime_platform import get_runtime_platform
 from agent_gateway.common.security.link_tls import server_tls_enabled
 from agent_gateway.common.version import get_runtime_version
 
@@ -376,16 +376,23 @@ async def config_get_handler(channel: Any, ws: Any, req_id: str) -> None:
     panel.update(flatten_moa_for_config_panel(raw))
     panel["team_scheduled_dispatch_enabled"] = "true" if scheduled_dispatch else "false"
     panel["app_version"] = get_runtime_version()
-    panel["runtime_platform"] = (os.getenv("JIUWENSWARM_RUNTIME_PLATFORM") or "").strip().lower() or "default"
+    panel["runtime_platform"] = get_runtime_platform()
     panel["setup_guide_enabled"] = "false"
     # Authoritative swarmflow gate for the web landing page: the welcome
     # session has no metadata snapshot, so the web client derives toggle
     # visibility from this key. resolve_swarmflow is a synchronous process-store
-    # lookup, so it runs via to_thread off the event loop with an empty
-    # OwnerIdentity (unconditional policies only, same semantics as the
-    # recovery path). The enterprise import degrades like the a2ui overlay
-    # above: a missing bundle means the keys are simply not emitted. Community
-    # editions never emit the key — clients treat a missing key as allowed.
+    # lookup, so it runs via to_thread off the event loop. The identity comes
+    # from the connection's verified handshake scope (``_web_routing``, same
+    # source as _selected_enterprise_bot_id) and carries the full policy
+    # triple — user_id / group_id / bot_id, matching the management plane's
+    # matching dimensions: an empty OwnerIdentity only ever hits unconditional
+    # policies, so every conditional policy (e.g. ``user_id in ('test')``)
+    # failed the landing-page gate closed for the subjects it named
+    # (issue #8769). Connections without a verified scope degrade to the empty
+    # identity (unconditional-only), and any resolution error fails closed.
+    # The enterprise import degrades like the a2ui overlay above: a missing
+    # bundle means the keys are simply not emitted. Community editions never
+    # emit the key — clients treat a missing key as allowed.
     try:
         from agent_gateway.enterprise.edition import is_enterprise
     except Exception:  # noqa: BLE001 - enterprise bundle absent: degrade, keep the panel alive
@@ -397,7 +404,13 @@ async def config_get_handler(channel: Any, ws: Any, req_id: str) -> None:
             from agent_gateway.enterprise.team.quota_policy import OwnerIdentity
             from agent_gateway.enterprise.team.swarmflow_policy import resolve_swarmflow
 
-            policy = await _asyncio.to_thread(resolve_swarmflow, OwnerIdentity())
+            routing = getattr(ws, "_web_routing", None) or {}
+            identity = OwnerIdentity(
+                user_id=str(routing.get("user_id") or "").strip(),
+                group_id=str(routing.get("group_id") or "").strip(),
+                bot_id=str(routing.get("bot_id") or "").strip(),
+            )
+            policy = await _asyncio.to_thread(resolve_swarmflow, identity)
             if not isinstance(policy, dict):
                 logger.warning(
                     "[config_panel] swarmflow policy resolve returned %s; failing closed",
@@ -422,120 +435,6 @@ async def config_get_handler(channel: Any, ws: Any, req_id: str) -> None:
     await _overlay_enterprise_a2ui_panel(panel, ws)
     await _overlay_enterprise_recommendation_panel(panel, ws)
     await channel.send_response(ws, req_id, ok=True, payload=panel)
-
-
-def flatten_modes_team_for_config_panel(raw: dict[str, Any]) -> dict[str, str]:
-    """Return the legacy flat fields consumed by the web config panel."""
-    modes = raw.get("modes")
-    teams_raw = modes.get("team") if isinstance(modes, dict) else {}
-    if not isinstance(teams_raw, dict):
-        teams_raw = {}
-
-    flat: dict[str, str] = {}
-    agent_specs: dict[str, dict[str, Any]] = {}
-
-    panel_cfg = raw.get("web_config_panel")
-    if isinstance(panel_cfg, dict):
-        registry = panel_cfg.get("agent_team_agents")
-        if isinstance(registry, dict):
-            for agent_key, spec in registry.items():
-                if isinstance(agent_key, str) and isinstance(spec, dict):
-                    agent_specs[agent_key] = spec
-
-    def add_agent(agent_key: str, spec: Any) -> str:
-        if not agent_key:
-            return ""
-        if isinstance(spec, dict) and agent_key not in agent_specs:
-            agent_specs[agent_key] = spec
-        return agent_key
-
-    def model_name_from_spec(spec: dict[str, Any]) -> str:
-        model_cfg = spec.get("model")
-        if not isinstance(model_cfg, dict):
-            return ""
-        if model_cfg.get("model") is not None:
-            return str(model_cfg.get("model") or "")
-        request_cfg = model_cfg.get("model_request_config")
-        if isinstance(request_cfg, dict) and request_cfg.get("model") is not None:
-            return str(request_cfg.get("model") or "")
-        client_cfg = model_cfg.get("model_client_config")
-        if isinstance(client_cfg, dict) and client_cfg.get("model_name") is not None:
-            return str(client_cfg.get("model_name") or "")
-        return ""
-
-    for team_idx, (team_name, team_spec) in enumerate(teams_raw.items()):
-        if team_idx >= 10 or not isinstance(team_spec, dict):
-            continue
-        team_prefix = f"team_{team_idx}_"
-        flat[f"{team_prefix}name"] = str(team_spec.get("team_name") or team_name or "")
-        flat[f"{team_prefix}lifecycle"] = str(team_spec.get("lifecycle") or "")
-        flat[f"{team_prefix}teammate_mode"] = str(team_spec.get("teammate_mode") or "")
-        flat[f"{team_prefix}spawn_mode"] = str(team_spec.get("spawn_mode") or "")
-        flat[f"{team_prefix}enable_permissions"] = (
-            "true" if bool(team_spec.get("enable_permissions", False)) else "false"
-        )
-        external_cli_agents = team_spec.get("external_cli_agents")
-        flat[f"{team_prefix}external_cli_agents"] = (
-            json.dumps(external_cli_agents, ensure_ascii=False)
-            if isinstance(external_cli_agents, list)
-            else ""
-        )
-
-        agents = team_spec.get("agents")
-        if not isinstance(agents, dict):
-            agents = {}
-
-        leader = team_spec.get("leader")
-        if isinstance(leader, dict):
-            for key in ("member_name", "display_name", "persona"):
-                flat[f"{team_prefix}leader_{key}"] = str(leader.get(key) or "")
-        leader_key = str(leader.get("agent_key") or "") if isinstance(leader, dict) else ""
-        if not leader_key:
-            leader_key = f"{team_name}_leader"
-        flat[f"{team_prefix}leader_agent_key"] = add_agent(leader_key, agents.get("leader"))
-
-        teammate_spec = agents.get("teammate")
-        if isinstance(teammate_spec, dict):
-            teammate = team_spec.get("teammate")
-            teammate_key = str(teammate.get("agent_key") or "") if isinstance(teammate, dict) else ""
-            if not teammate_key:
-                teammate_key = f"{team_name}_teammate"
-            flat[f"{team_prefix}teammate_agent_key"] = add_agent(teammate_key, teammate_spec)
-        else:
-            flat[f"{team_prefix}teammate_agent_key"] = ""
-
-        members_out: list[dict[str, str]] = []
-        members = team_spec.get("predefined_members")
-        if isinstance(members, list):
-            for member in members:
-                if not isinstance(member, dict):
-                    continue
-                member_name = str(member.get("member_name") or "")
-                agent_key = str(member.get("agent_key") or "")
-                if not agent_key:
-                    agent_key = f"{team_name}_{member_name}" if member_name else ""
-                if agent_key:
-                    add_agent(agent_key, agents.get(member_name))
-                members_out.append({
-                    "member_name": member_name,
-                    "display_name": str(member.get("display_name") or ""),
-                    "persona": str(member.get("persona") or ""),
-                    "prompt_hint": str(member.get("prompt_hint") or ""),
-                    "agent_key": agent_key,
-                })
-        flat[f"{team_prefix}predefined_members"] = json.dumps(members_out, ensure_ascii=False)
-
-    for agent_idx, (agent_key, spec) in enumerate(agent_specs.items()):
-        if agent_idx >= 10:
-            break
-        flat[f"agent_name_{agent_idx}"] = agent_key
-        flat[f"agent_model_{agent_idx}"] = model_name_from_spec(spec)
-        skills = spec.get("skills")
-        flat[f"agent_skills_{agent_idx}"] = ",".join(str(item) for item in skills) if isinstance(skills, list) else ""
-        flat[f"agent_max_iterations_{agent_idx}"] = str(spec.get("max_iterations") or 200)
-        flat[f"agent_completion_timeout_{agent_idx}"] = str(spec.get("completion_timeout") or 600)
-
-    return flat
 
 
 # --------------------------------------------------------------------------- #

@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import FastAPI
@@ -121,6 +121,8 @@ def app_with_mock(monkeypatch: pytest.MonkeyPatch) -> tuple[FastAPI, AsyncMock]:
         "agent_gateway.channel_manager.web.web_http_timeouts",
         TIMEOUTS_PATH,
     )
+
+    monkeypatch.setitem(sys.modules, "agent_gateway.channel_manager.web.outbound", outbound_mod)
 
     web_http_routes = _load_module("jw_web_http_api_routes_under_test", HTTP_PATH)
     channel = SimpleNamespace(unregister_request_outbound=AsyncMock())
@@ -279,6 +281,24 @@ def test_http_sse_outbound_enterprise_keeps_open_on_foreign_processing_false(mon
     asyncio.run(_run())
 
 
+async def test_release_skips_a_missing_outbound():
+    channel = SimpleNamespace(unregister_request_outbound=AsyncMock())
+    logger = Mock(spec=logging.Logger)
+    await outbound_mod.release_request_outbound(channel, None, caller_logger=logger)
+    channel.unregister_request_outbound.assert_not_awaited()
+    logger.debug.assert_not_called()
+
+
+async def test_release_propagates_cancellation():
+    channel = SimpleNamespace(unregister_request_outbound=AsyncMock(side_effect=asyncio.CancelledError))
+    peer = outbound_mod.HttpJsonOutbound()
+    logger = Mock(spec=logging.Logger)
+    with pytest.raises(asyncio.CancelledError):
+        await outbound_mod.release_request_outbound(channel, peer, caller_logger=logger)
+    channel.unregister_request_outbound.assert_awaited_once_with(peer)
+    logger.debug.assert_not_called()
+
+
 def test_http_json_outbound_wait_response():
     async def _run():
         peer = outbound_mod.HttpJsonOutbound()
@@ -321,6 +341,97 @@ def test_http_sse_outbound_iter_ends_on_final():
             events.append(f)
         assert any(e.get("event") == "chat.delta" for e in events)
         assert events[-1].get("event") == "chat.final"
+
+    asyncio.run(_run())
+
+
+def test_http_sse_outbound_overflow_ends_with_error():
+    async def _run():
+        peer = outbound_mod.HttpSseOutbound(maxsize=2, session_id="s-overflow")
+        assert peer.accept_frame({
+            "type": "event", "event": "chat.delta", "payload": {"content": "a"},
+        }) is True
+        assert peer.accept_frame({
+            "type": "event", "event": "chat.delta", "payload": {"content": "b"},
+        }) is True
+        assert peer.accept_frame({
+            "type": "event", "event": "chat.delta", "payload": {"content": "c"},
+        }) is True
+        assert peer.accept_frame({
+            "type": "event", "event": "chat.delta", "payload": {"content": "d"},
+        }) is False
+        assert peer.accept_frame({
+            "type": "event", "event": "chat.final", "payload": {"content": "abc"},
+        }) is False
+        events = []
+        async for frame in peer.iter_sse_frames("r1", timeout=2):
+            events.append(frame)
+        event_frames = [frame for frame in events if frame.get("type") == "event"]
+        assert [frame.get("event") for frame in event_frames] == [
+            "chat.delta", "chat.delta", "chat.delta", "chat.error", "chat.processing_status",
+        ]
+        assert event_frames[2]["payload"]["content"] == "c"
+        assert event_frames[3]["payload"]["code"] == outbound_mod.SSE_OUTBOUND_OVERFLOW
+        assert event_frames[3]["payload"]["session_id"] == "s-overflow"
+        assert event_frames[4]["payload"]["is_processing"] is False
+        assert event_frames[4]["payload"]["request_id"] == "r1"
+
+    asyncio.run(_run())
+
+
+def test_http_sse_outbound_waiting_consumer_accepts_sync_burst():
+    async def _run():
+        peer = outbound_mod.HttpSseOutbound(maxsize=2, session_id="s-burst")
+        received: list[dict] = []
+
+        async def _consume() -> None:
+            async for frame in peer.iter_open_frames(keepalive=1):
+                received.append(frame)
+                deltas = [item for item in received if item.get("event") == "chat.delta"]
+                if len(deltas) >= 3:
+                    return
+
+        task = asyncio.create_task(_consume())
+        await asyncio.sleep(0)
+        for content in ("a", "b", "c"):
+            assert peer.accept_frame({
+                "type": "event", "event": "chat.delta", "payload": {"content": content},
+            }) is True
+        await asyncio.wait_for(task, timeout=1)
+        assert [
+            frame["payload"]["content"]
+            for frame in received
+            if frame.get("event") == "chat.delta"
+        ] == ["a", "b", "c"]
+        assert all(frame.get("event") != "chat.error" for frame in received)
+        await peer.close()
+
+    asyncio.run(_run())
+
+
+def test_http_sse_outbound_overflow_survives_close_while_queue_full():
+    async def _run():
+        peer = outbound_mod.HttpSseOutbound(maxsize=2, session_id="s-overflow-close")
+        for content in ("a", "b", "c"):
+            assert peer.accept_frame({
+                "type": "event", "event": "chat.delta", "payload": {"content": content},
+            }) is True
+        assert peer.accept_frame({
+            "type": "event", "event": "chat.delta", "payload": {"content": "d"},
+        }) is False
+        await peer.close()
+        events = []
+        async for frame in peer.iter_sse_frames("r1", timeout=2):
+            events.append(frame)
+        event_frames = [frame for frame in events if frame.get("type") == "event"]
+        assert [frame.get("event") for frame in event_frames] == [
+            "chat.delta", "chat.delta", "chat.delta", "chat.error", "chat.processing_status",
+        ]
+        assert [frame["payload"]["content"] for frame in event_frames[:3]] == ["a", "b", "c"]
+        assert event_frames[3]["payload"]["code"] == outbound_mod.SSE_OUTBOUND_OVERFLOW
+        assert event_frames[3]["payload"]["session_id"] == "s-overflow-close"
+        assert event_frames[4]["payload"]["is_processing"] is False
+        assert event_frames[4]["payload"]["request_id"] == "r1"
 
     asyncio.run(_run())
 
@@ -706,6 +817,37 @@ def test_sse_positive_timeout_still_ends_stream():
         )
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("release_error", [None, RuntimeError("release failed")])
+@pytest.mark.parametrize("method,path,accept", [
+    ("GET", "/api/v1/connection/status", "application/json"),
+    ("GET", "/api/v1/sessions/s1/history", "application/json"),
+    ("POST", "/api/v1/chat/completions", "text/event-stream"),
+])
+def test_http_routes_release_outbound_once(app_with_mock, monkeypatch, method, path, accept, release_error):
+    app, dispatch = app_with_mock
+    peer = _FakePeer([{"type": "res", "id": "r", "ok": True, "payload": {}}])
+    dispatch.return_value = peer, "r", "s1"
+    release = app.state.test_channel.unregister_request_outbound
+    release.side_effect = release_error
+    logger = Mock(spec=logging.Logger)
+    monkeypatch.setattr(sys.modules["jw_web_http_api_routes_under_test"], "logger", logger)
+
+    body = {"session_id": "s1", "query": "hello"} if method == "POST" else None
+    response = TestClient(app).request(method, path, json=body, headers={"Accept": accept})
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith(accept)
+    if accept == "text/event-stream":
+        assert "event: web.response" in response.text
+    else:
+        assert response.json()["ok"] is True
+    release.assert_awaited_once_with(peer)
+    if release_error is None:
+        logger.debug.assert_not_called()
+    else:
+        logger.debug.assert_called_once_with("[WebHTTP] unregister_request_outbound failed", exc_info=True)
 
 
 def test_history_json_collects_messages(app_with_mock):

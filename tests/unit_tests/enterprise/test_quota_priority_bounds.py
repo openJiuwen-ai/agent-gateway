@@ -112,6 +112,55 @@ def test_team_priority_accepts_int32_min() -> None:
     assert req.priority == INT32_MIN
 
 
+class TestTeamQuotaLimitBounds:
+    """B_20261225_1743_team-quota-int32max Q-V-01：三参数边界与写时归一。"""
+
+    @staticmethod
+    def test_team_limit_defaults_are_int32_max() -> None:
+        req = TeamQuotaPolicyUpsertRequest.model_validate({"policy_id": "t-1"})
+        assert req.max_teams_per_user == INT32_MAX
+        assert req.max_teammates_per_team == INT32_MAX
+        assert req.max_teams_per_org == INT32_MAX
+
+    @staticmethod
+    @pytest.mark.parametrize("field", ["max_teams_per_user", "max_teammates_per_team"])
+    def test_team_limit_rejects_zero(field: str) -> None:
+        # X/Y 取值 [1, INT32_MAX]：0 不再是「不限制」别名，校验直接 422。
+        with pytest.raises(ValidationError) as exc:
+            TeamQuotaPolicyUpsertRequest.model_validate(_team_body(**{field: 0}))
+        assert field in str(exc.value)
+
+    @staticmethod
+    def test_team_limit_org_zero_normalizes_to_int32_max() -> None:
+        # Z 保留旧 0（不限制）写法：校验通过且归一为 INT32_MAX（写时归一 INV-2）。
+        req = TeamQuotaPolicyUpsertRequest.model_validate(_team_body(max_teams_per_org=0))
+        assert req.max_teams_per_org == INT32_MAX
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "field",
+        ["max_teams_per_user", "max_teammates_per_team", "max_teams_per_org"],
+    )
+    def test_team_limit_rejects_negative_and_overflow(field: str) -> None:
+        for bad in (-1, INT32_MAX + 1):
+            with pytest.raises(ValidationError) as exc:
+                TeamQuotaPolicyUpsertRequest.model_validate(_team_body(**{field: bad}))
+            assert field in str(exc.value)
+
+    @staticmethod
+    def test_team_limit_accepts_values_above_1000() -> None:
+        req = TeamQuotaPolicyUpsertRequest.model_validate(
+            _team_body(
+                max_teams_per_user=1001,
+                max_teammates_per_team=2_000_000_000,
+                max_teams_per_org=1_500_000_000,
+            )
+        )
+        assert req.max_teams_per_user == 1001
+        assert req.max_teammates_per_team == 2_000_000_000
+        assert req.max_teams_per_org == 1_500_000_000
+
+
 @pytest.mark.asyncio
 async def test_workspace_upsert_data_error_converts_to_readable_value_error() -> None:
     # Schema 校验被绕过（如直调 service 或 DB 列收窄）时，落库的 MySQL 1264 须转成

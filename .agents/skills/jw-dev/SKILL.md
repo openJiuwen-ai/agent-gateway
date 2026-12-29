@@ -9,13 +9,18 @@ description: 在 agent-gateway 项目中落实已确认方案，编写实现与�
 先确定验收场景、实现边界与受影响契约，再按实际依赖安排开发。
 普通修复无需被强制扩成完整设计流程；出现未确认的方案选择或方向级变化时，返回 `jw-design`。
 
+若改动直接或间接影响 Gateway 转发链路，动手前读取
+[转发性能检查](../jw-review/references/forwarding-performance.md)，判断新增操作的执行频率，按风险选择定向证据。
+无关改动直接跳过；不默认压测，也不要求单独填写性能报告。
+
 ## 实现与开发记忆
 
 1. 需要拆分开发单元、依赖或跟踪交付时，读取
    [feature-development-plan-template.md](references/feature-development-plan-template.md)。
    计划中的并行机会不是自动启动多代理的授权。
 2. 实现与必要测试同步推进，运行与变更相关的行为测试，记录真实结果、未执行项及限制。
-   遵循现有 Python 环境与编码规范（见 [code-style.md](../../rules/code-style.md)），不运行仓库未配置的格式化工具或静态检查。
+   遵循现有 Python 环境、编码规范与测试耗时约束（见 [code-style.md](../../rules/code-style.md)、
+   [testing.md](../../rules/testing.md)），不运行仓库未配置的格式化工具或静态检查。
    依赖 agent-core / agent-protocol 新功能时，按 [dependency-boundaries.md](../../rules/dependency-boundaries.md)
    核对上游版本与消费点兼容，并在 feature 记录实际验证的上游版本。
 3. 契约变化及时维护 `.agents/agent-docs/specs/<module>/`；写法见

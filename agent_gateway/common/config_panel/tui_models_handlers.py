@@ -183,7 +183,7 @@ async def command_model_handler(
                 continue
             client_cfg[mapped_k] = v
         if "verify_ssl" not in client_cfg:
-            client_cfg["verify_ssl"] = False
+            client_cfg["verify_ssl"] = True
         if "timeout" not in client_cfg:
             client_cfg["timeout"] = 1800
         # target 作为 model_name 的回退：若未通过 model= 参数指定，则以 target 为准
@@ -394,7 +394,7 @@ async def command_model_handler(
                     if _inferred_profile:
                         _client_cfg["endpoint_profile"] = _inferred_profile
                 if "verify_ssl" not in _client_cfg:
-                    _client_cfg["verify_ssl"] = False
+                    _client_cfg["verify_ssl"] = True
                 if "timeout" not in _client_cfg:
                     _client_cfg["timeout"] = 1800
                 _missing_fields = []

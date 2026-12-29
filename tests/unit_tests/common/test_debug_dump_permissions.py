@@ -43,22 +43,23 @@ def _capture_faulthandler(monkeypatch):
 
 
 def test_new_faulthandler_log_is_owner_only(tmp_path, monkeypatch):
-    (tmp_path / "agent").mkdir()
-    monkeypatch.setattr(debug_dump, "get_logs_dir", lambda: tmp_path)
+    log_dir = tmp_path / "logs" / "gateway"
+    monkeypatch.setattr(debug_dump, "get_gateway_logs_dir", lambda: log_dir)
 
     debug_dump._enable_faulthandler("gateway")
 
-    log = tmp_path / "agent" / "faulthandler-gateway.log"
+    log = log_dir / "faulthandler-gateway.log"
     assert log.exists()
     assert _mode(log) == 0o600
 
 
 def test_existing_world_readable_faulthandler_log_is_tightened(tmp_path, monkeypatch):
-    (tmp_path / "agent").mkdir()
-    log = tmp_path / "agent" / "faulthandler-gateway.log"
+    log_dir = tmp_path / "logs" / "gateway"
+    log_dir.mkdir(parents=True)
+    log = log_dir / "faulthandler-gateway.log"
     log.write_text("old\n", encoding="utf-8")
     log.chmod(0o644)
-    monkeypatch.setattr(debug_dump, "get_logs_dir", lambda: tmp_path)
+    monkeypatch.setattr(debug_dump, "get_gateway_logs_dir", lambda: log_dir)
 
     debug_dump._enable_faulthandler("gateway")
 
@@ -67,7 +68,7 @@ def test_existing_world_readable_faulthandler_log_is_tightened(tmp_path, monkeyp
 
 
 def test_async_dump_is_owner_only(tmp_path, monkeypatch):
-    monkeypatch.setattr(debug_dump, "get_logs_dir", lambda: tmp_path)
+    monkeypatch.setattr(debug_dump, "get_async_dump_dir", lambda: tmp_path / "logs" / "async_dump")
 
     dump = debug_dump.dump_async_state("gateway")
 
@@ -76,12 +77,12 @@ def test_async_dump_is_owner_only(tmp_path, monkeypatch):
 
 
 def test_existing_async_dumps_are_tightened_on_startup(tmp_path, monkeypatch):
-    dump_dir = tmp_path / "agent" / "async_dump"
+    dump_dir = tmp_path / "logs" / "async_dump"
     dump_dir.mkdir(parents=True)
     old = dump_dir / "gateway_1_20260101_000000_000.txt"
     old.write_text("old\n", encoding="utf-8")
     old.chmod(0o644)
-    monkeypatch.setattr(debug_dump, "get_logs_dir", lambda: tmp_path)
+    monkeypatch.setattr(debug_dump, "get_async_dump_dir", lambda: dump_dir)
     monkeypatch.setattr(debug_dump.signal, "signal", lambda *args: None)
 
     debug_dump.install_async_dump_handler("gateway")
@@ -93,7 +94,7 @@ def test_unavailable_logs_dir_falls_back_to_stderr(monkeypatch, _capture_faultha
     def broken_logs_dir():
         raise OSError("logs dir unavailable")
 
-    monkeypatch.setattr(debug_dump, "get_logs_dir", broken_logs_dir)
+    monkeypatch.setattr(debug_dump, "get_gateway_logs_dir", broken_logs_dir)
 
     debug_dump._enable_faulthandler("gateway")
 

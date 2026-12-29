@@ -6,8 +6,39 @@ import json
 import sqlite3
 import uuid
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
+
+import anyio
+
+Snapshot = dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ThreadKey:
+    principal: str
+    thread_id: str
+
+
+@dataclass(frozen=True)
+class Claim:
+    key: ThreadKey
+    request_id: str
+    snapshot: Snapshot
+
+
+class ThreadStoreProtocol(Protocol):
+    async def claim(self, key: ThreadKey, run_id: str) -> Claim: ...
+
+    async def load(self, key: ThreadKey) -> tuple[Snapshot, str | None]: ...
+
+    async def save(self, claim: Claim, snapshot: Snapshot, *, release: bool = False) -> None: ...
+
+
+class ClaimLostError(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("AG-UI execution claim was lost")
 
 
 class AGUIError(Exception):
@@ -15,6 +46,24 @@ class AGUIError(Exception):
         super().__init__(message)
         self.code = code
         self.status = status
+
+
+def new_snapshot() -> Snapshot:
+    return {
+        "session_id": None, "create_token": uuid.uuid4().hex,
+        "messages": [], "pending": [], "blocked": False,
+    }
+
+
+def new_request_id() -> str:
+    return "agui-" + uuid.uuid4().hex
+
+
+def ensure_available(snapshot: Snapshot, active: str | None) -> None:
+    if active is not None:
+        raise AGUIError("thread is executing or awaiting cancellation", "THREAD_BUSY", 409)
+    if snapshot["blocked"]:
+        raise AGUIError("thread history is incomplete; start a new thread", "HISTORY_INCOMPLETE", 409)
 
 
 class ThreadStore:
@@ -50,15 +99,9 @@ class ThreadStore:
                 "SELECT metadata, active FROM ag_ui_threads WHERE principal=? AND thread_id=?",
                 (principal, thread_id),
             ).fetchone()
-            if row and row[1]:
-                raise AGUIError("thread is executing or awaiting cancellation", "THREAD_BUSY", 409)
-            metadata = json.loads(row[0]) if row else {
-                "session_id": None, "create_token": uuid.uuid4().hex,
-                "messages": [], "pending": [], "blocked": False,
-            }
-            if metadata["blocked"]:
-                raise AGUIError("thread history is incomplete; start a new thread", "HISTORY_INCOMPLETE", 409)
-            request_id = "agui-" + uuid.uuid4().hex
+            metadata = json.loads(row[0]) if row else new_snapshot()
+            ensure_available(metadata, row[1] if row else None)
+            request_id = new_request_id()
             try:
                 db.execute("INSERT INTO ag_ui_runs VALUES (?, ?, ?, ?)",
                            (principal, thread_id, run_id, request_id))
@@ -88,4 +131,32 @@ class ThreadStore:
                 (json.dumps(metadata), None if release else request_id, principal, thread_id, request_id),
             ).rowcount
             if changed != 1:
-                raise RuntimeError("AG-UI execution claim was lost")
+                raise ClaimLostError()
+
+
+class SqliteThreadStore:
+    """Adapt the original synchronous API. Run each complete transaction off the event loop."""
+
+    def __init__(self, store: ThreadStore | Path):
+        self._store = store if isinstance(store, ThreadStore) else None
+        self._path = store if isinstance(store, Path) else store.path
+
+    def _db(self) -> ThreadStore:
+        if self._store is None:
+            self._store = ThreadStore(self._path)
+        return self._store
+
+    async def claim(self, key: ThreadKey, run_id: str) -> Claim:
+        data = await anyio.to_thread.run_sync(
+            lambda: self._db().claim(key.principal, key.thread_id, run_id)
+        )
+        return Claim(key, data.pop("request_id"), data)
+
+    async def load(self, key: ThreadKey) -> tuple[Snapshot, str | None]:
+        return await anyio.to_thread.run_sync(lambda: self._db().load(key.principal, key.thread_id))
+
+    async def save(self, claim: Claim, snapshot: Snapshot, *, release: bool = False) -> None:
+        data = {**snapshot, "request_id": claim.request_id}
+        await anyio.to_thread.run_sync(
+            lambda: self._db().save(claim.key.principal, claim.key.thread_id, data, release=release)
+        )

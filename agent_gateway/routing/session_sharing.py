@@ -8,6 +8,7 @@ import asyncio
 import logging
 import time
 import uuid
+from collections.abc import Iterator
 from contextlib import nullcontext
 from copy import copy
 from dataclasses import dataclass, field
@@ -150,6 +151,16 @@ class _UnregisterResult:
     slot_freed: bool  # True = 该 member 的所有订阅都已清除
 
 
+def _identity_bucket_key(identity: IdentityKey) -> IdentityKey | None:
+    # Legacy sender metadata can contain a list or dict. Keep equality matching
+    # for these values instead of coercing them to a valid user's string ID.
+    try:
+        hash(identity)
+    except TypeError:
+        return None
+    return identity
+
+
 class SessionSharingRegistry:
     """共享会话订阅表。
 
@@ -162,7 +173,7 @@ class SessionSharingRegistry:
         }
 
     - 同一 session 下的同一 member_name 可以有多条 Subscription
-    - 席位内按注册顺序投递，按 sub_id 和 ws_id 反查注销目标
+    - 席位内按注册顺序投递，按 sub_id、ws_id 和身份反查订阅
     - 纯内存态，asyncio.Lock 保护，Gateway 重启需重新 /join
     """
 
@@ -170,6 +181,12 @@ class SessionSharingRegistry:
         self._subs: dict[str, dict[str, dict[str, Subscription]]] = {}
         self._by_id: dict[str, tuple[str, Subscription]] = {}
         self._ids_by_ws: dict[str, set[str]] = {}
+        # A user may join an older session or seat after joining a newer one.
+        # Preserve the nested table's order, not the user's join order.
+        self._session_order: dict[str, int] = {}
+        self._seat_order: dict[tuple[str, str], int] = {}
+        self._next_order = 0
+        self._ids_by_identity: dict[IdentityKey | None, dict[str, tuple[int, int]]] = {}
         self._lock = asyncio.Lock()
 
     # ── 注册 / 注销 ──
@@ -186,6 +203,12 @@ class SessionSharingRegistry:
             while sub_id in self._by_id:
                 sub_id = uuid.uuid4().hex[:12]
             sub = Subscription(sub_id, member_name, routing_key, delivery)
+            identity_ids = self._ids_by_identity.setdefault(_identity_bucket_key(sub.identity), {})
+            identity_ids[sub_id] = (
+                self._session_order.setdefault(session_id, self._next_order),
+                self._seat_order.setdefault((session_id, member_name), self._next_order),
+            )
+            self._next_order += 1
             self._subs.setdefault(session_id, {}).setdefault(member_name, {})[sub_id] = sub
             # /join 的逻辑会话以注册参数为准，不从物理路由反推。
             self._by_id[sub_id] = (session_id, sub)
@@ -204,10 +227,17 @@ class SessionSharingRegistry:
         members = self._subs[sid]
         subs = members[sub.member_name]
         del subs[sub_id]
+        identity = _identity_bucket_key(sub.identity)
+        identity_ids = self._ids_by_identity[identity]
+        del identity_ids[sub_id]
+        if not identity_ids:
+            del self._ids_by_identity[identity]
         if not subs:
             del members[sub.member_name]
+            del self._seat_order[sid, sub.member_name]
         if not members:
             del self._subs[sid]
+            del self._session_order[sid]
         ws_id = getattr(sub.delivery, "ws_id", "")
         if isinstance(ws_id, str) and ws_id:
             ids = self._ids_by_ws[ws_id]
@@ -274,23 +304,12 @@ class SessionSharingRegistry:
         若指定 session_id，仅移除该 session 下的订阅；
         若指定 member_name，仅移除该 member 的订阅（防止踢掉同一身份的其他席位）。
         """
-        results: list[_UnregisterResult] = []
+        identity = IdentityKey(channel_id, app_id, user_id)
         async with self._lock:
-            sessions = (
-                (self._subs.get(session_id, {}),)
-                if session_id
-                else list(self._subs.values())
+            matches = self._identity_subscriptions(
+                identity, session_id=session_id or None, member_name=member_name,
             )
-            for members in sessions:
-                buckets = (
-                    (members.get(member_name, {}),)
-                    if member_name
-                    else list(members.values())
-                )
-                for subs in buckets:
-                    for sub in list(subs.values()):
-                        if sub.matches_identity(channel_id, app_id, user_id):
-                            results.append(self._remove_locked(sub.sub_id))
+            results = [self._remove_locked(sub.sub_id) for _, sub in matches]
         for r in results:
             logger.info(
                 "[Registry] unregister_all_for_identity: session=%s member=%s slot_freed=%s",
@@ -300,25 +319,27 @@ class SessionSharingRegistry:
 
     # ── 查询 ──
 
-    def _iter_member_subscriptions(
+    def _identity_subscriptions(
         self,
+        identity: IdentityKey,
         *,
         session_id: str | None = None,
         member_name: str | None = None,
-    ):
-        """遍历非 GodView 的真实席位订阅，产出 ``(session_id, member_name, sub)``。"""
-        sessions = (
-            ((session_id, self._subs.get(session_id, {})),)
-            if session_id is not None
-            else self._subs.items()
-        )
-        for sid, members in sessions:
-            for mname, subs in members.items():
-                if member_name and mname != member_name:
-                    continue
-                for sub in subs.values():
-                    if not sub.is_godview:
-                        yield sid, mname, sub
+    ) -> Iterator[tuple[str, Subscription]]:
+        """Snapshot IDs before /exit removes them. Stable ties retain seat registration order."""
+        key = _identity_bucket_key(identity)
+        ids = self._ids_by_identity.get(key)
+        if not ids:
+            return
+        for sub_id in sorted(ids, key=ids.__getitem__):
+            sid, sub = self._by_id[sub_id]
+            if key is None and sub.identity != identity:
+                continue
+            if session_id is not None and sid != session_id:
+                continue
+            if member_name and sub.member_name != member_name:
+                continue
+            yield sid, sub
 
     def lookup_member(self, session_id: str, member_name: str) -> list[Subscription]:
         """取某 session 下某 member 的所有订阅."""
@@ -344,11 +365,12 @@ class SessionSharingRegistry:
         """
         return [
             sub
-            for _sid, _mname, sub in self._iter_member_subscriptions(
+            for _, sub in self._identity_subscriptions(
+                IdentityKey(channel_id, app_id, user_id),
                 session_id=session_id,
                 member_name=member_name,
             )
-            if sub.matches_identity(channel_id, app_id, user_id)
+            if not sub.is_godview
         ]
 
     def lookup_by_container(
@@ -370,8 +392,10 @@ class SessionSharingRegistry:
         target_channel = ChannelKey(channel_id, app_id)
         return [
             (sid, mname, sub)
-            for sid, mname, sub in self._iter_member_subscriptions()
-            if sub.routing_key.channel_key == target_channel
+            for sid, members in self._subs.items()
+            for mname, subs in members.items()
+            for sub in subs.values()
+            if not sub.is_godview and sub.routing_key.channel_key == target_channel
             and sub.delivery.get_container_id() == container_id
         ]
 
@@ -390,9 +414,11 @@ class SessionSharingRegistry:
         # 不应被反查命中（否则会注入 member_name=GodView 触发 $GodView 前缀，
         # team 把它当 member 去 interact → human_agent_not_enabled）。
         fallback: tuple[str, str] | None = None
-        for sid, mname, sub in self._iter_member_subscriptions():
-            if not sub.matches_identity(channel_id, app_id, user_id):
+        identity = IdentityKey(channel_id, app_id, user_id)
+        for sid, sub in self._identity_subscriptions(identity):
+            if sub.is_godview:
                 continue
+            mname = sub.member_name
             if fallback is None:
                 fallback = (sid, mname)
             if not chat_id:

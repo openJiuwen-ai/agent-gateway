@@ -16,11 +16,13 @@ from e2a.gateway_normalize import e2a_from_agent_fields
 from e2a.message import EventType, Message, ReqMethod
 
 from agent_gateway.common.request_identity import apply_routing_metadata, web_routing_identity
+from agent_gateway.telemetry import unsampled_background_trace
 
 if TYPE_CHECKING:
     from e2a.models import E2AEnvelope
 
     from agent_gateway.message_handler.message_handler import MessageHandler
+    from agent_gateway.routing.agent_client import AgentServerClient
 
 logger = logging.getLogger(__name__)
 
@@ -101,15 +103,16 @@ class WebStatusRecovery:
         task.add_done_callback(release, context=Context())
 
     @staticmethod
-    async def _read_status(
-        handler: MessageHandler, session_id: str, route: dict[str, Any],
+    async def read_status(
+        agent_client: AgentServerClient, session_id: str, route: dict[str, Any], *, require_finished: bool = False,
     ) -> tuple[int, bool] | None:
+        """Read a committed snapshot for the requested Web session only."""
         query = e2a_from_agent_fields(
             request_id=f"status_{secrets.token_hex(12)}", channel_id="web",
             session_id=session_id, user_id=route.get("user_id"), req_method=ReqMethod.SESSION_GET_METADATA,
             params={"session_id": session_id}, timestamp=time.time(), metadata=route,
         )
-        response = await handler.agent_client.send_request(query)
+        response = await agent_client.send_request(query)
         payload = response.payload if response.ok else None
         if not isinstance(payload, dict) or payload.get("session_id", session_id) != session_id:
             return None
@@ -120,6 +123,11 @@ class WebStatusRecovery:
             return None
         revision, busy = runtime.get("revision"), runtime.get("is_processing")
         if type(revision) is not int or not isinstance(busy, bool):
+            return None
+        if require_finished and not busy and (
+            runtime.get("has_unfinished") is True
+            or runtime.get("execution_state") in ("waiting_for_control", "waiting_for_input", "paused")
+        ):
             return None
         return revision, busy
 
@@ -133,7 +141,8 @@ class WebStatusRecovery:
                 return
             try:
                 async with asyncio.timeout(_QUERY_TIMEOUT):
-                    snapshot = await self._read_status(handler, state.session_id, route)
+                    with unsampled_background_trace("gw.web.status.recovery", channel="web"):
+                        snapshot = await self.read_status(handler.agent_client, state.session_id, route)
                     if not state.busy or self.active.get(rid) is not state:
                         return
                     if snapshot is None:

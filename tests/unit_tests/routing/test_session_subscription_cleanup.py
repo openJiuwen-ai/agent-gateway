@@ -12,24 +12,25 @@ from agent_gateway.routing.keys import AgentRef, RoutingKey, make_delivery_targe
 from agent_gateway.routing.session_sharing import SessionSharingRegistry, SubRole
 
 
-async def _subscribe(registry, session, member, socket, *, user="alice", channel="web"):
-    key = RoutingKey(user, channel, "default", AgentRef("team", "team-a"), session)
+async def _subscribe(registry, session, member, socket, *, user="alice", channel="web", app="default"):
+    key = RoutingKey(user, channel, app, AgentRef("team", "team-a"), session)
     delivery = make_delivery_target(channel, ws_id=socket, chat_id=socket)
     return await registry.register(session, member, key, delivery)
 
 
+class _NoScan(dict):
+    def items(self):
+        pytest.fail("targeted operation enumerated unrelated subscriptions")
+
+    __iter__ = keys = values = items
+
+
 @pytest.mark.parametrize("by_socket", [True, False])
 async def test_targeted_removal_does_not_enumerate_unrelated_sessions(by_socket):
-    class NoScan(dict):
-        def items(self):
-            pytest.fail("targeted removal enumerated the entire session table")
-
-        __iter__ = keys = values = items
-
     registry = SessionSharingRegistry()
     live = await _subscribe(registry, "other", "reviewer", "live")
     gone = await _subscribe(registry, "target", "reviewer", "gone")
-    registry._subs = NoScan(registry._subs)
+    registry._subs = _NoScan(registry._subs)
 
     if by_socket:
         assert await registry.unregister_by_ws_id("gone") == 1
@@ -40,6 +41,78 @@ async def test_targeted_removal_does_not_enumerate_unrelated_sessions(by_socket)
         assert await registry.unregister("unknown") is None
     assert registry.lookup_all("other") == [live]
     assert registry.lookup_all("target") == []
+
+
+async def test_member_resolution_and_exit_only_visit_matching_identity():
+    registry = SessionSharingRegistry()
+    other = await _subscribe(registry, "target", "reviewer", "bob", user="bob")
+    held = await _subscribe(registry, "target", "reviewer", "alice")
+    await _subscribe(registry, "other", "editor", "alice", app="other-app")
+    await _subscribe(registry, "elsewhere", "editor", "alice", channel="tui")
+    registry._subs = _NoScan(registry._subs)
+    registry._subs["target"] = _NoScan(registry._subs["target"])
+    registry._subs["target"]["reviewer"] = _NoScan(registry._subs["target"]["reviewer"])
+
+    assert registry.resolve_member_by_user("web", "default", "unknown") is None
+    assert registry.resolve_member_by_user("web", "default", "alice") == ("target", "reviewer")
+    assert registry.lookup_by_identity("web", "default", "alice", "target") == [held]
+    (result,) = await registry.unregister_all_for_identity("web", "default", "alice")
+    assert not result.slot_freed
+    assert registry.lookup_by_identity("web", "default", "bob", "target") == [other]
+    assert registry.resolve_member_by_user("web", "default", "alice") is None
+    assert registry.resolve_member_by_user("web", "other-app", "alice") == ("other", "editor")
+    assert registry.resolve_member_by_user("tui", "default", "alice") == ("elsewhere", "editor")
+
+
+async def test_unhashable_sender_metadata_keeps_equality_matching():
+    registry = SessionSharingRegistry()
+    await _subscribe(registry, "valid", "editor", "a", user="alice")
+    assert registry.resolve_member_by_user("web", "default", ["alice"]) is None
+
+    await _subscribe(registry, "other", "reviewer", "b", user=["bob"])
+    await _subscribe(registry, "third", "writer", "c", user=["carol"])
+    assert registry.resolve_member_by_user("web", "default", ["carol"]) == ("third", "writer")
+    (released,) = await registry.unregister_all_for_identity("web", "default", ["bob"])
+    assert released.session_id == "other"
+    assert registry.resolve_member_by_user("web", "default", ["bob"]) is None
+    assert registry.resolve_member_by_user("web", "default", ["carol"]) == ("third", "writer")
+    assert registry.resolve_member_by_user("web", "default", "alice") == ("valid", "editor")
+
+
+async def test_member_fallback_uses_session_and_seat_order_not_identity_join_order():
+    registry = SessionSharingRegistry()
+    # Other users established the older session and seat before Alice joined.
+    await _subscribe(registry, "old", "first", "bob", user="bob")
+    await _subscribe(registry, "new", "third", "match")
+    later = await _subscribe(registry, "old", "second", "match")
+    first = await _subscribe(registry, "old", "first", "other")
+    again = await _subscribe(registry, "old", "first", "another")
+    identity = ("web", "default", "alice")
+    assert registry.resolve_member_by_user(*identity) == ("old", "first")
+    assert registry.resolve_member_by_user(*identity, chat_id="match") == ("old", "second")
+    assert registry.lookup_by_identity(*identity, "old") == [first, again, later]
+
+    await registry.unregister(first.sub_id)
+    await registry.unregister_by_ws_id("another")
+    await registry.unregister_by_ws_id("bob")
+    await _subscribe(registry, "old", "first", "recreated")
+    assert registry.resolve_member_by_user(*identity) == ("old", "second")
+    await registry.unregister_all_for_identity(*identity, session_id="old")
+    await _subscribe(registry, "old", "first", "reopened")
+    assert registry.resolve_member_by_user(*identity) == ("new", "third")
+
+
+async def test_identity_exit_can_release_godview_without_resolving_it_as_a_member():
+    registry = SessionSharingRegistry()
+    identity = ("web", "default", "alice")
+    await _subscribe(registry, "old", SubRole.GODVIEW, "watch")
+    await _subscribe(registry, "new", "editor", "write")
+    assert registry.lookup_by_identity(*identity, "old") == []
+    assert registry.resolve_member_by_user(*identity, chat_id="watch") == ("new", "editor")
+    results = await registry.unregister_all_for_identity(*identity)
+    assert [item.member_name for item in results] == [SubRole.GODVIEW, "editor"]
+    assert not registry.lookup_all("old")
+    assert not registry.lookup_all("new")
 
 
 async def test_disconnect_is_scoped_across_sessions_roles_and_channels():
@@ -92,6 +165,9 @@ async def test_exit_and_direct_removal_keep_release_order_and_allow_socket_reuse
     assert not registry._ids_by_ws
     assert not registry._by_id
     assert not registry._subs
+    assert not registry._ids_by_identity
+    assert not registry._session_order
+    assert not registry._seat_order
 
 
 async def test_identity_exit_uses_logical_sessions_and_preserves_other_holders():

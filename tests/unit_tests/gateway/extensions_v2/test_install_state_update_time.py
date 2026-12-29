@@ -50,6 +50,23 @@ def test_newer_record_without_time_keeps_the_previous_value(tmp_path) -> None:
     assert loaded.update_time == 1234
 
 
+def test_activation_preserves_metadata_and_retires_only_the_other_version(tmp_path) -> None:
+    store = ExtensionInstallState.for_install_dir(tmp_path / "extension_pkgs")
+    old = _record(asset_id="old", installed_at="first", digest="v1")
+    new = _record(version="2", domain="gateway", installed_at="second", digest="v2")
+    store.upsert_many([old, new])
+    store.mark("demo.pkg", version="1.0.0", status="failed", error="load failed")
+    store.activate(_record(version="2", installed_at="third", update_time=0, error="stale"))
+
+    assert store.get("demo.pkg", "1.0.0") == _record(
+        asset_id="old", installed_at="first", digest="v1", active=False, enabled=False,
+        status="failed", error="load failed",
+    )
+    assert store.get("demo.pkg", "2") == _record(
+        version="2", domain="gateway", installed_at="third", digest="v2",
+    )
+
+
 def test_bundle_round_trips_update_time(tmp_path) -> None:
     store = ExtensionInstallState.for_install_dir(tmp_path / "extension_pkgs")
     store.upsert_bundle(

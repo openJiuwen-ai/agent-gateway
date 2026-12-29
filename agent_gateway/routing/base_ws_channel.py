@@ -14,6 +14,8 @@ import logging
 import time
 import uuid
 from abc import abstractmethod
+from collections.abc import ItemsView, Iterator, Mapping, ValuesView
+from functools import partial
 from typing import Any
 
 from agent_gateway.channel_manager.base import BaseWebChannel
@@ -32,6 +34,8 @@ _SEND_QUEUE_MAX_FRAMES = 512
 # 单帧发送的超时上限；调用方在连接收尾等场景下可以传更短的值。
 SEND_TIMEOUT_SECONDS = 10.0
 _TRACE_LIMIT = 1024
+# Bound observation after a delivered final, including the 700 ms E2A tail window.
+_FINAL_TRACE_GRACE_SECONDS = 1.0
 # _write_frame 的返回值：这一帧处理完后 writer 是否还能继续。
 WRITE_CONTINUE = 0
 WRITE_FRAME_DROPPED = 1
@@ -67,8 +71,66 @@ def _record_traced_frame_sent(frame: Any, send_started: float) -> None:
     frame.operation.client_send_ms += send_ms
     frame.operation.event("client.write.first", {"queue_wait_ms": queue_wait_ms, "send_ms": send_ms})
     if _is_chat_content_frame(frame, frame.get("payload")):
-        frame.operation.event("client.first_content")
+        frame.operation.record_chat_content(frame["event"])
     frame.operation.release_delivery(count=frame.pending_count)
+
+
+class _RoutingBuckets(Mapping[RoutingKey, list[Any]]):
+    """Keep both directions of the logical routes together, including on channel stop."""
+
+    def __init__(self) -> None:
+        self._clients: dict[RoutingKey, list[Any]] = {}
+        self._keys_by_ws: dict[int, set[RoutingKey]] = {}
+        self._order: dict[RoutingKey, int] = {}
+        self._next_order = 0
+
+    def __getitem__(self, key: RoutingKey) -> list[Any]:
+        return self._clients[key]
+
+    def __iter__(self) -> Iterator[RoutingKey]:
+        return iter(self._clients)
+
+    def __len__(self) -> int:
+        return len(self._clients)
+
+    def items(self) -> ItemsView[RoutingKey, list[Any]]:
+        return self._clients.items()
+
+    def values(self) -> ValuesView[list[Any]]:
+        return self._clients.values()
+
+    def contains(self, ws: Any, key: RoutingKey) -> bool:
+        return key in self._keys_by_ws.get(id(ws), ())
+
+    def add(self, ws: Any, key: RoutingKey) -> None:
+        if key not in self._clients:
+            self._clients[key] = []
+            self._order[key] = self._next_order
+            self._next_order += 1
+        self._clients[key].append(ws)
+        self._keys_by_ws.setdefault(id(ws), set()).add(key)
+
+    def keys_for(self, ws: Any) -> list[RoutingKey]:
+        # A socket may join existing shared buckets in reverse creation order.
+        keys = self._keys_by_ws.get(id(ws), ())
+        return sorted(keys, key=self._order.__getitem__)
+
+    def remove_ws(self, ws: Any) -> None:
+        for key in self._keys_by_ws.pop(id(ws), ()):
+            bucket = self._clients[key]
+            for index, client in enumerate(bucket):
+                if client is ws:
+                    del bucket[index]
+                    break
+            if not bucket:
+                del self._clients[key]
+                del self._order[key]
+
+    def clear(self) -> None:
+        self._clients.clear()
+        self._keys_by_ws.clear()
+        self._order.clear()
+        self._next_order = 0
 
 
 class BaseWsChannel(BaseWebChannel):
@@ -87,7 +149,7 @@ class BaseWsChannel(BaseWebChannel):
 
     def __init__(self, config: Any, router: Any) -> None:
         super().__init__(config, router)
-        self._clients_by_key: dict[RoutingKey, list[Any]] = {}
+        self._clients_by_key = _RoutingBuckets()
         # ws_id ↔ ws 双向映射：物理寻址层，send 优先按 delivery.ws_id 查 ws
         self._ws_by_id: dict[str, Any] = {}
         self._id_by_ws: dict[int, str] = {}
@@ -138,16 +200,6 @@ class BaseWsChannel(BaseWebChannel):
     def ws_by_id(self, ws_id: str) -> Any | None:
         """按物理连接 ID 反查 ws，供扩展运行时判断连接是否存活。"""
         return self._ws_by_id.get(ws_id)
-
-    def _remove_ws_from_routing_buckets_locked(self, ws: Any) -> None:
-        """Remove ``ws`` from routing buckets."""
-        for rk, ws_list in list(self._clients_by_key.items()):
-            try:
-                ws_list.remove(ws)
-            except ValueError:
-                continue
-            if not ws_list:
-                del self._clients_by_key[rk]
 
     async def ensure_ws_id(self, ws: Any) -> str:
         """返回 ws 的物理连接 ID；未注册时补一个稳定 ID。
@@ -202,11 +254,7 @@ class BaseWsChannel(BaseWebChannel):
             # return before touching the lock-protected state. First
             # registration and explicit evict_previous window switches do not
             # take this branch.
-            if (
-                not evict_previous
-                and ws_key in self._id_by_ws
-                and ws in (self._clients_by_key.get(routing_key) or ())
-            ):
+            if not evict_previous and routing_key is not None and self._clients_by_key.contains(ws, routing_key):
                 return
             ws_id = self._id_by_ws.get(ws_key)
             if ws_id is None:
@@ -227,10 +275,8 @@ class BaseWsChannel(BaseWebChannel):
             # Web 普通请求（chat.send / history.get / session.create）不摘，
             # 让同一 ws 的多 session 在途流式输出互不干扰。
             if evict_previous:
-                self._remove_ws_from_routing_buckets_locked(ws)
-            bucket = self._clients_by_key.setdefault(routing_key, [])
-            if ws not in bucket:
-                bucket.append(ws)
+                self._clients_by_key.remove_ws(ws)
+            self._clients_by_key.add(ws, routing_key)
         logger.debug(
             "[%s] ws registered: user_id=%s session_id=%s agent_ref=%s ws_id=%s evict=%s",
             self.channel_id,
@@ -243,10 +289,10 @@ class BaseWsChannel(BaseWebChannel):
 
     def routing_keys_for(self, ws: Any) -> list[RoutingKey]:
         """Routing keys ``ws`` is registered under (a snapshot; changes nothing)."""
-        return [rk for rk, ws_list in self._clients_by_key.items() if ws in ws_list]
+        return self._clients_by_key.keys_for(ws)
 
     async def unregister_ws(self, ws: Any) -> None:
-        """断连时扫描 _clients_by_key 摘除死 ws，并清理 ws_id 映射。
+        """断连时摘除该 ws 的逻辑路由，并清理 ws_id 映射。
 
         只执行清理，不返回数据。
 
@@ -255,7 +301,7 @@ class BaseWsChannel(BaseWebChannel):
         会快速失败退出，不会卡住。
         """
         async with self._lock:
-            affected = self._remove_ws_from_routing_buckets_locked(ws)
+            self._clients_by_key.remove_ws(ws)
             # 清理 ws_id ↔ ws 映射
             ws_key = id(ws)
             ws_id = self._id_by_ws.pop(ws_key, None)
@@ -269,11 +315,7 @@ class BaseWsChannel(BaseWebChannel):
     async def routing_keys_for_ws(self, ws: Any) -> list[RoutingKey]:
         """Return the logical routes currently associated with a WebSocket."""
         async with self._lock:
-            return [
-                routing_key
-                for routing_key, sockets in self._clients_by_key.items()
-                if ws in sockets
-            ]
+            return self.routing_keys_for(ws)
 
     # ── 出站 ──
 
@@ -281,8 +323,8 @@ class BaseWsChannel(BaseWebChannel):
         """子类可覆写控制是否启用广播兜底."""
         return self.channel_id in _BROADCAST_FALLBACK_CHANNEL_IDS
 
-    def _resolve_target_sockets(self, routing_target: RoutingTarget) -> set[Any]:
-        routing_keys = routing_target.routing_keys
+    def _resolve_target_sockets_by_delivery_or_keys(self, routing_target: RoutingTarget) -> set[Any]:
+        """delivery.ws_id 物理寻址优先，未命中再按 routing_keys 查 _clients_by_key（不含广播兜底）."""
         ws_set: set[Any] = set()
 
         # ── 优先：按 delivery.ws_id 物理寻址（V2 §3.1 职责分界）──
@@ -296,11 +338,16 @@ class BaseWsChannel(BaseWebChannel):
 
         # ── 兜底：按 routing_keys 5 维逻辑查 _clients_by_key ──
         if not ws_set:
-            for rk in routing_keys:
+            for rk in routing_target.routing_keys:
                 ws_list = self._clients_by_key.get(rk) or []
                 for w in ws_list:
                     if not getattr(w, "closed", False):
                         ws_set.add(w)
+
+        return ws_set
+
+    def _resolve_target_sockets(self, routing_target: RoutingTarget) -> set[Any]:
+        ws_set = self._resolve_target_sockets_by_delivery_or_keys(routing_target)
 
         if not ws_set and self._broadcast_fallback_enabled():
             for ws_list in self._clients_by_key.values():
@@ -363,6 +410,14 @@ class BaseWsChannel(BaseWebChannel):
 
     def _finish_ws_traces(self, ws: Any, reason: str) -> None:
         for op in list(self._request_traces.get(id(ws), ())):
+            if (reason in {"writer_stopped", "connection_closed"} and op.final_written
+                    and op.outcome == "success"):
+                # Keep tracking until producer completion or shutdown. Never wait on the socket.
+                if op.close_timer is None:
+                    op.close_timer = asyncio.get_running_loop().call_later(
+                        _FINAL_TRACE_GRACE_SECONDS, partial(op.finish, "incomplete", reason=reason),
+                    )
+                continue
             self._finish_request_trace(ws, op, "incomplete", reason)
 
     @staticmethod
@@ -378,7 +433,7 @@ class BaseWsChannel(BaseWebChannel):
         self, ws: Any, op: Any, data: Any, frame_id: Any, response_trace: Any,
     ) -> bool:
         """Whether this frame belongs to the current request operation."""
-        if op is None or op.finished:
+        if op is None or op.finished or op.close_timer is not None:
             return False
         if op not in self._request_traces.get(id(ws), ()):
             return False
@@ -405,6 +460,13 @@ class BaseWsChannel(BaseWebChannel):
             frame_id = payload.get("request_id")
         response_trace = current_response_trace()
         if self._is_traced_response_frame(ws, op, data, frame_id, response_trace):
+            if op.single_agent_chat:
+                # The stop notice can queue before the preceding final is written.
+                # Send it normally, but only the reply itself must hold delivery open.
+                if _is_chat_content_frame(data, payload):
+                    op.final_attempted = data["event"] == "chat.final"
+                elif data.get("ok") is not False and op.is_trailing_chat_stop(data.get("event"), payload):
+                    return data, None
             data = _TraceFrame(data, op)
             op.attempted_frames += 1
             if data.get("ok") is False or data.get("event") in {"chat.error", "runtime.error"}:

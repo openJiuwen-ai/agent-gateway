@@ -12,16 +12,12 @@ from openjiuwen_runtime.foundation.db.table_def import (
     with_reserve_columns,
 )
 
+from .columns import id_column
+
 SESSION_MAP_TABLE_DEF = TableDefinition(
     table_name="session_map",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("identity_key", "string", length=512, nullable=False),
         ColumnDefinition("session_id", "string", length=512, nullable=False),
         ColumnDefinition("service_id", "string", length=128, nullable=False),

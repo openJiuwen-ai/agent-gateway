@@ -30,6 +30,7 @@ from agent_gateway.channel_manager.web.dialog_capture import (
     run_osascript_dialog,
     run_tk_dialog,
 )
+from agent_gateway.common.attachment_safety import FORBIDDEN_DOCUMENT_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
@@ -49,39 +50,7 @@ _IMAGE_MIME_BY_EXTENSION = {
     ".webp": "image/webp",
 }
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
-FORBIDDEN_DOCUMENT_EXTENSIONS = frozenset(
-    {
-        ".exe",
-        ".dll",
-        ".msi",
-        ".scr",
-        ".bat",
-        ".cmd",
-        ".ps1",
-        ".vbs",
-        ".wsf",
-        ".hta",
-        ".jar",
-        ".lnk",
-        ".bin",
-        ".so",
-        ".dylib",
-        ".app",
-        ".dmg",
-        ".pkg",
-        ".command",
-        ".scpt",
-        ".scptd",
-        ".workflow",
-        ".xpc",
-        ".bundle",
-        ".framework",
-        ".kext",
-        ".prefpane",
-        ".saver",
-        ".component",
-    }
-)
+# 上传黑名单与 ``common.attachment_safety`` 共用同一份，避免两处各自维护后漂移。
 # Keep in sync with InputArea ATTACHMENT_ACCEPT / desktop ATTACHMENT_DIALOG_EXTENSIONS.
 # Intentionally omits FORBIDDEN_DOCUMENT_EXTENSIONS (no *.* either).
 ATTACHMENT_DIALOG_EXTENSIONS: tuple[str, ...] = (
@@ -249,6 +218,18 @@ def _normalize_selected_paths(raw_paths: list[str] | tuple[str, ...] | str | Non
     return results
 
 
+def _nonempty_lines(stdout: str) -> list[str]:
+    return [line for line in stdout.splitlines() if line.strip()]
+
+
+def _selected_paths_from_stdout(stdout: str | None) -> list[str] | None:
+    """对话框 stdout → 归一化后的绝对路径列表；取消（``None``）保持 ``None``。"""
+    if stdout is None:
+        return None
+    paths = _normalize_selected_paths(_nonempty_lines(stdout))
+    return paths or None
+
+
 def _tk_filetypes() -> list[tuple[str, str]]:
     patterns = " ".join(f"*{ext}" for ext in ATTACHMENT_DIALOG_EXTENSIONS)
     return [("Allowed files", patterns)]
@@ -390,11 +371,7 @@ def _select_files_macos(*, initial_dir: str, allow_multiple: bool) -> list[str] 
     )
 
     stdout = run_osascript_dialog((script_with_default, script_plain), picker_label="file picker")
-    if stdout is None:
-        return None
-    lines = [line for line in stdout.splitlines() if line.strip()]
-    paths = _normalize_selected_paths(lines)
-    return paths or None
+    return _selected_paths_from_stdout(stdout)
 
 
 def _zenity_file_filter() -> str:
@@ -402,24 +379,36 @@ def _zenity_file_filter() -> str:
     return f"Allowed files | {patterns}"
 
 
-def _try_zenity_files(*, initial_dir: str, allow_multiple: bool) -> list[str] | None:
+def _linux_files_command(
+    program: str,
+    select_flag: str,
+    *,
+    initial_dir: str,
+    multiple_args: tuple[str, ...] = (),
+) -> list[str]:
+    """zenity / yad 共用的文件选择参数：标题、起始目录与过滤器形态一致。"""
     command = [
-        "zenity",
-        "--file-selection",
+        program,
+        select_flag,
         f"--title={_DIALOG_TITLE}",
         f"--filename={initial_dir.rstrip(os.sep) + os.sep}",
         f"--file-filter={_zenity_file_filter()}",
     ]
-    if allow_multiple:
-        command.append("--multiple")
-        command.append("--separator=\n")
+    command.extend(multiple_args)
+    return command
+
+
+def _try_zenity_files(*, initial_dir: str, allow_multiple: bool) -> list[str] | None:
+    command = _linux_files_command(
+        "zenity",
+        "--file-selection",
+        initial_dir=initial_dir,
+        multiple_args=("--multiple", "--separator=\n") if allow_multiple else (),
+    )
     completed = run_dialog_capture(command)
-    stdout = decode_dialog_stdout(completed, failure_label="zenity failed")
-    if stdout is None:
-        return None
-    lines = [line for line in stdout.splitlines() if line.strip()]
-    paths = _normalize_selected_paths(lines)
-    return paths or None
+    return _selected_paths_from_stdout(
+        decode_dialog_stdout(completed, failure_label="zenity failed")
+    )
 
 
 def _try_kdialog_files(*, initial_dir: str, allow_multiple: bool) -> list[str] | None:
@@ -444,20 +433,17 @@ def _try_kdialog_files(*, initial_dir: str, allow_multiple: bool) -> list[str] |
 
 
 def _try_yad_files(*, initial_dir: str, allow_multiple: bool) -> list[str] | None:
-    command = [
+    command = _linux_files_command(
         "yad",
         "--file",
-        f"--title={_DIALOG_TITLE}",
-        f"--filename={initial_dir.rstrip(os.sep) + os.sep}",
-        f"--file-filter={_zenity_file_filter()}",
-    ]
-    if allow_multiple:
-        command.append("--multiple")
+        initial_dir=initial_dir,
+        multiple_args=("--multiple",) if allow_multiple else (),
+    )
     completed = run_dialog_capture(command)
     stdout = decode_dialog_stdout(completed, failure_label="yad failed")
     if stdout is None:
         return None
-    lines = [line for line in stdout.splitlines() if line.strip()]
+    lines = _nonempty_lines(stdout)
     # yad may separate with |
     if len(lines) == 1 and "|" in lines[0]:
         lines = [part for part in lines[0].split("|") if part.strip()]
@@ -538,11 +524,7 @@ sys.exit(0)
         env=env,
     )
     stdout = decode_dialog_stdout(completed, failure_label="tkinter subprocess failed")
-    if stdout is None:
-        return None
-    lines = [line for line in stdout.splitlines() if line.strip()]
-    paths = _normalize_selected_paths(lines)
-    return paths or None
+    return _selected_paths_from_stdout(stdout)
 
 
 def _select_files_linux(*, initial_dir: str, allow_multiple: bool) -> list[str] | None:

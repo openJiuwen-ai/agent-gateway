@@ -827,16 +827,20 @@ class RegistryClient:
         *,
         user_id: str | None = None,
         agent_type: str | None = None,
+        expected_instance_id: str = "",
     ) -> None:
         """Unregister via ``DELETE /api/instances/{service_id}``.
 
         Resolves ``service_id`` from the local ``agent_id`` map, then
         ``(user_id, agent_type)``, so callers can unregister even when the
-        async register task has not finished writing the map yet.
+        async register task has not finished writing the map yet. When the
+        sandbox id is known, pass it as ``expected_instance_id`` so a delayed
+        delete cannot remove a replacement that reused the same service id.
         """
         key = str(agent_id or "").strip()
         cached = self._registered_agents.pop(key, None) if key else None
         mapped = self._agent_service_ids.pop(key, None) if key else None
+        cached_instance_id = str(cached.sandbox_id or "").strip() if cached is not None else ""
         if user_id is not None:
             uid = str(user_id).strip()
         elif cached is not None:
@@ -854,10 +858,14 @@ class RegistryClient:
             or (instance_service_id(uid, framework) if uid and framework else "")
             or key
         )
+        expected = str(expected_instance_id or "").strip() or cached_instance_id
         if not service_id:
             return
         if self.enabled:
-            await self.unregister_instance(service_id)
+            await self.unregister_instance(
+                service_id,
+                expected_instance_id=expected,
+            )
         else:
             record_cleanup_result("registry.unregister", "skipped", reason="disabled")
 

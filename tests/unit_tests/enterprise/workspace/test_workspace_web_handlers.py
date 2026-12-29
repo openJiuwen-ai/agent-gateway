@@ -371,7 +371,8 @@ async def test_http_download_redirects_when_download_url_present(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_http_download_still_streams_small_content_b64(monkeypatch):
+@pytest.mark.parametrize("release_error", [None, RuntimeError("release failed")])
+async def test_http_download_still_streams_small_content_b64(monkeypatch, release_error):
     payload = b"hello-workspace"
     b64 = base64.b64encode(payload).decode("ascii")
 
@@ -387,12 +388,12 @@ async def test_http_download_still_streams_small_content_b64(monkeypatch):
                 },
             }
 
-    async def _dispatch(*_a, **_k):
-        return _Outbound(), "req-sm", "sess"
-
-    monkeypatch.setattr(http_ws, "dispatch_http_request", _dispatch)
+    outbound = _Outbound()
+    monkeypatch.setattr(http_ws, "dispatch_http_request", AsyncMock(return_value=(outbound, "req-sm", "sess")))
+    logger = MagicMock()
+    monkeypatch.setattr(http_ws, "logger", logger)
     channel = MagicMock()
-    channel.unregister_request_outbound = AsyncMock()
+    channel.unregister_request_outbound = AsyncMock(side_effect=release_error)
     scope = {
         "type": "http",
         "method": "GET",
@@ -406,6 +407,11 @@ async def test_http_download_still_streams_small_content_b64(monkeypatch):
     response = await http_ws.workspace_download_response(Request(scope), channel)
     assert response.status_code == 200
     assert response.body == payload
+    channel.unregister_request_outbound.assert_awaited_once_with(outbound)
+    if release_error is None:
+        logger.debug.assert_not_called()
+    else:
+        logger.debug.assert_called_once_with("[WebHTTP] unregister_request_outbound failed", exc_info=True)
 
 
 def test_local_download_payload_uses_token_near_e2a_limit(monkeypatch, tmp_path):

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Iterator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -26,6 +27,18 @@ from agent_gateway.channel_manager.web.web_channel_app import (
 )
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
 from agent_gateway.channel_manager.web.ws_connection_adapter import StarletteWsAdapter
+
+
+@pytest.fixture(autouse=True)
+def _native_web_transport(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """These direct connection tests have no channel lifecycle to stop a real extension host."""
+    from agent_gateway.extensions_v2 import assembly
+    from agent_gateway.extensions_v2.config import GatewayExtensionConfig
+
+    monkeypatch.setattr(assembly, "_ASSEMBLY", None)
+    monkeypatch.setattr(assembly, "load_gateway_config", lambda config=None: GatewayExtensionConfig(enabled=False))
+    yield
+    assert assembly.get_gateway_assembly() is None
 
 
 def _make_channel(**kwargs: Any) -> WebChannel:

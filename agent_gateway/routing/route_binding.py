@@ -4,6 +4,11 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 
+def resolve_handler_ref(ref: Any) -> Any:
+    """Read a handler dependency that may be populated after registration."""
+    return ref.get("value") if isinstance(ref, dict) else ref
+
+
 @dataclass
 class GatewayRouteBinding:
     """统一描述 Gateway 路由及其附加安装动作。"""

@@ -19,7 +19,7 @@
 
 | 文档 | 说明 |
 | --- | --- |
-| [AG-UI 接入指南](zh/AG-UI.md) | Gateway 侧配置、会话与应用工具闭环 |
+| [AG-UI 接入指南](zh/AG-UI.md) | Gateway 侧配置、跨副本续跑、存储切换与应用工具闭环 |
 | [local-validation](zh/how-to/local-validation.md) | 完整的本地功能验证步骤、期望输出与排错 |
 | [gateway-forwarding-perf](zh/how-to/gateway-forwarding-perf.md) | 个人版、企业 Runtime 与 AgentOS 的转发性能压测与基线看护 |
 | [configure-channels](zh/how-to/configure-channels.md) | 配置飞书、钉钉、企业微信、Telegram、Discord、Slack 等 IM 渠道 |
@@ -29,7 +29,7 @@
 
 | 文档 | 说明 |
 | --- | --- |
-| [cli-and-environment](zh/reference/cli-and-environment.md) | 命令行参数、环境变量、配置文件、运行时目录与退出行为 |
+| [cli-and-environment](zh/reference/cli-and-environment.md) | 命令行参数、环境变量、配置文件、鸿蒙托管启动、运行时目录与退出行为 |
 | [logging](zh/reference/logging.md) | 日志文件、级别配置与热路径日志契约 |
 | [e2a-protocol](zh/reference/e2a-protocol.md) | Gateway 与 AgentServer 之间的 E2A 请求/响应协议 |
 | [gateway-web-api](zh/reference/gateway-web-api.md) | Web 前端 ⇄ Gateway 的 WS JSON-RPC 与 HTTP 接口契约（方法、事件、错误码与流式语义） |
@@ -52,6 +52,7 @@
 - [CLI and environment (EN)](en/reference/cli-and-environment.md)
 - [Logging (EN)](en/reference/logging.md)
 - [E2A protocol (EN)](en/reference/e2a-protocol.md)
+- [Web Slash Command API (EN)](en/reference/web-slash-commands.md)
 - [Architecture (EN)](en/explanation/architecture.md)
 - [Authentication (EN)](en/explanation/authentication.md)
 

@@ -307,20 +307,28 @@ class ExtensionInstallState:
     # ── package records ───────────────────────────────────────────────────
 
     def get(self, package_id: str, version: str = "") -> ExtensionInstallRecord | None:
-        records = [
-            record
-            for record in self._load()[0].values()
-            if record.package_id == package_id and (not version or record.version == version)
-        ]
-        if not records:
-            return None
+        selected, _ = self.selected_snapshot({package_id}, version=version)
+        return selected.get(package_id)
+
+    def selected_snapshot(
+        self, package_ids: set[str], *, version: str = "",
+    ) -> tuple[dict[str, ExtensionInstallRecord], Collection[ExtensionBundleRecord]]:
+        """Select requested copies and read bundle ownership from the same ledger generation."""
         data = self.shared.read()
-        if data.get("schema_version") == STATE_VERSION:
-            last = data.get("last_active_version", {}).get(package_id)
-            return max(records, key=lambda item: (
-                item.active, item.enabled, item.version == last, _version_text_key(item.version),
-            ))
-        return max(records, key=_record_preference)
+        packages, bundles = self._decode(data)
+        candidates: dict[str, list[ExtensionInstallRecord]] = {}
+        for record in packages.values():
+            if record.package_id in package_ids and (not version or record.version == version):
+                candidates.setdefault(record.package_id, []).append(record)
+
+        def preference(record: ExtensionInstallRecord) -> tuple:
+            if data.get("schema_version") != STATE_VERSION:
+                return _record_preference(record)
+            last = data.get("last_active_version", {}).get(record.package_id)
+            return record.active, record.enabled, record.version == last, _version_text_key(record.version)
+
+        selected = {key: max(records, key=preference) for key, records in candidates.items()}
+        return selected, bundles.values()
 
     def record_snapshot(self) -> tuple[Collection[ExtensionInstallRecord], Collection[ExtensionBundleRecord]]:
         """Return unordered package and bundle records from one read of the shared file."""
@@ -370,21 +378,14 @@ class ExtensionInstallState:
             for key, existing in list(packages.items()):
                 if existing.package_id != record.package_id or existing.version == record.version:
                     continue
-                packages[key] = _retired(existing)
+                packages[key] = replace(existing, active=False, enabled=False)
             key = _key(record.package_id, record.version)
             previous = packages.get(key)
             updated = _with_defaults(record)
-            packages[key] = ExtensionInstallRecord(
-                package_id=updated.package_id,
-                version=updated.version,
-                origin=updated.origin,
-                asset_id=updated.asset_id,
-                install_path=updated.install_path,
+            packages[key] = replace(
+                updated,
                 active=True,
                 enabled=True,
-                installed_at=updated.installed_at
-                or (previous.installed_at if previous else "")
-                or _timestamp(),
                 domain=updated.domain or (previous.domain if previous else ""),
                 status="active",
                 error="",
@@ -402,20 +403,12 @@ class ExtensionInstallState:
             for key, record in list(packages.items()):
                 if record.package_id != package_id or (version and record.version != version):
                     continue
-                packages[key] = ExtensionInstallRecord(
-                    package_id=record.package_id,
-                    version=record.version,
-                    origin=record.origin,
-                    asset_id=record.asset_id,
-                    install_path=record.install_path,
+                packages[key] = replace(
+                    record,
                     active=record.active if active is None else active,
                     enabled=record.enabled if enabled is None else enabled,
-                    installed_at=record.installed_at,
-                    domain=record.domain,
                     status=status if status in _PACKAGE_STATUSES else record.status,
                     error=error,
-                    digest=record.digest,
-                    update_time=record.update_time,
                 )
                 changed = True
             return None, changed
@@ -489,40 +482,23 @@ class ExtensionInstallState:
                 return member
         return None
 
-    def upsert_bundle_member(
-        self, bundle_id: str, bundle_version: str, member: BundleMemberRecord,
-    ) -> None:
-        """Insert or replace one member instance of a bundle version."""
+    def clear_stale_member_claim(self, bundle_id: str, bundle_version: str, package_id: str) -> None:
+        """Clear stale runtime state unless the peer has begun reactivating the bundle."""
 
         def change(packages, bundles):
             key = _key(bundle_id, bundle_version)
             record = bundles.get(key)
-            if record is None:
+            if record is None or record.active or record.status == "pending":
                 return None, False
-            kept = tuple(item for item in record.member_records if item.package_id != member.package_id)
-            bundles[key] = replace(record, member_records=(*kept, member))
-            return None, True
-
-        self._transaction(change)
-
-    def upsert_bundle_members(
-        self, bundle_id: str, bundle_version: str, records: Sequence[BundleMemberRecord],
-    ) -> None:
-        """Insert or replace several member instances in one transaction."""
-
-        if not records:
-            return
-
-        def change(packages, bundles):
-            key = _key(bundle_id, bundle_version)
-            record = bundles.get(key)
-            if record is None:
-                return None, False
-            by_id = {item.package_id: item for item in record.member_records}
-            for item in records:
-                by_id[item.package_id] = item
-            bundles[key] = replace(record, member_records=tuple(by_id.values()))
-            return None, True
+            members = list(record.member_records)
+            for index, member in enumerate(members):
+                if member.package_id != package_id:
+                    continue
+                if member.active or member.status in {"pending", "active"}:
+                    members[index] = replace(member, active=False, status="disabled", updated_at=_timestamp())
+                    bundles[key] = replace(record, member_records=tuple(members))
+                    return None, True
+            return None, False
 
         self._transaction(change)
 
@@ -566,22 +542,6 @@ class ExtensionInstallState:
             if not changed:
                 return None, False
             bundles[key] = replace(record, member_records=tuple(updated))
-            return None, True
-
-        self._transaction(change)
-
-    def remove_bundle_member(
-        self, bundle_id: str, bundle_version: str, package_id: str,
-    ) -> None:
-        def change(packages, bundles):
-            key = _key(bundle_id, bundle_version)
-            record = bundles.get(key)
-            if record is None:
-                return None, False
-            kept = tuple(item for item in record.member_records if item.package_id != package_id)
-            if len(kept) == len(record.member_records):
-                return None, False
-            bundles[key] = replace(record, member_records=kept)
             return None, True
 
         self._transaction(change)
@@ -782,39 +742,6 @@ class ExtensionInstallState:
 
         self._transaction(change)
 
-    def active_bundle(self, bundle_id: str) -> ExtensionBundleRecord | None:
-        """Return the active version, falling back to the newest installed one."""
-
-        newest: ExtensionBundleRecord | None = None
-        for record in self.bundles():
-            if record.bundle_id != bundle_id:
-                continue
-            if record.active:
-                return record
-            if newest is None:
-                newest = record
-        return newest
-
-    def activate_bundle(self, bundle_id: str, version: str) -> ExtensionBundleRecord | None:
-        """Mark one version active and every other version of the same bundle inactive."""
-
-        def change(packages, bundles):
-            key = _key(bundle_id, version)
-            if key not in bundles:
-                return None, False
-            changed = False
-            for other_key, other in list(bundles.items()):
-                if other.bundle_id != bundle_id:
-                    continue
-                active = other_key == key
-                if other.active != active:
-                    bundles[other_key] = replace(other, active=active)
-                    changed = True
-            return None, changed
-
-        self._transaction(change)
-        return self.get_bundle(bundle_id, version)
-
     def deactivate_bundle(self, bundle_id: str, version: str = "") -> None:
         """Clear the active flag for one version, or every version of the bundle."""
 
@@ -858,24 +785,6 @@ def _with_defaults(record: ExtensionInstallRecord) -> ExtensionInstallRecord:
         installed_at=record.installed_at or _timestamp(),
         domain=record.domain,
         status=record.status if record.status in _PACKAGE_STATUSES else "active",
-        error=record.error,
-        digest=record.digest,
-        update_time=record.update_time,
-    )
-
-
-def _retired(record: ExtensionInstallRecord) -> ExtensionInstallRecord:
-    return ExtensionInstallRecord(
-        package_id=record.package_id,
-        version=record.version,
-        origin=record.origin,
-        asset_id=record.asset_id,
-        install_path=record.install_path,
-        active=False,
-        enabled=False,
-        installed_at=record.installed_at,
-        domain=record.domain,
-        status=record.status,
         error=record.error,
         digest=record.digest,
         update_time=record.update_time,

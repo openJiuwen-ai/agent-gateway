@@ -56,18 +56,22 @@ async def test_standalone_startup_rejects_websocket_fallback_when_router_is_requ
     from agent_gateway import app_gateway, enterprise
     from agent_gateway.common import config
     from agent_gateway.extensions import manager, registry
-    from agent_gateway.routing import agent_client
+    from agent_gateway.southbound.orchestration.static import client as static_client
 
     monkeypatch.delenv("GATEWAY_AGENT_CLIENT_MODE", raising=False)
     monkeypatch.setattr(config, "get_config", lambda: {})
     monkeypatch.setattr(enterprise, "is_enterprise", lambda: False)
     extensions = SimpleNamespace(get_agent_server_client_extension=lambda: None)
     monkeypatch.setattr(registry.ExtensionRegistry, "create_instance", lambda **kwargs: extensions)
-    extension_manager = SimpleNamespace(load_all_extensions=AsyncMock(), list_extensions=lambda: [])
+    extension_manager = SimpleNamespace(
+        load_all_extensions=AsyncMock(),
+        list_extensions=lambda: [],
+        shutdown_all_extensions=AsyncMock(),
+    )
     monkeypatch.setattr(manager, "ExtensionManager", lambda **kwargs: extension_manager)
     monkeypatch.setattr(
-        agent_client, "WebSocketAgentServerClient",
-        lambda **kwargs: pytest.fail("router-required startup must not construct WebSocket"),
+        static_client, "build_static_client",
+        lambda *args, **kwargs: pytest.fail("router-required startup must not construct a fixed client"),
     )
 
     with pytest.raises(RuntimeError, match=r"not registered \(selected: websocket"):

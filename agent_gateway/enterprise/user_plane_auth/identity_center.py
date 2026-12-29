@@ -14,7 +14,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from http.cookies import CookieError, SimpleCookie
 from typing import Any
 from urllib.parse import unquote
 
@@ -23,7 +22,6 @@ import httpx
 from agent_gateway.extensions.auth.common import header_values
 
 _SESSION_PATH = "/v1/auth/user-session"
-_USER_SURFACE_HEADER = "X-Jiuwen-Web-Surface"
 # 身份中心用这一项表示“用户不属于任何组织”。
 NO_ORGANIZATION = "__none__"
 # 占位组织的显示名是固定文案，与 user-backend 的 ``User.groups`` 相同。身份中心为
@@ -54,21 +52,36 @@ class IdentityCenterUser:
     groups: Mapping[str, str] = field(default_factory=dict)
 
 
+def _token_from_cookie_header(cookie_header: str) -> str:
+    """Extract the access token from one Cookie header; return "" when absent.
+
+    Split on ``;`` and peel each pair on its first ``=`` without validating the
+    whole header: ``SimpleCookie`` silently drops the entire Cookie header when
+    a neighbor cookie contains characters such as spaces (allowed by RFC 6265
+    and written by other services on the same IP), losing the otherwise valid
+    token as well. Per-segment extraction keeps a malformed neighbor from
+    hiding the token segment, matching Starlette / nginx cookie parsing.
+    """
+    for part in cookie_header.split(";"):
+        name, sep, value = part.partition("=")
+        if not sep or name.strip() != _TOKEN_COOKIE:
+            continue
+        value = value.strip()
+        if len(value) > 1 and value.startswith('"') and value.endswith('"'):
+            value = value[1:-1]
+        token = unquote(value)
+        if token:
+            return token
+    return ""
+
+
 def platform_credential(headers: Any) -> str:
     """从请求头或 cookie 中取出调用身份中心用的 ``Authorization`` 值；没有时返回空串。"""
     for value in header_values(headers, "authorization"):
         if value:
             return value
     for cookie_header in header_values(headers, "cookie"):
-        jar = SimpleCookie()
-        try:
-            jar.load(cookie_header)
-        except CookieError:
-            continue
-        morsel = jar.get(_TOKEN_COOKIE)
-        if morsel is None:
-            continue
-        token = unquote(morsel.value or "")
+        token = _token_from_cookie_header(cookie_header)
         if token:
             return f"Bearer {token}"
     return ""
@@ -115,7 +128,7 @@ class IdentityCenterClient:
         try:
             response = await self._http().get(
                 f"{self._base_url}{_SESSION_PATH}",
-                headers={"Authorization": authorization, _USER_SURFACE_HEADER: "user"},
+                headers={"Authorization": authorization},
             )
         except httpx.HTTPError as exc:
             # 类名足以定位问题；异常文本里可能带有 URL，不写入日志。

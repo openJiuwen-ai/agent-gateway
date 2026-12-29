@@ -35,7 +35,7 @@ from agent_gateway.southbound.data.rest_map import (
     assemble_rest_request,
     normalize_agent_http_base,
 )
-from agent_gateway.southbound.data.constants import AGENT_REQUEST_TIMEOUT_SECONDS
+from agent_gateway.southbound.data.constants import AGENT_REQUEST_TIMEOUT_SECONDS, CANCELLED_RID_TTL_SECONDS
 
 if TYPE_CHECKING:
     from openjiuwen_runtime.foundation.security.link_profile import LinkProfile
@@ -120,8 +120,6 @@ _PUSH_MAX_CONNECT_FAILURES = _env_int("PUSH_MAX_CONNECT_FAILURES", 3)
 # 前端能感知并重建 SSE，而不是无限挂等（issue #115 现象 1：events/stream 失败
 # 3 次后直接丢弃客户端，前端无感知）。
 _PUSH_TERMINATED_EVENT_TYPE = "gateway.push_terminated"
-# 与 WebSocketAgentServerClient._delayed_cleanup_cancelled_request_id 对齐。
-_CANCELLED_RID_TTL_SECONDS = 2.0
 
 
 def _error_agent_response(envelope: E2AEnvelope, message: str, code: str) -> AgentResponse:
@@ -224,6 +222,14 @@ async def iter_sse_data_frames(response: httpx.Response) -> AsyncIterator[dict[s
         yield frame
 
 
+def agent_rpc_token() -> str:
+    """Return a usable HTTP service credential, shared with the readiness check."""
+    token = os.getenv("JIUWENSWARM_AGENT_RPC_TOKEN", "").strip()
+    if len(token) < 32 or not all("!" <= c <= "~" for c in token):
+        return ""
+    return token
+
+
 class HttpSseConnection:
     """按 REST 表发 HTTP；流式读 SSE；打断走另一条 POST，不与 SSE 共用锁。"""
 
@@ -248,16 +254,12 @@ class HttpSseConnection:
         self._push_task: asyncio.Task[None] | None = None
         self._push_ready = asyncio.Event()
         self._push_handlers: set[asyncio.Task[None]] = set()
-        self._stream_lock = asyncio.Lock()
         # Only tracks streams that have finished or been explicitly abandoned so
         # late residual SSE frames of *that* request_id can be dropped. A new
         # stream must never cancel another in-flight stream: steer/supplemental
         # chat.send shares the parent session and delivers chat.input_received
         # on the parent SSE (personal-edition WS multiplexes the same way).
-        self._cancelled_request_ids: set[str] = set()
-        # 事件循环只持 task 弱引用：清理任务必须在此留引用，否则 GC 提前回收
-        # 后 rid 永不 discard，同名 request_id 的后续帧会被永久丢弃。
-        self._cleanup_tasks: set[asyncio.Task[None]] = set()
+        self._cancelled_request_ids: dict[str, asyncio.TimerHandle] = {}
         self._link_profile = link_profile
         # False：连续 TCP 失败后停（企业按 Pod IP）。True：继续重连（开源固定 URL）。
         self._retry_push_connect = retry_push_connect
@@ -272,6 +274,12 @@ class HttpSseConnection:
         merged.update(headers or {})
         if self._link_profile is not None:
             merged.update(self._link_profile.headers())
+        # Never forward a caller-supplied service credential.
+        merged = {k: v for k, v in merged.items() if k.lower() != "x-agent-rpc-token"}
+        if self._link_profile is None:
+            token = agent_rpc_token()
+            if token:
+                merged["X-Agent-RPC-Token"] = token
         return merged
 
     def set_or_update_server_config(
@@ -409,18 +417,16 @@ class HttpSseConnection:
         self._running = False
         self._server_ready = False
         await self._stop_push_tasks()
-        cleanup_tasks = list(self._cleanup_tasks)
-        for cleanup_task in cleanup_tasks:
-            cleanup_task.cancel()
-        if cleanup_tasks:
-            await asyncio.gather(*cleanup_tasks, return_exceptions=True)
-        self._cleanup_tasks.clear()
-        if self._owns_http and self._http is not None:
-            await self._http.aclose()
-            self._http = None
+        try:
+            if self._owns_http and self._http is not None:
+                await self._http.aclose()
+                self._http = None
+        finally:
+            for expiry in self._cancelled_request_ids.values():
+                expiry.cancel()
+            self._cancelled_request_ids.clear()
         self._base_url = None
         self._api_root = None
-        self._cancelled_request_ids.clear()
         logger.info("[HttpSseAgentServerClient] 已断开")
 
     async def _prepare_rest_call(
@@ -535,18 +541,13 @@ class HttpSseConnection:
     def _is_stream_cancelled(self, rid: str) -> bool:
         return bool(rid) and rid in self._cancelled_request_ids
 
-    async def _mark_stream_cancelled(self, rid: str) -> None:
+    def _mark_stream_cancelled(self, rid: str) -> None:
         """Mark one finished stream so only *its* late residual frames are dropped."""
-        if not rid:
+        if not rid or rid in self._cancelled_request_ids:
             return
-        async with self._stream_lock:
-            already = rid in self._cancelled_request_ids
-            self._cancelled_request_ids.add(rid)
-        if not already:
-            task = asyncio.create_task(self._delayed_cleanup_cancelled_request_id(rid))
-            # 留住引用防 GC 提前回收（完成回调里自行移除）。
-            self._cleanup_tasks.add(task)
-            task.add_done_callback(self._cleanup_tasks.discard)
+        self._cancelled_request_ids[rid] = asyncio.get_running_loop().call_later(
+            CANCELLED_RID_TTL_SECONDS, self._cancelled_request_ids.pop, rid, None,
+        )
 
     async def clear_stream_cancelled(self, rid: str) -> None:
         """清掉该 rid 的取消标记。
@@ -555,21 +556,10 @@ class HttpSseConnection:
         ``finally`` 打的标记会让重试流的所有 chunk 被
         ``_should_drop_stream_chunk`` 当残余帧丢弃，重开流前必须先清。
         """
-        if not rid:
-            return
-        async with self._stream_lock:
-            self._cancelled_request_ids.discard(rid)
-
-    async def _delayed_cleanup_cancelled_request_id(self, rid: str) -> None:
-        try:
-            await asyncio.sleep(_CANCELLED_RID_TTL_SECONDS)
-            async with self._stream_lock:
-                self._cancelled_request_ids.discard(rid)
-        except Exception:
-            logger.exception(
-                "[HttpSseAgentServerClient] 清理已取消标记失败: request_id=%s",
-                rid,
-            )
+        # The previous deadline must not expire a later attempt's marker.
+        expiry = self._cancelled_request_ids.pop(rid, None)
+        if expiry is not None:
+            expiry.cancel()
 
     def _should_drop_stream_chunk(self, *, envelope_rid: str, chunk_rid: str) -> bool:
         if self._is_stream_cancelled(envelope_rid) or self._is_stream_cancelled(chunk_rid):
@@ -667,7 +657,7 @@ class HttpSseConnection:
             logger.info("[HttpSseAgentServerClient] 流式接收被取消: request_id=%s", rid)
             raise
         finally:
-            await self._mark_stream_cancelled(rid)
+            self._mark_stream_cancelled(rid)
 
     async def _emit_push_terminated(self, reason: str) -> None:
         """Notify the upstream push handler that the push loop has terminated.

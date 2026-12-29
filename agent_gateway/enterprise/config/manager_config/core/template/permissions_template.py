@@ -13,12 +13,14 @@ from agent_gateway.config.enterprise.tables.template_models import (
 )
 
 from ...infrastructure.repository_access import require_enterprise_repository
-from ...infrastructure.utils import utc_now
 from ...schemas.template_schemas import PermissionsTemplateUpdateRequest
 from .persistence import (
+    apply_template_update,
+    create_template_via_service,
     delete_template_row,
+    finish_template_update,
     get_template_row,
-    upsert_template_row,
+    prepare_template_update,
 )
 from .template_id import normalize_template_id
 
@@ -41,25 +43,15 @@ async def update_permissions_template(
     *,
     existing: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    tid = normalize_template_id(template_id)
-    row = existing if existing is not None else await get_template_row(repo, tid)
-    if row is None:
-        return None
+    def _normalize_updates(updates: dict[str, Any]) -> None:
+        if "template_name" in updates and updates["template_name"] is not None:
+            updates["template_name"] = updates["template_name"].strip()
+        if "body" in updates and updates["body"] is not None:
+            updates["body"] = _normalize_body(updates["body"])
 
-    updates = request.model_dump(exclude_unset=True)
-    if "template_name" in updates and updates["template_name"] is not None:
-        updates["template_name"] = updates["template_name"].strip()
-    if "body" in updates and updates["body"] is not None:
-        updates["body"] = _normalize_body(updates["body"])
-
-    if not updates:
-        raise ValueError("请求未包含任何可更新的业务字段")
-
-    updates["updated_at"] = utc_now()
-    updated = await repo.update({"template_id": tid}, updates)
-    if updated is None:
-        return None
-    return {"template_id": str(updated.get("template_id", tid))}
+    return await apply_template_update(
+        repo, template_id, request, existing=existing, normalize_updates=_normalize_updates,
+    )
 
 
 def _build_row_from_template(
@@ -91,42 +83,27 @@ class PermissionsTemplateService:
         if "body" not in template:
             raise ValueError("permissions_templates.create requires body object")
         repo = require_enterprise_repository(_TABLE)
-        await upsert_template_row(
+        return await create_template_via_service(
             repo,
-            template.get("template_id"),
-            lambda now: _build_row_from_template(template, now=now),
+            template,
+            build_row=_build_row_from_template,
+            logger=logger,
         )
-        result = {
-            "template_id": normalize_template_id(template.get("template_id")),
-        }
-        logger.info(
-            "[ManagerConfigReceiver] permissions_templates create template_id=%s",
-            result["template_id"],
-        )
-        return result
 
     async def update(
         self,
         template_id: str,
         updates: dict[str, Any],
     ) -> None:
-        if template_id is None:
-            raise ValueError("permissions_templates.update requires template_id")
-        if not isinstance(updates, dict) or not updates:
-            raise ValueError("permissions_templates.update requires non-empty updates")
-        req = PermissionsTemplateUpdateRequest.model_validate(updates)
-        tid = normalize_template_id(template_id)
+        tid, req = prepare_template_update(
+            _TABLE, template_id, updates, PermissionsTemplateUpdateRequest.model_validate,
+        )
         repo = require_enterprise_repository(_TABLE)
         existing = await get_template_row(repo, tid)
         row = await update_permissions_template(
             repo, tid, req, existing=existing
         )
-        if row is None:
-            raise ValueError(f"permissions template template_id={tid!r} not found")
-        logger.info(
-            "[ManagerConfigReceiver] permissions_templates update template_id=%s",
-            tid,
-        )
+        finish_template_update(_TABLE, tid, row, logger=logger)
 
     async def delete(self, template_id: str) -> None:
         if template_id is None:

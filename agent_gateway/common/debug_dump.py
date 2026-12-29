@@ -33,7 +33,7 @@ from pathlib import Path
 from types import FrameType, TracebackType
 from typing import TextIO
 
-from agent_gateway.common.paths import get_logs_dir
+from agent_gateway.common.paths import get_async_dump_dir, get_gateway_logs_dir
 
 logger = logging.getLogger(__name__)
 
@@ -157,7 +157,7 @@ def dump_async_state(service_name: str) -> Path | None:
     """
     log = _service_logger(service_name)
     try:
-        dump_dir = get_logs_dir() / "agent" / "async_dump"
+        dump_dir = get_async_dump_dir()
         dump_dir.mkdir(parents=True, exist_ok=True)
         now = time.time()
         millis = int(now * 1000) % 1000
@@ -183,7 +183,7 @@ def _restrict_existing_dumps() -> None:
     if not _RESTRICT_DUMP_PERMISSIONS:
         return
     with contextlib.suppress(Exception):
-        dump_dir = get_logs_dir() / "agent" / "async_dump"
+        dump_dir = get_async_dump_dir()
         if not dump_dir.is_dir():
             return
         for dump in dump_dir.glob("*.txt"):
@@ -247,7 +247,9 @@ def _enable_faulthandler(service_name: str) -> None:
     if previous is not None:
         _release_crash_fd(previous)
     try:
-        path = get_logs_dir() / "agent" / f"faulthandler-{service_name}.log"
+        log_dir = get_gateway_logs_dir()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        path = log_dir / f"faulthandler-{service_name}.log"
         mode = _DUMP_FILE_MODE if _RESTRICT_DUMP_PERMISSIONS else 0o644
         fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, mode)
         if _RESTRICT_DUMP_PERMISSIONS:

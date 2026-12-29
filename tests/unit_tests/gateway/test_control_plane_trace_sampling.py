@@ -49,6 +49,52 @@ def test_control_plane_methods_are_not_sampled(monkeypatch, method):
     operation.finish("success")
 
 
+def test_startup_queries_are_control_plane():
+    assert {
+        "extensions.v2.catalog", "plugin_packages.list", "agent_templates.list",
+        "agent_groups.list", "project.pinned_sessions",
+        "team.history.get", "personal_context.fetch.list_services", "personal_context.runtime.status",
+        "personal_context.fetch.get_run_status", "jiuwenmate.conversation.list", "jiuwenmate.schedule.list",
+        "group.get", "group.history.get", "group.execution.list",
+    } <= CONTROL_PLANE_TRACE_METHODS
+
+
+@pytest.mark.parametrize("method,params,sampled", [
+    ("project.get_cron_sessions", {"project_id": "default", "cron_id": "job"}, False),
+    ("session.input.intent", {"session_id": "session"}, False),
+    ("chat.send", {"attach_only": True, "query": "", "mode": "team"}, False),
+    ("chat.send", {"attach_only": True, "query": "private input"}, True),
+    ("chat.send", {"attach_only": True, "media_items": [{"id": "image"}]}, True),
+    ("chat.send", {"attach_only": "true"}, True),
+    ("group.history.clear", {"group_id": "group"}, True),
+    ("command.mcp", {"action": "show"}, False),
+    ("command.mcp", {"action": "install"}, True),
+    ("webui.dispatch", {"event": "ui.ready"}, False),
+    ("webui.dispatch", {"event": "ui.ready", "payload": {"preview": False}}, False),
+    ("webui.dispatch", {"event": "ui.ready", "payload": {"preview": True}}, True),
+    ("webui.dispatch", {"event": "ui.ready", "payload": None}, True),
+    ("webui.dispatch", {"event": "ui.click", "payload": {"value": "private input"}}, True),
+    ("webui.dispatch", {"event": "private input"}, True),
+])
+def test_queued_action_sampling_reaches_adx(monkeypatch, method, params, sampled):
+    _enable_trace(monkeypatch)
+    message = SimpleNamespace(
+        type="req", id="query-1", channel_id="web", req_method=method, params=params,
+        metadata={"trace_context": {"traceparent": f"00-{'1' * 32}-{'2' * 16}-01"}},
+    )
+    operation = telemetry.queue_request_trace(message)
+    assert operation is not None
+    try:
+        assert operation.trace_id == "1" * 32
+        assert operation.span.get_span_context().trace_flags.sampled is sampled
+        assert "private input" not in str(operation.span.attributes)
+        with telemetry.bind_request_trace(operation), telemetry.trace_operation("adx.control.invoke") as child:
+            assert child.trace_id == operation.trace_id
+            assert child.span.get_span_context().trace_flags.sampled is sampled
+    finally:
+        operation.finish("success")
+
+
 @pytest.mark.parametrize("action,expected", [
     ("set", True), ("resume", True), (" RESUME ", True),
     ("get", False), ("pause", False), ("clear", False), ("status", False),

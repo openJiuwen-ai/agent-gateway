@@ -36,10 +36,12 @@ from agent_gateway.channel_manager.im_platforms.group_ack import (
     generate_group_ack_text,
     normalize_group_ack_text,
 )
+from agent_gateway.channel_manager.im_platforms.group_progress import GroupProgressTracker
 from agent_gateway.channel_manager.im_platforms.inbound_pipeline import (
     InboundAdmission,
     build_inbound_message,
 )
+from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
 from agent_gateway.channel_manager.im_platforms.feishu.feishu_file_service import (
     FeishuFileService,
     is_audio_file,
@@ -52,6 +54,7 @@ from agent_gateway.channel_manager.im_platforms.feishu.feishu_streaming_card imp
     FeishuStreamingSession,
 )
 from agent_gateway.channel_manager.im_platforms.platform_adapter.message import MessageStore
+from agent_gateway.channel_manager.im_platforms.workspace_files import resolve_workspace_files
 from agent_gateway.common.mode_matrix import is_team_mode
 from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
@@ -243,37 +246,38 @@ class _ApprovalCardContext:
         return bool(indexes) and all(index in self.answers for index in indexes)
 
 
-def _extract_feishu_post_text(content: str) -> str:
-    """Parse Feishu rich-text (post) message JSON into plain text.
-
-    Supports both the flat shape ``{"title", "content"}`` and the locale-wrapped
-    shape ``{"zh_cn": {...}, "en_us": {...}}`` (zh_cn preferred). On parse failure
-    returns a clear placeholder instead of silently dropping the body.
-    """
+def _decode_feishu_post(content: str | dict) -> dict:
+    """Select one rich-text body: flat content, zh_cn, en_us, then the first other locale."""
     try:
         data = json.loads(content) if isinstance(content, str) else (content or {})
     except (json.JSONDecodeError, TypeError):
-        return "[富文本消息解析失败]"
-
+        return {}
     if not isinstance(data, dict):
-        return "[富文本消息解析失败]"
+        return {}
+    if "content" in data:
+        return data
+    for key in ("zh_cn", "en_us"):
+        candidate = data.get(key)
+        if isinstance(candidate, dict) and ("content" in candidate or "title" in candidate):
+            return candidate
+    for candidate in data.values():
+        if isinstance(candidate, dict) and ("content" in candidate or "title" in candidate):
+            return candidate
+    return data
 
-    # Locale-wrapped payload: prefer zh_cn, then en_us, then first dict with content/title
-    if "content" not in data:
-        post = None
-        for key in ("zh_cn", "en_us"):
-            cand = data.get(key)
-            if isinstance(cand, dict) and ("content" in cand or "title" in cand):
-                post = cand
-                break
-        if post is None:
-            for cand in data.values():
-                if isinstance(cand, dict) and ("content" in cand or "title" in cand):
-                    post = cand
-                    break
-        if post is not None:
-            data = post
 
+def _extract_feishu_post_text(content: str | dict) -> str:
+    """Parse a post into plain text, returning a placeholder on parse failure."""
+    return _render_feishu_post_text(_decode_feishu_post(content))
+
+
+def _parse_feishu_post_with_images(content: str | dict) -> tuple[str, list[str]]:
+    """Extract both results without retaining the decoded post during downloads."""
+    post = _decode_feishu_post(content)
+    return _render_feishu_post_text(post), _feishu_post_image_keys(post)
+
+
+def _render_feishu_post_text(data: dict) -> str:
     parts: list[str] = []
     title = data.get("title") or ""
     if isinstance(title, str) and title.strip():
@@ -321,33 +325,12 @@ def _extract_feishu_post_text(content: str) -> str:
     return result if result else "[富文本消息解析失败]"
 
 
-def _extract_feishu_post_image_keys(content):
-    """Collect image_key values from a Feishu post (rich-text) payload.
+def _extract_feishu_post_image_keys(content: str | dict) -> list[str]:
+    """Collect unique inline image keys in document order, or none on parse failure."""
+    return _feishu_post_image_keys(_decode_feishu_post(content))
 
-    Walks both the flat shape ``{"title", "content"}`` and the locale-wrapped
-    shape ``{"zh_cn": {...}, ...}``. Returns keys in document order,
-    de-duplicated. Empty list when there is no img node or on parse failure.
-    """
-    try:
-        data = json.loads(content) if isinstance(content, str) else (content or {})
-    except (json.JSONDecodeError, TypeError):
-        return []
-    if not isinstance(data, dict):
-        return []
-    if "content" not in data:
-        post = None
-        for key in ("zh_cn", "en_us"):
-            cand = data.get(key)
-            if isinstance(cand, dict) and ("content" in cand or "title" in cand):
-                post = cand
-                break
-        if post is None:
-            for cand in data.values():
-                if isinstance(cand, dict) and ("content" in cand or "title" in cand):
-                    post = cand
-                    break
-        if post is not None:
-            data = post
+
+def _feishu_post_image_keys(data: dict) -> list[str]:
     keys = []
     seen = set()
     content_blocks = data.get("content") or []
@@ -461,9 +444,18 @@ class FeishuChannel(BaseChannel):
         self._message_storage = MessageStore(platform_adapter=self._im_platform_adapter)
         self._pending_message_batches: dict[tuple[str, str], dict[str, Any]] = {}
         self._pending_message_lock = asyncio.Lock()
-        self._pending_group_progress_tasks: dict[str, asyncio.Task[None]] = {}
-        self._sent_group_progress_requests: set[str] = set()
+        self._group_progress = GroupProgressTracker(
+            chat_id_key="feishu_chat_id",
+            task_name_prefix="feishu-progress",
+            log_tag="[FeishuChannel]",
+            logger=logger,
+            delay_seconds=self._GROUP_PROGRESS_HINT_DELAY_SECONDS,
+            should_send=self._should_send_group_progress_hint,
+            build_hint_text=self._build_group_progress_hint_text,
+            send_hint=self._send_group_progress_hint,
+        )
         self._stopping = False
+        self._ack_tasks: set[asyncio.Task[None]] | None = set()
         # 按 request_id 聚合 chat.delta，避免同一任务被拆分成多条消息发送到飞书。
         self._stream_text_buffers: dict[str, str] = {}
         # 已经发过 chat.error 的请求：结束时不再补一句"[状态] 已完成"，避免看起来像是成功了
@@ -472,6 +464,11 @@ class FeishuChannel(BaseChannel):
         self._cardkit_buffers: dict[str, str] = {}
         self._cardkit_lock = asyncio.Lock()
         self._cardkit_client: FeishuCardKitClient | None = None
+        # 已为该 (request, 投递目标, 轮次) 成功渲染过终态。同一轮的上游会重复下发
+        # is_processing=False；第一条把卡片 finalize 掉，之后每条都找不到会话，
+        # 回落到 "[状态] 已完成" 文本并真的发一条消息——用户看到的就是重复气泡。
+        # 这里只拦「回落占位文案」这条路径：缓冲区里还有正文时照常冲刷，不丢内容。
+        self._status_terminals = MessageDeduplicator()
         # 文件服务（延迟初始化）
         self._file_service: FeishuFileService | None = None
         # IM 附件落盘钩子（Phase 3）：由 Gateway 注入，经 E2A 落盘到目标 AgentServer。
@@ -621,6 +618,8 @@ class FeishuChannel(BaseChannel):
             return
 
         self._warn_unenforced_allow_from()
+        if self._ack_tasks is None:
+            self._ack_tasks = set()
         self._running = True
         self._main_loop = asyncio.get_running_loop()
         self._websocket_connected.clear()
@@ -902,6 +901,12 @@ class FeishuChannel(BaseChannel):
         self._websocket_connected.clear()
         self._stream_text_buffers.clear()
         self._errored_stream_keys.clear()
+        self._group_progress.cancel_all()
+        ack_tasks, self._ack_tasks = self._ack_tasks, None
+        if ack_tasks:
+            for task in ack_tasks:
+                task.cancel()
+            await asyncio.gather(*ack_tasks, return_exceptions=True)
         for session in list(self._cardkit_sessions.values()):
             try:
                 await session.finalize()
@@ -911,6 +916,7 @@ class FeishuChannel(BaseChannel):
         self._cardkit_buffers.clear()
         self._card_contexts.clear()
         self._sent_file_paths_by_req.clear()
+        self._status_terminals.clear()
 
         if self._websocket_client and self._ws_thread_loop and self._ws_thread_loop.is_running():
             try:
@@ -1240,6 +1246,22 @@ class FeishuChannel(BaseChannel):
             return False
         return True
 
+    def _schedule_reply_ack(self, metadata: dict[str, Any], content: str, receive_id: str) -> None:
+        tasks = self._ack_tasks
+        if tasks is None:
+            return
+        if self._should_send_interaction_ack(metadata):
+            task = asyncio.create_task(self._send_interaction_ack(metadata, content), name="feishu-interaction-ack")
+        elif self._should_send_group_ack(metadata):
+            group_chat_id = str(metadata.get("feishu_chat_id") or "").strip()
+            if not group_chat_id or group_chat_id == receive_id:
+                return
+            task = asyncio.create_task(self._send_group_ack(metadata, content), name="feishu-group-ack")
+        else:
+            return
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
     async def _send_interaction_ack(self, metadata: dict[str, Any], content: str) -> None:
         """追问场景下在群内补发简短确认。"""
         try:
@@ -1317,87 +1339,26 @@ class FeishuChannel(BaseChannel):
             return self._GROUP_PROGRESS_HINT_TEXTS[2]
         return self._GROUP_PROGRESS_HINT_TEXTS[0]
 
-    def _clear_group_progress_state(self, request_id: str) -> None:
-        """清理指定请求的延迟提示任务和已发送标记。"""
-        pending_task = self._pending_group_progress_tasks.pop(request_id, None)
-        if pending_task and not pending_task.done():
-            pending_task.cancel()
-        self._sent_group_progress_requests.discard(request_id)
-
-    def _should_skip_group_progress_scheduling(self, request_id: str, metadata: dict[str, Any]) -> bool:
-        """判断是否应该跳过群内处理提示的调度。"""
-        if not request_id:
-            return True
-        if request_id in self._pending_group_progress_tasks:
-            return True
-        if request_id in self._sent_group_progress_requests:
-            return True
-        if not self._should_send_group_progress_hint(metadata):
-            return True
-        return False
-
-    def _schedule_group_progress_hint(self, request_id: str, metadata: dict[str, Any]) -> None:
-        """为慢请求安排一条延迟发送的群内处理提示。"""
-        if self._should_skip_group_progress_scheduling(request_id, metadata):
-            return
-
-        task = asyncio.create_task(
-            self._send_group_progress_hint_after_delay(request_id, dict(metadata)),
-            name=f"feishu-progress-{request_id}",
+    async def _send_group_progress_hint(
+        self, group_chat_id: str, hint_text: str, request_id: str
+    ) -> bool:
+        """把进度提示发到群里；返回是否真的发出去了。"""
+        card = self._build_card_content(hint_text)
+        await self._send_feishu_message(
+            group_chat_id,
+            "chat_id",
+            card,
+            f"group_progress:{request_id}",
         )
-        self._pending_group_progress_tasks[request_id] = task
-
-    async def _send_group_progress_hint_after_delay(
-        self, request_id: str, metadata: dict[str, Any]
-    ) -> None:
-        """仅在请求持续较久时，补发一条极短群内处理提示。"""
-        try:
-            await asyncio.sleep(self._GROUP_PROGRESS_HINT_DELAY_SECONDS)
-            if self._pending_group_progress_tasks.get(request_id) is not asyncio.current_task():
-                return
-            if request_id in self._sent_group_progress_requests:
-                return
-            if not self._should_send_group_progress_hint(metadata):
-                return
-
-            group_chat_id = str(metadata.get("feishu_chat_id") or "").strip()
-            hint_text = self._build_group_progress_hint_text(metadata)
-            if not group_chat_id or not hint_text:
-                return
-
-            card = self._build_card_content(hint_text)
-            await self._send_feishu_message(
-                group_chat_id,
-                "chat_id",
-                card,
-                f"group_progress:{request_id}",
-            )
-            self._sent_group_progress_requests.add(request_id)
-            logger.info(
-                "[FeishuChannel] 群进度提示已发送: request_id=%s chat_id=%s text=%s",
-                request_id,
-                group_chat_id,
-                hint_text,
-            )
-        except Exception as e:
-            logger.warning("[FeishuChannel] 群进度提示发送失败: %s", e)
-        finally:
-            if self._pending_group_progress_tasks.get(request_id) is asyncio.current_task():
-                self._pending_group_progress_tasks.pop(request_id, None)
+        return True
 
     async def _handle_processing_status_event(
         self, msg: Message, metadata: dict[str, Any], payload: dict[str, Any]
     ) -> None:
         """处理网关发出的 processing_status 事件。"""
-        request_id = str(msg.id or "").strip()
-        if not request_id or not self._should_send_group_progress_hint(metadata):
-            return
-
-        if bool(payload.get("is_processing")):
-            self._schedule_group_progress_hint(request_id, metadata)
-            return
-
-        self._clear_group_progress_state(request_id)
+        await self._group_progress.handle_processing_status(
+            str(msg.id or "").strip(), metadata, payload
+        )
 
     def _build_reply_metadata(
         self, *, message: Any, sender_open_id: str, base_metadata: dict[str, Any]
@@ -2319,6 +2280,8 @@ class FeishuChannel(BaseChannel):
             logger.warning("飞书客户端未初始化")
             return
 
+        # 主回复可能跨越 stop/start；旧回复不能向重启后的实例追加回执。
+        ack_tasks = self._ack_tasks
         try:
             payload = msg.payload if isinstance(msg.payload, dict) else {}
             event_name = getattr(msg.event_type, "value", None) or payload.get("event_type") or ""
@@ -2475,7 +2438,7 @@ class FeishuChannel(BaseChannel):
                 card_json = json.dumps(card, ensure_ascii=False)
                 request_id = str(msg.id or "").strip()
                 if request_id and msg.event_type != EventType.HEALTH_CHECK_RELAY:
-                    self._clear_group_progress_state(request_id)
+                    self._group_progress.clear(request_id)
                 await self._create_and_send_message(
                     FeishuMessageSendRequest(
                         receive_id=receive_id,
@@ -2491,7 +2454,7 @@ class FeishuChannel(BaseChannel):
             if skills_card_content:
                 request_id = str(msg.id or "").strip()
                 if request_id and msg.event_type != EventType.HEALTH_CHECK_RELAY:
-                    self._clear_group_progress_state(request_id)
+                    self._group_progress.clear(request_id)
                 await self._send_feishu_message(receive_id, id_type, skills_card_content, msg.id)
                 return
             if (
@@ -2507,7 +2470,7 @@ class FeishuChannel(BaseChannel):
 
             request_id = str(msg.id or "").strip()
             if request_id and msg.event_type != EventType.HEALTH_CHECK_RELAY:
-                self._clear_group_progress_state(request_id)
+                self._group_progress.clear(request_id)
 
             # 过滤群聊消息中的用户敏感信息
             content_str = self._filter_user_info_for_group(content_str, meta)
@@ -2571,12 +2534,8 @@ class FeishuChannel(BaseChannel):
             card_content = self._build_card_content(content_str)
             await self._send_feishu_message(receive_id, id_type, card_content, msg.id)
 
-            if msg.group_digital_avatar and self._should_send_interaction_ack(meta):
-                asyncio.create_task(self._send_interaction_ack(meta, content_str))
-            elif msg.group_digital_avatar and self._should_send_group_ack(meta):
-                group_chat_id = str(meta.get("feishu_chat_id") or "").strip()
-                if group_chat_id and group_chat_id != receive_id:
-                    asyncio.create_task(self._send_group_ack(meta, content_str))
+            if msg.group_digital_avatar and ack_tasks is self._ack_tasks:
+                self._schedule_reply_ack(meta, content_str, receive_id)
 
             try:
                 chat_id = ""
@@ -2653,14 +2612,35 @@ class FeishuChannel(BaseChannel):
 
         if event_name == "chat.processing_status":
             if payload.get("is_processing") is False:
-                return await self._finalize_cardkit_session(key, session, "")
+                # 同一轮可能收到多条终态帧。第一条把卡片 finalize 掉并弹掉会话，
+                # 之后每条都拿不到 session，回落到通用的 "[状态] 已完成" 文本并
+                # 真的再发一条消息 —— 用户看到的就是重复气泡。这里按
+                # (request, 投递目标, 轮次) 只认第一条成功 finalize 的终态：
+                # - 标记只在 finalize 成功后写入；session 缺失或 CardKitError
+                #   返回 False 时不消耗标记，后续重试/回落不受影响。
+                # - 轮次 id（team 帧的 rid）进入标记键：上一轮迟到的 true 只会
+                #   撤销上一轮自己的标记，不会放行本轮重复终态。
+                terminal_key = self._status_terminal_key(msg, receive_id, id_type, payload)
+                if self._status_terminals.contains(terminal_key):
+                    return True
+                finalized = await self._finalize_cardkit_session(key, session, "")
+                if finalized:
+                    self._status_terminals.remember(terminal_key)
+                return finalized
             # team 模式信使流只产 processing_status 没 delta：lazy 不创建 session，
             # 等首个 chat.delta 抵达时再 lazy 创建。否则空卡片永不被 finalize → 白框。
             # mode 由 message_handler._send_processing_status 从 _stream_modes 透传，
             # 随消息在网关进程内流动，分进程/分布式部署同样可靠（不依赖会话磁盘）。
             if is_team_mode(metadata.get("mode")):
                 return True
-            return await self._start_cardkit_session(key, receive_id, id_type)
+            started = await self._start_cardkit_session(key, receive_id, id_type)
+            if started:
+                # 同一 request 重新变忙（续跑、补问）并成功打开新卡片会话后，
+                # 才撤销该轮终态标记，让新的终态照常渲染。
+                self._status_terminals.forget(
+                    self._status_terminal_key(msg, receive_id, id_type, payload)
+                )
+            return started
 
         if event_name == "chat.delta":
             if not await self._start_cardkit_session(key, receive_id, id_type):
@@ -2770,6 +2750,15 @@ class FeishuChannel(BaseChannel):
         )
         await self._finalize_cardkit_session(key, session, buffered)
 
+    @staticmethod
+    def _status_terminal_key(
+        msg: Message, receive_id: str, id_type: str, payload: dict[str, Any],
+    ) -> str:
+        """终态标记键：request × 投递目标，帧带轮次 rid 时再分轮。"""
+        base = f"{msg.id}\0{receive_id}\0{id_type}"
+        round_id = str(payload.get("rid") or "")
+        return f"{base}\0{round_id}" if round_id else base
+
     async def _finalize_cardkit_session(
         self,
         key: str,
@@ -2804,43 +2793,11 @@ class FeishuChannel(BaseChannel):
         """
         from agent_gateway.common.paths import get_agent_workspace_dir
         workspace_dir = str(get_agent_workspace_dir())
-        workspace_root = os.path.realpath(workspace_dir)
-
-        def is_workspace_file(path: str) -> bool:
-            try:
-                resolved = os.path.realpath(path)
-                return (
-                    os.path.normcase(os.path.commonpath((workspace_root, resolved)))
-                    == os.path.normcase(workspace_root)
-                    and os.path.isfile(resolved)
-                )
-            except ValueError:
-                return False
-
-        seen: set[str] = set()
-        result: list[str] = []
-
-        # 模式1：完整路径 - 动态匹配当前 workspace 目录
-        # 支持 Linux (/home/xxx/.jiuwenswarm/...) 和 Windows (C:\Users\xxx\.jiuwenswarm\...)
-        for m in _workspace_path_pattern(workspace_dir).findall(text):
-            m = m.rstrip(".,;:!?)")
-            resolved = os.path.realpath(m)
-            if resolved not in seen and is_workspace_file(resolved):
-                seen.add(resolved)
-                result.append(resolved)
-
-        # 模式2：从引号或书名号中提取文件名，在 workspace 下查找
-        # 匹配 '文件名.ext'、"文件名.ext"、《文件名.ext》
-        for fname in _WORKSPACE_FILE_NAME_PATTERN.findall(text):
-            if "/" in fname or "\\" in fname or os.path.isabs(fname):
-                continue
-            fpath = os.path.join(workspace_dir, fname)
-            resolved = os.path.realpath(fpath)
-            if resolved not in seen and is_workspace_file(resolved):
-                seen.add(resolved)
-                result.append(resolved)
-
-        return result
+        return resolve_workspace_files(
+            workspace_dir,
+            paths=(m.group().rstrip(".,;:!?)") for m in _workspace_path_pattern(workspace_dir).finditer(text)),
+            filenames=(m.group(1) for m in _WORKSPACE_FILE_NAME_PATTERN.finditer(text)),
+        )
 
     @staticmethod
     def _merge_stream_and_final_content(stream_text: str, final_text: str) -> str:
@@ -4248,8 +4205,8 @@ class FeishuChannel(BaseChannel):
         # 富文本 (post) 消息：解析正文，避免落到 [post] 占位符；
         # 同时下载正文内嵌图片（img 节点携带 image_key），与独立图片消息同链路落盘。
         if msg_type == "post":
-            text = _extract_feishu_post_text(message.content or "")
-            file_infos = await self._download_post_inline_images(message)
+            text, image_keys = _parse_feishu_post_with_images(message.content or "")
+            file_infos = await self._download_post_inline_images(message, image_keys=image_keys)
             if file_infos is None:
                 text = text + "\n[图片下载失败]"
             return text, file_infos or None
@@ -4261,7 +4218,9 @@ class FeishuChannel(BaseChannel):
         # 其他类型
         return MSG_TYPE_MAP.get(msg_type, f"[{msg_type}]"), None
 
-    async def _download_post_inline_images(self, message: Any) -> list[dict] | None:
+    async def _download_post_inline_images(
+        self, message: Any, *, image_keys: list[str] | None = None,
+    ) -> list[dict] | None:
         """下载 post 富文本正文内嵌的图片，返回 file_info 列表。
 
         返回语义：
@@ -4272,7 +4231,8 @@ class FeishuChannel(BaseChannel):
         AttachmentPersistError（附件落盘失败）按既有约定向上抛出，
         由入站主流程整条消息按可重试错误处理。
         """
-        image_keys = _extract_feishu_post_image_keys(message.content or "")
+        if image_keys is None:
+            image_keys = _extract_feishu_post_image_keys(message.content or "")
         if not image_keys or self._file_service is None:
             return []
         infos: list[dict] = []

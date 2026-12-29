@@ -163,22 +163,8 @@ class TuiChannel(BaseWsChannel):
         ws_set: set[Any] = set()
 
         if routing_target is not None:
-            # ── 优先：按 delivery.ws_id 物理寻址 ──
             delivery = routing_target.delivery
-            if delivery is not None:
-                ws_id = getattr(delivery, "ws_id", "")
-                if ws_id:
-                    ws = self._ws_by_id.get(ws_id)
-                    if ws is not None and not getattr(ws, "closed", False):
-                        ws_set.add(ws)
-
-            # ── 兜底：按 routing_keys 5 维逻辑查 _clients_by_key ──
-            if not ws_set:
-                for rk in routing_target.routing_keys:
-                    ws_list = self._clients_by_key.get(rk) or []
-                    for w in ws_list:
-                        if not getattr(w, "closed", False):
-                            ws_set.add(w)
+            ws_set = self._resolve_target_sockets_by_delivery_or_keys(routing_target)
 
             if ws_set:
                 frame_data = self._serialize_frame(

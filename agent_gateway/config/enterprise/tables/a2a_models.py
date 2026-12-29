@@ -12,12 +12,12 @@ from openjiuwen_runtime.foundation.db.table_def import (
     with_reserve_columns,
 )
 
+from .columns import id_column
+
 A2A_OUTBOUND_USER_STATE_TABLE_DEF = TableDefinition(
     table_name="a2a_outbound_user_state",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id", "integer", primary_key=True, autoincrement=True, nullable=False
-        ),
+        id_column(),
         ColumnDefinition("template_id", "string", length=100, nullable=False),
         ColumnDefinition("user_id", "string", length=256, nullable=True),
         ColumnDefinition("user_enabled", "boolean", nullable=False, default=True),
@@ -30,9 +30,7 @@ A2A_OUTBOUND_USER_STATE_TABLE_DEF = TableDefinition(
 A2A_OUTBOUND_RUNTIME_STATE_TABLE_DEF = TableDefinition(
     table_name="a2a_outbound_runtime_state",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id", "integer", primary_key=True, autoincrement=True, nullable=False
-        ),
+        id_column(),
         ColumnDefinition("template_id", "string", length=100, nullable=False),
         ColumnDefinition("availability", "string", length=32, nullable=False),
         ColumnDefinition("last_checked_at", "datetime", nullable=True),
@@ -48,9 +46,7 @@ A2A_OUTBOUND_RUNTIME_STATE_TABLE_DEF = TableDefinition(
 A2A_OUTBOUND_DISPATCH_TABLE_DEF = TableDefinition(
     table_name="a2a_outbound_dispatch",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id", "integer", primary_key=True, autoincrement=True, nullable=False
-        ),
+        id_column(),
         ColumnDefinition("dispatch_id", "string", length=100, nullable=False),
         ColumnDefinition("agent_id", "string", length=100, nullable=False),
         ColumnDefinition("agent_name", "string", length=128, nullable=True),

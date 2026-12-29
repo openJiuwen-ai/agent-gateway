@@ -10,8 +10,7 @@ import os
 from agent_gateway.common.config import get_config
 from agent_gateway.enterprise import is_enterprise
 
-from .db import POLL_TABLES
-from .syncer import ConfigPollSyncer
+from .syncer import POLL_TABLES, ConfigPollSyncer
 
 logger = logging.getLogger(__name__)
 

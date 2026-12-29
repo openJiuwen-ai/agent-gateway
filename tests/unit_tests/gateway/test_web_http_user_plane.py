@@ -18,7 +18,7 @@ from agent_gateway.channel_manager.web import web_http_dispatch as dispatch_mod
 from agent_gateway.channel_manager.web import web_http_routes as routes_mod
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
 from agent_gateway.common.cron_events import cron_notification_scope
-from agent_gateway.cron.live_bus import cron_live_bus
+from agent_gateway.cron.delivery.live_bus import cron_live_bus
 from agent_gateway.enterprise.user_plane_auth import user_plane_gate as gate_mod
 from agent_gateway.enterprise.user_plane_auth.user_plane_gate import (
     RequestFacts,

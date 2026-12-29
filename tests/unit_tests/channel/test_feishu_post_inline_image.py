@@ -3,7 +3,7 @@
 
 import json
 from types import SimpleNamespace
-from unittest.mock import MagicMock, AsyncMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 
@@ -102,6 +102,27 @@ def test_extractor_non_dict_returns_empty():
 
 
 # ---------- post branch: download pipeline ----------
+
+@pytest.mark.asyncio
+async def test_post_branch_matches_text_and_images_from_one_locale():
+    ch = _make_channel()
+    download = AsyncMock(side_effect=lambda file_key, message_id: {"key": file_key})
+    ch._file_service.download_image = download
+    msg = _message({
+        "fr_fr": _post_with_images("img_other"),
+        "zh_cn": {"invalid": True},
+        "en_us": {**_post_with_images("b", "a", "b"), "title": "Selected"},
+    })
+
+    text, files = await ch._parse_message_content_with_file(msg)
+
+    assert text == "Selected\n看图\n[图片][图片][图片]"
+    assert files == [{"key": "b"}, {"key": "a"}]
+    assert download.await_args_list == [
+        call(file_key="b", message_id=msg.message_id),
+        call(file_key="a", message_id=msg.message_id),
+    ]
+
 
 @pytest.mark.asyncio
 async def test_post_branch_downloads_each_image_once():

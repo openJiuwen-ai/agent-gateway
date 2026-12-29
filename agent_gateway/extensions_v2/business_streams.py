@@ -7,6 +7,8 @@ from __future__ import annotations
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from typing import Any
 
+from agent_gateway.extensions_v2._business_invocation import Invocation, register_stream
+
 
 class ManagedStream:
     """Single-consumer stream; wrapper completion closes its source dependencies."""
@@ -86,7 +88,7 @@ def result_stream(result: Any) -> ManagedStream | None:
     return stream if isinstance(stream, ManagedStream) else None
 
 
-async def release_invocation_streams(invocation: Any, result: Any) -> None:
+async def release_invocation_streams(invocation: Invocation, result: Any) -> None:
     """Transfer the returned dependency closure and close all discarded streams."""
     root = result_stream(result)
     retained: set[ManagedStream] = set()
@@ -113,10 +115,6 @@ async def release_invocation_streams(invocation: Any, result: Any) -> None:
 
 def wrap_stream(source: AsyncIterable[Any], *, sources: tuple[ManagedStream, ...] = ()) -> ManagedStream:
     """Declare consumed source streams when creating a transformed stream."""
-    from agent_gateway.extensions_v2.business_runtime import current_invocation
-
     stream = ManagedStream(source, dependencies=sources)
-    invocation = current_invocation()
-    if invocation is not None and invocation.active:
-        invocation.streams.append(stream)
+    register_stream(stream)
     return stream

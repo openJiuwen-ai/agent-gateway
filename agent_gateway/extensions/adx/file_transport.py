@@ -65,7 +65,8 @@ async def file_request(control, environment: str, method: str, path: str, *,
             # its bound trace context close before the caller starts consuming.
             with trace_operation(
                 'adx.file.request',
-                attributes={'http.request.method': method, 'adx.endpoint': endpoint, 'adx.environment': environment},
+                attributes={'http.request.method': method, 'adx.endpoint': endpoint, 'adx.environment': environment,
+                            'adx.file.phase': 'connect'},
             ) as operation:
                 headers = trace_headers({
                     'Authorization': 'Bearer ' + control.config.token,
@@ -80,6 +81,8 @@ async def file_request(control, environment: str, method: str, path: str, *,
                                         headers=headers, content=content))
                 if operation is not None:
                     operation.set_attribute('http.response.status_code', response.status_code)
+                    if response.status_code == 416:
+                        operation.record_outcome('failed', reason='range_not_satisfiable')
                 if not (pass_range_error and byte_range and response.status_code == 416):
                     await _check_response(response)
                 logger.info('[ADX] file.%s.native environment=%s status=%s', endpoint, environment, response.status_code)

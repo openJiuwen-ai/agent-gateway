@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from agent_gateway.runtime.cron import file_migration
+from agent_gateway.cron.storage import file_migration
 
 
 @pytest.fixture

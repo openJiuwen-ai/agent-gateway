@@ -5,9 +5,9 @@ from datetime import date
 from importlib import metadata
 from pathlib import Path
 
-from agent_gateway.common._build_config import PACKAGE_NAME, VERSION
-
+_DISTRIBUTION_NAMES = ("openjiuwen-agent-gateway", "agent-gateway")
 _BUILD_METADATA_PATH = Path(__file__).resolve().parents[1] / "resources" / "build-metadata.json"
+_PYPROJECT_PATH = Path(__file__).resolve().parents[2] / "pyproject.toml"
 
 
 def get_runtime_build_date() -> str:
@@ -22,21 +22,29 @@ def get_runtime_build_date() -> str:
         return ""
 
 
-def get_runtime_version() -> str:
-    """Return the version embedded in the running distribution when available.
-
-    Daily wheel builds may add a timestamp (or another build suffix) to the
-    distribution metadata without changing the checked-in source version.
-    Reading that metadata lets the Web and TUI clients identify the exact
-    artifact they are running.  Source checkouts and frozen bundles do not
-    always have ``*.dist-info`` metadata, so they continue to use the
-    generated build configuration as a fallback.
-    """
+def _read_source_version() -> str:
+    """Fallback for source checkouts without installed distribution metadata."""
     try:
-        installed = metadata.version(PACKAGE_NAME).strip()
-    except (metadata.PackageNotFoundError, ValueError):
-        return VERSION
-    return installed or VERSION
+        import tomllib
+
+        payload = tomllib.loads(_PYPROJECT_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    project = payload.get("project")
+    version = project.get("version") if isinstance(project, dict) else None
+    return version.strip() if isinstance(version, str) else ""
+
+
+def get_runtime_version() -> str:
+    """Return the installed Gateway distribution version, else the source version."""
+    for name in _DISTRIBUTION_NAMES:
+        try:
+            installed = metadata.version(name).strip()
+        except (metadata.PackageNotFoundError, ValueError):
+            continue
+        if installed:
+            return installed
+    return _read_source_version() or "unknown"
 
 
 def get_runtime_version_label() -> str:
@@ -46,4 +54,4 @@ def get_runtime_version_label() -> str:
     return f"{version} · {build_date}" if build_date else version
 
 
-__version__ = VERSION
+__version__ = get_runtime_version()

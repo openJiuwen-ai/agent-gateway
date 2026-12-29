@@ -69,7 +69,7 @@ def test_name_loads_workspace_line(tmp_path: Path, monkeypatch, home_var: str) -
     workspace.mkdir()
     data_dir = tmp_path / "instance-data"
     (workspace / ".env").write_text(
-        f"JIUWENSWARM_DATA_DIR={data_dir}\nWEB_PORT=19000\n",
+        f"JIUWENSWARM_DATA_DIR={data_dir}\nWEB_PORT=19000\nJIUWEN_HARMONY_RUNTIME=1\n",
         encoding="utf-8",
     )
     yaml_dir = home / ".jiuwenswarm"
@@ -77,12 +77,13 @@ def test_name_loads_workspace_line(tmp_path: Path, monkeypatch, home_var: str) -
     (yaml_dir / "instances.yaml").write_text(
         "instances:\n"
         "  demo:\n"
-        f'    workspace: "{workspace}"\n',
+        f'    workspace: "{workspace.as_posix()}"\n',
         encoding="utf-8",
     )
     monkeypatch.delenv("JIUWENSWARM_HOME", raising=False)
     monkeypatch.setenv(home_var, str(home))
     monkeypatch.delenv("JIUWENSWARM_DATA_DIR", raising=False)
+    monkeypatch.delenv("JIUWEN_HARMONY_RUNTIME", raising=False)
     _argv(monkeypatch, "--name", "demo")
 
     loaded = parse_dotenv_early("jiuwenswarm-gateway")
@@ -90,6 +91,7 @@ def test_name_loads_workspace_line(tmp_path: Path, monkeypatch, home_var: str) -
     assert loaded == (workspace / ".env").resolve()
     assert os.environ["JIUWENSWARM_DATA_DIR"] == str(data_dir)
     assert os.environ["WEB_PORT"] == "19000"
+    assert "JIUWEN_HARMONY_RUNTIME" not in os.environ
 
 
 def test_name_without_workspace_field_uses_instances_dir(tmp_path: Path, monkeypatch) -> None:
@@ -180,3 +182,22 @@ def test_desktop_ports_survive_override_and_url_is_dropped(
     assert os.environ["WEB_PORT"] == "20000"
     assert os.environ["GATEWAY_PORT"] == "20001"
     assert "AGENT_SERVER_URL" not in os.environ
+
+
+def test_agentos_service_web_settings_survive_both_dotenv_loads(tmp_path: Path, monkeypatch) -> None:
+    service = {
+        "JIUWENSWARM_RUNTIME_PROFILE": "agentos",
+        "WEB_HOST": "127.0.0.1",
+        "WEB_PORT": "19080",
+        "AGENT_GATEWAY_WEB_TLS_CERT_FILE": "server.crt",
+        "AGENT_GATEWAY_WEB_TLS_KEY_FILE": "server.key",
+        "AGENT_GATEWAY_WEB_TLS_CA_FILE": "",
+        "AGENT_GATEWAY_WEB_TLS_CLIENT_AUTH": "",
+    }
+    for key, value in service.items():
+        monkeypatch.setenv(key, value)
+    for name in ("bootstrap.env", ".env"):
+        path = tmp_path / name
+        path.write_text("".join(f"{key}=stale\n" for key in service), encoding="utf-8")
+        load_dotenv_runtime(path, override=True)
+        assert {key: os.environ[key] for key in service} == service

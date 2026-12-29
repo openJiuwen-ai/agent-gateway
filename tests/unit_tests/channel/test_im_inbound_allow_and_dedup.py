@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -287,8 +288,7 @@ async def test_dingtalk_replayed_message_id_is_ignored() -> None:
 
     channel = DingTalkChannel(DingTalkConfig(), RobotMessageRouter())
     handler = DingTalkHandler(channel)
-    delivered = []
-    handler._create_message_task = delivered.append
+    channel.handle_incoming_message = AsyncMock()
     payload = {
         "msgId": "ding-1",
         "msgtype": "text",
@@ -302,5 +302,8 @@ async def test_dingtalk_replayed_message_id_is_ignored() -> None:
 
     await handler.process(SimpleNamespace(data=dict(payload)))
     await handler.process(SimpleNamespace(data=dict(payload)))
+    await asyncio.gather(*tuple(channel._background_tasks))
 
-    assert [item.message_id for item in delivered] == ["ding-1"]
+    channel.handle_incoming_message.assert_awaited_once()
+    assert channel.handle_incoming_message.await_args.args[0].message_id == "ding-1"
+    assert not channel._background_tasks

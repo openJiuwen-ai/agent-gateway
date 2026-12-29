@@ -9,7 +9,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import yaml
@@ -30,8 +30,8 @@ from agent_gateway.channel_manager.web.app_web_handlers import (
 from agent_gateway.common.config_panel import config_set_handlers as _gw_config_set_handlers
 from agent_gateway.cron.controller import CronController
 from agent_gateway.heartbeat import HeartbeatServiceUnavailableError
-from agent_gateway.routing.agent_client import WebSocketAgentServerClient
 from agent_gateway.routing.keys import AgentRef, RoutingKey
+from agent_gateway.southbound.orchestration.static.client import build_static_client
 
 
 @pytest.fixture
@@ -99,6 +99,18 @@ class FakeWebChannel:
         self.cleared.append(session_id)
 
 
+def _ready_shared_client(send_request: AsyncMock | None = None) -> SimpleNamespace:
+    if send_request is None:
+        send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload={}))
+    return SimpleNamespace(
+        server_ready=True, agent_ready=True, shared_directory_layout=True, send_request=send_request,
+    )
+
+
+def _offline_local_client():
+    return build_static_client("ws://agentserver:18092", shared_directory_layout=True)
+
+
 def _bind(channel: FakeWebChannel | None = None, **kwargs) -> FakeWebChannel:
     channel = channel or FakeWebChannel()
     _register_web_handlers(WebHandlersBindParams(channel=channel, **kwargs))
@@ -120,11 +132,9 @@ async def test_multimodal_uses_existing_config_routing_and_preserves_payload(mon
     from e2a.constants import E2A_AUTH_SESSION_PARAM_KEY
 
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: enterprise)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     payload = {"code": "MM_CONFIRM_REQUIRED", "affected_tools": ["vision"]}
     send = AsyncMock(return_value=SimpleNamespace(ok=False, payload=payload))
-    monkeypatch.setattr(client, "send_request", send)
+    client = _ready_shared_client(send)
     proxy = AsyncMock(wraps=e2a_proxy.proxy_unary_request)
     monkeypatch.setattr(e2a_proxy, "proxy_unary_request", proxy)
     channel = _bind(agent_client=client)
@@ -270,10 +280,8 @@ async def test_personal_locale_with_client_routes_to_agent_server(monkeypatch, m
 
     monkeypatch.setattr(app_web_handlers, "get_config", fail_local)
     monkeypatch.setattr(app_web_handlers, "update_preferred_language_in_config", fail_local)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     send = AsyncMock(return_value=SimpleNamespace(ok=True, payload={"preferred_language": "en"}))
-    monkeypatch.setattr(client, "send_request", send, raising=False)
+    client = _ready_shared_client(send)
     channel = _bind(agent_client=client)
     await channel.methods[method](object(), "req", {"preferred_language": " EN "}, "sess", "user")
     envelope = send.await_args.args[0]
@@ -993,6 +1001,52 @@ async def test_web_disconnect_unregisters_physical_subscriptions() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "every"),
+    [
+        ("health_check.set_conf", "30"),
+        ("heartbeat.set_conf", "2.5"),
+        ("health_check.set_conf", float("nan")),
+        ("heartbeat.set_conf", float("inf")),
+        ("health_check.set_conf", True),
+        ("heartbeat.set_conf", []),
+        pytest.param("health_check.set_conf", 10**400, id="integer-overflow"),
+    ],
+)
+async def test_probe_rejects_invalid_interval_before_config_side_effects(monkeypatch, method, every):
+    service = FakeHeartbeatService()
+    write = Mock()
+    reload_config = AsyncMock()
+    monkeypatch.setattr(app_web_handlers, "update_health_check_in_config", write)
+    monkeypatch.setattr(app_web_handlers, "_clear_agent_config_cache", reload_config)
+    channel = _bind(heartbeat_service=service)
+
+    await channel.methods[method](object(), "bad", {"every": every, "target": "other"}, "session")
+
+    assert len(channel.responses) == 1
+    assert channel.responses[0]["ok"] is False
+    assert channel.responses[0]["code"] == "BAD_REQUEST"
+    assert service.config == {"every": 60.0, "target": "web"}
+    write.assert_not_called()
+    reload_config.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_probe_persists_fractional_interval(monkeypatch):
+    service = FakeHeartbeatService()
+    write = Mock()
+    monkeypatch.setattr(app_web_handlers, "update_health_check_in_config", write)
+    monkeypatch.setattr(app_web_handlers, "_clear_agent_config_cache", AsyncMock())
+    channel = _bind(heartbeat_service=service)
+
+    await channel.methods["heartbeat.set_conf"](object(), "ok", {"every": 2.5}, "session")
+
+    assert channel.responses[0]["ok"] is True
+    assert channel.responses[0]["payload"] == {"every": 2.5, "target": "web"}
+    write.assert_called_once_with({"every": 2.5, "target": "web"})
+
+
+@pytest.mark.asyncio
 async def test_heartbeat_web_methods_preserve_health_check_aliases_and_session() -> None:
     channel = FakeWebChannel()
     controller = FakeHeartbeatController()
@@ -1057,6 +1111,122 @@ async def test_heartbeat_web_reports_unavailable_and_missing_job_codes() -> None
     assert channel.responses[-1]["code"] == "NOT_FOUND"
     await channel.methods["heartbeat.job.meta"](object(), "meta-unavailable", {}, "session-current")
     assert channel.responses[-1]["code"] == "SERVICE_UNAVAILABLE"
+
+
+class _RecordingHeartbeatController:
+    """记录 heartbeat.job.* 调用；error 存在时每次调用都抛出。"""
+
+    def __init__(self, *, error: BaseException | None = None):
+        self.calls: list[tuple] = []
+        self.error = error
+
+    async def _call(self, name, *args, **kwargs):
+        self.calls.append((name, *args, kwargs))
+        if self.error is not None:
+            raise self.error
+        return {"job": {"id": "job-1"}, "jobs": []}
+
+    async def get_meta(self, **kwargs):
+        return await self._call("get_meta", **kwargs)
+
+    async def get_job(self, job_id, **kwargs):
+        return await self._call("get_job", job_id, **kwargs)
+
+    async def create_job(self, params, **kwargs):
+        return await self._call("create_job", params, **kwargs)
+
+    async def update_job(self, job_id, patch, **kwargs):
+        return await self._call("update_job", job_id, patch, **kwargs)
+
+    async def toggle_job(self, job_id, enabled, **kwargs):
+        return await self._call("toggle_job", job_id, enabled, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_web_job_writes_keep_request_user_id() -> None:
+    channel = FakeWebChannel()
+    controller = _RecordingHeartbeatController()
+    _bind(channel, heartbeat_controller=controller)
+    ws = SimpleNamespace(_gateway_user_id="conn-user")
+
+    await channel.methods["heartbeat.job.update"](
+        ws, "update-1", {"id": "job-1", "patch": {}}, "session-current"
+    )
+    await channel.methods["heartbeat.job.get"](ws, "get-1", {"id": "job-1"}, "session-current")
+
+    assert controller.calls[0][-1]["user_id"] == ""
+    assert controller.calls[1][-1]["user_id"] == ""
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_web_reports_enabled_type_before_missing_id() -> None:
+    channel = FakeWebChannel()
+    controller = _RecordingHeartbeatController()
+    _bind(channel, heartbeat_controller=controller)
+
+    await channel.methods["heartbeat.job.toggle"](
+        object(), "toggle-1", {"enabled": "yes"}, "session-current"
+    )
+
+    assert controller.calls == []
+    assert channel.responses[-1]["code"] == "BAD_REQUEST"
+    assert channel.responses[-1]["error"] == "enabled must be boolean"
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_web_propagates_unexpected_error_except_create() -> None:
+    channel = _bind(heartbeat_controller=_RecordingHeartbeatController(error=TypeError("boom")))
+
+    with pytest.raises(TypeError):
+        await channel.methods["heartbeat.job.update"](
+            object(), "update-1", {"id": "job-1", "patch": {}}, "session-current"
+        )
+
+    await channel.methods["heartbeat.job.create"](
+        object(), "create-1", {"name": "n"}, "session-current"
+    )
+    assert channel.responses[-1]["code"] == "INTERNAL_ERROR"
+    assert channel.responses[-1]["error"] == "boom"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "method", "result", "send_error"),
+    [
+        ("list", "list_jobs", {"jobs": []}, ValueError),
+        ("meta", "get_meta", {}, HeartbeatServiceUnavailableError),
+        ("get", "get_job", {"id": "job-1"}, KeyError),
+        ("get", "get_job", None, PermissionError),
+        ("create", "create_job", {}, ValueError),
+        ("create", "create_job", {}, TypeError),
+        ("update", "update_job", {}, PermissionError),
+        ("delete", "delete_job", {}, RuntimeError),
+        ("toggle", "toggle_job", {}, KeyError),
+        ("preview", "preview_job", {}, ValueError),
+        ("run_now", "run_now", {}, HeartbeatServiceUnavailableError),
+        ("cancel", "cancel_run", {}, KeyError),
+    ],
+)
+async def test_heartbeat_web_propagates_response_failure_without_retry(
+    action, method, result, send_error
+) -> None:
+    call = AsyncMock(return_value=result)
+    channel = _bind(heartbeat_controller=SimpleNamespace(**{method: call}))
+    failure = send_error("send failed")
+    channel.send_response = AsyncMock(side_effect=[failure, None])
+    params = {"id": "job-1", "enabled": True, "patch": {}}
+
+    with pytest.raises(send_error) as raised:
+        await channel.methods[f"heartbeat.job.{action}"](object(), "req-1", params, "sess-1")
+
+    assert raised.value is failure
+    call.assert_awaited_once()
+    channel.send_response.assert_awaited_once()
+    response = channel.send_response.await_args.kwargs
+    if result is None:
+        assert response == {"ok": False, "error": "job not found", "code": "NOT_FOUND"}
+    else:
+        assert response["ok"] is True
 
 
 @pytest.mark.asyncio
@@ -1163,7 +1333,7 @@ async def test_session_management_unavailable_without_server(
 ) -> None:
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: enterprise)
     clients = {
-        "legacy": WebSocketAgentServerClient(),
+        "legacy": _offline_local_client(),
         "remote": _OfflineRemoteAgentClient(),
         "missing": None,
     }
@@ -1179,16 +1349,16 @@ async def test_session_management_unavailable_without_server(
     "method, params, payload",
     [
         ("session.list", {"limit": 5, "offset": 2}, {"sessions": [], "total": 0}),
+        ("session.message.continue_queued", {"session_id": "target"}, {"accepted": True}),
+        ("session.plan_status", {"session_id": "target"}, {"plan_mode": True}),
         ("session.rename", {"session_id": "target", "title": "New title"}, {"title": "New title"}),
         ("session.pin", {"session_id": "target", "pinned": True}, {"pinned": True, "pin_order": 1}),
     ],
 )
 async def test_session_management_forwards_to_server(monkeypatch, enterprise, method, params, payload):
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: enterprise)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload=payload))
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     channel = _bind(agent_client=client)
     await channel.methods[method](object(), "req-session", params, "current", "user-42")
     send_request.assert_awaited_once()
@@ -1203,19 +1373,47 @@ async def test_session_management_forwards_to_server(monkeypatch, enterprise, me
     assert channel.responses[-1]["payload"] == payload
 
 
+@pytest.mark.parametrize("method", [
+    "project.info", "project.get_sessions", "project.get_cron_sessions",
+    "project.rename", "project.pin", "project.pinned_sessions",
+    "file.import_url", "media.discard", "document.formats",
+])
+async def test_web_unary_proxy_resolves_client_at_request_time(method):
+    ref = {}
+    channel = _bind(agent_client=ref)
+    send = AsyncMock(return_value=SimpleNamespace(ok=False, payload={"code": "NOT_FOUND", "error": "missing"}))
+    client = _ready_shared_client(send)
+    ref["value"] = client
+
+    await channel.methods[method](object(), "req", {"id": "target"}, "current", user_id="user-42")
+
+    send.assert_awaited_once()
+    envelope = send.call_args.args[0]
+    assert (envelope.method, envelope.session_id, envelope.user_id) == (method, "current", "user-42")
+    assert envelope.params == {"id": "target"}
+    assert channel.responses == [{"id": "req", "ok": False, "payload": None, "code": "NOT_FOUND", "error": "missing"}]
+
+
+@pytest.mark.parametrize("method, expected", [("project.info", {}), ("session.list", {"limit": 5})])
+async def test_web_unary_proxy_non_object_params(method, expected):
+    send = AsyncMock(return_value=SimpleNamespace(ok=True, payload={}))
+    client = _ready_shared_client(send)
+    channel = _bind(agent_client=client)
+    await channel.methods[method](object(), "req", [["limit", 5]], "current")
+    assert send.call_args.args[0].params == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["session.list", "session.rename", "session.pin"])
 @pytest.mark.parametrize("failure", ["server-error", "disconnect"])
 async def test_enterprise_session_management_preserves_e2a_failures(monkeypatch, method, failure):
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: True)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     send_request = AsyncMock(return_value=SimpleNamespace(
         ok=False, payload={"error": "session not found", "code": "NOT_FOUND"}
     ))
     if failure == "disconnect":
         send_request.side_effect = ConnectionError("disconnected")
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     channel = _bind(agent_client=client)
     await channel.methods[method](
         object(),
@@ -1229,6 +1427,80 @@ async def test_enterprise_session_management_preserves_e2a_failures(monkeypatch,
     assert response["ok"] is False
     assert response["code"] == ("NOT_FOUND" if failure == "server-error" else "SERVICE_UNAVAILABLE")
     assert response["error"] == ("session not found" if failure == "server-error" else "disconnected")
+
+
+class _CommitOnlyCronController:
+    """Cron facade stub: project removal only drives the serialized ``commit``."""
+
+    def __init__(self) -> None:
+        self.hidden: list[str] = []
+
+    async def hide_project_jobs(self, project_id, commit=None):
+        self.hidden.append(project_id)
+        if commit is not None:
+            await commit()
+        return {"stopped_cron_jobs": 2}
+
+
+def _bind_project_remove(monkeypatch: pytest.MonkeyPatch):
+    """Bind ``project.remove`` on a ready client that records the forwarded envelope."""
+    # A deployment may switch prewarming on; the sync task it starts is not under test.
+    monkeypatch.setattr("agent_gateway.runtime.agent_prewarm.prewarm_enabled_by_env", lambda: False)
+    send_request = AsyncMock(return_value=SimpleNamespace(
+        ok=True, payload={"project_id": "proj-1", "hidden": True}
+    ))
+    client = _ready_shared_client(send_request)
+    cron = _CommitOnlyCronController()
+    return send_request, cron, _bind(agent_client=client, cron_controller=cron)
+
+
+@pytest.mark.asyncio
+async def test_project_remove_carries_trusted_routing_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#8381: enterprise ``project.remove`` failed with "Agent routing identity is required".
+
+    The handler forwards through ``fetch_agent_unary`` inside the cron-safe
+    commit instead of ``proxy_unary_request``, so the trusted identity of the
+    Web connection has to be attached explicitly; business ``params`` are no
+    identity source.
+    """
+    from agent_gateway.southbound.orchestration.delegated.client import identity_from_envelope
+
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    send_request, cron, channel = _bind_project_remove(monkeypatch)
+    ws = SimpleNamespace(_web_routing={"user_id": "alice", "group_id": "group-1", "bot_id": "bot-1"})
+
+    await channel.methods["project.remove"](ws, "req-remove", {"project_id": "proj-1"}, "session-1", "alice")
+
+    assert cron.hidden == ["proj-1"]
+    send_request.assert_awaited_once()
+    envelope = send_request.call_args.args[0]
+    assert envelope.method == "project.remove"
+    assert envelope.params == {"project_id": "proj-1"}
+    assert identity_from_envelope(envelope) == (
+        "session-1", "group-1", "bot-1", envelope.request_id, "alice",
+    )
+    assert channel.responses[-1]["ok"] is True
+    assert channel.responses[-1]["payload"] == {
+        "project_id": "proj-1", "hidden": True, "stopped_cron_jobs": 2,
+    }
+
+
+@pytest.mark.asyncio
+async def test_project_remove_without_web_routing_invents_no_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Personal edition has no ``_web_routing``: the envelope keeps only the top-level user."""
+    from agent_gateway.extensions.runtime_management_extension.invoke_ids import routing_triple_from_envelope
+
+    monkeypatch.delenv("JIUWENSWARM_EDITION", raising=False)
+    send_request, cron, channel = _bind_project_remove(monkeypatch)
+
+    await channel.methods["project.remove"](object(), "req-remove", {"project_id": "proj-1"}, "session-1", "alice")
+
+    assert cron.hidden == ["proj-1"]
+    send_request.assert_awaited_once()
+    envelope = send_request.call_args.args[0]
+    assert envelope.params == {"project_id": "proj-1"}
+    assert routing_triple_from_envelope(envelope) == ("", "", "alice")
+    assert channel.responses[-1]["ok"] is True
 
 
 @pytest.mark.asyncio
@@ -1304,7 +1576,7 @@ async def test_cron_job_list_scopes_identity_by_edition(monkeypatch, edition, us
     manager.configs["feishu"] = {"apps": [{"app_id": "bot"}, {"app_id": "team-bot", "persistent_agent_id": "team"}]}
     client = (
         SimpleNamespace(auth_enabled=True)
-        if browser in {"verified", "iam-username"} else WebSocketAgentServerClient()
+        if browser in {"verified", "iam-username"} else _offline_local_client()
     )
     _bind(channel=channel, agent_client=client, channel_manager=manager, cron_controller=controller)
     remote_host = "remote.example.invalid"
@@ -1330,6 +1602,39 @@ async def test_cron_job_list_scopes_identity_by_edition(monkeypatch, edition, us
         return
     assert response["ok"] is True, response
     assert [item["id"] for item in response["payload"]["jobs"]] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["list", "meta", "create", "get", "update", "delete", "toggle", "preview", "run_now"])
+async def test_cron_job_checks_availability_before_params(action):
+    channel = _bind(cron_controller={"value": None})
+    await channel.methods[f"cron.job.{action}"](object(), "unavailable", None, None)
+    assert channel.responses == [{
+        "id": "unavailable", "ok": False, "payload": None, "error": "cron not available", "code": "INTERNAL_ERROR",
+    }]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["get", "update", "delete", "toggle", "preview", "run_now"])
+async def test_cron_job_validates_id_before_action_fields_and_ownership(action):
+    ref = {"value": None}
+    channel = _bind(cron_controller=ref)
+    handler = channel.methods[f"cron.job.{action}"]
+    lookup = AsyncMock(return_value=None)
+    ref["value"] = SimpleNamespace(get_job=lookup)
+
+    await handler(object(), "shape", [], None)
+    await handler(object(), "blank", {"id": "  ", "patch": 1, "enabled": 1}, None)
+    lookup.assert_not_awaited()
+    assert [(r["id"], r["code"], r["error"]) for r in channel.responses] == [
+        ("shape", "BAD_REQUEST", "params must be object"),
+        ("blank", "BAD_REQUEST", "id is required"),
+    ]
+
+    await handler(object(), "lookup", {"id": "  job-1  ", "enabled": False}, None, "owner")
+    lookup.assert_awaited_once_with("job-1", project_id=None, user_id="owner", group_id="", bot_id="")
+    assert len(channel.responses) == 3
+    assert channel.responses[-1]["code"] == "NOT_FOUND"
 
 
 @pytest.mark.asyncio
@@ -1476,6 +1781,50 @@ async def test_cron_create_with_project_asks_the_agent(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("old_id", "old_mode", "binding", "new_id", "new_mode"),
+    [
+        ("default", "work", {"project_id": "default", "work_mode": "work"}, "default", "work"),
+        ("default_code", "code", {"project_id": "default_code", "work_mode": "code"}, "default_code", "code"),
+        ("proj_1", "code", {"project_id": ""}, "default_code", "code"),
+        ("proj_1", "code", {"project_dir": "", "work_mode": None}, "default_code", "code"),
+        ("proj_1", "work", {"project_id": None}, "default", "work"),
+        ("proj_1", "code", {"project_dir": None, "work_mode": " "}, "default_code", "code"),
+        ("proj_1", "work", {"project_id": "", "work_mode": "code"}, "default_code", "code"),
+        ("proj_1", "work", {"project_id": "default_code"}, "default_code", "code"),
+        ("proj_1", "code", {"project_id": "default"}, "default", "work"),
+        ("proj_1", "work", {"project_id": "default_code", "work_mode": "work"}, "default_code", "code"),
+        ("proj_1", "code", {"project_id": "", "_agentos_project_binding_verified": True}, "default_code", "code"),
+    ],
+)
+async def test_cron_update_default_binding_without_agent(
+    monkeypatch, old_id, old_mode, binding, new_id, new_mode,
+) -> None:
+    """工作台回传默认项目或主动取消项目绑定，都应保存规范化的项目和工作模式。"""
+    monkeypatch.setattr(
+        "agent_gateway.routing.e2a_proxy.resolve_agent_cron_project_binding",
+        _fail_if_asked_agent_binding,
+    )
+    owner = {"user_id": "u1", "group_id": "g1", "bot_id": "b1"}
+    data = dict(owner, id="job-1", project_id=old_id, work_mode=old_mode, targets="web")
+    job = SimpleNamespace(**data, to_dict=lambda: dict(data))
+    store = SimpleNamespace(get_job=AsyncMock(return_value=job), update_job=AsyncMock(return_value=job))
+    scheduler = SimpleNamespace(project_execution_allowed=AsyncMock(return_value=True), reload=AsyncMock())
+    channel = _bind(cron_controller=CronController(store=store, scheduler=scheduler))
+
+    await channel.methods["cron.job.update"](
+        SimpleNamespace(_web_routing=owner), "req-1",
+        {"id": "job-1", "patch": {"name": "new", **binding}}, None, "u1",
+    )
+
+    assert channel.responses[-1]["ok"] is True, channel.responses[-1]
+    store.update_job.assert_awaited_once_with(
+        "job-1", {"name": "new", "project_id": new_id, "work_mode": new_mode},
+    )
+    scheduler.project_execution_allowed.assert_awaited_once_with(new_id, "u1", "g1", "b1")
+
+
+@pytest.mark.asyncio
 async def test_agentos_cron_update_project_fields_with_dict_job(monkeypatch) -> None:
     class _AgentOSClient:
         server_ready = True
@@ -1529,7 +1878,7 @@ async def test_path_set_reloads_config_and_resets_agent_browser_runtime(
 ) -> None:
     # 企业版 + legacy 共享目录：保留本地写回与 runtime 重启语义。
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: True)
-    agent_client = WebSocketAgentServerClient()
+    agent_client = _offline_local_client()
     saved_configs: list[dict] = []
     lifecycle_calls: list[tuple[str, object]] = []
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
@@ -1584,7 +1933,7 @@ async def test_path_set_refuses_jev_without_its_key_and_changes_nothing(
 ) -> None:
     # 企业版 + legacy 共享目录：本地校验 hybrid 模式缺 key 时拒绝写回。
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: True)
-    agent_client = WebSocketAgentServerClient()
+    agent_client = _offline_local_client()
     writes: list[object] = []
     monkeypatch.delenv("TEST_JEV_UI_KEY", raising=False)
     monkeypatch.setattr(app_web_handlers, "update_browser_in_config", writes.append)
@@ -1647,8 +1996,6 @@ async def test_personal_legacy_path_get_proxies_to_agent_server(monkeypatch) -> 
     # AgentServer——config.save_all 已写 AgentServer 侧环境，读取跟随同一侧
     # 才能看到已保存的 Jev key（修复保存成功后显示"未配置"）。
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: False)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     payload = {
         "chrome_path": "/usr/bin/chromium",
         "headless": False,
@@ -1656,7 +2003,7 @@ async def test_personal_legacy_path_get_proxies_to_agent_server(monkeypatch) -> 
         "jev_key_configured": True,
     }
     send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload=payload))
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     channel = _bind(agent_client=client)
     await channel.methods["path.get"](object(), "req-path-get", {}, "sess-1")
     send_request.assert_awaited_once()
@@ -1672,11 +2019,9 @@ async def test_personal_legacy_path_set_proxies_to_agent_server(monkeypatch) -> 
     # on_done 维护回调（清 AgentServer config 缓存、重启浏览器 runtime）
     # 仍随成功响应触发。
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: False)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     payload = {"chrome_path": "/usr/bin/chromium", "headless": False, "jev_key_configured": True}
     send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload=payload))
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     cache_clear = AsyncMock()
     runtime_restart = AsyncMock()
     monkeypatch.setattr(app_web_handlers, "_clear_agent_config_cache", cache_clear)
@@ -1745,7 +2090,7 @@ async def test_personal_unready_legacy_client_contract(monkeypatch) -> None:
     # - release/0.1.0：基线早于该契约，未 ready 一律视为不可用 →
     #   SERVICE_UNAVAILABLE。两侧都与 config.* 的处理一致。
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: False)
-    client = WebSocketAgentServerClient()  # 未 _apply_connection_ack，server_ready=False
+    client = _offline_local_client()
     assert client.server_ready is False
     has_reconnect_contract = hasattr(type(client), "can_reconnect")
     if has_reconnect_contract:
@@ -1870,10 +2215,8 @@ async def test_enterprise_e2a_models_list_uses_gateway_manager_catalog(monkeypat
         "agent_gateway.enterprise.config.effective.loader.load_effective_enterprise_config",
         _fake_load,
     )
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     send_request = AsyncMock()
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     channel = _bind(agent_client=client)
     await channel.methods["models.list"](object(), "req-ent-e2a-models", {}, "session-1")
     resp = channel.responses[-1]
@@ -1933,10 +2276,8 @@ async def test_enterprise_e2a_models_list_manager_failure_does_not_fall_back(mon
         "agent_gateway.enterprise.config.effective.loader.load_effective_enterprise_config",
         _broken_load,
     )
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload={"models": []}))
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     channel = _bind(agent_client=client)
     await channel.methods["models.list"](object(), "req-ent-e2a-fail", {}, "session-1")
     resp = channel.responses[-1]
@@ -1957,10 +2298,8 @@ async def test_enterprise_e2a_models_list_unready_or_empty_catalog_errors(monkey
     from agent_gateway.enterprise.config.effective.schemas import TemplateRefSlot
 
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: True)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload={"models": []}))
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     channel = _bind(agent_client=client)
 
     async def _none_load(_request, _slots):
@@ -1985,15 +2324,13 @@ async def test_enterprise_e2a_models_list_unready_or_empty_catalog_errors(monkey
 @pytest.mark.asyncio
 async def test_personal_legacy_models_list_still_proxies_to_agent_server(monkeypatch) -> None:
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: False)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     payload = {
         "model_source": "agent_server",
         "active_model": "personal-from-yaml",
         "models": [{"model_name": "personal-from-yaml"}],
     }
     send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload=payload))
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     channel = _bind(agent_client=client)
     await channel.methods["models.list"](object(), "req-personal", {}, "session-1")
     send_request.assert_awaited_once()
@@ -2007,11 +2344,9 @@ async def test_personal_legacy_models_list_still_proxies_to_agent_server(monkeyp
 @pytest.mark.asyncio
 async def test_personal_legacy_memory_forbidden_get_proxies_to_agent_server(monkeypatch) -> None:
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: False)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     payload = {"enabled": True, "patterns": ["secret"], "description": {"zh": "x"}}
     send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload=payload))
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     channel = _bind(agent_client=client)
     await channel.methods["memory.forbidden.get"](object(), "req-memory-get", {}, "session-1")
     send_request.assert_awaited_once()
@@ -2023,11 +2358,9 @@ async def test_personal_legacy_memory_forbidden_get_proxies_to_agent_server(monk
 @pytest.mark.asyncio
 async def test_personal_legacy_memory_forbidden_set_proxies_to_agent_server(monkeypatch) -> None:
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: False)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     payload = {"ok": True}
     send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload=payload))
-    monkeypatch.setattr(client, "send_request", send_request)
+    client = _ready_shared_client(send_request)
     channel = _bind(agent_client=client)
     params = {"enabled": True, "patterns": ["secret"]}
     await channel.methods["memory.forbidden.set"](
@@ -2072,8 +2405,7 @@ async def test_models_delete_forwards_without_reference_gate(monkeypatch) -> Non
     from agent_gateway.routing import e2a_proxy
 
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: False)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
+    client = _ready_shared_client()
     fetch = AsyncMock()
     proxy = AsyncMock()
     monkeypatch.setattr(e2a_proxy, "fetch_agent_unary", fetch)
@@ -2094,8 +2426,7 @@ async def test_models_delete_forwards_without_reference_gate(monkeypatch) -> Non
 async def test_hooks_list_degrades_when_agent_is_unavailable(monkeypatch) -> None:
     from agent_gateway.routing import e2a_proxy
 
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
+    client = _ready_shared_client()
     fetch = AsyncMock(return_value=(False, {"error": "down"}))
     monkeypatch.setattr(e2a_proxy, "fetch_agent_unary", fetch)
     channel = _bind(agent_client=client)
@@ -2104,6 +2435,8 @@ async def test_hooks_list_degrades_when_agent_is_unavailable(monkeypatch) -> Non
         object(), "hooks-degraded", {}, "session-1", "user-1",
     )
 
+    assert fetch.await_args.kwargs["agent_client"] is client
+    assert fetch.await_args.kwargs["user_id"] == "user-1"
     payload = channel.responses[-1]["payload"]
     assert payload["degraded"] is True
     assert payload["source"] == "gateway"
@@ -2114,16 +2447,19 @@ async def test_hooks_list_degrades_when_agent_is_unavailable(monkeypatch) -> Non
 async def test_hooks_list_degrades_on_non_dict_agent_payload(monkeypatch) -> None:
     from agent_gateway.routing import e2a_proxy
 
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
+    client = _ready_shared_client()
     fetch = AsyncMock(return_value=(True, "not-a-dict"))
     monkeypatch.setattr(e2a_proxy, "fetch_agent_unary", fetch)
-    channel = _bind(agent_client=client)
+    client_ref = {}
+    channel = _bind(agent_client=client_ref)
+    client_ref["value"] = client
 
     await channel.methods["hooks.list"](
-        object(), "hooks-bad-payload", {}, "session-1", "user-1",
+        SimpleNamespace(_gateway_user_id="tui-only"), "hooks-bad-payload", {}, "session-1",
     )
 
+    assert fetch.await_args.kwargs["agent_client"] is client
+    assert fetch.await_args.kwargs["user_id"] is None
     payload = channel.responses[-1]["payload"]
     assert payload["degraded"] is True
     assert payload["source"] == "gateway"
@@ -2136,8 +2472,7 @@ async def test_models_delete_uses_connection_auth_session(monkeypatch) -> None:
     from agent_gateway.routing import e2a_proxy
 
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: False)
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
+    client = _ready_shared_client()
     proxy = AsyncMock()
     monkeypatch.setattr(e2a_proxy, "proxy_unary_request", proxy)
     channel = _bind(agent_client=client)
@@ -2157,11 +2492,6 @@ async def test_models_delete_uses_connection_auth_session(monkeypatch) -> None:
         "model_id": "mdl_test",
         E2A_AUTH_SESSION_PARAM_KEY: "trusted-session",
     }
-
-
-class FakeUpdaterService:
-    def get_runtime_config(self):
-        return {"release_api_type": "gitcode", "release_api_url": ""}
 
 
 @pytest.fixture
@@ -2250,21 +2580,6 @@ async def test_openai_account_models_list_returns_refreshed_auth_status(
             "base_url": "https://chatgpt.com/backend-api/codex",
         },
     }
-
-
-@pytest.mark.asyncio
-async def test_updater_reset_source_registered_and_restores_defaults(monkeypatch):
-    captured: dict[str, object] = {}
-
-    def fake_update_updater_in_config(updates):
-        captured.update(updates)
-
-    monkeypatch.setattr(app_web_handlers, "update_updater_in_config", fake_update_updater_in_config)
-    channel = _bind(updater_service=FakeUpdaterService())
-    await channel.methods["updater.reset_source"](object(), "req-reset", {}, "sess-1")
-    assert channel.responses[-1]["ok"] is True
-    assert channel.responses[-1]["payload"] == {"release_api_type": "gitcode", "release_api_url": ""}
-    assert captured == app_web_handlers.DEFAULT_SOURCE_CONFIG
 
 
 @pytest.mark.asyncio
@@ -2364,6 +2679,45 @@ async def test_config_save_handlers_respond_before_agent_reload_finishes(monkeyp
         agent_client.release_reload.set()
         await task
         await asyncio.wait_for(agent_client.reload_finished.wait(), timeout=0.5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["health_check.set_conf", "project.create", "project.remove", "project.restore"])
+async def test_web_maintenance_task_is_retained_until_completion(monkeypatch, method):
+    monkeypatch.setattr("agent_gateway.runtime.agent_prewarm.prewarm_enabled_by_env", lambda: True)
+    monkeypatch.setattr(app_web_handlers, "update_health_check_in_config", lambda payload: None)
+    started = asyncio.get_running_loop().create_future()
+    release = asyncio.Event()
+
+    async def send_request(envelope):
+        if envelope.method in (ReqMethod.AGENT_RELOAD_CONFIG.value, ReqMethod.AGENT_PREWARM_SYNC.value):
+            started.set_result((asyncio.current_task(), envelope))
+            await release.wait()
+        return SimpleNamespace(ok=True, payload={"project_id": "p1"})
+
+    channel = _bind(
+        agent_client=_ready_shared_client(AsyncMock(side_effect=send_request)),
+        heartbeat_service=FakeHeartbeatService(),
+        cron_controller=_CommitOnlyCronController(),
+        channel_manager=SimpleNamespace(enabled_channels=["web", "acp", "tui", "web", "a2a"]),
+    )
+    is_project = method.startswith("project.")
+    params = {"project_id": "p1"} if is_project else {"every": 30, "target": "web"}
+    async with asyncio.timeout(2):
+        await channel.methods[method](object(), "req-maintenance", params, "session")
+        task, request = await started
+        try:
+            assert channel.responses[-1]["ok"] is True
+            assert task in app_web_handlers._PENDING_BACKGROUND_TASKS
+            if is_project:
+                assert request.method == ReqMethod.AGENT_PREWARM_SYNC.value
+                assert request.params == {"enabled_channels": ["tui", "web"]}
+            else:
+                assert request.method == ReqMethod.AGENT_RELOAD_CONFIG.value
+        finally:
+            release.set()
+            await task
+        assert task not in app_web_handlers._PENDING_BACKGROUND_TASKS
 
 
 @pytest.mark.asyncio
@@ -2489,17 +2843,10 @@ async def test_external_cli_prune_path_histories_drops_only_confirmed_misses(mon
     assert channel.responses[-1]["code"] == "BAD_REQUEST"
 
 
-def _legacy_agent_client(monkeypatch):
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
-    send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload={}))
-    monkeypatch.setattr(client, "send_request", send_request)
-    return client, send_request
-
-
 @pytest.mark.asyncio
 async def test_config_save_all_nested_shape_triggers_install_gate(monkeypatch):
-    client, send_request = _legacy_agent_client(monkeypatch)
+    client = _ready_shared_client()
+    send_request = client.send_request
     monkeypatch.setattr(
         app_web_handlers,
         "_ensure_codex_dependency_available_or_start_install",
@@ -2524,7 +2871,8 @@ async def test_config_save_all_nested_shape_triggers_install_gate(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_install_gate_team_collision_top_level_wins(monkeypatch):
-    client, send_request = _legacy_agent_client(monkeypatch)
+    client = _ready_shared_client()
+    send_request = client.send_request
     ensure_calls: list[None] = []
     monkeypatch.setattr(
         app_web_handlers,
@@ -2555,7 +2903,8 @@ async def test_install_gate_team_collision_top_level_wins(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_config_set_starts_codex_dependency_install_without_saving_codex(monkeypatch):
-    client, send_request = _legacy_agent_client(monkeypatch)
+    client = _ready_shared_client()
+    send_request = client.send_request
     monkeypatch.setattr(
         app_web_handlers,
         "_ensure_codex_dependency_available_or_start_install",
@@ -2579,7 +2928,8 @@ async def test_config_set_starts_codex_dependency_install_without_saving_codex(m
 
 @pytest.mark.asyncio
 async def test_config_set_saves_claude_while_codex_dependency_is_installing(monkeypatch):
-    client, send_request = _legacy_agent_client(monkeypatch)
+    client = _ready_shared_client()
+    send_request = client.send_request
     monkeypatch.setattr(
         app_web_handlers,
         "_ensure_codex_dependency_available_or_start_install",
@@ -3064,6 +3414,26 @@ def test_web_forwards_mainline_group_session_asset_and_mode_methods(method):
     assert method in app_web_handlers._FORWARD_NO_LOCAL_HANDLER_METHODS
 
 
+def test_web_forward_and_no_local_exceptions_keep_external_cli_local():
+    from agent_gateway.channel_manager.web.req_method_routing import ROUTE_LOCAL, route_req_method
+
+    forward = app_web_handlers._FORWARD_REQ_METHODS
+    no_local = app_web_handlers._FORWARD_NO_LOCAL_HANDLER_METHODS
+    assert forward - no_local == {
+        "chat.send", "chat.interrupt", "chat.resume", "chat.user_answer", "chat.swarmflow_reply", "history.get",
+        "schedule.check_config", "schedule.update_config", "schedule.create", "schedule.run", "schedule.list",
+        "schedule.status", "schedule.logs", "schedule.cancel", "schedule.delete",
+        "issue.watch_once", "issue.state.list", "issue.matrix", "issue.delete",
+    }
+    external_cli = {"external_cli.detect", "external_cli.codex_install_status"}
+    assert no_local - forward == external_cli
+    channel = _bind()
+    for method in external_cli:
+        assert route_req_method(
+            method, forward_methods=forward, local_methods=channel.methods.keys(), forward_unknown=True,
+        ) == ROUTE_LOCAL
+
+
 def test_employee_artifact_list_is_forwarded_to_agent_server():
     method = "jiuwenmate.artifact.list"
     channel = _bind()
@@ -3287,6 +3657,19 @@ def test_normalize_xiaoyi_conf_apps_empty_list():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["telegram", "whatsapp", "discord", "slack", "wecom", "wechat"])
+async def test_channel_get_conf_reads_registered_platform(platform):
+    cm = FakeChannelManager()
+    cm.configs[platform] = {"enabled": True}
+    channel = _bind(channel_manager=cm)
+
+    await channel.methods[f"channel.{platform}.get_conf"](object(), "req-1", {}, "sess-1")
+
+    assert channel.responses[-1]["ok"] is True
+    assert channel.responses[-1]["payload"] == {"config": {"enabled": True}}
+
+
+@pytest.mark.asyncio
 async def test_channel_feishu_get_conf_normalizes(monkeypatch):
     cm = FakeChannelManager()
     cm.configs["feishu"] = {"app_id": "old_id", "app_secret": "old_secret"}
@@ -3480,11 +3863,51 @@ def test_validate_wechat_numeric_params_accepts_valid(params):
 
 
 @pytest.mark.asyncio
-async def test_channel_wechat_set_conf_rejects_invalid_numeric():
+@pytest.mark.parametrize("platform", ["telegram", "whatsapp", "discord", "slack", "wecom", "wechat"])
+async def test_channel_set_conf_updates_registered_platform(monkeypatch, platform):
+    cm = FakeChannelManager()
+    client = object()
+    persist = Mock()
+    clear_cache = AsyncMock()
+    schedule = Mock()
+    monkeypatch.setattr(app_web_handlers, "update_channel_in_config", persist)
+    monkeypatch.setattr(app_web_handlers, "_clear_agent_config_cache", clear_cache)
+    monkeypatch.setattr(app_web_handlers, "schedule_channel_config", schedule)
+    channel = _bind(channel_manager=cm, agent_client=client)
+    params = {"enabled": True}
+
+    await channel.methods[f"channel.{platform}.set_conf"](object(), "req-1", params, "sess-1")
+
+    assert cm.configs == {platform: params}
+    persist.assert_called_once_with(platform, params)
+    clear_cache.assert_awaited_once_with(client)
+    schedule.assert_called_once_with(client, platform, params)
+    assert channel.responses[-1]["ok"] is True
+    assert channel.responses[-1]["payload"] == {"config": params}
+
+
+@pytest.mark.asyncio
+async def test_channel_slack_set_conf_still_schedules_on_persist_failure(monkeypatch, caplog):
+    monkeypatch.setattr(app_web_handlers, "update_channel_in_config", Mock(side_effect=OSError("read only")))
+    schedule = Mock()
+    monkeypatch.setattr(app_web_handlers, "schedule_channel_config", schedule)
+    channel = _bind(channel_manager=FakeChannelManager())
+    params = {"enabled": True}
+
+    await channel.methods["channel.slack.set_conf"](object(), "req-1", params, "sess-1")
+
+    assert "[channel.slack.set_conf] failed to persist config.yaml: read only" in caplog.messages
+    schedule.assert_called_once_with(None, "slack", params)
+    assert channel.responses[-1]["ok"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [-1, "2.5", pytest.param(10**400, id="integer-overflow")])
+async def test_channel_wechat_set_conf_rejects_invalid_numeric(value):
     cm = FakeChannelManager()
     channel = _bind(channel_manager=cm)
     await channel.methods["channel.wechat.set_conf"](
-        object(), "req-bad", {"enabled": True, "backoff_base_sec": -1}, "sess-1"
+        object(), "req-bad", {"enabled": True, "backoff_base_sec": value}, "sess-1"
     )
     assert channel.responses[-1]["ok"] is False
     assert channel.responses[-1]["code"] == "BAD_REQUEST"
@@ -3622,6 +4045,96 @@ async def test_document_upload_uses_e2a_for_remote_enterprise_client(monkeypatch
         channel_id="web",
         session_id="session-a",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata", [{"filename": "report.txt"}, {"type": None, "name": "report.txt"}])
+async def test_document_persist_pre_uploads_oversized_untyped_media(monkeypatch, metadata):
+    monkeypatch.setattr("agent_gateway.routing.agent_http_bridge.E2A_PAYLOAD_MAX_BYTES", 5)
+    send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload={"path": "/uploads/report.txt"}))
+    client = _ready_shared_client(send_request)
+    channel = _bind(agent_client=client)
+    item = {**metadata, "base64Data": base64.b64encode(b"report").decode("ascii")}
+
+    await channel.methods["document.persist"](object(), "save", {"media_items": [item]}, "session")
+
+    requests = [call.args[0] for call in send_request.await_args_list]
+    assert [req.method for req in requests] == ["file.upload_chunk", "document.persist"]
+    chunk, persist = requests
+    assert chunk.params["target_rel_path"] == "agent/sessions/session/uploads/report.txt"
+    assert chunk.params["data"] == item["base64Data"]
+    saved, = persist.params["media_items"]
+    assert saved["_persisted"] is True
+    assert saved["path"] == "/uploads/report.txt"
+    assert "base64Data" not in saved and "base64_data" not in saved
+
+
+@pytest.mark.asyncio
+async def test_document_pre_upload_budgets_only_supported_untyped_media(monkeypatch):
+    # After {} there is room for one byte, consumed by the path-only document.
+    monkeypatch.setattr("agent_gateway.routing.agent_http_bridge.E2A_PAYLOAD_MAX_BYTES", 3)
+    upload = AsyncMock(return_value={"_persisted": True})
+    monkeypatch.setattr(app_web_handlers, "_upload_document_item_via_http", upload)
+    media = [
+        {"filename": "blocked.EXE ", "name": "allowed.txt", "base64Data": "YQ=="},
+        {"type": "image", "filename": "photo.png", "base64Data": "YQ=="},
+        {"base64Data": "YQ=="},
+        {"path": "folder/report.txt", "base64Data": "YQ=="},
+        {"type": "document", "base64Data": "Yg=="},
+    ]
+    result = await app_web_handlers._pre_persist_large_documents(
+        {"media_items": media}, session_id="session", agent_client=None, user_id=None,
+    )
+
+    assert result["media_items"] == [*media[:-1], upload.return_value]
+    upload.assert_awaited_once_with(media[-1], b"b", index=4, session_id="session", agent_client=None, user_id=None)
+
+
+@pytest.mark.asyncio
+async def test_document_pre_upload_shares_budget_across_lists(monkeypatch):
+    # Two bytes for {}, then three inline bytes across documents and media_items.
+    monkeypatch.setattr("agent_gateway.routing.agent_http_bridge.E2A_PAYLOAD_MAX_BYTES", 5)
+    saved = {"_persisted": True, "path": "saved"}
+    upload = AsyncMock(side_effect=[None, saved])
+    monkeypatch.setattr(app_web_handlers, "_upload_document_item_via_http", upload)
+    documents = [{"base64_data": "data:text/plain;base64,YWI="}, {"base64Data": "Y2Q="}]
+    media = [
+        None,
+        {"type": "image", "base64Data": "Y2Q="},
+        {"type": "document", "base64Data": "!YQ=="},
+        {"type": "document", "base64Data": "ZQ=="},
+        {"type": "document", "base64_data": "Zg=="},
+    ]
+    params = {"documents": documents, "media_items": media}
+    result = await app_web_handlers._pre_persist_large_documents(
+        params, session_id="session", agent_client=None, user_id="user",
+    )
+
+    assert result is params
+    assert result["documents"] == documents
+    assert result["documents"][1] is documents[1]
+    assert result["media_items"] == [*media[:-1], saved]
+    assert result["media_items"] is not media
+    assert [(call.args[1], call.kwargs["index"]) for call in upload.await_args_list] == [(b"cd", 1), (b"f", 4)]
+
+
+@pytest.mark.asyncio
+async def test_image_pre_upload_counts_documents_as_overhead(monkeypatch):
+    monkeypatch.setattr("agent_gateway.routing.agent_http_bridge.E2A_PAYLOAD_MAX_BYTES", 10)
+    upload = AsyncMock(return_value={"_persisted": True})
+    monkeypatch.setattr(app_web_handlers, "_upload_media_item_via_http", upload)
+    document = {"type": "document", "base64Data": "YQ=="}
+    image = {"type": "image", "base64_data": "data:image/png;base64,Yg=="}
+    documents = [document]
+    params = {"documents": documents, "media_items": [document, image]}
+    result = await app_web_handlers._pre_persist_large_media(
+        params, session_id="session", agent_client=None, user_id="user",
+    )
+
+    assert result is params
+    assert result["documents"] is documents
+    assert result["media_items"] == [document, upload.return_value]
+    upload.assert_awaited_once_with(image, b"b", index=1, session_id="session", agent_client=None, user_id="user")
 
 
 @pytest.mark.asyncio
@@ -3910,7 +4423,7 @@ async def test_cron_live_uses_routed_metadata_for_normal_web_session_ids(monkeyp
 @pytest.mark.asyncio
 async def test_run_notification_subscription_works_without_session_and_isolates_tenants(monkeypatch):
     from agent_gateway.common.cron_events import cron_notification_scope
-    from agent_gateway.cron import live_bus
+    from agent_gateway.cron.delivery import live_bus
 
     monkeypatch.setattr(live_bus, "_redis_client", lambda: None)
     bus = live_bus.CronLiveBus()
@@ -4030,14 +4543,12 @@ async def test_task_asr_rejects_invalid_config_protocol(monkeypatch, payload):
 
 
 @pytest.mark.asyncio
-async def test_memory_portal_open_forwards_to_agentserver_with_trusted_connection_identity(monkeypatch):
+async def test_memory_portal_open_forwards_to_agentserver_with_trusted_connection_identity():
     from e2a.constants import E2A_AUTH_SESSION_PARAM_KEY
 
-    client = WebSocketAgentServerClient()
-    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     payload = {"status": "ready", "mode": "sdk", "url": "http://127.0.0.1:12345/portal/#access=synthetic"}
     send = AsyncMock(return_value=SimpleNamespace(ok=True, payload=payload))
-    monkeypatch.setattr(client, "send_request", send)
+    client = _ready_shared_client(send)
     channel = _bind(agent_client=client)
     ws = SimpleNamespace(_jiuwen_auth_session="authenticated-session")
     await channel.methods["memory.portal.open"](

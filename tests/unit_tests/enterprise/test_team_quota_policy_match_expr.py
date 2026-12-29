@@ -21,6 +21,7 @@ except ModuleNotFoundError:  # pragma: no cover
     _expr.validate_match_expr = lambda *_a, **_k: None  # type: ignore[attr-defined]
     sys.modules["agent_gateway.config.enterprise.expressions"] = _expr
 
+from agent_gateway.enterprise import team_quota_selection  # noqa: E402
 from agent_gateway.enterprise.team import quota_policy  # noqa: E402
 from agent_gateway.enterprise.team.quota_policy import OwnerIdentity  # noqa: E402
 
@@ -31,7 +32,7 @@ class TestInvalidMatchExprFallback:
         def _boom(_expr, _ident):
             raise ValueError("malformed match expression")
 
-        monkeypatch.setattr(quota_policy, "matches", _boom)
+        monkeypatch.setattr(team_quota_selection, "matches", _boom)
         limits = quota_policy._select_limits(
             [
                 {
@@ -48,7 +49,7 @@ class TestInvalidMatchExprFallback:
 
     @staticmethod
     def test_matching_expression_is_used(monkeypatch):
-        monkeypatch.setattr(quota_policy, "matches", lambda _expr, _ident: True)
+        monkeypatch.setattr(team_quota_selection, "matches", lambda _expr, _ident: True)
         limits = quota_policy._select_limits(
             [
                 {
@@ -74,7 +75,7 @@ class TestUserPolicyZFallback:
 
     @staticmethod
     def test_select_limits_surfaces_user_policy_z(monkeypatch):
-        monkeypatch.setattr(quota_policy, "matches", lambda _expr, _ident: True)
+        monkeypatch.setattr(team_quota_selection, "matches", lambda _expr, _ident: True)
         limits = quota_policy._select_limits(
             [
                 {
@@ -94,7 +95,7 @@ class TestUserPolicyZFallback:
     @staticmethod
     def test_select_limits_skips_bot_scoped_z(monkeypatch):
         """An agent-scoped (bot_id) policy must not widen its Z into an org cap."""
-        monkeypatch.setattr(quota_policy, "matches", lambda _expr, _ident: True)
+        monkeypatch.setattr(team_quota_selection, "matches", lambda _expr, _ident: True)
         limits = quota_policy._select_limits(
             [
                 {
@@ -109,11 +110,13 @@ class TestUserPolicyZFallback:
             OwnerIdentity(user_id="u1", group_id="g1", bot_id="b1"),
         )
         assert limits.max_teams_per_user == 3
-        assert limits.max_teams_per_org == 0
+        # Bot-scoped Z does not widen into an org cap: the field keeps its
+        # default (unlimited sentinel INT32_MAX), not the bot policy's Z.
+        assert limits.max_teams_per_org == team_quota_selection.INT32_MAX
 
     @staticmethod
     def test_limits_for_rows_falls_back_to_user_policy_z(monkeypatch):
-        monkeypatch.setattr(quota_policy, "matches", lambda _expr, _ident: True)
+        monkeypatch.setattr(team_quota_selection, "matches", lambda _expr, _ident: True)
 
         class _Store(quota_policy.TeamQuotaPolicyStore):
             pass
@@ -139,12 +142,13 @@ class TestUserPolicyZFallback:
 
     @staticmethod
     def test_explicit_org_zero_is_honored_not_tightened(monkeypatch):
-        """An org-scoped policy that explicitly sets Z=0 stays unlimited.
+        """An org-scoped policy that explicitly sets Z=0 (legacy no-cap) stays unlimited.
 
-        The fallback must not tighten an explicit "no org cap" (Z=0) to the
-        user-policy Z. Only a missing org-scoped policy triggers the fallback.
+        The fallback must not tighten an explicit "no org cap" (legacy Z=0,
+        read-normalized to INT32_MAX) to the user-policy Z. Only a missing
+        org-scoped policy triggers the fallback.
         """
-        monkeypatch.setattr(quota_policy, "matches", lambda _expr, _ident: True)
+        monkeypatch.setattr(team_quota_selection, "matches", lambda _expr, _ident: True)
 
         class _Store(quota_policy.TeamQuotaPolicyStore):
             pass
@@ -176,4 +180,5 @@ class TestUserPolicyZFallback:
             rows, OwnerIdentity(user_id="u1", group_id="g1", bot_id="b1")
         )
         assert limits.max_teams_per_user == 3
-        assert limits.max_teams_per_org == 0
+        # Legacy Z=0 row is read-normalized to the unlimited sentinel.
+        assert limits.max_teams_per_org == team_quota_selection.INT32_MAX

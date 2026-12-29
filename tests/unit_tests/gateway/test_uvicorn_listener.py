@@ -228,14 +228,15 @@ async def test_stop_bounds_a_framework_task_that_never_shuts_down(
     from agent_gateway.transport.uvicorn_listener import UvicornListener
 
     monkeypatch.setattr(uvicorn_listener, "_STOP_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(uvicorn_listener, "_CANCEL_TIMEOUT_SECONDS", 0.05)
     listener = UvicornListener(FastAPI(), host="127.0.0.1", port=0, ws_per_message_deflate=False)
     task = asyncio.create_task(asyncio.Event().wait())
     listener._task = task
     listener._server = SimpleNamespace(
         should_exit=True,
-        started=True,
-        bound_addresses=(("127.0.0.1", 19000),),
-        servers=[],
+        # Uvicorn has no servers attribute until the first bind succeeds.
+        started=False,
+        bound_addresses=(),
     )
 
     started = time.monotonic()

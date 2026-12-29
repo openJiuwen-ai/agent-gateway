@@ -30,6 +30,10 @@ logger = logging.getLogger(__name__)
 # 同一 session 的 fan_out 回退告警最小间隔（秒），见 _should_warn_fanout_fallback。
 _FANOUT_FALLBACK_LOG_INTERVAL_SECONDS = 60.0
 
+# 停机等待已登记回调任务退出的上限（秒）。超时后保留未结束任务的登记并继续停机流程，
+# 避免不响应取消的外部回调把 stop_dispatch() 永久挂起。
+_BACKGROUND_TASK_DRAIN_TIMEOUT_SECONDS = 5.0
+
 # 持久结果/思考提示的统一响应契约字段。
 _RESPONSE_OUTCOME = "outcome"
 _RESPONSE_ERROR_CODE = "error_code"
@@ -161,6 +165,8 @@ class ChannelManager(ABC):
         self._next_channel_order = 0
         self._dispatch_task: asyncio.Task | None = None
         self._running = False
+        self._background_tasks: set[asyncio.Task] = set()
+        self._callbacks_stopped = False
         # 统一管理 Channel 相关配置（例如 FeishuChannel / XiaoyiChannel 等）。
         # 默认仅在网关侧使用；其他简单用法可以忽略该字段。
         self._config: dict[str, Any] = dict(config or {})
@@ -593,6 +599,12 @@ class ChannelManager(ABC):
         注意: 回调本身保持同步签名，避免旧 Channel 调用方（如飞书 webhook）
         产生 "coroutine was never awaited" 错误。
         """
+        if self._callbacks_stopped:
+            logger.info(
+                "[ChannelManager] 已停止接收回调，丢弃入站消息: id=%s channel_id=%s",
+                msg.id, msg.channel_id,
+            )
+            return
         # feishu_create_time 为飞书服务端在消息创建（用户发送）时刻打的毫秒时间戳，
         # 与本行日志时间（我方收到回调时刻）的差值即"飞书侧创建→我方收到"的投递延迟，
         # 用于排查飞书延迟补推旧消息造成的幽灵 /join、重复通知等问题。
@@ -606,7 +618,10 @@ class ChannelManager(ABC):
             logger.info(f"[ChannelManager] Channel: {msg.channel_id} closed, cancel this user message.")
             return
 
-        asyncio.create_task(self._message_handler.handle_message(msg))
+        self._spawn_background_task(
+            self._message_handler.handle_message(msg),
+            name="channel-inbound-message",
+        )
 
     async def _reject_inbound_busy(
         self, msg: "Message", reject: Callable[..., Any],
@@ -644,13 +659,22 @@ class ChannelManager(ABC):
 
     def register_channel_by_key(self, key: ChannelKey, channel: "BaseChannel") -> None:
         """按显式 ChannelKey 注册 Channel 并接线默认入站回调。"""
+        self._register_channel_entry(key, channel, self._on_channel_message)
+        logger.info("[ChannelManager] 已注册 Channel: channel_id=%s, 当前共 %d 个", key.channel_id, len(self._channels))
+
+    def _register_channel_entry(
+        self,
+        key: ChannelKey,
+        channel: "BaseChannel",
+        on_message: Callable[["Message"], Any],
+    ) -> None:
+        """写入注册表并统一装配入站、群扇出、事件上报与附件落盘回调。"""
         self._remember_channel_order(key)
         self._channels[key] = channel
-        channel.on_message(self._on_channel_message)
+        channel.on_message(on_message)
         self._try_wire_persistent_group_fanout(channel)
         self._try_set_event_reporter(channel)
         self._try_wire_file_persist_hook(channel)
-        logger.info("[ChannelManager] 已注册 Channel: channel_id=%s, 当前共 %d 个", key.channel_id, len(self._channels))
 
     def _remember_channel_order(self, key: ChannelKey) -> None:
         """首次注册时记录顺序；同键重启保留原位置，不追加到末尾。"""
@@ -667,12 +691,7 @@ class ChannelManager(ABC):
     ) -> None:
         """登记 Channel 并使用自定义入站回调（不替换为默认 _on_channel_message）。"""
         key = key if key is not None else self.resolve_channel_key(channel)
-        self._remember_channel_order(key)
-        self._channels[key] = channel
-        channel.on_message(on_message)
-        self._try_wire_persistent_group_fanout(channel)
-        self._try_set_event_reporter(channel)
-        self._try_wire_file_persist_hook(channel)
+        self._register_channel_entry(key, channel, on_message)
 
     def _try_wire_file_persist_hook(self, channel: "BaseChannel") -> None:
         """为 IM 通道注入附件落盘钩子（Phase 3：经 E2A 落盘到目标 AgentServer）。
@@ -689,12 +708,12 @@ class ChannelManager(ABC):
         agent_client = getattr(self._message_handler, "agent_client", None)
         if agent_client is None:
             return
-        from agent_gateway.application.client_policies import select_im_attachment_guard
+        from agent_gateway.application.client_policies import select_im_attachment_guard_from_client
 
         # Bind the guard to the same client captured by the persistence hook.
         guard = self._im_attachment_guard
         if guard is None or agent_client is not self._im_attachment_client:
-            guard = select_im_attachment_guard(agent_client)
+            guard = select_im_attachment_guard_from_client(agent_client)
         # A1g：legacy 单用户也装真 hook（E2A IM_FILE_PERSIST 落 AgentServer
         # 注入目录，server 侧 docstring 明言"Gateway 不再直写"决策 D6）——
         # 本地回落仅为无 AgentServer 上下文的测试场景保留（hook 未注入时）。
@@ -847,6 +866,12 @@ class ChannelManager(ABC):
         trace_context: dict[str, str] | None = None,
     ) -> None:
         """上报 Channel 连接事件，通知所有订阅者。"""
+        if self._callbacks_stopped:
+            logger.debug(
+                "[ChannelManager] 已停止接收回调，丢弃连接事件: event_type=%s channel_type=%s",
+                event_type, channel_type,
+            )
+            return
         event = ChannelEvent(
             event_type=event_type,
             channel_type=channel_type,
@@ -857,7 +882,43 @@ class ChannelManager(ABC):
             },
         )
         for cb in self._channel_event_callbacks:
-            asyncio.create_task(cb(event))
+            self._spawn_background_task(
+                cb(event),
+                name="channel-event-callback",
+            )
+
+    def _spawn_background_task(
+        self, coro: Any, *, name: str | None = None,
+    ) -> asyncio.Task | None:
+        """Retain callback work until shutdown, rejecting work after stop."""
+        if self._callbacks_stopped:
+            # 事件订阅契约只保证 Awaitable，非协程 awaitable 没有 close()。
+            if inspect.iscoroutine(coro):
+                coro.close()
+            return None
+        task = asyncio.create_task(coro, name=name)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
+    async def _drain_background_tasks(self) -> None:
+        while self._background_tasks:
+            tasks = tuple(self._background_tasks)
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            done, pending = await asyncio.wait(tasks, timeout=_BACKGROUND_TASK_DRAIN_TIMEOUT_SECONDS)
+            self._background_tasks.difference_update(done)
+            # 取走已结束任务的异常，避免 "Task exception was never retrieved"。
+            await asyncio.gather(*done, return_exceptions=True)
+            if pending:
+                # 未响应取消的回调继续登记（保留强引用），下次停机再收尾。
+                logger.warning(
+                    "[ChannelManager] %d 个回调任务未在 %ss 内结束，保留登记并继续停机: %s",
+                    len(pending), _BACKGROUND_TASK_DRAIN_TIMEOUT_SECONDS,
+                    sorted(task.get_name() for task in pending),
+                )
+                return
 
     def _try_set_event_reporter(self, channel: Any) -> None:
         """若 channel 支持 set_channel_event_reporter，则注入上报回调。"""
@@ -980,6 +1041,21 @@ class ChannelManager(ABC):
             except Exception:
                 self._config = previous
                 raise
+
+    def commit_conf_snapshot(self, sections: dict[str, Any]) -> dict[str, int]:
+        """提交局部配置快照与单调 revision，不触发 on_config_updated 回调。
+
+        供统一挂载循环在自行驱动按族 reconcile 的启动/重试路径中同步可见配置；
+        返回各键提交后的新 revision，供后续并发写或重试失效判断使用。
+        """
+        merged = dict(self._config)
+        revisions: dict[str, int] = {}
+        for key, section in sections.items():
+            merged[key] = dict(section) if isinstance(section, dict) else {}
+            self._conf_revisions[key] = self.get_conf_revision(key) + 1
+            revisions[key] = self._conf_revisions[key]
+        self._config = merged
+        return revisions
 
     def set_config_callback(
         self,
@@ -1361,6 +1437,7 @@ class ChannelManager(ABC):
 
     async def start_dispatch(self) -> None:
         """启动出队派发任务（消费 MessageHandler.robot_messages 并发送到各 Channel）."""
+        self._callbacks_stopped = False
         if self._dispatch_task is not None:
             return
         self._running = True
@@ -1372,16 +1449,23 @@ class ChannelManager(ABC):
 
     async def stop_dispatch(self) -> None:
         """停止出队派发任务."""
+        self._callbacks_stopped = True
         self._running = False
         set_stopped = getattr(self._message_handler, "_set_trace_dispatch_stopped", None)
         if callable(set_stopped):
             set_stopped(True)
-        if self._dispatch_task is not None:
-            self._dispatch_task.cancel()
-            try:
-                await self._dispatch_task
-            except asyncio.CancelledError:
-                pass
+        try:
+            if self._dispatch_task is not None:
+                self._dispatch_task.cancel()
+                try:
+                    await self._dispatch_task
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            # 派发任务异常结束或本协程被取消时，回调收尾与 trace 释放仍要执行。
             self._dispatch_task = None
-        release_queued_message_traces(getattr(self._message_handler, "_robot_messages", None))
-        logger.info("[ChannelManager] 出队派发循环已停止")
+            try:
+                await self._drain_background_tasks()
+            finally:
+                release_queued_message_traces(getattr(self._message_handler, "_robot_messages", None))
+                logger.info("[ChannelManager] 出队派发循环已停止")

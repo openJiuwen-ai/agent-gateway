@@ -110,6 +110,12 @@ class LogMaskingRuleCreateRequest(BaseModel):
     data: dict[str, Any] | None = None
 
 
+class LogMaskingRuleReplaceRequest(BaseModel):
+    """全量替换本集群日志脱敏规则。"""
+
+    rules: list[LogMaskingRuleCreateRequest] = Field(..., max_length=256)
+
+
 class LogMaskingRuleUpdateRequest(BaseModel):
     """PATCH：未传=不更新；NOT NULL 列用 ``T = Field(default=None)`` 拒绝显式 null。"""
 

@@ -6,13 +6,11 @@
 #
 # 应用版本与打包日期：例如 "0.2.8 · 2026-10-26"，日期按 UTC+08:00 记录。
 # 启动时自动同步；保留 WHL 完整版本后缀，旧包或源码无日期时仅写版本号。
-logging:
-  level: INFO
-  console_level: INFO
-  gateway: INFO
-  channel: INFO
-  agent_server: INFO
-  full: INFO
+# 日志级别不写在这里：网关自己的日志和母仓共用 config.yaml 里 logging 段的级别。
+# 只在运行时修改过级别时，修改的结果才会写进本文件；写在本文件里的级别比 config.yaml 里的优先。
+# 独立部署时可在 logging 下设置 max_bytes（轮转阈值，默认 20971520 字节）
+# 和 backup_count（每个组件日志的归档份数，默认 20）。
+logging: {}
 
 telemetry:
   enabled: false                    # 总开关（环境变量 OTEL_ENABLED 优先）
@@ -48,6 +46,8 @@ gateway:
     etcd_endpoints: <<ETCD_ENDPOINTS>>
     # 作业键前缀，与 EtcdCronJobStore 的默认值一致。
     etcd_prefix: /jiuwenswarm/cron/jobs/
+    # 仅 AgentOS + etcd：默认开启。IAM 首次登录绑定并保留存量任务，后续 UUID 变化时清理旧任务。
+    reconcile_owner_on_login: true
 
   # AgentClient 配置 - Gateway 连接到 AgentServer 的方式
   # type: websocket（默认） | agentos_router（AgentOS 扩展）
@@ -285,8 +285,8 @@ channels:
     # 3rd-agent Web UI。端口由注册中心决定（写入 etcd），Gateway 只读并监听，
     # 不再本地分配。需要 agent_gateway.agent_client.type == agentos_router。
     # Gateway watch {A2X_REGISTRY_ETCD_NAMESPACE:-a2x-registry}/images/（无前导斜杠），
-    # 取每条 data.access_mode 里 name=web_svc_port 的 port 监听；浏览器访问
-    # http://<advertise_host>:<port>/?user_id=<uid>&token=<iam>（南向仍用 name=web 的口）。
+    # 注册端口取自 web_svc_port，南向仍用 web。一体机启用 Web TLS 时，
+    # 部署脚本将 listen_host 设为 127.0.0.1，由 Nginx 对外提供 HTTPS/WSS。
     enabled: true
     auth_enabled: true
     listen_host: "<<INGRESS_VIP>>"

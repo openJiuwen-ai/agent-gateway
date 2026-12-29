@@ -64,7 +64,7 @@ class _FakeScheduler:
     def close_project_admission(self, project_id: str) -> None:
         self.hiding_projects.add(project_id)
 
-    def reopen_project_admission(self, project_id: str) -> None:
+    def reopen_project_admission(self, project_id: str, *, removed: bool = False) -> None:
         self.hiding_projects.discard(project_id)
 
     async def project_execution_allowed(

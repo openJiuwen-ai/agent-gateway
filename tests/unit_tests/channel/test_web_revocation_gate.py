@@ -13,6 +13,7 @@ import asyncio
 import inspect
 import json
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -76,6 +77,7 @@ class RecordingGate:
         self.revoked = set(revoked or ())
         self.registered: list[tuple[str, Any]] = []
         self.unregistered: list[tuple[str, Any]] = []
+        self.is_available = True
 
     def register(self, user_id: str, connection: Any) -> bool:
         self.registered.append((user_id, connection))
@@ -351,3 +353,117 @@ async def test_the_dispatch_recheck_works_with_a_real_connection_index() -> None
     assert denial.get("code") == "FORBIDDEN"
     # Teardown released the registration's reference.
     assert subscription.references == {}
+
+
+# ── While the subscription has been paused for too long ──────────────────────
+
+
+def _unavailable_websocket() -> Any:
+    from starlette.datastructures import Headers
+
+    websocket = MagicMock()
+    websocket.headers = Headers({"authorization": "Bearer access-token"})
+    websocket.url.path = "/ws"
+    websocket.url.query = ""
+    websocket.client = MagicMock(host="127.0.0.1", port=9)
+    websocket.scope = {}
+    websocket.send_denial_response = AsyncMock()
+    websocket.accept = AsyncMock()
+    return websocket
+
+
+async def test_a_handshake_is_denied_with_503_while_the_gate_is_unavailable() -> None:
+    # The pause outlasted its tolerance, so the process no longer knows which
+    # accounts are deleted. Through the FastAPI app a new handshake then ends
+    # before accept with an HTTP 503: the client keeps its credentials and
+    # retries later.
+    from agent_gateway.channel_manager.web.web_channel_app import (
+        _serve_channel_websocket,
+    )
+
+    gate = RecordingGate()
+    gate.is_available = False
+    channel = _make_channel(gate)
+    channel.handle_connection = AsyncMock()
+    websocket = _unavailable_websocket()
+
+    await _serve_channel_websocket(channel, websocket)
+
+    websocket.send_denial_response.assert_awaited_once()
+    assert websocket.send_denial_response.await_args.args[0].status_code == 503
+    websocket.accept.assert_not_awaited()
+    channel.handle_connection.assert_not_awaited()
+
+
+async def test_a_direct_handshake_is_closed_with_1013_while_the_gate_is_unavailable() -> None:
+    # An entry that hands over an already accepted socket gets the same
+    # answer as a close: 1013, "try again later", not 1008.
+    gate = RecordingGate()
+    gate.is_available = False
+    channel = _make_channel(gate)
+    _register_echo(channel)
+    ws = _QueueWebSocket("/ws?user_id=alice", [_request("r1", "hi")])
+    ws.authenticated_user_id = ALICE
+
+    await channel.handle_connection(ws, path=ws.path)
+
+    assert ws.closed and ws.close_code == 1013
+    assert ws.close_reason == "account status unavailable"
+    assert gate.registered == []  # Nothing is registered while the gate is unavailable.
+    assert ws.sent == []
+
+
+async def test_a_request_is_denied_while_the_gate_is_unavailable() -> None:
+    # The close of an existing connection may not have reached it yet. A
+    # request that arrives before it is refused, whether or not the
+    # connection carries an identity: the reason has nothing to do with the account.
+    gate = RecordingGate()
+    channel = _make_channel(gate)
+    _register_echo(channel)
+
+    async def _flip() -> None:
+        await _wait_for_response(ws, "r1")
+        gate.is_available = False
+
+    ws = _QueueWebSocket(
+        "/ws?user_id=alice",
+        [_request("r1", "hi"), _flip, _request("r2", "again")],
+    )
+    ws.authenticated_user_id = None
+
+    await channel.handle_connection(ws, path=ws.path)
+
+    first = await _wait_for_response(ws, "r1")
+    assert first["ok"] is True
+    denial = await _wait_for_response(ws, "r2")
+    assert denial["ok"] is False
+    assert denial.get("code") == "SERVICE_UNAVAILABLE"
+    assert not any(frame.get("payload", {}).get("echo") == "again" for frame in ws.sent)
+
+
+async def test_an_http_request_is_denied_while_the_gate_is_unavailable() -> None:
+    # HTTP requests share the dispatch entry with WebSocket messages. The
+    # reply goes back the way the HTTP side asked for it: as a response
+    # object, through ``send_response``.
+    from agent_gateway.channel_manager.web.invoke import dispatch_web_request
+
+    gate = RecordingGate()
+    gate.is_available = False
+    channel = _make_channel(gate)
+    served: list[str] = []
+
+    async def _handler(ws: Any, req_id: str, params: dict[str, Any], session_id: str) -> None:
+        served.append(req_id)
+
+    channel.register_method("test.echo", _handler)
+    channel.send_response = AsyncMock()
+
+    await dispatch_web_request(
+        channel, method="test.echo", params={"content": "hi"}, request_id="h1",
+        outbound=MagicMock(), session_id="s", user_message=None,
+    )
+
+    assert served == []  # The request was not handed to its handler.
+    channel.send_response.assert_awaited_once()
+    reply = channel.send_response.await_args.kwargs
+    assert reply["ok"] is False and reply["code"] == "SERVICE_UNAVAILABLE"

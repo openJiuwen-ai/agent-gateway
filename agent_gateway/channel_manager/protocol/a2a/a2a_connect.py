@@ -66,6 +66,10 @@ class A2AChannelConfig:
     # streams are not aborted; a lost terminal message otherwise blocks the
     # executor forever.
     request_timeout_sec: float = 600.0
+    auth_type: str = "none"
+    credential_hash: str = ""
+    api_key_header: str = "X-API-Key"
+    card_auth_required: bool = False
 
 
 @dataclass
@@ -489,7 +493,10 @@ class A2AChannel(BaseChannel):
             *create_agent_card_routes(agent_card, card_url=self.config.card_path),
             *create_jsonrpc_routes(request_handler, rpc_url=self.config.rpc_path),
         ]
+        from agent_gateway.channel_manager.protocol.a2a.security import A2AAuthenticationMiddleware
+
         fastapi_app = FastAPI(routes=routes)
+        fastapi_app = A2AAuthenticationMiddleware(fastapi_app, config=self.config)
 
         uv_cfg = uvicorn.Config(
             app=fastapi_app,
@@ -578,9 +585,9 @@ class A2AChannel(BaseChannel):
             if asyncio.iscoroutine(result):
                 await result
             return pending
-        finally:
-            # Keep pending entry for send() until terminal message is consumed by executor.
-            pass
+        except BaseException:
+            self._pending.pop(request_id, None)
+            raise
 
     async def cancel_upstream_request(self, *, request_id: str, session_id: str | None) -> None:
         """Best-effort cancel for an A2A request whose waiter timed out."""

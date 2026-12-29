@@ -77,7 +77,7 @@ async def test_web_ws_and_http_use_explicit_credentials_over_real_as_network(
     from agent_gateway.channel_manager.web.web_channel_app import build_web_channel_app
     from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
     from agent_gateway.message_handler.message_handler import MessageHandler
-    from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+    from agent_gateway.southbound.orchestration.static.client import build_static_client
 
     auth_dir = tmp_path / "auth"
     auth_dir.mkdir()
@@ -132,7 +132,7 @@ async def test_web_ws_and_http_use_explicit_credentials_over_real_as_network(
     server_task: asyncio.Task[None] | None = None
     handler: MessageHandler | None = None
     manager: ChannelManager | None = None
-    client = WebSocketAgentServerClient(ping_interval=None, ping_timeout=None)
+    client = build_static_client(stub.url, shared_directory_layout=True)
 
     try:
         store = store_mod.AuthSessionStore()

@@ -37,11 +37,12 @@ def _mark_startup_import_phase(stage: str) -> None:
 
 from e2a.gateway_normalize import e2a_from_agent_fields
 from e2a.message import Message
-from agent_gateway.common.protocol_methods import ReqMethod, register_edition_req_methods
+from agent_gateway.common.protocol_methods import ReqMethod
 
 # --- Early --dotenv parsing (before jiuwenswarm imports) ---
 from agent_gateway.startup.bootstrap import (
     apply_group_environment,
+    configure_process_file_logging,
     configure_process_logging,
     initialize_early_environment,
     prepare_group_workspace,
@@ -90,8 +91,6 @@ _mark_startup_import_phase("gateway_core_imports_loaded")
 _mark_startup_import_phase("logging_configured")
 
 apply_group_environment(_mark_startup_import_phase)
-
-register_edition_req_methods()
 
 logger = logging.getLogger("gateway")
 
@@ -240,10 +239,15 @@ async def _run(
 ) -> None:
     """Retain the public entrypoint while delegating to the single host."""
     from agent_gateway.application.single import run_single
+    from agent_gateway.startup.startup_context import StartupContext
 
-    await run_single(
-        agent_server_url=agent_server_url, web_host=web_host, web_port=web_port,
-        web_path=web_path, shutdown_event=shutdown_event, web_ws_deflate=web_ws_deflate,
+    await run_single(StartupContext(
+        agent_server_url=agent_server_url,
+        web_host=web_host,
+        web_port=web_port,
+        web_path=web_path,
+        shutdown_event=shutdown_event,
+        web_ws_deflate=web_ws_deflate,
         required_client_type=required_client_type,
         restart_agentserver=restart_agentserver,
         config_saved_factory=_build_config_saved_callback,
@@ -252,7 +256,7 @@ async def _run(
         startup_import_phases=_STARTUP_IMPORT_PHASES,
         preprocessor=MessagePreprocessor(),
         connect_with_retry=_connect_with_retry,
-    )
+    ))
 
 
 async def _run_with_shutdown_signals(
@@ -360,6 +364,16 @@ def main() -> None:
             # Early parsing failed - instance not found or workspace missing
             # Error was already printed by parse_dotenv_early()
             raise SystemExit(1)
+
+    configure_process_file_logging()
+
+    # Everything below that uses the execution SDK (the registries, the extensions)
+    # logs through it. Its logging has to be configured before the first of them
+    # does, or the first lines go where the SDK's own defaults point: into a logs
+    # directory next to the working directory.
+    from agent_gateway.common.openjiuwen_logging import ensure_openjiuwen_core_logging
+
+    ensure_openjiuwen_core_logging()
 
     # gateway 进程注入点装配（bridge 已退役）：session_metadata 与
     # mcp_registry 两域注册 WS 远端实现——gateway 仓不再加载任何

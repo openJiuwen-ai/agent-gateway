@@ -1,12 +1,16 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
+import json
+from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from e2a.agent_models import AgentResponse
 from e2a.message import ReqMethod
 
+from agent_gateway.application.tui_acp import _build_route_config_map
 from agent_gateway.channel_manager.tui import tui_connect as tui_connect_module
 from agent_gateway.channel_manager.tui.tui_connect import (
     CliHandlersBindParams,
@@ -16,7 +20,9 @@ from agent_gateway.channel_manager.tui.tui_connect import (
 )
 from agent_gateway.common.config_panel import tui_models_handlers
 from agent_gateway.heartbeat import HeartbeatServiceUnavailableError
-from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+from agent_gateway.routing.protocol_runtime import ProtocolRuntime, ProtocolRuntimeConfig
+from agent_gateway.southbound.client import SouthboundAgentClient
+from agent_gateway.southbound.orchestration.static.client import build_static_client
 
 
 class FakeGatewayServer:
@@ -157,8 +163,8 @@ def _register(server, **kwargs):
     register_cli_handlers(CliHandlersBindParams(channel=server, path="/tui", **kwargs))
 
 
-def _offline_local_client() -> WebSocketAgentServerClient:
-    return WebSocketAgentServerClient()
+def _offline_local_client() -> SouthboundAgentClient:
+    return build_static_client("ws://agentserver:18092", shared_directory_layout=True)
 
 
 def _assert_control_method_unavailable(server: FakeGatewayServer) -> None:
@@ -193,6 +199,102 @@ async def test_heartbeat_cli_reports_unavailable_and_missing_job_codes():
         object(), "meta-unavailable", {}, "session-current"
     )
     assert server.responses[-1]["code"] == "SERVICE_UNAVAILABLE"
+
+
+class _RecordingHeartbeatController:
+    """记录 heartbeat.job.* 调用；error 存在时每次调用都抛出。"""
+
+    def __init__(self, *, error: BaseException | None = None):
+        self.calls: list[tuple] = []
+        self.error = error
+
+    async def _call(self, name, *args, **kwargs):
+        self.calls.append((name, *args, kwargs))
+        if self.error is not None:
+            raise self.error
+        return {"job": {"id": "job-1"}, "jobs": []}
+
+    async def get_meta(self, **kwargs):
+        return await self._call("get_meta", **kwargs)
+
+    async def get_job(self, job_id, **kwargs):
+        return await self._call("get_job", job_id, **kwargs)
+
+    async def update_job(self, job_id, patch, **kwargs):
+        return await self._call("update_job", job_id, patch, **kwargs)
+
+    async def toggle_job(self, job_id, enabled, **kwargs):
+        return await self._call("toggle_job", job_id, enabled, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_cli_job_writes_fall_back_to_connection_user():
+    server = FakeGatewayServer()
+    controller = _RecordingHeartbeatController()
+    _register(server, heartbeat_controller=controller)
+    handlers = server.local_handlers["/tui"]
+    ws = SimpleNamespace(_gateway_user_id="conn-user")
+
+    await handlers["heartbeat.job.update"](
+        ws, "update-1", {"id": "job-1", "patch": {}}, "session-current"
+    )
+    await handlers["heartbeat.job.get"](ws, "get-1", {"id": "job-1"}, "session-current")
+
+    assert controller.calls[0][-1]["user_id"] == "conn-user"
+    assert controller.calls[1][-1]["user_id"] == ""
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_cli_reports_missing_id_before_enabled_type():
+    server = FakeGatewayServer()
+    controller = _RecordingHeartbeatController()
+    _register(server, heartbeat_controller=controller)
+
+    await server.local_handlers["/tui"]["heartbeat.job.toggle"](
+        object(), "toggle-1", {"enabled": "yes"}, "session-current"
+    )
+
+    assert controller.calls == []
+    assert server.responses[-1]["code"] == "BAD_REQUEST"
+    assert server.responses[-1]["error"] == "id is required"
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_cli_converts_unexpected_error_except_meta():
+    server = FakeGatewayServer()
+    _register(server, heartbeat_controller=_RecordingHeartbeatController(error=TypeError("boom")))
+    handlers = server.local_handlers["/tui"]
+
+    await handlers["heartbeat.job.update"](
+        object(), "update-1", {"id": "job-1", "patch": {}}, "session-current"
+    )
+    assert server.responses[-1]["code"] == "INTERNAL_ERROR"
+    assert server.responses[-1]["error"] == "boom"
+
+    with pytest.raises(TypeError):
+        await handlers["heartbeat.job.meta"](object(), "meta-1", {}, "session-current")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error, code", [(RuntimeError, "CONFLICT"), (TypeError, "INTERNAL_ERROR")])
+async def test_heartbeat_cli_keeps_response_failure_mapping_except_meta(error, code):
+    server = FakeGatewayServer()
+    controller = SimpleNamespace(delete_job=AsyncMock(return_value={}), get_meta=AsyncMock(return_value={}))
+    _register(server, heartbeat_controller=controller)
+    handlers = server.local_handlers["/tui"]
+    server.send_response = AsyncMock(side_effect=[error("send failed"), None])
+    ws = object()
+
+    await handlers["heartbeat.job.delete"](ws, "req-1", {"id": "job-1"}, "sess-1")
+
+    controller.delete_job.assert_awaited_once()
+    assert server.send_response.await_count == 2
+    server.send_response.assert_awaited_with(ws, "req-1", ok=False, error="send failed", code=code)
+
+    server.send_response = AsyncMock(side_effect=HeartbeatServiceUnavailableError("send failed"))
+    with pytest.raises(HeartbeatServiceUnavailableError, match="send failed"):
+        await handlers["heartbeat.job.meta"](ws, "req-2", {}, "sess-1")
+    server.send_response.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -230,6 +332,79 @@ async def test_register_cli_handlers_registers_local_methods():
             "code": None,
         }
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("connection_user", "expected_user"),
+    [(" connection-user ", "connection-user"), ("   ", None), (None, None)],
+)
+async def test_hooks_list_uses_current_client_and_dispatched_user(connection_user, expected_user):
+    client_ref = {}
+    binding = build_cli_route_binding(CliRouteBindParams(agent_client=client_ref))
+    routes = _build_route_config_map([binding])
+    server = ProtocolRuntime(ProtocolRuntimeConfig(routes=routes), object())
+    binding.install(server)
+    client = FakeAgentClient({"events": [{"name": "PreToolUse", "total_hooks": 2}]})
+    client_ref["value"] = client
+    ws = SimpleNamespace(_gateway_user_id=connection_user, send=AsyncMock())
+    frame = {
+        "type": "req", "id": "req-hooks", "method": "hooks.list",
+        "params": {"session_id": "sess-hooks", "user_id": "param-user"},
+    }
+
+    await server._handle_raw_message(ws, json.dumps(frame), binding.path, routes[binding.path])
+
+    (request,) = client.requests
+    assert request.method == ReqMethod.HOOKS_LIST.value
+    assert request.user_id == expected_user
+    assert request.params == {}
+    assert request.session_id == "sess-hooks"
+    ws.send.assert_awaited_once()
+    payload = json.loads(ws.send.await_args.args[0])["payload"]
+    assert payload["source"] == "merged"
+    assert payload["degraded"] is False
+    assert {"name": "PreToolUse", "total_hooks": 2, "owner": "agent"} in payload["events"]
+
+
+@pytest.mark.asyncio
+async def test_hooks_list_resolves_client_on_each_request():
+    server = FakeGatewayServer()
+    client_ref = {}
+    _register(server, agent_client=client_ref)
+    handler = server.local_handlers["/tui"]["hooks.list"]
+
+    await handler(object(), "unbound", {}, "sess-hooks")
+    assert server.responses[-1]["payload"]["source"] == "gateway"
+
+    first = FakeAgentClient()
+    second = FakeAgentClient()
+    client_ref["value"] = first
+    await handler(object(), "first", {}, "sess-hooks")
+    client_ref["value"] = second
+    await handler(object(), "second", {}, "sess-hooks")
+
+    assert len(first.requests) == len(second.requests) == 1
+    assert [response["payload"]["source"] for response in server.responses] == ["gateway", "merged", "merged"]
+
+
+@pytest.mark.asyncio
+async def test_hooks_list_config_error_stops_before_agent_request(monkeypatch):
+    server = FakeGatewayServer()
+    client = FakeAgentClient()
+    _register(server, agent_client=client)
+
+    def fail_config():
+        raise ValueError("invalid hooks config")
+
+    monkeypatch.setattr("agent_gateway.common.config.get_config", fail_config)
+    await server.local_handlers["/tui"]["hooks.list"](object(), "req-hooks", {}, "sess-hooks")
+
+    assert not client.requests
+    (response,) = server.responses
+    assert response["ok"] is False
+    assert response["code"] == "INTERNAL_ERROR"
+    assert response["error"] == "invalid hooks config"
 
 
 @pytest.mark.asyncio
@@ -608,15 +783,19 @@ def test_build_cli_route_binding_creates_route_and_install_hook():
 
     assert binding.path == "/tui"
     assert binding.channel_id == "tui"
-    assert "chat.send" in binding.forward_methods
-    assert "history.get" in binding.forward_methods
+    with_local_handler = {
+        "chat.send", "chat.interrupt", "chat.resume", "chat.user_answer", "chat.swarmflow_reply", "history.get",
+    }
+    assert binding.forward_no_local_handler_methods <= binding.forward_methods
+    assert binding.forward_methods - binding.forward_no_local_handler_methods == with_local_handler
     assert "team.mq.publish" in binding.forward_methods
     assert "team.mq.publish" in binding.forward_no_local_handler_methods
     assert binding.install is not None
 
     binding.install(server)
     handlers = server.local_handlers["/tui"]
-    for method in ("config.get", "config.validate_model", "session.list", "chat.send"):
+    assert with_local_handler <= handlers.keys()
+    for method in ("config.get", "config.validate_model", "session.list"):
         assert method in handlers
 
 
@@ -740,6 +919,32 @@ async def test_config_validate_model_handler_forwards_to_agentserver():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("params", "expected_config"),
+    [
+        ({"action": "add_model", "target": "demo"}, {"verify_ssl": True}),
+        ({"action": "add_model", "config": {"ssl_cert": "ca.pem"}}, {"ssl_cert": "ca.pem", "verify_ssl": True}),
+        ({"action": "add_model", "config": {"verify_ssl": False}}, {"verify_ssl": False}),
+        ({"action": "add_model", "config": {"VERIFY_SSL": "false"}}, {"VERIFY_SSL": "false"}),
+        ({"action": "add_model", "target": "verify_ssl=false", "config": {}}, {}),
+        ({"action": "add_model", "config": None}, None),
+        ({"action": "update_model", "index": 0, "config": {"timeout": 120}}, {"timeout": 120}),
+    ],
+)
+async def test_command_model_proxy_defaults_verify_ssl_only_on_add(params, expected_config):
+    server = FakeGatewayServer()
+    client = FakeAgentClient()
+    _register(server, agent_client=client)
+    original = deepcopy(params)
+
+    await server.local_handlers["/tui"]["command.model"](object(), "req-model", params, "sess-1")
+
+    assert params == original
+    assert client.requests[0].method == ReqMethod.COMMAND_MODEL.value
+    assert client.requests[0].params == {**original, "config": expected_config}
+
+
+@pytest.mark.asyncio
 async def test_command_model_switch_sends_scoped_agent_reload(monkeypatch):
     server = FakeGatewayServer()
     sent_envs = []
@@ -844,6 +1049,38 @@ def _patch_local_model_config(monkeypatch, defaults):
     monkeypatch.setattr(
         tui_models_handlers, "get_config", lambda: {"models": {"defaults": defaults}}
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "existing", "changes", "expected"),
+    [
+        ("add_model", {}, {}, True),
+        ("add_model", {}, {"verify_ssl": False}, False),
+        ("update_model", {}, {}, True),
+        ("update_model", {"verify_ssl": False}, {}, False),
+        ("update_model", {"verify_ssl": True}, {"verify_ssl": False}, False),
+    ],
+)
+async def test_command_model_verify_ssl(monkeypatch, action, existing, changes, expected):
+    server = FakeGatewayServer()
+    defaults = [_model_entry("old", "old-model")]
+    defaults[0]["model_client_config"].update(existing)
+    _patch_local_model_config(monkeypatch, defaults)
+    _register(server, agent_client=_offline_local_client(), force_local_config=True)
+
+    config = {"ssl_cert": "ca.pem", **changes}
+    if action == "add_model":
+        config.update(_model_entry("", "new-model")["model_client_config"])
+        params = {"action": action, "target": "new-model", "config": config}
+    else:
+        params = {"action": action, "index": 0, "config": config}
+    await server.local_handlers["/tui"]["command.model"](object(), "req-model", params, "tui_session_1")
+
+    assert server.responses[-1]["ok"] is True, server.responses[-1]["error"]
+    client_config = defaults[-1]["model_client_config"]
+    assert client_config["verify_ssl"] is expected
+    assert client_config["ssl_cert"] == "ca.pem"
 
 
 @pytest.mark.asyncio

@@ -11,7 +11,7 @@ from agent_gateway.channel_manager.channel_manager import ChannelManager
 from agent_gateway.channel_manager.protocol.web_proxy import web_proxy_listen
 from agent_gateway.common import config
 from agent_gateway.extensions.agentos.registry_watcher import service
-from agent_gateway.runtime.cron import factory
+from agent_gateway.cron import factory
 
 
 @pytest.mark.asyncio
@@ -61,6 +61,7 @@ async def test_web_proxy_starts_registry_driven_listeners(monkeypatch, router, e
                         lambda config: SimpleNamespace(endpoints=['http://etcd.test:2379']))
     monkeypatch.setattr(web_proxy_listen, 'WebPortManager', Manager)
     monkeypatch.setattr(config, 'get_config', lambda: {'gateway': {'agent_client': {'type': router}}})
+    from agent_gateway.startup.deployment_profile import resolve_deployment_profile
     manager = ChannelManager(SimpleNamespace())
     optional = OptionalChannels(
         channel_manager=manager,
@@ -73,6 +74,7 @@ async def test_web_proxy_starts_registry_driven_listeners(monkeypatch, router, e
         homepage_request_dispatched=Event(),
         schedule_agent_prewarm_sync=lambda *args, **kwargs: None,
         log_stage=lambda stage: None,
+        deployment_profile=resolve_deployment_profile(),
     )
     optional.install()
     try:

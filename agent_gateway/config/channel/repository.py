@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
+from typing import Any, TypeVar
 
 from agent_gateway.config.channel.codec import ChannelConfigCodec
 from agent_gateway.config.channel.models import (
@@ -13,6 +15,8 @@ from agent_gateway.config.channel.models import (
 )
 from agent_gateway.storage.protocols.persistent import PersistentStore
 from agent_gateway.storage.revision import retry_on_revision_conflict
+
+_Result = TypeVar("_Result")
 
 
 def find_xiaoyi_app(
@@ -74,15 +78,7 @@ def _with_body(
     """保留 enterprise 行上的 name / type / bot / status，只换 body。"""
     if existing is None:
         return ChannelConfig(channel_id=channel_id, body=body)
-    return ChannelConfig(
-        channel_id=channel_id,
-        body=body,
-        channel_name=existing.channel_name,
-        channel_type=existing.channel_type,
-        bot_id=existing.bot_id,
-        status=existing.status,
-        revision=existing.revision,
-    )
+    return replace(existing, channel_id=channel_id, body=body)
 
 
 class ChannelConfigRepository:
@@ -156,30 +152,40 @@ class ChannelConfigRepository:
             self._codec.identity(channel_id),
         )
 
-    async def edit_body(self, channel_id: str, edit) -> dict[str, Any]:
-        """Recompute an enterprise JSON body if another writer advances its revision."""
-        async def once():
+    async def _edit_latest(
+        self,
+        channel_id: str,
+        apply: Callable[[ChannelConfig], Awaitable[_Result]],
+    ) -> _Result:
+        """Rebuild the editable snapshot, including metadata, on every retry."""
+        async def once() -> _Result:
             existing = await self.get(channel_id)
-            current = dict(existing.body) if existing else {}
-            result = edit(current)
-            if result == current:
-                return result
-            return (await self.upsert(_with_body(existing, channel_id, result))).body
+            body = dict(existing.body) if existing else {}
+            return await apply(_with_body(existing, channel_id, body))
 
         return await retry_on_revision_conflict(once)
+
+    async def edit_body(self, channel_id: str, edit) -> dict[str, Any]:
+        """Recompute an enterprise JSON body if another writer advances its revision."""
+        async def apply(config: ChannelConfig) -> dict[str, Any]:
+            result = edit(config.body)
+            if result == config.body:
+                return result
+            config.body = result
+            return (await self.upsert(config)).body
+
+        return await self._edit_latest(channel_id, apply)
 
     async def merge_body(
         self, channel_id: str, updates: dict[str, Any]
     ) -> ChannelConfig:
         """浅合并顶层字段，对应原来的 ``update_channel_in_config``。"""
 
-        async def once() -> ChannelConfig:
-            existing = await self.get(channel_id)
-            body = dict(existing.body) if existing else {}
-            body.update(updates)
-            return await self.upsert(_with_body(existing, channel_id, body))
+        async def apply(config: ChannelConfig) -> ChannelConfig:
+            config.body.update(updates)
+            return await self.upsert(config)
 
-        return await retry_on_revision_conflict(once)
+        return await self._edit_latest(channel_id, apply)
 
     async def replace_subsection_with_cleanup(
         self,
@@ -218,19 +224,17 @@ class ChannelConfigRepository:
     ) -> ChannelConfig:
         """dict 合并进 subsection，其它类型整段替换。"""
 
-        async def once() -> ChannelConfig:
-            existing = await self.get(channel_id)
-            body = dict(existing.body) if existing else {}
+        async def apply(config: ChannelConfig) -> ChannelConfig:
             if isinstance(conf, dict):
-                current = body.get(subsection_id)
+                current = config.body.get(subsection_id)
                 nested = dict(current) if isinstance(current, dict) else {}
                 nested.update(conf)
-                body[subsection_id] = nested
+                config.body[subsection_id] = nested
             else:
-                body[subsection_id] = conf
-            return await self.upsert(_with_body(existing, channel_id, body))
+                config.body[subsection_id] = conf
+            return await self.upsert(config)
 
-        return await retry_on_revision_conflict(once)
+        return await self._edit_latest(channel_id, apply)
 
     async def update_app_fields(
         self,
@@ -242,11 +246,8 @@ class ChannelConfigRepository:
     ) -> bool:
         """按 ``app_id`` 改 ``apps[]`` 里一项。找不到返回 False。"""
 
-        async def once() -> bool:
-            existing = await self.get(channel_id)
-            if existing is None:
-                return False
-            apps = existing.body.get("apps")
+        async def apply(config: ChannelConfig) -> bool:
+            apps = config.body.get("apps")
             if not isinstance(apps, list):
                 return False
             found = False
@@ -259,12 +260,11 @@ class ChannelConfigRepository:
                     new_apps.append(app)
             if not found:
                 return False
-            body = dict(existing.body)
-            body["apps"] = new_apps
-            await self.upsert(_with_body(existing, channel_id, body))
+            config.body["apps"] = new_apps
+            await self.upsert(config)
             return True
 
-        return await retry_on_revision_conflict(once)
+        return await self._edit_latest(channel_id, apply)
 
     async def update_xiaoyi_runtime(
         self,
@@ -275,20 +275,18 @@ class ChannelConfigRepository:
     ) -> ChannelConfig:
         """合并小艺运行时字段；有 ``push_id`` 时同步到匹配的 ``apps[]``。"""
 
-        async def once() -> ChannelConfig:
-            existing = await self.get("xiaoyi")
-            body = dict(existing.body) if existing else {}
-            body.update(conf)
+        async def apply(config: ChannelConfig) -> ChannelConfig:
+            config.body.update(conf)
             push_id = conf.get("push_id")
             find_xiaoyi_app(
-                body.get("apps"),
+                config.body.get("apps"),
                 api_id,
                 agent_id,
                 push_id=str(push_id) if push_id else None,
             )
-            return await self.upsert(_with_body(existing, "xiaoyi", body))
+            return await self.upsert(config)
 
-        return await retry_on_revision_conflict(once)
+        return await self._edit_latest("xiaoyi", apply)
 
 
 __all__ = ["ChannelConfigRepository", "find_xiaoyi_app"]

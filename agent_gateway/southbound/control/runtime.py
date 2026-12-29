@@ -53,12 +53,21 @@ class RouteError(Exception):
         self.status_code = status_code
 
 
+def failed_before_dispatch(error: BaseException, request_id: str) -> bool:
+    """Match an interrupted admission or failed initial route to this exact stream."""
+    return bool(request_id) and getattr(error, "_gateway_undispatched_request_id", None) == request_id
+
+
 class RetryableRouteError(RouteError):
     """编排可用同一 ``request_id`` 再调 ``route``。"""
 
 
 class FatalRouteError(RouteError):
     """参数错 / 无配置，不要重试。"""
+
+
+class AgentAdmissionError(FatalRouteError):
+    """Agent authorization stopped the request before any host dispatch."""
 
 
 class RuntimeTargetControl:

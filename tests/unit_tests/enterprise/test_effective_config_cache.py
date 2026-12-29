@@ -134,8 +134,12 @@ async def test_invalidation_during_fetch_cannot_overwrite_new_generation(monkeyp
         pending = tasks.create_task(read())
         await started.wait()
         cache.invalidate()
-        assert await read() == new
+        # 失效只清条目: 后来者排在同一把锁上, 等在飞读取结束后再取新值。
+        queued = tasks.create_task(read())
+        await asyncio.sleep(0)
+        assert not queued.done()
         release.set()
         assert await pending == old
+        assert await queued == new
         assert await read() == new
     assert fetch.await_count == 2

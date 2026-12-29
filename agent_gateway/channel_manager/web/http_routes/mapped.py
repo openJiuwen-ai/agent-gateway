@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 from agent_gateway.common.enterprise_methods import ENTERPRISE_TEAM_CONTROL_METHODS
+from agent_gateway.common.http_paths import normalize_route_path
 from agent_gateway.common.request_method import ASSET_PUBLISH_PATHS
 
 
@@ -1022,6 +1023,7 @@ _MCP_ROUTES: tuple[WebHttpMappedRoute, ...] = (
 _ENTERPRISE_HTTP_ONLY_ASSET_METHODS = frozenset({
     "assets.export",
     "assets.import",
+    "assets.stage_url",
 })
 _ASSET_TRANSFER_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     WebHttpMappedRoute(
@@ -1034,11 +1036,48 @@ _ASSET_TRANSFER_ROUTES: tuple[WebHttpMappedRoute, ...] = (
         "assets", "从受控暂存导入资产包",
         accept_body=True,
     ),
+    WebHttpMappedRoute(
+        "POST", "/assets/actions/stage-url", "assets.stage_url",
+        "assets", "从本租户 OBS URL 暂存资产包",
+        accept_body=True,
+    ),
+)
+
+# 斜杠命令（企业版按 Agent 模板勾选过滤；个人版不过滤）。命令目录不带会话：
+# bind_session_param=False 避免每次请求生成临时会话、占用会话名额。
+_COMMAND_ROUTES: tuple[WebHttpMappedRoute, ...] = (
+    WebHttpMappedRoute(
+        "GET", "/commands", "commands.list",
+        "commands", "命令候选清单（企业版按 Agent 模板配置过滤）",
+        query_keys=("work_mode",),
+        bind_session_param=False,
+    ),
+    WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/commands/compact", "command.compact",
+        "commands", "提交上下文压缩任务",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+        bind_session_param=True,
+    ),
+    WebHttpMappedRoute(
+        "GET", "/sessions/{session_id}/commands/compact/{operation_id}", "command.compact.status",
+        "commands", "查询压缩任务状态",
+        path_to_param={"session_id": "session_id", "operation_id": "operation_id"},
+        bind_session_param=True,
+    ),
+    WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/commands/mcp", "command.mcp",
+        "commands", "查看会话可用的 MCP 服务和工具",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+        bind_session_param=True,
+    ),
 )
 
 WORKSPACE_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     *_PERMISSIONS_ROUTES,
     *_SESSION_LIFECYCLE_ROUTES,
+    *_COMMAND_ROUTES,
     *_PROJECT_ROUTES,
     *_SKILLS_ROUTES,
     *_MCP_ROUTES,
@@ -1207,20 +1246,10 @@ def validate_mapped_routes(routes: Sequence[WebHttpMappedRoute] | None = None) -
     """Fail fast on duplicate HTTP surfaces (path param names ignored)."""
     seen: set[tuple[str, str]] = set()
     for route in routes if routes is not None else MAPPED_ROUTES:
-        key = (route.http_method, _normalize_path_key(route.path))
+        key = (route.http_method, normalize_route_path(route.path))
         if key in seen:
             raise ValueError(f"duplicate Web HTTP route {route.http_method} {route.path}")
         seen.add(key)
-
-
-def _normalize_path_key(path: str) -> str:
-    parts: list[str] = []
-    for part in path.split("/"):
-        if part.startswith("{") and part.endswith("}"):
-            parts.append("{}")
-        else:
-            parts.append(part)
-    return "/".join(parts)
 
 
 def _catalog_row_from_route(route: WebHttpMappedRoute, *, group: str) -> dict[str, Any]:

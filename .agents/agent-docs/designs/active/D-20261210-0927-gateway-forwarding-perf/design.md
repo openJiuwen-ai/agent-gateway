@@ -46,8 +46,8 @@ files: []
 | 场景 | 测量阶段必须跑到的生产代码 | 测试夹具 |
 | --- | --- | --- |
 | `personal` | [静态 WebSocket 南向客户端](../../../../../agent_gateway/southbound/orchestration/static/client.py)，复用固定的下游连接并按请求关联流。 | 回环 WS Mock 发送就绪帧，接收 E2A 请求并交错推送多个流。复用当前示例的编解码；示例逐请求处理和打印的循环不能原样用于压测。 |
-| `enterprise` | `JIUWENSWARM_EDITION=enterprise` + `GATEWAY_AGENT_CLIENT_MODE=runtime`。[DelegatedRouter](../../../../../agent_gateway/southbound/orchestration/delegated/router.py) 执行请求鉴权、目标解析和租约维护；[HTTP/SSE 南向](../../../../../agent_gateway/southbound/data/http_sse.py) 真实组包与读流。 | 使用已准入用户、受控身份和准入数据以及确定性的 Runtime 控制面响应；目标 Pod 由回环 HTTP/SSE Mock 代替。平台认证、Manager 数据和控制面替身的布置以真实装配要求为准。 |
-| `agentos` | `JIUWENSWARM_RUNTIME_PROFILE=agentos`，`gateway.agent_client.type=agentos_router`。 [ManagedRouter](../../../../../agent_gateway/southbound/orchestration/managed/router.py) 按请求选择并获取已就绪 runtime、查找 WS 客户端、转发并释放引用。 | 控制面提供预置的 Ready runtime 和稳定归属，至少两个可独立验证的 WS 目标。跑多个用户，记录每次请求实际到达的目标；目标与用户映射不符则失败。 |
+| `enterprise` | `JIUWENSWARM_EDITION=enterprise` + `GATEWAY_AGENT_CLIENT_MODE=runtime`。[DelegatedAgentClient](../../../../../agent_gateway/southbound/orchestration/delegated/client.py) 执行请求鉴权、目标解析和租约维护；[HTTP/SSE 南向](../../../../../agent_gateway/southbound/data/http_sse.py) 真实组包与读流。 | 使用已准入用户、受控身份和准入数据以及确定性的 Runtime 控制面响应；目标 Pod 由回环 HTTP/SSE Mock 代替。平台认证、Manager 数据和控制面替身的布置以真实装配要求为准。 |
+| `agentos` | `JIUWENSWARM_RUNTIME_PROFILE=agentos`，`gateway.agent_client.type=agentos_router`。 [ManagedAgentClient](../../../../../agent_gateway/southbound/orchestration/managed/client.py) 按请求选择并获取已就绪 runtime、查找 WS 客户端、转发并释放引用。 | 控制面提供预置的 Ready runtime 和稳定归属，至少两个可独立验证的 WS 目标。跑多个用户，记录每次请求实际到达的目标；目标与用户映射不符则失败。 |
 
 企业 runtime 是本设计选中的企业基线；若以后需要企业 WebSocket 南向，另建 profile，不能拿企业 edition 下回退到固定 WS 的结果替代 runtime。AgentOS 多用户基线也不能通过把默认 WS 替身直连给 Gateway 得到。
 

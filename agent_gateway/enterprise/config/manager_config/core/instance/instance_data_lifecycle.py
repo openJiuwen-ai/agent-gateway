@@ -164,6 +164,10 @@ async def purge_gateway_instance_data() -> dict[str, int]:
     if cron_count:
         deleted_counts["cron_job"] = cron_count
 
+    token_count = await _purge_enterprise_table("a4p_cron_intent_token")
+    if token_count:
+        deleted_counts["a4p_cron_intent_token"] = token_count
+
     if await require_enterprise_repository(_MANAGER_SIGN_PUBKEY_TABLE).delete():
         deleted_counts[_MANAGER_SIGN_PUBKEY_TABLE] = 1
 

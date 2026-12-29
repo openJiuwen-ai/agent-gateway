@@ -4,15 +4,24 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 import agent_gateway.config.cluster_identity as cache_mod
 from agent_gateway.config.cluster_identity import (
+    current_cluster_identity,
     peek_cluster_identity,
     reload_cluster_identity_from_db,
     remember_cluster_identity,
+)
+from agent_gateway.config.enterprise import (
+    EnterpriseRecordRepository,
+    get_enterprise_record_repository,
+    set_enterprise_record_repository,
 )
 from agent_gateway.config_poll.appliers import (
     TableApplyContext,
@@ -24,6 +33,7 @@ from agent_gateway.enterprise.config.manager_config.core.application_config impo
 from agent_gateway.enterprise.config.manager_config.core.application_config.cluster_identity import (
     ClusterIdentityService,
 )
+from agent_gateway.storage import PersistentStore
 
 
 class _IdentityRepo:
@@ -213,28 +223,82 @@ async def test_config_poll_applies_row_into_process_cache() -> None:
     assert identity.data == {"k": 1}
 
 
+@pytest.fixture
+def identity_store():
+    previous = get_enterprise_record_repository("cluster_identity")
+    store = AsyncMock(spec=PersistentStore)
+    repo = EnterpriseRecordRepository(store, "cluster_identity")
+    set_enterprise_record_repository("cluster_identity", repo)
+    try:
+        yield store
+    finally:
+        set_enterprise_record_repository("cluster_identity", previous)
+
+
 @pytest.mark.asyncio
-async def test_reload_keeps_previous_when_db_unreachable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    remember_cluster_identity(
+async def test_current_identity_reads_once_until_expiry_then_clears_on_empty_row(identity_store):
+    identity_store.get.side_effect = [
+        {"cluster_id": " id-1 ", "cluster_name": " gateway ", "namespace": " mz ", "data": {"ok": True}},
+        None,
+    ]
+
+    loaded = await current_cluster_identity()
+    assert loaded == cache_mod.ClusterIdentity("id-1", "gateway", "mz", {"ok": True}, loaded=True)
+    assert await current_cluster_identity() is loaded
+    identity_store.get.assert_awaited_once_with("cluster_identity", {})
+
+    assert await current_cluster_identity(max_age=0) == cache_mod.ClusterIdentity(loaded=True)
+    assert peek_cluster_identity().cluster_id == ""
+    assert identity_store.get.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unwired", [False, True], ids=["db-error", "unwired"])
+async def test_reload_keeps_previous_when_db_unreachable(identity_store, unwired, monkeypatch):
+    previous = remember_cluster_identity(
         cluster_id="id-1",
         cluster_name="gateway",
         namespace="mz",
         data={"ok": True},
     )
-    previous = peek_cluster_identity()
+    monkeypatch.setattr(cache_mod, "_cached_at", cache_mod._cached_at - 60)
+    if unwired:
+        set_enterprise_record_repository("cluster_identity", None)
+    identity_store.get.side_effect = OSError("db down")
 
-    def _boom(_table: str):
-        raise RuntimeError("db down")
+    assert await current_cluster_identity() is previous
+    assert peek_cluster_identity() is previous
+    assert cache_mod._cache_fresh(cache_mod._CACHE_TTL_SECONDS)
+    assert await current_cluster_identity() is previous
+    assert identity_store.get.await_count == (0 if unwired else 1)
 
-    monkeypatch.setattr(
-        "agent_gateway.enterprise.config.manager_config.infrastructure"
-        ".repository_access.require_enterprise_repository",
-        _boom,
+
+@pytest.mark.asyncio
+async def test_unwired_cold_load_does_not_cache_a_successful_empty_read(identity_store):
+    repo = get_enterprise_record_repository("cluster_identity")
+    set_enterprise_record_repository("cluster_identity", None)
+    assert not (await reload_cluster_identity_from_db()).loaded
+
+    set_enterprise_record_repository("cluster_identity", repo)
+    identity_store.get.return_value = {"cluster_id": "id-2"}
+    assert (await current_cluster_identity()).cluster_id == "id-2"
+
+
+def test_identity_read_does_not_load_manager_config_routes() -> None:
+    script = """
+import asyncio
+import sys
+from unittest.mock import AsyncMock
+from agent_gateway.config.cluster_identity import current_cluster_identity
+from agent_gateway.config.enterprise import set_enterprise_record_repository
+
+repo = AsyncMock()
+repo.get.return_value = {"cluster_id": "id-1"}
+set_enterprise_record_repository("cluster_identity", repo)
+assert asyncio.run(current_cluster_identity()).cluster_id == "id-1"
+assert "agent_gateway.enterprise.config.manager_config" not in sys.modules
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=30,
     )
-
-    loaded = await reload_cluster_identity_from_db()
-    assert loaded == previous
-    assert peek_cluster_identity() == previous
-    assert cache_mod._cache_fresh(cache_mod._CACHE_TTL_SECONDS) is True
+    assert result.returncode == 0, result.stderr

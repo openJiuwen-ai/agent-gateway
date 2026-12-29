@@ -25,7 +25,6 @@ from e2a.wire_codec import (
 )
 from websockets.exceptions import ConnectionClosed, PayloadTooBig
 
-from agent_gateway.southbound.client import is_failed_agent_chunk
 from agent_gateway.common.moa_config import redact_moa_credentials
 from agent_gateway.common.ws_diagnostics import (
     describe_ws_exception,
@@ -33,7 +32,8 @@ from agent_gateway.common.ws_diagnostics import (
     format_ws_diagnostics,
 )
 from agent_gateway.common.ws_limits import AGENT_WS_MAX_MESSAGE_BYTES
-from agent_gateway.southbound.data.constants import AGENT_REQUEST_TIMEOUT_SECONDS
+from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES, is_failed_agent_chunk
+from agent_gateway.southbound.data.constants import AGENT_REQUEST_TIMEOUT_SECONDS, CANCELLED_RID_TTL_SECONDS
 from agent_gateway.telemetry import (
     AgentDeliveryTrace,
     bind_agent_request_trace,
@@ -82,7 +82,7 @@ class DuplicateRequestIdError(RuntimeError):
 
     def __init__(self, request_id: str) -> None:
         super().__init__(
-            f"WebSocketAgentServerClient: duplicate in-flight request_id={request_id!r}; "
+            f"WebSocketConnection: duplicate in-flight request_id={request_id!r}; "
             "refusing to register queue (would mis-route responses, e.g. stream chunks to unary waiters)."
         )
         self.request_id = request_id
@@ -175,16 +175,17 @@ class WebSocketConnection:
         # 消息分发机制：根据 request_id 路由到对应队列
         self._message_queues: dict[str, asyncio.Queue] = {}
         self._queue_lock = asyncio.Lock()  # 保护队列操作的锁
-        self._cancelled_request_ids: set[str] = set()  # 已取消但等待清理的 request_id
+        self._cancelled_request_ids: dict[str, asyncio.TimerHandle] = {}
         self._receiver_task: asyncio.Task | None = None
         self._running = False
         self._connection_generation = 0
         # AgentServer send_push：旁路投递，勿进入与 request_id 绑定的 RPC 等待队列
         self._on_server_push: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         self._server_push_tails: dict[str, asyncio.Task] = {}
-        self._cleanup_tasks: set[asyncio.Task] = set()
+        self._server_push_tasks: set[asyncio.Task[None]] = set()
         # receiver 致命错误（连接断开 / ping 超时 / 发送失败）后的断连通知回调
         self._on_disconnect: Callable[[BaseException], Awaitable[None]] | None = None
+        self._disconnect_tasks: set[asyncio.Task[None]] = set()
 
     runtime_state_handler: Callable[[dict[str, Any], bool], None] | None = None
     admit_request: Callable[[], bool] | None = None
@@ -195,9 +196,6 @@ class WebSocketConnection:
         """注册 Agent 主动推送处理回调（metadata 含 ``E2A_WIRE_SERVER_PUSH_KEY`` 的帧）。"""
         self._on_server_push = handler
 
-    async def _prepare_envelope(self, envelope: E2AEnvelope) -> None:
-        """Compatibility entry points may supply business preparation."""
-
     def set_disconnect_handler(
         self, handler: Callable[[BaseException], Awaitable[None]] | None
     ) -> None:
@@ -205,8 +203,8 @@ class WebSocketConnection:
 
         receiver 捕获 ConnectionClosed / PayloadTooBig，或发送路径捕获
         ConnectionClosed / OSError 后触发；正常 ``disconnect()``（取消
-        receiver 任务）不触发。回调以 fire-and-forget 任务派发，异常被
-        吞掉记日志，不影响 receiver / 发送路径。
+        receiver 任务）不触发。回调由连接持有，异常被吞掉记日志，不影响
+        receiver / 发送路径；``disconnect()`` 返回前会等待已派发的回调完成。
         """
         self._on_disconnect = handler
 
@@ -268,7 +266,7 @@ class WebSocketConnection:
         self._server_ready = True
         self._agent_ready = self._is_runtime_ready(self._readiness_state)
         logger.info(
-            "[WebSocketAgentServerClient] 收到 connection.ack status=%s readiness=%s "
+            "[WebSocketConnection] 收到 connection.ack status=%s readiness=%s "
             "server_ready=%s agent_ready=%s",
             status or "ready",
             self._readiness_state,
@@ -305,7 +303,7 @@ class WebSocketConnection:
             self._reconnect_enabled = False
             if self._ws is not None:
                 await self.disconnect()
-            logger.debug("[WebSocketAgentServerClient] 正在连接: %s", uri)
+            logger.debug("[WebSocketConnection] 正在连接: %s", uri)
             self._uri = uri
             self._server_ready = False
             self._agent_ready = False
@@ -362,39 +360,39 @@ class WebSocketConnection:
                 if cleaned_headers:
                     connect_kwargs["additional_headers"] = cleaned_headers
             self._ws = await connect_fn(uri, **connect_kwargs)
-            logger.info("[WebSocketAgentServerClient] 已连接: %s", uri)
+            logger.info("[WebSocketConnection] 已连接: %s", uri)
 
             # 读取 AgentServer 的 connection.ack 事件
             try:
                 raw = await asyncio.wait_for(self._ws.recv(), timeout=5.0)
-                logger.debug("[WebSocketAgentServerClient] connect 首帧(raw): %s", raw)
+                logger.debug("[WebSocketConnection] connect 首帧(raw): %s", raw)
                 data = json.loads(raw)
                 if logger.isEnabledFor(logging.DEBUG):
-                    logger.debug("[WebSocketAgentServerClient] connect 首帧(parsed): %s", _to_json(data))
+                    logger.debug("[WebSocketConnection] connect 首帧(parsed): %s", _to_json(data))
                 if data.get("type") == "event" and data.get("event") == "connection.ack":
                     self._apply_connection_ack(data)
                 else:
                     if operation is not None:
                         operation.record_outcome("incomplete", reason="connection_ack_missing")
                     logger.warning(
-                        "[WebSocketAgentServerClient] 首帧非 connection.ack: %s",
+                        "[WebSocketConnection] 首帧非 connection.ack: %s",
                         data.get("type"),
                     )
             except asyncio.TimeoutError:
                 if operation is not None:
                     operation.record_outcome("timeout", reason="connection_ack_timeout")
-                logger.warning("[WebSocketAgentServerClient] 等待 connection.ack 超时")
+                logger.warning("[WebSocketConnection] 等待 connection.ack 超时")
             except Exception as e:
                 if operation is not None:
                     operation.record_outcome("failed", reason="connection_ack_failed")
-                logger.warning("[WebSocketAgentServerClient] 读取 connection.ack 失败: %s", e)
+                logger.warning("[WebSocketConnection] 读取 connection.ack 失败: %s", e)
 
             # 启动消息接收和分发任务
             self._running = True
             with (bind_request_trace(None) if current_request_trace() is not None else nullcontext()):
                 self._receiver_task = asyncio.create_task(self._message_receiver_loop())
             self._reconnect_enabled = True
-            logger.info("[WebSocketAgentServerClient] 消息接收任务已启动")
+            logger.info("[WebSocketConnection] 消息接收任务已启动")
 
     async def _message_receiver_loop(self) -> None:
         """后台任务：从 WebSocket 接收消息并根据 request_id 分发到对应队列."""
@@ -428,7 +426,7 @@ class WebSocketConnection:
                             self._schedule_server_push(data)
                         else:
                             logger.warning(
-                                "[WebSocketAgentServerClient] 收到 server_push 但未注册 handler，已丢弃: "
+                                "[WebSocketConnection] 收到 server_push 但未注册 handler，已丢弃: "
                                 "request_id=%s",
                                 data.get("request_id"),
                             )
@@ -448,13 +446,13 @@ class WebSocketConnection:
                                 # 墓碑窗口内复用了同 rid：新等待者的响应正在被丢弃，
                                 # 它必将超时——提升为 warning，让这类吞没可观测。
                                 logger.warning(
-                                    "[WebSocketAgentServerClient] 已取消 request_id 被新请求复用，"
+                                    "[WebSocketConnection] 已取消 request_id 被新请求复用，"
                                     "新请求的响应被丢弃（等待方将超时）: request_id=%s",
                                     request_id,
                                 )
                             else:
                                 logger.debug(
-                                    "[WebSocketAgentServerClient] 收到已取消请求的残余消息，已丢弃: request_id=%s",
+                                    "[WebSocketConnection] 收到已取消请求的残余消息，已丢弃: request_id=%s",
                                     request_id
                                 )
                             continue
@@ -467,14 +465,14 @@ class WebSocketConnection:
                             # （默认 600s，或调用方透传的 timeout）。
                             # 提升为 warning 让问题可见，便于排查"到点没推送"类故障。
                             logger.warning(
-                                "[WebSocketAgentServerClient] 收到无目标队列的消息（等待方将超时）: request_id=%s",
+                                "[WebSocketConnection] 收到无目标队列的消息（等待方将超时）: request_id=%s",
                                 request_id
                             )
                 except asyncio.CancelledError:
                     break
                 except PayloadTooBig as e:
                     logger.error(
-                        "[WebSocketAgentServerClient] AgentServer 消息超过 WebSocket 限制: %s",
+                        "[WebSocketConnection] AgentServer 消息超过 WebSocket 限制: %s",
                         format_ws_diagnostics(
                             self._diagnostic_state(),
                             describe_ws_exception(e),
@@ -484,7 +482,7 @@ class WebSocketConnection:
                     break
                 except ConnectionClosed as e:
                     logger.info(
-                        "[WebSocketAgentServerClient] AgentServer WebSocket 已关闭: %s",
+                        "[WebSocketConnection] AgentServer WebSocket 已关闭: %s",
                         format_ws_diagnostics(
                             self._diagnostic_state(),
                             describe_ws_exception(e),
@@ -494,7 +492,7 @@ class WebSocketConnection:
                     break
                 except Exception as e:
                     logger.exception(
-                        "[WebSocketAgentServerClient] 消息接收循环异常: %s",
+                        "[WebSocketConnection] 消息接收循环异常: %s",
                         format_ws_diagnostics(
                             self._diagnostic_state(),
                             describe_ws_exception(e),
@@ -502,7 +500,7 @@ class WebSocketConnection:
                     )
                     await asyncio.sleep(0.1)  # 避免快速循环
         finally:
-            logger.info("[WebSocketAgentServerClient] 消息接收任务已停止")
+            logger.info("[WebSocketConnection] 消息接收任务已停止")
 
     def _schedule_server_push(self, data: dict[str, Any]) -> None:
         """Keep one turn's push frames ordered without blocking other turns."""
@@ -526,20 +524,24 @@ class WebSocketConnection:
 
         async def deliver() -> None:
             try:
-                if previous is not None:
-                    await previous
+                if previous is not None and not previous.done():
+                    # Ordering needs completion only. Cancellation belongs to each delivery.
+                    await asyncio.wait((previous,))
                 if handler is not None:
                     await handler(data)
             except Exception:
                 logger.exception(
-                    "[WebSocketAgentServerClient] server_push 处理失败: request_id=%s",
+                    "[WebSocketConnection] server_push 处理失败: request_id=%s",
                     request_id,
                 )
             finally:
                 if self._server_push_tails.get(order_key) is asyncio.current_task():
                     self._server_push_tails.pop(order_key, None)
 
-        self._server_push_tails[order_key] = asyncio.create_task(deliver())
+        task = asyncio.create_task(deliver())
+        self._server_push_tails[order_key] = task
+        self._server_push_tasks.add(task)
+        task.add_done_callback(self._server_push_tasks.discard)
 
     async def _stop_receiver_after_fatal_error(self, exc: BaseException) -> None:
         detail = format_ws_diagnostics(
@@ -556,7 +558,7 @@ class WebSocketConnection:
         async with self._queue_lock:
             for queue in self._message_queues.values():
                 queue.put_nowait(failure)
-        logger.info("[WebSocketAgentServerClient] 接收任务已停止并通知等待队列: %s", detail)
+        logger.info("[WebSocketConnection] 接收任务已停止并通知等待队列: %s", detail)
         self._fire_disconnect_handler(exc)
 
     def _fire_disconnect_handler(self, exc: BaseException) -> None:
@@ -570,18 +572,21 @@ class WebSocketConnection:
                 await handler(exc)
             except Exception:
                 logger.warning(
-                    "[WebSocketAgentServerClient] 断连回调执行失败",
+                    "[WebSocketConnection] 断连回调执行失败",
                     exc_info=True,
                 )
 
         try:
-            asyncio.create_task(_run())
+            task = asyncio.create_task(_run())
         except RuntimeError:
             # 无运行中的事件循环（同步关停路径）：无处派发，静默放弃
             logger.warning(
-                "[WebSocketAgentServerClient] 断连回调无处派发（无运行中的事件循环）: %s",
+                "[WebSocketConnection] 断连回调无处派发（无运行中的事件循环）: %s",
                 type(exc).__name__,
             )
+            return
+        self._disconnect_tasks.add(task)
+        task.add_done_callback(self._disconnect_tasks.discard)
 
     async def disconnect(self) -> None:
         # 停止接收任务
@@ -605,10 +610,8 @@ class WebSocketConnection:
                 queue.put_nowait(_ReceiverFailure(RuntimeError("connection disconnected")))
             self._message_queues.clear()
         await self._clear_push_tasks()
-        cleanup = list(self._cleanup_tasks)
-        for task in cleanup:
-            task.cancel()
-        await asyncio.gather(*cleanup, return_exceptions=True)
+        for expiry in self._cancelled_request_ids.values():
+            expiry.cancel()
         self._cancelled_request_ids.clear()
 
         # 关闭 WebSocket
@@ -631,11 +634,28 @@ class WebSocketConnection:
             self._server_ready = False
             self._agent_ready = False
             self._readiness_state = None
-        logger.info("[WebSocketAgentServerClient] 已断开")
+        await self._drain_disconnect_tasks()
+        logger.info("[WebSocketConnection] 已断开")
+
+    async def _drain_disconnect_tasks(self) -> None:
+        current = asyncio.current_task()
+        while True:
+            tasks = [
+                task
+                for task in self._disconnect_tasks
+                if task is not current
+            ]
+            if not tasks:
+                return
+            await asyncio.shield(
+                asyncio.gather(*tasks, return_exceptions=True)
+            )
 
     async def _clear_push_tasks(self) -> None:
-        tasks = [task for task in self._server_push_tails.values()
-                 if task is not asyncio.current_task()]
+        # A queued tail may not have started yet. It cannot own earlier deliveries.
+        current = asyncio.current_task()
+        tasks = [task for task in self._server_push_tasks if task is not current]
+        self._server_push_tails.clear()
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -670,7 +690,7 @@ class WebSocketConnection:
             headers = dict(self._extra_headers)
             reconnect_enabled = self._reconnect_enabled
             logger.info(
-                "[WebSocketAgentServerClient] WebSocket 已断开，准备按需重连: %s",
+                "[WebSocketConnection] WebSocket 已断开，准备按需重连: %s",
                 format_ws_diagnostics(self._diagnostic_state(), uri=uri),
             )
             try:
@@ -697,7 +717,7 @@ class WebSocketConnection:
             await ws.send(json.dumps(payload, ensure_ascii=False))
         except (ConnectionClosed, OSError) as exc:
             logger.warning(
-                "[WebSocketAgentServerClient] AgentServer WebSocket 发送失败，连接将重置: %s",
+                "[WebSocketConnection] AgentServer WebSocket 发送失败，连接将重置: %s",
                 format_ws_diagnostics(
                     self._diagnostic_state(ws),
                     describe_ws_exception(exc),
@@ -726,7 +746,6 @@ class WebSocketConnection:
         """Own the queue and delivery span for one connection generation."""
         await self._ensure_connected_for_request()
         generation = self._connection_generation
-        await self._prepare_envelope(envelope)
         self._check_request_connection(generation)
         envelope.is_stream = is_stream
         rid = _wire_request_id_key(envelope.request_id)
@@ -747,7 +766,7 @@ class WebSocketConnection:
         )
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
-                "[WebSocketAgentServerClient] 发送请求(is_stream=%s) E2A: %s", is_stream, _to_json(envelope.to_dict())
+                "[WebSocketConnection] 发送请求(is_stream=%s) E2A: %s", is_stream, _to_json(envelope.to_dict())
             )
 
         if rid in self._message_queues:
@@ -786,6 +805,8 @@ class WebSocketConnection:
         # 非流式 API 必须与 AgentServer 的 unary 路径一致；忽略信封上误带的 is_stream=True。
         async with self._request_exchange(envelope, is_stream=False, timeout=timeout) as transport:
             delivery = transport.delivery
+            if delivery.client is not None:
+                delivery.client.set_attribute("response_wait_timeout_ms", round(transport.timeout * 1000, 3))
             response_started = monotonic()
             try:
                 data = await asyncio.wait_for(transport.queue.get(), timeout=transport.timeout)
@@ -793,7 +814,7 @@ class WebSocketConnection:
                     raise RuntimeError("AgentServer WebSocket connection closed") from data.exc
             except asyncio.TimeoutError as e:
                 logger.warning(
-                    "[WebSocketAgentServerClient] 非流式请求超时: request_id=%s timeout=%ss",
+                    "[WebSocketConnection] 非流式请求超时: request_id=%s timeout=%ss",
                     transport.rid,
                     transport.timeout,
                 )
@@ -828,7 +849,7 @@ class WebSocketConnection:
                 payload = _e2a_to_wire(wire_envelope)
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.debug(
-                        "[WebSocketAgentServerClient] 发送请求(is_stream=%s) payload: %s",
+                        "[WebSocketConnection] 发送请求(is_stream=%s) payload: %s",
                         wire_envelope.is_stream,
                         _to_json(payload),
                     )
@@ -931,7 +952,10 @@ class WebSocketConnection:
                 chunk_count += 1
                 failed = delivery.owner is not None and not saw_complete and is_failed_agent_chunk(chunk)
                 if failed:
-                    delivery.record_failure("failed", "agent_response")
+                    payload = getattr(chunk, "payload", None)
+                    event = payload.get("event_type") if isinstance(payload, dict) else None
+                    error_type = event if isinstance(event, str) and event in TERMINAL_ERROR_EVENT_TYPES else ""
+                    delivery.record_failure("failed", "agent_response", error_type=error_type)
                 if chunk_count == 1:
                     delivery.event("response.received", {
                         "outcome": "failed" if failed else "success",
@@ -941,7 +965,7 @@ class WebSocketConnection:
                     _pl = getattr(chunk, "payload", None) or {}
                     _et = _pl.get("event_type", "") if isinstance(_pl, dict) else ""
                     logger.debug(
-                        "[WebSocketAgentServerClient] stream chunk received:"
+                        "[WebSocketConnection] stream chunk received:"
                         " request_id=%s seq=%s event_type=%s",
                         transport.rid, chunk_count, _et,
                     )
@@ -972,12 +996,13 @@ class WebSocketConnection:
             queue = self._message_queues.get(rid)
             if queue is None or (expected_queue is not None and queue is not expected_queue):
                 return
-            # 1. 弃单路径：先标记为已取消，阻止迟到消息进入后续复用者的队列
-            if mark_cancelled:
-                self._cancelled_request_ids.add(rid)
-            # 2. 删除队列注册
+            # 同一窗口只登记一次，避免重复弃单的旧回调清掉下一轮标记。
+            if mark_cancelled and rid not in self._cancelled_request_ids:
+                self._cancelled_request_ids[rid] = asyncio.get_running_loop().call_later(
+                    CANCELLED_RID_TTL_SECONDS, self._expire_cancelled_request_id, rid,
+                )
             del self._message_queues[rid]
-            # 3. 清空队列中的残余消息（非阻塞）
+            # 清空队列中的残余消息（非阻塞）
             drained_count = 0
             while True:
                 try:
@@ -986,29 +1011,14 @@ class WebSocketConnection:
                 except asyncio.QueueEmpty:
                     break
             logger.debug(
-                "[WebSocketAgentServerClient] 队列已清空并移除: request_id=%s 清理消息数=%d",
+                "[WebSocketConnection] 队列已清空并移除: request_id=%s 清理消息数=%d",
                 rid,
                 drained_count,
             )
-            # 4. 异步延迟清理已取消标记（给 AgentServer 一点时间发送残余消息）
-            if rid in self._cancelled_request_ids:
-                task = asyncio.create_task(self._delayed_cleanup_cancelled_request_id(rid))
-                self._cleanup_tasks.add(task)
-                task.add_done_callback(self._cleanup_tasks.discard)
 
-    async def _delayed_cleanup_cancelled_request_id(self, rid: str) -> None:
-        """延迟清理已取消的 request_id 标记.
-
-        等待一段时间后清理，确保 AgentServer 的残余消息能够被静默丢弃而不打印日志。
-        """
-        # 等待足够时间让 AgentServer 的残余消息被接收和丢弃
-        await asyncio.sleep(2.0)  # 2秒应该足够
-        async with self._queue_lock:
-            self._cancelled_request_ids.discard(rid)
-            logger.debug(
-                "[WebSocketAgentServerClient] 已取消标记已清理: request_id=%s",
-                rid,
-            )
+    def _expire_cancelled_request_id(self, rid: str) -> None:
+        self._cancelled_request_ids.pop(rid, None)
+        logger.debug("[WebSocketConnection] 已取消标记已清理: request_id=%s", rid)
 
 
 # ---------------------------------------------------------------------------
@@ -1092,7 +1102,7 @@ async def run_mock_agent_server(
 
 
 async def _run_verification() -> None:
-    """用内存 Mock 服务端验证 WebSocketAgentServerClient 的 connect/send_request/send_request_stream."""
+    """用内存 Mock 服务端验证 WebSocketConnection 的 connect/send_request/send_request_stream."""
     from e2a.gateway_normalize import e2a_from_agent_fields
 
     port = 18765

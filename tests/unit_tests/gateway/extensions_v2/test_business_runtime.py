@@ -2,19 +2,23 @@
 
 """Business boundary substitution and at-most-once effects."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
+from typing import Any, get_type_hints
+from unittest.mock import AsyncMock
 
+import pytest
 from openjiuwen.core.events import Event, ExtensionEventBus, OPS_BUILD_EVENT_TYPE, SessionContext
 
 from agent_gateway.extensions_v2.business_models import (
     EVENT_MESSAGE_NORMALIZE,
-    Admitted, AdmissionInput, BusinessContext, DeliveryInput, DeliveryReceipt, DirectResponse, DirectValue,
+    Admitted, AdmissionInput, AnonymousPrincipal, BusinessContext, DeliveryInput, DeliveryReceipt, DirectResponse, DirectValue,
     IdentityInput, IdentityVerifyInput, MethodRouteInput, Rejected, ResolvedPrincipal, VerifiedEvidence,
 )
 from agent_gateway.extensions_v2.business_runtime import (
-    execute_operation, execute_service, invoke_business, register_business_events, run_business_handler,
-    validate_result,
+    Invocation, current_invocation, execute_operation, execute_service, has_active_user_handler,
+    invoke_business, make_identity_verify, make_native_admission, register_business_events,
+    run_business_handler, validate_result,
 )
 
 
@@ -50,9 +54,88 @@ async def _verify(ops, credential_ref, provider="oidc"):
     return await execute_service(ops, "identity_verify", {"provider": provider, "credential_ref": credential_ref})
 
 
-async def test_business_event_preserves_core_session_scope():
-    from agent_gateway.extensions_v2.business_runtime import current_invocation
+@pytest.mark.parametrize(("provider", "credential_ref", "expected"), [
+    ("other", None, Rejected("NOT_SUPPORTED", "identity provider is not configured for this request")),
+    ("other", "ref", Rejected("NOT_SUPPORTED", "identity provider is not configured for this request")),
+    ("native", "ref", Rejected("FORBIDDEN", "credential reference does not belong to this invocation")),
+])
+async def test_identity_verify_rejects_foreign_input_before_lookup(provider, credential_ref, expected):
+    resolve = AsyncMock()
+    verify = make_identity_verify(provider="native", resolve=resolve)
+    value = IdentityVerifyInput(BusinessContext("test", "identity"), provider, credential_ref)
 
+    assert await verify(value) == expected
+    resolve.assert_not_called()
+
+
+async def test_identity_verify_rejects_an_anonymous_principal():
+    verify = make_identity_verify(provider="native", resolve=AsyncMock(return_value=AnonymousPrincipal()))
+    value = IdentityVerifyInput(BusinessContext("test", "identity"), "native")
+
+    assert await verify(value) == Rejected("UNAUTHENTICATED", "current request has no verified identity")
+
+
+async def test_identity_verify_leaves_caching_to_the_caller_and_preserves_rejections():
+    principal = ResolvedPrincipal("u-1", provenance="native", attributes={"scope": {"read"}})
+    rejection = Rejected("UPSTREAM", "identity service unavailable")
+    resolve = AsyncMock(side_effect=[principal, rejection])
+    verify = make_identity_verify(provider="native", resolve=resolve)
+    value = IdentityVerifyInput(BusinessContext("test", "identity"), "native")
+
+    assert await verify(value) == VerifiedEvidence("native", "u-1", claims={"scope": {"read"}}, provenance="native")
+    assert await verify(value) is rejection
+    assert resolve.await_count == 2
+
+
+@pytest.mark.parametrize("label", ["HTTP", "WS", "A2A", "IM"])
+@pytest.mark.parametrize("changes", [{"intent": "changed"}, {"attributes": {"scope": "write"}}])
+async def test_native_admission_rejects_changed_input(label, changes):
+    value = _input()
+    admit = make_native_admission(intent=value.intent, attributes=value.attributes, label=label)
+
+    assert await admit(replace(value, **changes)) == Rejected(
+        "NOT_SUPPORTED", f"native {label} admission does not support input changes",
+    )
+
+
+@pytest.mark.parametrize(("label", "snapshot"), [("HTTP", True), ("A2A", True), ("WS", False), ("IM", False)])
+async def test_native_admission_respects_the_entry_points_attribute_mapping(label, snapshot):
+    attributes = {"scope": ["read"]}
+    value = replace(_input(), attributes=attributes)
+    admit = make_native_admission(
+        intent=value.intent, attributes=dict(attributes) if snapshot else attributes, label=label,
+    )
+
+    assert await admit(replace(value, attributes={"scope": ["read"]})) == Admitted()
+    attributes["scope"] = ["write"]
+    if snapshot:
+        assert await admit(value) == Rejected("NOT_SUPPORTED", f"native {label} admission does not support input changes")
+    else:
+        assert await admit(value) == Admitted()
+
+
+def test_invocation_type_hints_resolve_at_runtime():
+    assert get_type_hints(Invocation)["streams"] == list[Any]
+
+
+async def test_native_frozen_error_propagates_unchanged_after_scope_cleanup():
+    @dataclass(frozen=True)
+    class DomainError(Exception):
+        code: str
+
+    error = DomainError("denied")
+    runtime = SimpleNamespace(config=SimpleNamespace(enabled=False))
+
+    async def native(value):
+        raise error
+
+    with pytest.raises(DomainError) as raised:
+        await invoke_business("gateway.admission_decide", _input(), native, runtime=runtime)
+    assert raised.value is error
+    assert current_invocation() is None
+
+
+async def test_business_event_preserves_core_session_scope():
     runtime = await _runtime()
     calls = []
     value = AdmissionInput(BusinessContext("test", "request", session_id="session-probe"), "original")
@@ -461,3 +544,34 @@ async def test_identity_resolve_forbids_cross_boundary_operations_and_services()
         services={"notify": notify},
     )
     assert result == ResolvedPrincipal("user-1")
+
+
+def test_has_active_user_handler_checks_runtime_state_and_event(monkeypatch):
+    from agent_gateway.extensions_v2 import assembly
+
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: None)
+    assert has_active_user_handler("gateway.event_project") is False
+
+    def runtime(**overrides):
+        values = {
+            "config": SimpleNamespace(enabled=True),
+            "_started": True,
+            "active": True,
+            "has_user_handler": lambda event_type: True,
+        }
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    assert has_active_user_handler("gateway.event_project", runtime=runtime()) is True
+    assert has_active_user_handler(
+        "gateway.event_project", runtime=runtime(config=SimpleNamespace(enabled=False)),
+    ) is False
+    assert has_active_user_handler("gateway.event_project", runtime=runtime(_started=False)) is False
+    assert has_active_user_handler("gateway.event_project", runtime=runtime(active=False)) is False
+    assert has_active_user_handler(
+        "gateway.event_project",
+        runtime=runtime(has_user_handler=lambda event_type: event_type != "gateway.event_project"),
+    ) is False
+
+    fake_runtime = SimpleNamespace(config=SimpleNamespace(enabled=True), _started=True)
+    assert has_active_user_handler("gateway.event_project", runtime=fake_runtime) is True

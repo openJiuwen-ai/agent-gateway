@@ -21,6 +21,8 @@ files: []
 
 # AgentOS 单节点实例上限生命周期准入设计方案
 
+> **名称说明**　本文中的 `ManagedRouter` 指原托管客户端，现为 [`ManagedAgentClient`](../../../../../agent_gateway/southbound/orchestration/managed/client.py)。实例上限 `max_instances_per_node` 仍由该客户端提供给 `AgentManager`。 [!1372](https://gitcode.com/openJiuwen/agent-gateway/pull/1372) 中的 `ManagedRouter` 只负责实例选址，详见[托管客户端规约](../../../specs/southbound/S_02_adx-managed-client.md)。
+
 ## 背景、范围与装配事实
 
 PR !571 已把 `gateway.agentos.max_instances_per_node` 传递到 `ManagedRouter.max_instances_per_node`；尚无消费此值的准入检查。AgentOS 扩展注册入口仅在 `agent_client.type=agentos_router` 时启用；实际装配链如下。ADX 是这条链路的控制面实现，不是另一条 AgentOS 生命周期。在该基线上未找到独立的 ADX 扩展注册入口；兼容类 `AgentOSRouterClient` 也继承同一个 `ManagedRouter`。

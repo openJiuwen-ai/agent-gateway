@@ -10,6 +10,7 @@ import re
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -123,6 +124,16 @@ def _validate_path_value(value: Any) -> str:
     if not text or _UNSAFE_PATH.search(text):
         raise StorageUnavailableError(f"unsafe path substitution: {text!r}")
     return text
+
+
+@dataclass(slots=True)
+class _FileDocument:
+    """一次读取的记录和原始 YAML 文档，不跨文件锁复用。"""
+
+    path: Path
+    layout: FileLayout
+    records: list[dict[str, Any]]
+    yaml_root: Any = None
 
 
 class FilePersistentBackend:
@@ -254,8 +265,10 @@ class FilePersistentBackend:
             return fn()
 
     @staticmethod
-    def _load_json(path: Path, layout: FileLayout, *, strict: bool = True) -> list[dict[str, Any]]:
-        """读 JSON：list 原样；map + key_fields 则把 mapping 拆成多条 record。"""
+    def _load_json(
+        path: Path, layout: FileLayout, *, strict: bool = True, map_key: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """读 JSON；仅映射格式可以按外层键缩小候选范围。"""
         if not path.exists():
             return []
         with open(path, "r", encoding="utf-8") as handle:
@@ -273,6 +286,10 @@ class FilePersistentBackend:
                 )
             return []
         if isinstance(data, dict) and layout.shape == "map" and layout.key_fields:
+            if map_key is not None:
+                if map_key not in data:
+                    return []
+                return [_inject_map_key(layout, map_key, data[map_key])]
             return [_inject_map_key(layout, str(key), value) for key, value in data.items()]
         return []
 
@@ -350,9 +367,8 @@ class FilePersistentBackend:
         cursor[parts[-1]] = value
         return root
 
-    def _load_yaml_records(self, path: Path, layout: FileLayout) -> list[dict[str, Any]]:
+    def _yaml_records(self, path: Path, layout: FileLayout, root: Any) -> list[dict[str, Any]]:
         """按 yaml_pointer 取片段，再按 key_fields 转成 record 列表。"""
-        root = self._load_yaml_root(path)
         node = self._yaml_node(root, _pointer_parts(layout.yaml_pointer), create=False)
         if node is None:
             return []
@@ -376,14 +392,11 @@ class FilePersistentBackend:
             return [_plain(item) for item in node if isinstance(item, dict)]
         return []
 
-    def _write_yaml_records(
-        self,
-        path: Path,
-        layout: FileLayout,
-        records: list[dict[str, Any]],
-    ) -> None:
+    def _write_yaml_records(self, document: _FileDocument) -> None:
         """只改 pointer 对应片段，其余 YAML 原样写回。"""
-        root = self._load_yaml_root(path)
+        root = document.yaml_root
+        layout = document.layout
+        records = document.records
         parts = _pointer_parts(layout.yaml_pointer)
         if layout.key_fields:
             node = CommentedMap()
@@ -412,61 +425,77 @@ class FilePersistentBackend:
         else:
             seq = CommentedSeq(records)
             root = self._set_yaml_node(root, parts, seq)
-        self._dump_yaml_root(path, root)
+        self._dump_yaml_root(document.path, root)
 
-    def _load_records(self, path: Path, layout: FileLayout, *, strict: bool = True) -> list[dict[str, Any]]:
-        """按 layout.format 分发到 YAML 或 JSON 读取。"""
+    def _load_document(self, path: Path, layout: FileLayout, *, strict: bool = True) -> _FileDocument:
         if layout.format == "yaml":
-            return self._load_yaml_records(path, layout)
-        return self._load_json(path, layout, strict=strict)
+            root = self._load_yaml_root(path)
+            return _FileDocument(path, layout, self._yaml_records(path, layout, root), yaml_root=root)
+        return _FileDocument(path, layout, self._load_json(path, layout, strict=strict))
 
-    def _save_records(
-        self,
-        path: Path,
-        layout: FileLayout,
-        records: list[dict[str, Any]],
-    ) -> None:
-        """按 layout.format 分发到 YAML 或 JSON 写入。"""
-        if layout.format == "yaml":
-            self._write_yaml_records(path, layout, records)
+    def _save_document(self, document: _FileDocument) -> None:
+        if document.layout.format == "yaml":
+            self._write_yaml_records(document)
             return
-        self._dump_json(path, layout, records)
+        self._dump_json(document.path, document.layout, document.records)
 
-    def _read_files(
+    def _iter_files(
         self,
         file_layout: FileLayout,
         values: dict[str, Any],
-        *, strict: bool = True,
-    ) -> list[tuple[Path, list[dict[str, Any]]]]:
-        """路径完整则读单文件；占位符缺失则 glob 多文件后合并。"""
-        placeholders = _PLACEHOLDER.findall(file_layout.path)
-        missing = [name for name in placeholders if name not in values]
-        if not placeholders or not missing:
-            path = self._resolve_file(file_layout, values)
-            return [(path, self._load_records(path, file_layout, strict=strict))]
-        packed: list[tuple[Path, list[dict[str, Any]]]] = []
-        for path in self._glob_files(file_layout, values):
-            packed.append((path, self._load_records(path, file_layout, strict=strict)))
-        return packed
+        *,
+        strict: bool = True,
+        record_filters: dict[str, Any] | None = None,
+    ) -> Iterator[tuple[Path, list[dict[str, Any]]]]:
+        """逐文件读取；调用方须遍历完所有分区，避免漏报后续文件的解析错误。"""
+        if any(name not in values for name in _PLACEHOLDER.findall(file_layout.path)):
+            paths = self._glob_files(file_layout, values)
+        else:
+            paths = [self._resolve_file(file_layout, values)]
+
+        # 只读查询可缩小候选，写入始终加载完整文档。其他条件仍由 _filter_page 校验。
+        map_key = None
+        if file_layout.format == "json" and file_layout.key_fields and record_filters:
+            map_key = record_filters.get(file_layout.key_fields[0])
+        for path in paths:
+            if type(map_key) is str:
+                yield path, self._load_json(path, file_layout, strict=strict, map_key=map_key)
+            else:
+                yield path, self._load_document(path, file_layout, strict=strict).records
 
     @staticmethod
     def _filter_page(
-        rows: list[dict[str, Any]],
+        files: Iterator[tuple[Path, list[dict[str, Any]]]],
         *,
-        filters: dict[str, Any] | None,
+        filters: dict[str, Any],
         order_by: str,
         limit: int | None,
         offset: int,
     ) -> list[dict[str, Any]]:
-        """等值过滤后再排序、分页。"""
-        key = dict(filters or {})
-        if key:
-            rows = [row for row in rows if _matches(row, key)]
-        rows = _apply_order(rows, order_by)
-        if offset:
-            rows = rows[offset:]
-        if limit is not None:
-            rows = rows[:limit]
+        """排序和负数切片需要全部命中行；其余查询只保留当前页。"""
+        full = bool(order_by) or offset < 0 or (limit is not None and limit < 0)
+        skip = 0 if full else offset
+        take = None if full else limit
+        rows: list[dict[str, Any]] = []
+        for _, records in files:
+            if not filters and not skip and take is None:
+                rows.extend(records)
+                continue
+            for row in records:
+                if take is not None and len(rows) >= take:
+                    break  # 只结束当前文件的匹配，后续文件仍要解析。
+                if filters and not _matches(row, filters):
+                    continue
+                if skip:
+                    skip -= 1
+                else:
+                    rows.append(row)
+        if full:
+            rows = _apply_order(rows, order_by)
+            if offset:
+                rows = rows[offset:]
+            if limit is not None:
+                rows = rows[:limit]
         return [dict(row) for row in rows]
 
     async def _run(self, lock_path: str, fn: Any) -> Any:
@@ -492,11 +521,8 @@ class FilePersistentBackend:
         }
 
         def _body() -> list[dict[str, Any]]:
-            rows: list[dict[str, Any]] = []
-            for _, records in self._read_files(file_layout, values, strict=False):
-                rows.extend(records)
             return self._filter_page(
-                rows,
+                self._iter_files(file_layout, values, strict=False, record_filters=record_filters),
                 filters=record_filters,
                 order_by=order_by,
                 limit=limit,
@@ -521,7 +547,8 @@ class FilePersistentBackend:
             path = self._resolve_file(file_layout, values)
 
             def _mutate() -> dict[str, Any]:
-                records = self._load_records(path, file_layout)
+                document = self._load_document(path, file_layout)
+                records = document.records
                 if identity and any(_matches(row, identity) for row in records):
                     raise DuplicateRecordError(
                         f"duplicate {name} key {identity}"
@@ -531,7 +558,7 @@ class FilePersistentBackend:
                         f"name {name!r} already has a document"
                     )
                 records.append(created)
-                self._save_records(path, file_layout, records)
+                self._save_document(document)
                 return dict(created)
 
             return self._with_file_lock(path, _mutate)
@@ -557,17 +584,16 @@ class FilePersistentBackend:
             try:
                 path = self._resolve_file(file_layout, values)
             except StorageUnavailableError:
-                packed = self._read_files(file_layout, dict(key))
-                path = next(
-                    (candidate for candidate, rows in packed
-                     if any(_matches(row, key) for row in rows)),
-                    None,
-                )
+                path = None
+                for candidate, rows in self._iter_files(file_layout, dict(key)):
+                    if path is None and any(_matches(row, key) for row in rows):
+                        path = candidate
                 if path is None:
                     return None
 
             def _mutate() -> dict[str, Any] | None:
-                records = self._load_records(path, file_layout)
+                document = self._load_document(path, file_layout)
+                records = document.records
                 for idx, row in enumerate(records):
                     if _matches(row, key):
                         updated = dict(row)
@@ -579,7 +605,7 @@ class FilePersistentBackend:
                                    if pos != idx):
                                 raise DuplicateRecordError(f"duplicate {name} key {identity}")
                         records[idx] = updated
-                        self._save_records(path, file_layout, records)
+                        self._save_document(document)
                         return dict(updated)
                 return None
 
@@ -587,26 +613,41 @@ class FilePersistentBackend:
 
         return await self._run(file_layout.path, _body)
 
-    async def delete(self, name: str, key: dict[str, Any]) -> bool:
-        """按主键删除；返回是否删到记录。"""
+    async def delete(
+        self,
+        name: str,
+        key: dict[str, Any],
+        *,
+        expected: dict[str, Any] | None = None,
+    ) -> bool:
+        """按主键删除；提供 ``expected`` 时同时校验读取到的完整行快照。"""
         _, file_layout = self._layout(name)
+        values = {**dict(expected or {}), **dict(key)}
 
         def _body() -> bool:
             try:
-                path = self._resolve_file(file_layout, dict(key))
+                path = self._resolve_file(file_layout, values)
                 targets = [path]
             except StorageUnavailableError:
-                targets = [item[0] for item in self._read_files(file_layout, dict(key))]
+                targets = [path for path, _ in self._iter_files(file_layout, values)]
 
             deleted = False
             for path in targets:
 
                 def _mutate(current: Path = path) -> bool:
-                    records = self._load_records(current, file_layout)
-                    kept = [row for row in records if not _matches(row, key)]
-                    if len(kept) == len(records):
+                    document = self._load_document(current, file_layout)
+                    kept = [
+                        row
+                        for row in document.records
+                        if not (
+                            _matches(row, key)
+                            and (expected is None or row == expected)
+                        )
+                    ]
+                    if len(kept) == len(document.records):
                         return False
-                    self._save_records(current, file_layout, kept)
+                    document.records = kept
+                    self._save_document(document)
                     return True
 
                 deleted = self._with_file_lock(path, _mutate) or deleted

@@ -25,6 +25,34 @@ def channel(name, row_id, revision=1):
     return {"channel_id": name, "id": row_id, "revision": revision}
 
 
+@pytest.mark.asyncio
+async def test_poll_reads_tables_in_order_then_refreshes_only_cached_preferences(monkeypatch):
+    calls = []
+
+    async def list_rows(table):
+        calls.append(table)
+        return []
+
+    async def refresh():
+        calls.append("refresh_cached")
+
+    store = SimpleNamespace(ensure_ready=AsyncMock(), list=list_rows)
+    monkeypatch.setattr(access, "get_persistent_store", lambda: store)
+    monkeypatch.setattr(
+        user_preference, "get_user_preference_service",
+        lambda: SimpleNamespace(poll_refresh_cached=refresh),
+    )
+
+    await ConfigPollSyncer().run_once()
+    assert calls == [
+        "channel_config", "logging_config", "log_masking_rule", "audit_log_config",
+        "cluster_identity", "content_masking_config", "refresh_cached",
+    ]
+    with pytest.raises(db.ConfigPollReadError, match="unsupported poll table: user_preference"):
+        await db.list_table_records("user_preference")
+    assert store.ensure_ready.await_count == 6
+
+
 @pytest.fixture
 def polling(monkeypatch):
     rows = {"channel_config": [channel("one", 1)], "logging_config": []}

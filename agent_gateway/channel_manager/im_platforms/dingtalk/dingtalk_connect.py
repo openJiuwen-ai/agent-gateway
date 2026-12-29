@@ -7,10 +7,11 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Coroutine
 from dataclasses import dataclass
 from functools import lru_cache
-from pathlib import Path, PureWindowsPath
-from typing import Any, Callable
+from pathlib import Path
+from typing import Any, Callable, Literal
 
 import httpx
 from e2a.message import EventType, Message, ReqMethod
@@ -30,6 +31,7 @@ from agent_gateway.channel_manager.im_platforms.errors import (
 )
 from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
 from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
+from agent_gateway.channel_manager.im_platforms.workspace_files import resolve_workspace_files
 from agent_gateway.common.paths import get_agent_workspace_dir
 from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
@@ -40,6 +42,9 @@ logger = logging.getLogger(__name__)
 _TOKEN_RETRY_SECONDS = 30.0
 # Swarm membership checks can run three CLI calls, each with a 30-second limit.
 _LIFECYCLE_ACK_TIMEOUT_SECONDS = 120.0
+# Shared upper bound for the cancellation waits in stop(); a callback that ignores
+# cancellation must not keep shutdown waiting forever.
+_STOP_CANCEL_TIMEOUT_SECONDS = 5.0
 
 # Reuse compiled patterns on the chat.final fallback-file path.
 _WORKSPACE_FILENAME_PATTERN = re.compile(
@@ -56,38 +61,6 @@ def _workspace_path_pattern(workspace_dir: str) -> re.Pattern[str]:
         + r'[^\s"\'」」】》]+\.\w{1,10})(?:$|["\'」」】》\s])',
         re.MULTILINE,
     )
-
-
-def _resolve_workspace_file(
-    workspace_dir: str,
-    candidate: str,
-    *,
-    filename_only: bool = False,
-) -> str | None:
-    """Return a real file path only when it stays inside the workspace."""
-    try:
-        workspace = Path(workspace_dir).resolve()
-        if filename_only:
-            filename = Path(candidate)
-            if (
-                filename.is_absolute()
-                or (os.name == "nt" and PureWindowsPath(candidate).drive)
-                or filename.name != candidate
-                or "/" in candidate
-                or "\\" in candidate
-            ):
-                return None
-            candidate_path = workspace / filename
-        else:
-            candidate_path = Path(candidate)
-
-        resolved = candidate_path.resolve()
-        resolved.relative_to(workspace)
-        if not resolved.is_file():
-            return None
-        return str(resolved)
-    except (OSError, RuntimeError, ValueError):
-        return None
 
 
 def _file_path_key(path: str) -> str:
@@ -229,14 +202,6 @@ class DingTalkHandler(CallbackHandler):
         conversation_type = chatbot_msg.conversation_type or "1"  # 1: 单聊；2：群聊
         return conversation_id, conversation_type
 
-    def _create_message_task(self, message: DingTalkInboundMessage) -> None:
-        """创建异步任务处理消息"""
-        task = asyncio.create_task(
-            self.channel.handle_incoming_message(message)
-        )
-        self.channel._background_tasks.add(task)
-        task.add_done_callback(self.channel._background_tasks.discard)
-
     async def process(self, message: CallbackMessage):
         """处理传入的流消息"""
         try:
@@ -303,17 +268,16 @@ class DingTalkHandler(CallbackHandler):
             )
 
             # 转发到通道（非阻塞）
-            self._create_message_task(
-                DingTalkInboundMessage(
-                    content=content,
-                    sender_id=sender_id,
-                    sender_name=sender_name,
-                    conversation_id=conversation_id,
-                    conversation_type=conversation_type,
-                    files=files,
-                    message_id=str(raw_data.get("msgId") or ""),
-                )
+            inbound = DingTalkInboundMessage(
+                content=content,
+                sender_id=sender_id,
+                sender_name=sender_name,
+                conversation_id=conversation_id,
+                conversation_type=conversation_type,
+                files=files,
+                message_id=str(raw_data.get("msgId") or ""),
             )
+            self.channel._spawn_inbound_task(self.channel.handle_incoming_message(inbound))
 
             return AckMessage.STATUS_OK, "OK"
 
@@ -431,6 +395,12 @@ class DingTalkChannel(BaseChannel):
         """Install an async host callback returning an InboundDisposition."""
         self._persistent_inbound_callback = callback
 
+    def _spawn_inbound_task(self, coro: Coroutine[Any, Any, None]) -> None:
+        """Keep both inbound paths owned by the channel until completion or stop()."""
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
     def enqueue_persistent_event(self, raw_data: dict) -> None:
         """Schedule the claimed JM path; failures can never enter personal mode."""
         from agent_gateway.channel_manager.persistent_events import DingTalkInboundEvent
@@ -450,9 +420,7 @@ class DingTalkChannel(BaseChannel):
         if self._persistent_inbound_callback is None:
             logger.warning("[DingTalk] bound JM route is unavailable")
             return
-        task = asyncio.create_task(self._dispatch_persistent_event(event))
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        self._spawn_inbound_task(self._dispatch_persistent_event(event))
 
     async def _dispatch_persistent_event(self, event) -> None:
         try:
@@ -803,7 +771,7 @@ class DingTalkChannel(BaseChannel):
         if self._stream_task and not self._stream_task.done():
             self._stream_task.cancel()
             try:
-                await asyncio.wait_for(self._stream_task, timeout=5.0)
+                await asyncio.wait_for(self._stream_task, timeout=_STOP_CANCEL_TIMEOUT_SECONDS)
             except asyncio.TimeoutError:
                 logger.warning("等待钉钉 Stream 任务取消超时")
             except asyncio.CancelledError:
@@ -811,6 +779,33 @@ class DingTalkChannel(BaseChannel):
             except Exception as e:
                 logger.warning(f"等待钉钉 Stream 任务取消时出错: {e}")
         self._stream_task = None
+
+        # Drain owned callbacks before their HTTP and SDK dependencies disappear.
+        # Callbacks can still be scheduled while earlier ones unwind, so keep
+        # cancelling until nothing is left or the shared cancel budget is spent.
+        deadline = time.monotonic() + _STOP_CANCEL_TIMEOUT_SECONDS
+        while True:
+            pending_tasks = tuple(self._background_tasks)
+            if not pending_tasks:
+                break
+            for task in pending_tasks:
+                task.cancel()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            _done, still_pending = await asyncio.wait(pending_tasks, timeout=remaining)
+            if still_pending:
+                break
+
+        # Late arrivals and callbacks that ignore cancellation must not keep
+        # running against the dependencies closed below.
+        leftover_tasks = tuple(self._background_tasks)
+        for task in leftover_tasks:
+            task.cancel()
+        unfinished = sum(1 for task in leftover_tasks if not task.done())
+        if unfinished:
+            logger.warning("等待钉钉后台任务取消超时，残留 %d 个任务", unfinished)
+        self._background_tasks.clear()
 
         # 关闭 WebSocket 连接
         if self._client and hasattr(self._client, 'websocket') and self._client.websocket:
@@ -840,11 +835,6 @@ class DingTalkChannel(BaseChannel):
         if self._http:
             await self._http.aclose()
             self._http = None
-
-        # 取消未完成的后台任务
-        for task in self._background_tasks:
-            task.cancel()
-        self._background_tasks.clear()
 
     def _is_token_valid(self) -> bool:
         """检查当前令牌是否有效"""
@@ -1023,28 +1013,40 @@ class DingTalkChannel(BaseChannel):
 
     # ==================== 文件下载处理方法 ====================
 
+    async def _handle_media_message(
+            self, raw_data: dict, sender_id: str, *,
+            label: str, media_type: Literal["image", "audio", "video"],
+    ) -> tuple[str, list[dict] | None]:
+        """图片/音频/视频消息共用的下载流程。"""
+        if not self.config.enable_file_download:
+            return f"[{label}: 文件下载功能已禁用]", None
+
+        if not self._file_service:
+            return f"[{label}: 文件服务未初始化]", None
+
+        content = raw_data.get("content", {})
+        download_code = content.get("downloadCode", "")
+        duration = None if media_type == "image" else content.get("duration")
+        message_id = raw_data.get("msgId", sender_id)
+
+        if not download_code:
+            return f"[{label}: 缺少下载码]", None
+
+        downloader = getattr(self._file_service, f"download_{media_type}")
+        file_info = await downloader(download_code, message_id)
+        if not file_info:
+            return f"[{label}: 下载失败]", None
+
+        duration_str = f" {duration / 1000:.1f}s" if duration else ""
+        return f"[{label}{duration_str}]", [file_info]
+
     async def handle_picture_message(
             self, raw_data: dict, sender_id: str, conversation_id: str, conversation_type: str
     ) -> tuple[str, list[dict] | None]:
         """处理图片消息"""
-        if not self.config.enable_file_download:
-            return "[图片: 文件下载功能已禁用]", None
-
-        if not self._file_service:
-            return "[图片: 文件服务未初始化]", None
-
-        content = raw_data.get("content", {})
-        download_code = content.get("downloadCode", "")
-        message_id = raw_data.get("msgId", sender_id)
-
-        if not download_code:
-            return "[图片: 缺少下载码]", None
-
-        file_info = await self._file_service.download_image(download_code, message_id)
-        if not file_info:
-            return "[图片: 下载失败]", None
-
-        return "[图片]", [file_info]
+        return await self._handle_media_message(
+            raw_data, sender_id, label="图片", media_type="image",
+        )
 
     async def handle_file_message(
             self, raw_data: dict, sender_id: str, conversation_id: str, conversation_type: str
@@ -1085,51 +1087,17 @@ class DingTalkChannel(BaseChannel):
             self, raw_data: dict, sender_id: str, conversation_id: str, conversation_type: str
     ) -> tuple[str, list[dict] | None]:
         """处理音频消息"""
-        if not self.config.enable_file_download:
-            return "[音频: 文件下载功能已禁用]", None
-
-        if not self._file_service:
-            return "[音频: 文件服务未初始化]", None
-
-        content = raw_data.get("content", {})
-        download_code = content.get("downloadCode", "")
-        duration = content.get("duration", 0)
-        message_id = raw_data.get("msgId", sender_id)
-
-        if not download_code:
-            return "[音频: 缺少下载码]", None
-
-        file_info = await self._file_service.download_audio(download_code, message_id)
-        if not file_info:
-            return "[音频: 下载失败]", None
-
-        duration_str = f" {duration / 1000:.1f}s" if duration else ""
-        return f"[音频{duration_str}]", [file_info]
+        return await self._handle_media_message(
+            raw_data, sender_id, label="音频", media_type="audio",
+        )
 
     async def handle_video_message(
             self, raw_data: dict, sender_id: str, conversation_id: str, conversation_type: str
     ) -> tuple[str, list[dict] | None]:
         """处理视频消息"""
-        if not self.config.enable_file_download:
-            return "[视频: 文件下载功能已禁用]", None
-
-        if not self._file_service:
-            return "[视频: 文件服务未初始化]", None
-
-        content = raw_data.get("content", {})
-        download_code = content.get("downloadCode", "")
-        duration = content.get("duration", 0)
-        message_id = raw_data.get("msgId", sender_id)
-
-        if not download_code:
-            return "[视频: 缺少下载码]", None
-
-        file_info = await self._file_service.download_video(download_code, message_id)
-        if not file_info:
-            return "[视频: 下载失败]", None
-
-        duration_str = f" {duration / 1000:.1f}s" if duration else ""
-        return f"[视频{duration_str}]", [file_info]
+        return await self._handle_media_message(
+            raw_data, sender_id, label="视频", media_type="video",
+        )
 
     async def handle_incoming_message(self, message: DingTalkInboundMessage) -> None:
         """处理传入消息（由DingTalkHandler调用）
@@ -1199,15 +1167,16 @@ class DingTalkChannel(BaseChannel):
 
         return chat_id, conversation_type, open_conversation_id
 
-    async def _send_file_message(self, msg: Message) -> None:
-        """发送文件消息"""
+    async def _send_file_message(self, msg: Message, *, paths: list[str] | None = None) -> None:
+        """显式文件和兜底文件共用原消息的收件人及请求级发送记录。"""
         if not self._file_service or not self.config.send_file_allowed:
             logger.warning("钉钉文件发送功能未启用")
             return
 
-        payload = msg.payload if isinstance(msg.payload, dict) else {}
-        files = payload.get("files", [])
-        if not files:
+        if paths is None:
+            payload = msg.payload if isinstance(msg.payload, dict) else {}
+            paths = [item.get("path", "") for item in (payload.get("files") or []) if isinstance(item, dict)]
+        if not paths:
             return
 
         chat_id, conversation_type, open_conversation_id = self._extract_receive_info(msg)
@@ -1215,25 +1184,22 @@ class DingTalkChannel(BaseChannel):
             logger.warning("钉钉文件发送: 未找到接收者")
             return
 
-        # 获取当前 request_id 用于去重
-        request_id = getattr(msg, "id", "") or ""
-        if request_id not in self._sent_file_paths_by_req:
-            self._sent_file_paths_by_req[request_id] = set()
-
-        token = await self._get_access_token()
-        if not token:
-            logger.error("钉钉文件发送: 无法获取 access_token")
-            return
-
-        for file_info in files:
-            file_path = file_info.get("path", "")
+        request_id = msg.id or ""
+        token = None
+        for file_path in paths:
             if not file_path or not os.path.isfile(file_path):
-                logger.warning(f"钉钉文件发送: 文件不存在 {file_path}")
+                logger.warning("钉钉文件发送: 文件不存在，跳过: %s", file_path)
                 continue
-
-            # 检查是否已发送
             file_path_key = _file_path_key(file_path)
-            if file_path_key in self._sent_file_paths_by_req[request_id]:
+            if token is None:
+                if file_path_key in self._sent_file_paths_by_req.get(request_id, ()):
+                    continue
+                token = await self._get_access_token()
+                if not token:
+                    logger.error("钉钉文件发送: 无法获取 access_token")
+                    return
+            # 等待凭据或发送前一个文件时，其他投递可能已完成当前文件。
+            if file_path_key in self._sent_file_paths_by_req.get(request_id, ()):
                 continue
 
             # 根据文件类型选择发送方法
@@ -1285,7 +1251,7 @@ class DingTalkChannel(BaseChannel):
                         )
                     )
 
-                self._sent_file_paths_by_req[request_id].add(file_path_key)
+                self._sent_file_paths_by_req.setdefault(request_id, set()).add(file_path_key)
                 logger.info(f"钉钉文件已发送: {file_name}")
 
             except Exception as e:
@@ -1316,16 +1282,7 @@ class DingTalkChannel(BaseChannel):
             raise Exception("图片上传失败")
 
         msg_param = json.dumps({"photoURL": media_id})
-        await self._send_media_message(
-            DingTalkMediaMessageRequest(
-                token=request.token,
-                chat_id=request.chat_id,
-                conversation_type=request.conversation_type,
-                open_conversation_id=request.open_conversation_id,
-                msg_key="sampleImageMsg",
-                msg_param=msg_param,
-            )
-        )
+        await self._send_media_with_key(request, "sampleImageMsg", msg_param)
 
     async def _send_audio(self, request: DingTalkMessageSendRequest) -> None:
         """发送音频消息"""
@@ -1334,16 +1291,7 @@ class DingTalkChannel(BaseChannel):
             raise Exception("音频上传失败")
 
         msg_param = json.dumps({"mediaId": media_id})
-        await self._send_media_message(
-            DingTalkMediaMessageRequest(
-                token=request.token,
-                chat_id=request.chat_id,
-                conversation_type=request.conversation_type,
-                open_conversation_id=request.open_conversation_id,
-                msg_key="sampleAudio",
-                msg_param=msg_param,
-            )
-        )
+        await self._send_media_with_key(request, "sampleAudio", msg_param)
 
     async def _send_video(self, request: DingTalkMessageSendRequest) -> None:
         """发送视频消息"""
@@ -1355,16 +1303,7 @@ class DingTalkChannel(BaseChannel):
             "videoMediaId": media_id,
             "videoType": "mp4"
         })
-        await self._send_media_message(
-            DingTalkMediaMessageRequest(
-                token=request.token,
-                chat_id=request.chat_id,
-                conversation_type=request.conversation_type,
-                open_conversation_id=request.open_conversation_id,
-                msg_key="sampleVideo",
-                msg_param=msg_param,
-            )
-        )
+        await self._send_media_with_key(request, "sampleVideo", msg_param)
 
     async def _send_file(self, request: DingTalkMessageSendRequest) -> None:
         """发送文件消息
@@ -1393,16 +1332,7 @@ class DingTalkChannel(BaseChannel):
             "fileType": ext,
         })
 
-        await self._send_media_message(
-            DingTalkMediaMessageRequest(
-                token=request.token,
-                chat_id=request.chat_id,
-                conversation_type=request.conversation_type,
-                open_conversation_id=request.open_conversation_id,
-                msg_key="sampleFile",
-                msg_param=msg_param,
-            )
-        )
+        await self._send_media_with_key(request, "sampleFile", msg_param)
         logger.info(f"[DingTalk] 文件发送成功: {request.file_name} -> {request.chat_id}")
 
     async def _send_file_notification(self, request: DingTalkFileNotificationRequest) -> None:
@@ -1439,16 +1369,7 @@ class DingTalkChannel(BaseChannel):
             "title": "文件通知",
             "text": markdown_content,
         })
-        await self._send_media_message(
-            DingTalkMediaMessageRequest(
-                token=request.token,
-                chat_id=request.chat_id,
-                conversation_type=request.conversation_type,
-                open_conversation_id=request.open_conversation_id,
-                msg_key="sampleMarkdown",
-                msg_param=msg_param,
-            )
-        )
+        await self._send_media_with_key(request, "sampleMarkdown", msg_param)
 
     async def _send_media_message(self, request: DingTalkMediaMessageRequest) -> None:
         """发送媒体消息"""
@@ -1465,6 +1386,24 @@ class DingTalkChannel(BaseChannel):
         response = await self._http.post(url, json=data, headers=headers)
         if response.status_code != 200:
             raise Exception(f"发送失败: {response.text}")
+
+    async def _send_media_with_key(
+        self,
+        request: DingTalkImageSendRequest | DingTalkMessageSendRequest | DingTalkFileNotificationRequest,
+        msg_key: str,
+        msg_param: str,
+    ) -> None:
+        """按 msgKey 发送富媒体消息，复用请求中的 token 与会话信息。"""
+        await self._send_media_message(
+            DingTalkMediaMessageRequest(
+                token=request.token,
+                chat_id=request.chat_id,
+                conversation_type=request.conversation_type,
+                open_conversation_id=request.open_conversation_id,
+                msg_key=msg_key,
+                msg_param=msg_param,
+            )
+        )
 
     # ==================== 兜底文件发送 ====================
 
@@ -1485,28 +1424,11 @@ class DingTalkChannel(BaseChannel):
         if not workspace_dir or not text:
             return []
 
-        found_files = []
-
-        # 模式1：完整绝对路径匹配
-        # 匹配类似 /home/xxx/.jiuwenswarm/agent/workspace/xxx.ext 的路径
-        path_pattern = _workspace_path_pattern(workspace_dir)
-        for match in path_pattern.finditer(text):
-            resolved = _resolve_workspace_file(workspace_dir, match.group(1).strip())
-            if resolved and resolved not in found_files:
-                found_files.append(resolved)
-
-        # 模式2：从引号/书名号中提取文件名
-        # 匹配 "filename.ext"、'filename.ext'、「filename.ext」、《filename.ext》
-        for match in _WORKSPACE_FILENAME_PATTERN.finditer(text):
-            filename = match.group(1).strip()
-            # Bare filenames may only resolve to a direct child of workspace.
-            resolved = _resolve_workspace_file(
-                workspace_dir, filename, filename_only=True
-            )
-            if resolved and resolved not in found_files:
-                found_files.append(resolved)
-
-        return found_files
+        return resolve_workspace_files(
+            workspace_dir,
+            paths=(m.group(1).strip() for m in _workspace_path_pattern(workspace_dir).finditer(text)),
+            filenames=(m.group(1).strip() for m in _WORKSPACE_FILENAME_PATTERN.finditer(text)),
+        )
 
     async def _send_fallback_files(self, msg: Message, content: str) -> None:
         """chat.final 兜底文件发送。
@@ -1521,31 +1443,5 @@ class DingTalkChannel(BaseChannel):
         if not os.path.isdir(workspace_dir):
             return
 
-        # 检测文件路径
         file_paths = self._detect_workspace_files(content, workspace_dir)
-        if not file_paths:
-            return
-
-        # 获取当前 request_id 用于去重
-        request_id = getattr(msg, "id", "") or ""
-        sent_paths = self._sent_file_paths_by_req.get(request_id, set())
-
-        # 过滤已发送的文件
-        new_files = [p for p in file_paths if _file_path_key(p) not in sent_paths]
-        if not new_files:
-            return
-
-        logger.info(f"钉钉兜底文件发送: 检测到 {len(new_files)} 个未发送文件")
-
-        # 构造文件消息并发送
-        files_payload = [{"path": p, "name": os.path.basename(p)} for p in new_files]
-        fallback_msg = Message(
-            id=msg.id,
-            type=msg.type,
-            channel_id=self.name,
-            session_id=msg.session_id,
-            payload={"event_type": "chat.file", "files": files_payload},
-            metadata=msg.metadata,
-            chat_id=getattr(msg, "chat_id", None),
-        )
-        await self._send_file_message(fallback_msg)
+        await self._send_file_message(msg, paths=file_paths)

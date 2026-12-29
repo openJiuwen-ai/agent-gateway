@@ -38,22 +38,29 @@ def test_fresh_workspace_installs_own_template_without_overwriting_user_config()
     assert config.read_text() == "custom: retained\n"
 
 
-def test_legacy_logs_migrate_once_without_replacing_new_data(monkeypatch):
+def test_legacy_logs_stay_in_place_across_repeated_migration(monkeypatch):
     root = paths.get_user_workspace_dir()
     logs = root / ".logs"
     logs.mkdir(parents=True)
     (logs / "old.log").write_text("old logs")
     monkeypatch.setattr(paths, "_legacy_migration_done", False)
     paths._migrate_legacy_checkpoint_and_logs()
-    assert (root / "logs/agent/old.log").read_text() == "old logs"
+    assert (logs / "old.log").read_text() == "old logs"
+    assert not (root / "logs").exists()
     paths._migrate_legacy_checkpoint_and_logs()
-    assert (root / "logs/agent/old.log").read_text() == "old logs"
+    assert (logs / "old.log").read_text() == "old logs"
 
 
 def _write_file(path: Path, content: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content)
     return path
+
+
+def _entries_of_logs_dir(root: Path) -> set[str]:
+    """Names in the data root's logs/ directory, which may not exist."""
+    logs = root / "logs"
+    return {path.name for path in logs.iterdir()} if logs.is_dir() else set()
 
 
 def test_flat_layout_migration_merges_business_data_and_preserves_system_paths(monkeypatch):
@@ -65,7 +72,6 @@ def test_flat_layout_migration_merges_business_data_and_preserves_system_paths(m
         _write_file(root / relative, relative)
     _write_file(root / "profile/agent/sessions/existing.json", "new")
     _write_file(root / ".logs/gateway.log", "legacy gateway")
-    _write_file(root / "agent/.logs/agent.log", "legacy agent")
     monkeypatch.setattr(paths, "_legacy_migration_done", False)
     paths._migrate_legacy_checkpoint_and_logs()
     for relative in ("agent/sessions/session.json", "gateway/persistent/state.json",
@@ -76,14 +82,13 @@ def test_flat_layout_migration_merges_business_data_and_preserves_system_paths(m
         assert (root / relative).read_text() == relative
         assert not (root / "profile" / relative).exists()
     assert (root / "profile/agent/sessions/existing.json").read_text() == "new"
-    assert (root / "logs/agent/gateway.log").read_text() == "legacy gateway"
-    assert (root / "logs/agent/agent.log").read_text() == "legacy agent"
-    assert (root / "agent/.logs").resolve() == root / "logs/agent"
+    assert (root / ".logs/gateway.log").read_text() == "legacy gateway"
+    # The migration records the links it creates in logs/link_inventory.txt; the old logs stay outside logs/.
+    assert _entries_of_logs_dir(root) <= {"link_inventory.txt"}
     # Simulate a new process, not just the same-process guard.
     monkeypatch.setattr(paths, "_legacy_migration_done", False)
     paths._migrate_legacy_checkpoint_and_logs()
     assert (root / "agent").samefile(root / "profile/agent")
-    assert (root / "agent/.logs/agent.log").read_text() == "legacy agent"
 
 
 def test_migration_preserves_conflicts_and_keeps_legacy_logs_local(monkeypatch):
@@ -92,7 +97,6 @@ def test_migration_preserves_conflicts_and_keeps_legacy_logs_local(monkeypatch):
     target = _write_file(root / "profile/agent/sessions/conflict.json", "new")
     _write_file(root / "agent/sessions/other.json", "other")
     legacy_log = _write_file(root / "agent/.logs/agent.log", "old log")
-    current_log = _write_file(root / "logs/agent/agent.log", "new log")
     _write_file(root / "agent/.checkpoint/state", "checkpoint")
     monkeypatch.setattr(paths, "_legacy_migration_done", False)
     paths._migrate_legacy_checkpoint_and_logs()
@@ -101,7 +105,7 @@ def test_migration_preserves_conflicts_and_keeps_legacy_logs_local(monkeypatch):
     assert (root / "profile/agent/sessions/other.json").read_text() == "other"
     assert not (root / "agent").samefile(root / "profile/agent")
     assert legacy_log.read_text() == "old log"
-    assert current_log.read_text() == "new log"
+    assert _entries_of_logs_dir(root) <= {"link_inventory.txt"}
     assert not (root / "profile/agent/.logs").exists()
     assert (root / "agent/.checkpoint/state").samefile(root / "profile/agent/.checkpoint/state")
 
@@ -145,7 +149,6 @@ def test_windows_migration_keeps_legacy_checkpoint_accessible(monkeypatch, layou
         conn.execute("INSERT INTO checkpoint VALUES ('retained')")
     if layout == "retained_logs":
         _write_file(root / "agent/.logs/agent.log", "legacy")
-        _write_file(root / "logs/agent/agent.log", "current")
 
     # Exercise native junction creation on Windows; simulate it on POSIX.
     if sys.platform == "win32":
@@ -327,8 +330,8 @@ setup_gateway_logger().warning(sys.argv[1])
         assert result.returncode == 0, result.stderr
     for index, root in enumerate(roots):
         assert {entry.name for entry in root.iterdir()} == {"profile", "logs"}
-        assert (root / "logs/agent/context_usage.jsonl").read_text() == f"pod-{index}\n"
-        log = (root / "logs/agent/gateway.log").read_text()
+        assert (root / "logs/gateway/context_usage.jsonl").read_text() == f"pod-{index}\n"
+        log = (root / "logs/gateway/agent_gateway/gateway.log").read_text()
         assert f"pod-{index}" in log
         assert f"pod-{1 - index}" not in log
         assert (root / "profile/agent/workspace/pod-0").is_file()

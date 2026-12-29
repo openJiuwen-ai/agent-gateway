@@ -73,7 +73,7 @@ async def test_http_429_without_business_code_retries_route(body):
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         route = RuntimeSessionRouteClient(http_client=http)
         client = routed.RuntimeRoutedAgentClient(route_client=route, http_client=AsyncMock())
-        base_url, _ = await client._route_with_retry(
+        base_url, _ = await client._pod_router.resolve(
             session_id="s1", group_id="g", bot_id="b", request_id="r", user_id="u",
         )
     assert base_url == "http://pod1"
@@ -108,33 +108,33 @@ async def test_reverse_rpc_ambiguous_fallback_preserves_other_sessions(monkeypat
     client, http = _client(monkeypatch)
     origins = {("s1", "1"): "http://pod1", ("s2", "1"): "http://pod2"}
     for key, base in origins.items():
-        client._remember_rpc_origin(key, base)
+        client._rpc_origins.remember(key, base)
     with pytest.raises(RuntimeError, match="ambiguous"):
         await client.send_request(_reply("missing"))
     http.send_request.assert_not_awaited()
-    assert {key: origin.base_url for key, origin in client._rpc_origins.items()} == origins
+    assert {key: origin.base_url for key, origin in client._rpc_origins._entries.items()} == origins
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rpc_id", [0, 1])
 async def test_reverse_rpc_exact_match_keeps_same_id_in_other_session(monkeypatch, rpc_id):
     client, http = _client(monkeypatch)
-    client._remember_rpc_origin(("s1", str(rpc_id)), "http://pod1")
-    client._remember_rpc_origin(("s2", str(rpc_id)), "http://pod2")
+    client._rpc_origins.remember(("s1", str(rpc_id)), "http://pod1")
+    client._rpc_origins.remember(("s2", str(rpc_id)), "http://pod2")
     envelope = _reply("s2", rpc_id)
     await client.send_request(envelope)
     http.send_request.assert_awaited_once_with(envelope, base_url="http://pod2", timeout=None)
-    assert list(client._rpc_origins) == [("s1", str(rpc_id))]
+    assert list(client._rpc_origins._entries) == [("s1", str(rpc_id))]
 
 
 @pytest.mark.asyncio
 async def test_reverse_rpc_unique_fallback_remains_compatible(monkeypatch):
     client, http = _client(monkeypatch)
-    client._remember_rpc_origin(("synthetic-session", "1"), "http://pod1")
+    client._rpc_origins.remember(("synthetic-session", "1"), "http://pod1")
     envelope = _reply(None)
     await client.send_request(envelope)
     http.send_request.assert_awaited_once_with(envelope, base_url="http://pod1", timeout=None)
-    assert client._rpc_origins == {}
+    assert client._rpc_origins._entries == {}
 
 
 @pytest.mark.asyncio

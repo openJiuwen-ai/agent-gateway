@@ -4,6 +4,7 @@ import asyncio
 import json
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -33,6 +34,182 @@ async def business_bus(monkeypatch):
     return bus
 
 
+async def test_business_identity_takeover_and_binding_rewrite(tmp_path, monkeypatch, business_bus):
+    from agent_gateway.extensions_v2.business_models import ResolvedPrincipal
+
+    app, host, store = make_app(tmp_path)
+    auth = AsyncMock(return_value=SimpleNamespace(success=True, user_id="alice"))
+    monkeypatch.setattr(Channel, "authenticate_handshake", auth)
+    claimed = Mock(wraps=store.claim)
+    monkeypatch.setattr(store, "claim", claimed)
+    seen = []
+
+    async def identity(event, ops, next_handler):
+        assert "Bearer" not in repr(event.event_input)
+        assert event.event_input.hint == {
+            "authenticated": {"principal_id": "alice", "provenance": "authenticated"},
+        }
+        return ResolvedPrincipal("replacement", tenant_id="tenant", provenance="custom")
+
+    async def admission(event, ops, next_handler):
+        assert event.event_input.context.principal_id == "replacement"
+        assert event.event_input.context.tenant_id == "tenant"
+        assert event.event_input.context.provenance == "custom"
+        claimed.assert_not_called()
+        return await next_handler(event)
+
+    async def binding(event, ops, next_handler):
+        from openjiuwen.core.events import Event
+        value = replace(event.event_input, session_id="selected-session")
+        result = await next_handler(Event(event.event_type, value))
+        assert await next_handler(Event(event.event_type, value)) == result
+        seen.append(result)
+        return result
+
+    host.records["selected-session"] = []
+    business_bus.register_event_handler("gateway.identity_resolve", identity, {})
+    business_bus.register_event_handler("gateway.admission_decide", admission, {})
+    business_bus.register_event_handler("gateway.session_bind_decide", binding, {})
+    async with client(app) as http:
+        assert decode(await http.post(RUN_PATH, json=body()))[-1]["type"] == "RUN_FINISHED"
+    auth.assert_awaited_once()
+    assert claimed.call_count == 1
+    assert claimed.call_args.args[0] == "replacement"
+    assert not host.creates
+    assert host.inputs[0][:2] == ("replacement", "selected-session")
+    assert seen[0].session_id == "selected-session"
+
+
+async def test_invalid_bearer_rejected_before_identity_handler(tmp_path, monkeypatch, business_bus):
+    from agent_gateway.extensions_v2.business_models import ResolvedPrincipal
+
+    app, host, store = make_app(tmp_path)
+    auth = AsyncMock(return_value=SimpleNamespace(success=False, user_id="forged"))
+    monkeypatch.setattr(Channel, "authenticate_handshake", auth)
+    called = []
+
+    async def identity(event, ops, next_handler):
+        called.append(event)
+        return ResolvedPrincipal("forged")
+
+    business_bus.register_event_handler("gateway.identity_resolve", identity, {})
+    async with client(app) as http:
+        response = await http.post(RUN_PATH, json=body())
+    assert response.status_code == 401
+    assert response.json()["code"] == "UNAUTHORIZED"
+    auth.assert_awaited_once()
+    assert not called
+    assert not host.creates and not host.inputs
+
+
+@pytest.mark.parametrize("boundary", ["identity_resolve", "admission_decide", "session_bind_decide"])
+async def test_business_reject_before_claim(tmp_path, monkeypatch, business_bus, boundary):
+    from agent_gateway.extensions_v2.business_models import Rejected
+
+    app, host, store = make_app(tmp_path)
+    claimed = Mock(wraps=store.claim)
+    monkeypatch.setattr(store, "claim", claimed)
+
+    async def reject(event, ops, next_handler):
+        return Rejected("FORBIDDEN", "blocked")
+
+    business_bus.register_event_handler("gateway." + boundary, reject, {})
+    async with client(app) as http:
+        response = await http.post(RUN_PATH, json=body())
+    assert response.status_code == 403
+    assert response.json()["code"] == "FORBIDDEN"
+    claimed.assert_not_called()
+    assert not host.creates and not host.inputs
+
+
+async def test_business_session_direct_takeover(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import BoundSession
+
+    app, host, _ = make_app(tmp_path)
+    host.records["external"] = []
+
+    async def bind(event, ops, next_handler):
+        return BoundSession("external")
+
+    business_bus.register_event_handler("gateway.session_bind_decide", bind, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert events[-1]["type"] == "RUN_FINISHED"
+    assert not host.creates
+    assert host.inputs[0][1] == "external"
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("outcome", ["reject", "raise", "rewrite"])
+async def test_business_binding_commits_only_final_result(tmp_path, business_bus, monkeypatch, existing, outcome):
+    from agent_gateway.extensions_v2.business_models import BoundSession, Rejected
+    from agent_gateway.channel_manager.protocol.ag_ui import http as agui_http
+
+    original_invoke = agui_http.invoke_business
+
+    async def invoke(name, value, native):
+        result = await original_invoke(name, value, native)
+        if outcome == "raise" and name == "gateway.session_bind_decide":
+            raise RuntimeError("binding boundary failed after next")
+        return result
+
+    monkeypatch.setattr(agui_http, "invoke_business", invoke)
+    app, host, store = make_app(tmp_path)
+    if existing:
+        saved = store.claim("alice", "thread", "seed")
+        saved["session_id"] = "original"
+        store.save("alice", "thread", saved, release=True)
+        host.records["original"] = []
+    host.records["replacement"] = []
+    candidate_ids = []
+
+    async def binding(event, ops, next_handler):
+        result = await next_handler(event)
+        candidate_ids.append(result.session_id)
+        with store._db() as db:
+            metadata, active = db.execute(
+                "SELECT metadata, active FROM ag_ui_threads WHERE principal='alice' AND thread_id='thread'"
+            ).fetchone()
+        assert json.loads(metadata)["session_id"] == ("original" if existing else None)
+        assert active
+        with pytest.raises(AGUIError, match="thread is executing"):
+            ThreadStore(store.path).claim("alice", "thread", "concurrent")
+        if outcome == "raise":
+            return result
+        if outcome == "reject":
+            return Rejected("FORBIDDEN", "blocked after next")
+        return BoundSession("replacement")
+
+    business_bus.register_event_handler("gateway.session_bind_decide", binding, {})
+    async with client(app) as http:
+        response = await http.post(RUN_PATH, json=body())
+        if outcome == "rewrite":
+            assert decode(response)[-1]["type"] == "RUN_FINISHED"
+            assert host.inputs[0][1] == "replacement"
+        else:
+            assert response.status_code == (500 if outcome == "raise" else 403)
+            assert not host.inputs
+        duplicate = await http.post(RUN_PATH, json=body())
+        assert duplicate.status_code == 409
+        assert duplicate.json()["code"] == "DUPLICATE_RUN"
+    snapshot = store.claim("alice", "thread", "inspect")
+    assert snapshot["session_id"] == ("replacement" if outcome == "rewrite" else "original" if existing else None)
+    assert not snapshot["blocked"]
+    store.save("alice", "thread", snapshot, release=True)
+    assert len(host.creates) == (0 if existing else 1)
+    assert candidate_ids == (["original"] if existing else ["internal-1"])
+    assert host.deletes == ([] if existing else [("alice", "internal-1")])
+
+
+async def test_created_host_session_is_kept_when_binding_commits(tmp_path):
+    app, host, _ = make_app(tmp_path)
+    async with client(app) as http:
+        assert decode(await http.post(RUN_PATH, json=body()))[-1]["type"] == "RUN_FINISHED"
+    assert len(host.creates) == 1
+    assert host.deletes == []
+
+
+
 def user(identity="u1", text="hello"):
     return {"id": identity, "role": "user", "content": text}
 
@@ -56,6 +233,7 @@ def tool_request(call_id="call1", interrupt_id="interrupt1", **extra):
 class Host:
     def __init__(self):
         self.creates = []
+        self.deletes = []
         self.inputs = []
         self.records = {}
         self.cancelled = []
@@ -66,6 +244,10 @@ class Host:
         sid = f"internal-{len(self.creates)}"
         self.records[sid] = []
         return sid
+
+    async def delete(self, principal, sid):
+        self.deletes.append((principal, sid))
+        self.records.pop(sid, None)
 
     async def history(self, principal, sid):
         return self.records[sid]
@@ -414,6 +596,43 @@ async def test_missing_client_or_host_history_is_rejected(tmp_path):
     assert len(host.inputs) == 1
 
 
+@pytest.mark.parametrize("stored_id", [None, ["legacy"], {"id": "legacy"}])
+async def test_host_history_requires_both_roles_and_a_qualifying_assistant_event(tmp_path, stored_id):
+    app, host, store = make_app(tmp_path)
+    async with client(app) as http:
+        first = decode(await http.post(RUN_PATH, json=body()))
+        mid = next(event["messageId"] for event in first if event["type"] == "TEXT_MESSAGE_START")
+        messages = [user(), {"id": mid, "role": "assistant", "content": "hello world"}, user("u2", "next")]
+        _, sid, request_id, _ = host.inputs[0]
+        if stored_id is not None:
+            thread = store.claim("alice", "thread", "seed")
+            request_id = stored_id
+            for message in thread["messages"]:
+                message["request_id"] = request_id
+            store.save("alice", "thread", thread, release=True)
+        saved, _ = store.load("alice", "thread")
+        host.records[sid] = [
+            None, {"role": "user", "request_id": []},
+            {"role": "assistant", "request_id": request_id, "event_type": "chat.delta"},
+            {"role": "assistant", "request_id": "other", "event_type": "chat.final"},
+            {"role": "user", "request_id": request_id},
+            {"role": "user", "request_id": request_id},
+        ]
+        rejected = await http.post(RUN_PATH, json=body(messages, "incomplete"))
+        assert rejected.status_code == 409
+        assert rejected.json()["code"] == "HISTORY_MISMATCH"
+        assert store.load("alice", "thread") == (saved, None)
+        assert len(host.inputs) == 1
+
+        host.records[sid].insert(0, {"role": "assistant", "request_id": request_id, "event_type": "chat.tool_call"})
+        duplicate = await http.post(RUN_PATH, json=body(messages, "incomplete"))
+        assert duplicate.status_code == 409
+        assert duplicate.json()["code"] == "DUPLICATE_RUN"
+        resumed = decode(await http.post(RUN_PATH, json=body(messages, "restored")))
+        assert resumed[-1]["type"] == "RUN_FINISHED"
+        assert host.inputs[1][3]["query"] == "next"
+
+
 async def test_real_e2a_envelopes_and_shared_stream_preparation(tmp_path):
     from e2a.agent_models import AgentResponse
     from e2a.message import ReqMethod
@@ -438,6 +657,10 @@ async def test_real_e2a_envelopes_and_shared_stream_preparation(tmp_path):
     create = envelopes[0]
     assert create.user_id == "alice"
     assert create.params == {"create_token": "stable-token"}
+    await backend.delete("alice", "internal")
+    assert envelopes[-1].method == ReqMethod.SESSION_DELETE.value
+    assert envelopes[-1].session_id == "internal"
+    assert envelopes[-1].params == {"session_id": "internal"}
     params = {"source": "client_tool_interrupt", "answers": [
         {"interrupt_id": "interrupt1", "request_id": "call1", "result": {
             "content": [{"type": "text", "text": "ok"}], "is_error": False}}]}
@@ -903,6 +1126,30 @@ async def test_business_custom_tool_frames_drive_pending_state(tmp_path, busines
     store.save("alice", "thread", saved, release=True)
 
 
+async def test_discarded_native_tool_frames_cannot_satisfy_host_pending_batch(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import Dropped
+
+    app, host, store = make_app(tmp_path)
+    host.behavior = "tools"
+
+    async def projection(event, ops, next_handler):
+        result = await next_handler(event)
+        if event.event_input.event == "chat.client_tool_request":
+            assert result.frames
+            return Dropped()
+        return result
+
+    business_bus.register_event_handler("gateway.event_project", projection, {})
+    tools = [{"name": "set_value", "description": "set", "parameters": {}}]
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body(tools=tools)))
+    assert [event["type"] for event in events] == ["RUN_STARTED", "RUN_ERROR"]
+    assert events[-1]["code"] == "HOST_PROTOCOL_ERROR"
+    assert len(host.cancelled) == 1
+    saved, active = store.load("alice", "thread")
+    assert active is None and saved["blocked"] and saved["pending"] == []
+
+
 @pytest.mark.parametrize("failure", ["content", "end", "tool_args", "tool_end", "parent", "run", "after_run"])
 async def test_final_frame_reducer_rejects_invalid_associations(failure):
     from ag_ui.core import (TextMessageStartEvent, TextMessageContentEvent, TextMessageEndEvent,
@@ -926,6 +1173,31 @@ async def test_final_frame_reducer_rejects_invalid_associations(failure):
     with pytest.raises(AGUIError) as error:
         mapper.accept_frames(frames, tool_request())
     assert error.value.code == "INVALID_PROJECTION"
+
+
+async def test_invalid_frame_batch_rolls_back_partial_arguments_and_only_new_calls():
+    from ag_ui.core import ToolCallStartEvent, ToolCallArgsEvent, ToolCallEndEvent
+
+    mapper = EventMapper("t", "r", "execution", [{"name": "set_value"}])
+    mapper.accept_frames([
+        ToolCallStartEvent(tool_call_id="call1", tool_call_name="set_value", parent_message_id="m"),
+        ToolCallArgsEvent(tool_call_id="call1", delta="{}"),
+        ToolCallEndEvent(tool_call_id="call1"),
+    ], tool_request())
+    payload = tool_request("call2", "interrupt2")
+    mapper.accept_frames([
+        ToolCallStartEvent(tool_call_id="call2", tool_call_name="set_value", parent_message_id="m"),
+        ToolCallArgsEvent(tool_call_id="call2", delta='{"value":'),
+    ], payload)
+    finish = [ToolCallArgsEvent(tool_call_id="call2", delta="1}"), ToolCallEndEvent(tool_call_id="call2")]
+    with pytest.raises(AGUIError) as error:
+        mapper.accept_frames([*finish, ToolCallEndEvent(tool_call_id="unknown")], payload)
+    assert error.value.code == "INVALID_PROJECTION"
+    assert mapper.calls == [{"id": "call1", "interrupt_id": "interrupt1"}]
+
+    mapper.accept_frames(finish, payload)
+    assert mapper.calls == [{"id": "call1", "interrupt_id": "interrupt1"},
+                            {"id": "call2", "interrupt_id": "interrupt2"}]
 
 
 @pytest.mark.parametrize("outcome", [
