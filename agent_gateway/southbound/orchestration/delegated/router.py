@@ -7,12 +7,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from itertools import chain
 
 from agent_gateway.southbound.control.interfaces import TargetControl, TargetRequest
 from agent_gateway.southbound.control.runtime import FatalRouteError, RetryableRouteError
 from agent_gateway.southbound.orchestration.delegated.rpc_origins import RpcOriginTable
+from agent_gateway.southbound.orchestration.route_policy import RoutePolicy
 
 # Keep retry warnings under the existing client logger.
 logger = logging.getLogger("agent_gateway.southbound.orchestration.delegated.client")
@@ -69,7 +71,7 @@ def default_http_base() -> str | None:
     return None
 
 
-class DelegatedRouter:
+class DelegatedRouter(RoutePolicy[TargetRequest, tuple[str, str]]):
     """Select Pods without owning their lifecycle, push connections or business requests."""
 
     def __init__(self, control: TargetControl, rpc_origins: RpcOriginTable, *, route_attempts: int) -> None:
@@ -95,14 +97,15 @@ class DelegatedRouter:
                 ordered.append(base)
         return ordered
 
-    async def resolve(
+    @asynccontextmanager
+    async def resolve(self, request: TargetRequest) -> AsyncIterator[tuple[str, str]]:
+        """Yield the Pod URL and route ID for one send. Runtime owns the Pod lifetime."""
+        yield await self.lookup(request)
+
+    async def lookup(
         self,
+        request: TargetRequest,
         *,
-        session_id: str,
-        group_id: str,
-        bot_id: str,
-        request_id: str,
-        user_id: str | None,
         budget_seconds: float = _ROUTE_BUDGET_SECONDS,
     ) -> tuple[str, str]:
         """Retry only the Runtime lookup, keeping one request ID and one deadline."""
@@ -114,13 +117,7 @@ class DelegatedRouter:
             async with budget:
                 for attempt in range(1, self._route_attempts + 1):
                     try:
-                        result = await self._target_control.resolve_target(TargetRequest(
-                            session_id=session_id,
-                            group_id=group_id,
-                            bot_id=bot_id,
-                            request_id=request_id,
-                            user_id=user_id,
-                        ))
+                        result = await self._target_control.resolve_target(request)
                     except RetryableRouteError as exc:
                         last_error = exc
                         delay = exc.retry_after
@@ -140,7 +137,7 @@ class DelegatedRouter:
                         )
                         await asyncio.sleep(delay)
                     else:
-                        return result.target.endpoint, result.route_request_id or request_id
+                        return result.target.endpoint, result.route_request_id or request.request_id
         except TimeoutError as exc:
             if not budget.expired():
                 raise

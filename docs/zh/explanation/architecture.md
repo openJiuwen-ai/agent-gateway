@@ -106,9 +106,15 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 由它注入鉴权、信封准备、HTTP 客户端工厂和链路配置。
 要跟踪单次或流式发送，请看它的父类
 [`DelegatedAgentClient`](../../../agent_gateway/southbound/orchestration/delegated/client.py)。
-客户端持有一个 [`DelegatedRouter`](../../../agent_gateway/southbound/orchestration/delegated/router.py)，
-由它向 Runtime 查询目标 Pod 并重试查询。中断时优先选择当前会话仍在推流的 Pod，工具应答只发回调用来源。
-客户端负责 HTTP/SSE 发送、业务重发和租约维护。Runtime 负责创建和回收 Pod。
+
+以 `session.list` 为例，从 `_send_routed_unary` 进入
+[`DelegatedRouter.resolve`](../../../agent_gateway/southbound/orchestration/delegated/router.py)。
+它按 [RoutePolicy](../../../agent_gateway/southbound/orchestration/route_policy.py) 的约定为一次发送选出 Pod 地址和路由 ID。
+内部的 `lookup` 只负责向 Runtime 查址和重试查询。查址超时不包括后续推送准备和 HTTP 发送。
+
+客户端判断业务请求能否安全重发。允许重发时只重新选址一次，沿用原业务请求 ID。
+收到响应后，客户端只给最后一次选中的路由续租，创建会话时再按需改绑。Runtime 负责创建和回收 Pod。
+流式发送、中断和保活恢复直接调用 `lookup`。中断优先尝试当前会话仍在推流的 Pod，工具应答只发回调用来源。
 
 原先用 `delegated.router.DelegatedRouter` 发送请求的代码请改用 `delegated.client.DelegatedAgentClient`。
 同名的 `DelegatedRouter` 现在只负责选址，不提供发送接口。按模块名筛选日志时仍使用 `delegated.client`。

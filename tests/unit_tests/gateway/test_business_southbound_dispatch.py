@@ -1,9 +1,10 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -361,7 +362,7 @@ async def test_delegated_retry_dispatches_once(monkeypatch):
 
     client._prepare_envelope = prepare_envelope
     client._pod_router = SimpleNamespace(
-        resolve=AsyncMock(side_effect=[("http://one", "r1"), ("http://two", "r2")]),
+        resolve=Mock(side_effect=[nullcontext(("http://one", "r1")), nullcontext(("http://two", "r2"))]),
     )
     client._ensure_pod_push = AsyncMock()
     client._touch_quiet = AsyncMock()

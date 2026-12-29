@@ -228,3 +228,20 @@ WebSocket 就绪，因此普通路径先解析再调用 `resolve_or_create`。�
 `send_request` 进入，保留原有错误码和配置提示断言。重跑上述 1311 项均通过。
 源码和独立安装的 wheel 复验中，5 种免路由方法在缺地址时均未发出单次或流式请求，
 广播仍能列出已有连接。两种异常经扩展入口导入时仍指向原来的类。
+
+## R4　企业版普通单次请求按发送尝试选址
+
+2026-12-29。P10a 的 Runtime 查询移到 `DelegatedRouter.lookup`，同一轮查询重试共用不可变的
+`TargetRequest` 和截止时间。`DelegatedRouter` 显式继承 `RoutePolicy`，`resolve` 在查询结束后
+交出 Pod 地址和路由 ID。Runtime 管理 Pod，退出时无需释放本地实例，也不自动续租。
+
+- `DelegatedAgentClient._send_routed_unary` 每次发送单独进入 `resolve`。只有首次 HTTP 发送失败才判断
+  能否重发。重发沿用业务信封，只更换路由请求 ID。收到响应后仅续租最后一条路由，再按需改绑。
+  两次尝试各自退出，第二次失败仍抛出该次异常，首次错误保留在警告日志中，不再隐式串入第二次异常链。
+- 中断、保活恢复和流式请求直接调用 `lookup`。工具应答只回来源 Pod。流式发送接入 `resolve` 留给 R5。
+- macOS、Python 3.11.18。基线 `cbbb61efe`、R4 和叠加 [!1435](https://gitcode.com/openJiuwen/agent-gateway/pull/1435)
+  的 `65e78935f` 各运行相同的 78 个测试文件，均为 2387 项通过。跟进 `develop@aed8d7f72` 后复跑 427 项通过。
+  原有测试只适配调用与替身，断言不变。
+- 仓外 HTTP/SSE 回环对照以上版本和独立安装的 wheel。各有 12 次路由查询、13 次业务请求、9 次续租和
+  2 次改绑，顺序一致。11 组反向 RPC 场景均未查询 Runtime。另对照 11 组单次发送与 20 组异常及清理场景。
+  未跑全仓或连接真实企业 Runtime。

@@ -73,9 +73,9 @@ async def test_http_429_without_business_code_retries_route(body):
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         route = RuntimeSessionRouteClient(http_client=http)
         client = routed.RuntimeRoutedAgentClient(route_client=route, http_client=AsyncMock())
-        base_url, _ = await client._pod_router.resolve(
+        base_url, _ = await client._pod_router.lookup(TargetRequest(
             session_id="s1", group_id="g", bot_id="b", request_id="r", user_id="u",
-        )
+        ))
     assert base_url == "http://pod1"
     assert len(requests) == 2
     assert [json.loads(request.content) for request in requests] == [
