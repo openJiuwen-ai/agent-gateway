@@ -917,6 +917,47 @@ async def test_stop_while_a_round_is_syncing_leaves_nothing_behind(make_subscrip
     assert subscription.epoch == 1
 
 
+async def test_restart_waits_for_the_stopping_subscription_to_exit(
+    make_subscription: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(service_module, "_STOP_TIMEOUT_SECONDS", 0.02)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class SlowExitStore(FakeStore):
+        async def snapshot(self, prefix: bytes) -> EtcdRangeResult:
+            if not entered.is_set():
+                entered.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    await release.wait()
+                    raise
+            return await super().snapshot(prefix)
+
+    store = SlowExitStore()
+    subscription = make_subscription(store)
+    await subscription.start()
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        owner = subscription._task
+        assert owner is not None
+        await subscription.stop()
+        assert subscription.state is SubscriptionState.PAUSED
+        assert subscription.reason == "stopped"
+        await subscription.start()
+        assert subscription._task is owner and not owner.done()
+    finally:
+        release.set()
+
+    await asyncio.wait({owner}, timeout=1)
+    assert owner.cancelled()
+    assert subscription._task is None
+    assert subscription.reason == "stopped"
+    await subscription.start()
+    await _bring_ready(subscription, store)
+    assert subscription.epoch == 2
+
+
 async def test_wait_until_ready_times_out_while_the_gate_is_closed(make_subscription: Any) -> None:
     subscription = make_subscription(FakeStore())
     await subscription.start()
