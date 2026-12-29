@@ -38,7 +38,11 @@ from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
 )
 from agent_gateway.channel_manager.web import sensitive_mask
 from agent_gateway.channel_manager.web import trusted_header_authenticator as _trusted
-from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound, HttpSseOutbound
+from agent_gateway.channel_manager.web.outbound import (
+    HTTP_SSE_STREAM_ENDED_KEY,
+    HttpJsonOutbound,
+    HttpSseOutbound,
+)
 from agent_gateway.channel_manager.web.trusted_header_authenticator import TrustedHeaderAuthenticator
 from agent_gateway.common.mode_matrix import is_team_mode
 from agent_gateway.common.paths import get_gateway_logs_dir
@@ -2406,6 +2410,13 @@ class WebChannel(BaseWsChannel):
         """
         msg = await self._apply_gateway_stream(msg)
         if msg is None:
+            return
+        metadata = msg.metadata if isinstance(msg.metadata, dict) else {}
+        if metadata.get(HTTP_SSE_STREAM_ENDED_KEY) is True:
+            ws_id = str(metadata.get("ws_id") or "").strip()
+            peer = self.delivery.lookup(ws_id) if ws_id else None
+            if isinstance(peer, HttpSseOutbound) and not peer.session_live:
+                peer.note_request_stream_ended()
             return
         self._remember_a4p_route(msg)
         # deferred 后台轮次登记：轮次的后续帧生命周期长于发起连接，出站绑定
