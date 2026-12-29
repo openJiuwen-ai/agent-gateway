@@ -98,6 +98,7 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261218-1209-ag-ui-shared-thread-store](active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | in-development | Yukuan Jia | storage | 2026-12-22 |
+| [D-20261229-2304-web-cron-live-response](active/D-20261229-2304-web-cron-live-response/design.md) | Web Cron 直播响应持有订阅设计方案 | in-development | mingo007 | channel | 2026-12-29 |
 
 <a id="module-common"></a>
 

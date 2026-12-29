@@ -12,11 +12,13 @@ import base64
 import json
 import logging
 import uuid
-from typing import Any, AsyncIterator
+from contextlib import ExitStack
+from typing import Any, AsyncGenerator, AsyncIterator, Literal
 
 from fastapi import Body, FastAPI, File, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.types import Receive, Scope, Send
 
 from agent_gateway.common.request_method import ASSET_PUBLISH_PATHS
 from agent_gateway.common.protocol_ids import InvalidProtocolId
@@ -334,6 +336,50 @@ def _sse_pack(request_id: str, event: str, data: Any) -> str:
     return f"id: {request_id}\nevent: {event}\ndata: {payload}\n\n"
 
 
+class _CronLiveResponse(StreamingResponse):
+    """Own one live subscription, including while ASGI sends the response headers."""
+
+    def __init__(self, request: Request, key: str, *, stream: Literal["runs", "session"]) -> None:
+        from agent_gateway.cron.delivery.live_bus import cron_live_bus
+
+        self._cleanup = ExitStack()
+        self._body = self._frames(request, key, stream)
+        super().__init__(self._body, media_type="text/event-stream", headers={
+            "Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+        })
+        # Subscribe before sending headers: run notifications have no replay.
+        self._queue = cron_live_bus.subscribe(key, replay=stream == "session")
+        self._cleanup.callback(cron_live_bus.unsubscribe, key, self._queue)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Closing an unstarted async generator does not execute its finally.
+            self._cleanup.close()
+            await self._body.aclose()
+
+    async def _frames(self, request: Request, key: str, stream: str) -> AsyncGenerator[str, None]:
+        try:
+            if stream == "runs":
+                yield ": connected\n\n"
+            while not await request.is_disconnected():
+                try:
+                    frame = await asyncio.wait_for(self._queue.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                if stream == "runs":
+                    payload = frame.get("payload") or {}
+                    yield _sse_pack(str(payload.get("event_id") or ""), "cron.run.updated", payload)
+                else:
+                    event_name = str(frame.get("event") or "message")
+                    data = frame.get("payload") if isinstance(frame.get("payload"), dict) else frame
+                    yield _sse_pack(key, event_name, {**data, "live_replay": bool(frame.get("replay"))})
+        finally:
+            self._cleanup.close()
+
+
 def register_web_http_api_routes(
     app: FastAPI,
     channel: Any,
@@ -378,7 +424,6 @@ def register_web_http_api_routes(
     async def cron_runs_live(request: Request) -> Response:
         from agent_gateway.channel_manager.web.web_http_dispatch import resolve_http_routing_identity
         from agent_gateway.common.cron_events import cron_notification_scope
-        from agent_gateway.cron.delivery.live_bus import cron_live_bus
 
         # Apply the same ownership checks as the task list before subscribing.
         access = await _unary(request, channel, "cron.job.list", {}, bind_session_param=False)
@@ -398,25 +443,7 @@ def register_web_http_api_routes(
             user_id=identity.get("user_id", ""), group_id=identity.get("group_id", ""),
             bot_id=identity.get("bot_id", ""), app_id=request.headers.get("x-app-id") or "default",
         )
-        queue = cron_live_bus.subscribe(scope, replay=False)
-
-        async def frames() -> AsyncIterator[str]:
-            try:
-                yield ": connected\n\n"
-                while not await request.is_disconnected():
-                    try:
-                        frame = await asyncio.wait_for(queue.get(), timeout=15.0)
-                    except asyncio.TimeoutError:
-                        yield ": keepalive\n\n"
-                        continue
-                    payload = frame.get("payload") or {}
-                    yield _sse_pack(str(payload.get("event_id") or ""), "cron.run.updated", payload)
-            finally:
-                cron_live_bus.unsubscribe(scope, queue)
-
-        return StreamingResponse(frames(), media_type="text/event-stream", headers={
-            "Cache-Control": "no-cache", "X-Accel-Buffering": "no",
-        })
+        return _CronLiveResponse(request, scope, stream="runs")
 
     @app.get("/api/v1/sessions", tags=["sessions"], summary="列会话（本地 session.list）")
     async def session_list(
@@ -528,35 +555,7 @@ def register_web_http_api_routes(
         if not envelope.get("ok"):
             return metadata_response
         if (envelope.get("data") or {}).get("cron_id"):
-            from agent_gateway.cron.delivery.live_bus import cron_live_bus
-
-            queue = cron_live_bus.subscribe(sid, replay=True)
-
-            async def _frames() -> AsyncIterator[str]:
-                try:
-                    while True:
-                        if await request.is_disconnected():
-                            return
-                        try:
-                            frame = await asyncio.wait_for(queue.get(), timeout=15.0)
-                        except asyncio.TimeoutError:
-                            yield ": keepalive\n\n"
-                            continue
-                        event_name = str(frame.get("event") or "message")
-                        data = frame.get("payload") if isinstance(frame.get("payload"), dict) else frame
-                        data = {**data, "live_replay": bool(frame.get("replay"))}
-                        yield _sse_pack(sid, event_name, data)
-                finally:
-                    cron_live_bus.unsubscribe(sid, queue)
-
-            return StreamingResponse(
-                _frames(),
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "X-Accel-Buffering": "no",
-                },
-            )
+            return _CronLiveResponse(request, sid, stream="session")
         # Personal edition keeps the original non-cron 404 and never enters session live.
         if not is_enterprise():
             return JSONResponse({"error": "not_cron_session"}, status_code=404)
