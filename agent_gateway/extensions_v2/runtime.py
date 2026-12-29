@@ -176,6 +176,7 @@ class GatewayRuntime:
         self._management: Any = None
         self._package_retry_task: asyncio.Task[None] | None = None
         self._release_pending = False
+        self._member_sync_stopping = False
         self._member_sync_tasks: set[asyncio.Task[list[Any]]] = set()
         self._package_sync_lock = asyncio.Lock()
         self._started = False
@@ -252,14 +253,7 @@ class GatewayRuntime:
     async def shutdown(self) -> None:
         """Unregister mutable handlers and drop in-process state."""
 
-        tasks = list(self._member_sync_tasks)
-        if self._package_retry_task is not None:
-            tasks.append(self._package_retry_task)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self._package_retry_task = None
+        await self._stop_member_sync()
         if self._management is not None:
             try:
                 await self._management.begin_shutdown()
@@ -349,16 +343,34 @@ class GatewayRuntime:
 
     # ── container member sync (local, independent of the AgentServer) ─────
 
+    async def _stop_member_sync(self) -> None:
+        """Stop admission before taking the snapshot of runtime-owned work."""
+        self._member_sync_stopping = True
+        tasks = list(self._member_sync_tasks)
+        if self._package_retry_task is not None:
+            tasks.append(self._package_retry_task)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        # Web and CLI callers own their requests. Wait only for the current sync to exit.
+        async with self._package_sync_lock:
+            self._package_retry_task = None
+            self._release_pending = False
+
     def request_member_sync(self) -> asyncio.Task[list[Any]]:
-        """Run a fresh reconciliation after the request's claim, even if its caller leaves."""
+        """Run independently of the caller; requests during shutdown finish cancelled."""
         task = asyncio.create_task(self._recover_container_members())
-        self._member_sync_tasks.add(task)
-        task.add_done_callback(self._member_sync_tasks.discard)
+        if not self._member_sync_stopping:
+            self._member_sync_tasks.add(task)
+            task.add_done_callback(self._member_sync_tasks.discard)
         return task
 
     async def _recover_container_members(self) -> list[Any]:
         """Reconcile at startup or after an enable; shutdown owns cancellation."""
 
+        if self._member_sync_stopping:
+            raise asyncio.CancelledError
         try:
             return await self.sync_container_members()
         except asyncio.CancelledError:
@@ -370,7 +382,11 @@ class GatewayRuntime:
     async def sync_container_members(self, *, schedule: bool = True) -> list[Any]:
         """Load or unload Gateway members through local package events."""
 
+        if self._member_sync_stopping:
+            return []
         async with self._package_sync_lock:
+            if self._member_sync_stopping:
+                return []
             return await self._sync_container_members(schedule=schedule)
 
     async def _sync_container_members(self, *, schedule: bool) -> list[Any]:
@@ -424,7 +440,7 @@ class GatewayRuntime:
         """Retry pending Gateway members without blocking the caller."""
 
         task = self._package_retry_task
-        if task is not None and not task.done():
+        if self._member_sync_stopping or (task is not None and not task.done()):
             return
 
         async def loop() -> None:

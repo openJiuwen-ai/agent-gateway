@@ -312,6 +312,7 @@ generated: true
 | [B_20261229_2145_extension-shutdown-drain](extensions_v2/B_20261229_2145_extension-shutdown-drain.md) | B | 关闭本机 CLI 失败或停机被取消后丢失扩展运行时 | mingo007 | [D-20261229-2144-extension-shutdown-drain](../designs/active/D-20261229-2144-extension-shutdown-drain/design.md) |
 | [B_20261229_2158_extension-build-lifetime](extensions_v2/B_20261229_2158_extension-build-lifetime.md) | B | 正常停机误注销冻结处理器，注册中断却漏回滚 | mingo007 | [D-20261229-2156-extension-build-lifetime](../designs/active/D-20261229-2156-extension-build-lifetime/design.md) |
 | [B_20261229_2217_extension-symlink-fixtures](extensions_v2/B_20261229_2217_extension-symlink-fixtures.md) | B | Windows 无创建链接权限时扩展测试未到达业务断言 | mingo007 | 无独立 D：单个测试目录的环境依赖隔离，不修改扩展运行时。 |
+| [B_20261229_2228_extension-member-sync-stop](extensions_v2/B_20261229_2228_extension-member-sync-stop.md) | B | 在途成员同步在运行时关闭后重新创建重试 | mingo007 | [D-20261229-2223-extension-member-sync-stop](../designs/active/D-20261229-2223-extension-member-sync-stop/design.md) |
 | [B_20261230_1057_browser-bridge-test-data](extensions_v2/B_20261230_1057_browser-bridge-test-data.md) | B | 浏览器桥单测向工作目录的宿主外观记录追加测试包 | mingo007 | 无独立 D：单个测试模块漏传已有数据目录参数，不改变运行时契约。 |
 
 <a id="module-extensions_v2-management"></a>

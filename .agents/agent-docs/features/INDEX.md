@@ -477,6 +477,7 @@ generated: true
 | [F_20261229_2148_extension-shutdown-drain](F_20261229_2148_extension-shutdown-drain.md) | F | 装配层等待扩展 CLI 与运行时分别完成停机 | mingo007 | [D-20261229-2144-extension-shutdown-drain](../designs/active/D-20261229-2144-extension-shutdown-drain/design.md) |
 | [F_20261229_2202_extension-build-lifetime](F_20261229_2202_extension-build-lifetime.md) | F | 扩展构建处理器随总线冻结，普通处理器仍逐项注销 | mingo007 | [D-20261229-2156-extension-build-lifetime](../designs/active/D-20261229-2156-extension-build-lifetime/design.md) |
 | [F_20261229_2217_extension-symlink-fixtures](F_20261229_2217_extension-symlink-fixtures.md) | F | 隔离扩展文件测试的符号链接前置条件 | mingo007 | 无独立 D：仅调整扩展测试准备，不改变路径检查、生产接口或数据形态。 |
+| [F_20261229_2228_extension-member-sync-stop](F_20261229_2228_extension-member-sync-stop.md) | F | 运行时停止接收成员同步并等待当前同步结束 | mingo007 | [D-20261229-2223-extension-member-sync-stop](../designs/active/D-20261229-2223-extension-member-sync-stop/design.md) |
 | [F_20261230_1057_browser-bridge-test-data](F_20261230_1057_browser-bridge-test-data.md) | F | 浏览器桥单测统一从用例临时目录启动扩展运行时 | mingo007 | 无独立 D：复用已有测试配置，保留生产数据位置、应用激活和请求分派规则。 |
 
 <a id="module-extensions_v2-handler_ops"></a>

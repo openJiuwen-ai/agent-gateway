@@ -277,6 +277,7 @@ generated: true
 |---|---|---|---|---|---|
 | [D-20261229-2144-extension-shutdown-drain](active/D-20261229-2144-extension-shutdown-drain/design.md) | 扩展装配停机时完整收回本轮资源 | in-development | mingo007 | extensions | 2026-12-29 |
 | [D-20261229-2156-extension-build-lifetime](active/D-20261229-2156-extension-build-lifetime/design.md) | 按构建结果划分扩展内置处理器的清理责任 | in-development | mingo007 | extensions | 2026-12-29 |
+| [D-20261229-2223-extension-member-sync-stop](active/D-20261229-2223-extension-member-sync-stop/design.md) | Gateway 成员同步停机顺序设计方案 | in-development | mingo007 | extensions | 2026-12-29 |
 
 <a id="module-message_handler"></a>
 
