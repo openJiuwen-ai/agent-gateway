@@ -109,10 +109,23 @@ With `GATEWAY_AGENT_CLIENT_MODE=runtime`, the Runtime extension still constructs
 It supplies authorization, envelope preparation, the HTTP client factory and link settings.
 Follow unary and streaming requests in its parent class,
 [`DelegatedAgentClient`](../../../agent_gateway/southbound/orchestration/delegated/client.py).
-The client owns a [`DelegatedRouter`](../../../agent_gateway/southbound/orchestration/delegated/router.py)
-that looks up the target Pod in Runtime and retries the lookup when appropriate. Interrupts try Pods
-still streaming for the session first. Tool replies go only to the Pod that initiated the call.
-The client handles HTTP/SSE delivery, request retries and lease renewal. Runtime creates and reclaims Pods.
+
+Follow `_send_routed_unary` for unary requests such as `session.list` or `_send_request_stream_native`
+for streaming chat. Both enter
+[`DelegatedRouter.resolve`](../../../agent_gateway/southbound/orchestration/delegated/router.py).
+It implements [RoutePolicy](../../../agent_gateway/southbound/orchestration/route_policy.py) by returning a
+Pod URL and route ID for one send attempt. The deadline in `lookup` covers only the Runtime query and its
+retries. It ends before push setup and HTTP delivery.
+
+The client decides whether it can safely resend the request. It can select a target again once, keeping
+the original business request ID. For unary calls, it renews the route after receiving the response and
+rebinds the session after creation if needed. Each streaming attempt stays inside `resolve` throughout
+iteration. Once the client delivers a chunk, it never resends that request. At stream end it renews the
+last route it successfully selected. If a new lookup fails after selecting Pod A, it still renews A's route.
+`_stream_with_touch` manages periodic renewal while the stream is active.
+
+Runtime creates and reclaims Pods. Interrupts and affinity recovery call `lookup` directly. Interrupts
+try Pods still streaming for the session first. Tool replies go only to the Pod that initiated the call.
 
 If you used `delegated.router.DelegatedRouter` to send requests, switch to `delegated.client.DelegatedAgentClient`.
 The new `DelegatedRouter` only selects targets and has no send methods. Keep using `delegated.client` for log filters.
