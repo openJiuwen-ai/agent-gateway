@@ -500,25 +500,26 @@ def test_third_party_web_port_is_published_only_when_requested(monkeypatch, tmp_
 async def test_default_ca_cert_mount_applies_to_all_sandboxes_and_dedupes(monkeypatch, tmp_path):
     from dataclasses import replace
 
-    ca_cert = '/run/agentos/certs/ca.crt'
-    mapped = {'type': 'bind', 'host_path': ca_cert, 'target': ca_cert, 'options': ['rbind', 'ro']}
+    ca_cert = '/etc/agentos-sec/pki/local/ca.crt'
+    sandbox_ca_cert = '/run/agentos/certs/ca.crt'
+    mapped = {'type': 'bind', 'host_path': ca_cert, 'target': sandbox_ca_cert, 'options': ['rbind', 'ro']}
     cfg = replace(config(monkeypatch, tmp_path), ca_cert_path=ca_cert,
                   builtin_launch={'process': {'commands': [['/app']]},
                                   'mounts': [{'type': 'bind', 'host_path': ca_cert,
-                                              'target': ca_cert, 'options': ['ro']}]})
+                                              'target': sandbox_ca_cert, 'options': ['ro']}]})
     client = AdxControlClient(cfg)
     plain = AdxControlClient(replace(cfg, builtin_launch=None))
     try:
         custom = client._creation_body(
             'test', 'alice', str(tmp_path),
             {'rootfs': {'imageurl': 'custom:1'},
-             'mounts': [{'source': ca_cert, 'target': ca_cert, 'readonly': True}]},
+             'mounts': [{'source': ca_cert, 'target': sandbox_ca_cert, 'readonly': True}]},
             {}, [], builtin=False,
         )
         assert custom['mounts'].count(mapped) == 1
-        assert sum(mount['target'] == ca_cert for mount in custom['mounts']) == 1
+        assert sum(mount['target'] == sandbox_ca_cert for mount in custom['mounts']) == 1
         builtin = client._creation_body('test', 'alice', str(tmp_path), {}, {}, [], builtin=True)
-        assert sum(mount['target'] == ca_cert for mount in builtin['mounts']) == 1
+        assert sum(mount['target'] == sandbox_ca_cert for mount in builtin['mounts']) == 1
         body = plain._creation_body(
             'test', 'alice', str(tmp_path), {'rootfs': {'imageurl': 'custom:1'}},
             {}, [], builtin=False,
@@ -533,9 +534,9 @@ def test_gateway_config_loads_optional_ca_cert_mount(monkeypatch):
     monkeypatch.setenv('TEST_ADX_KEY', 'platform-secret')
     settings = {'gateway': {'adx': {
         'ingress_url': 'https://adx.example', 'tenant': 'tenant',
-        'token_env': 'TEST_ADX_KEY', 'ca_cert_path': '/run/agentos/certs/ca.crt',
+        'token_env': 'TEST_ADX_KEY', 'ca_cert_path': '/etc/agentos-sec/pki/local/ca.crt',
     }}}
-    assert load_router_config(settings).ca_cert_path == '/run/agentos/certs/ca.crt'
+    assert load_router_config(settings).ca_cert_path == '/etc/agentos-sec/pki/local/ca.crt'
     del settings['gateway']['adx']['ca_cert_path']
     assert load_router_config(settings).ca_cert_path == ''
     settings['gateway']['adx']['ca_cert_path'] = 'relative/ca.crt'
