@@ -57,7 +57,7 @@ design_note: null
 12. **停止时同步关闸。** `stop` 先把状态置为 `paused` 再等待后台任务。调用方的回调不响应取消时，闸门不会因此保持打开；后台任务尚未结束期间 `start` 不会再启动一轮。
 13. **状态观察者协程在后台运行。** 进入某状态时不等待 `on_state_change` 的协程返回，观察者卡住或抛错只记录日志，不影响状态转移和停止。
 14. **已到达但未被处理的消息同样受超时约束。** 看门狗除流静默外还检查最早已到达未应用消息的等待时长，超过超时即暂停一轮：`on_revoke` 卡住时流本身是活的，但被点名的账户不能一直可用。
-15. **重连间隔从最短值开始。** 第一个未服务的轮即等待 `reconnect_delays` 的第一个值（0.5 秒），逐次取更长。
+15. **重连间隔从最短值开始。** 第一个未服务的轮即等待 `reconnect_delays` 的第一个值（0.5 秒），逐次取更长。已服务轮结束后的重置见下文“2026-12-29 服务后断流的退避档位”。
 16. **`wait_until_ready` 每次唤醒后复核状态。** 先就绪后停止的时序里，唤醒不能代替状态本身。
 17. **UUID 大小写归一。** 记录里的 `user_id` 统一转小写后作为匹配键，`is_revoked` 按小写比较；`user_name` 供日志和停止实例使用，不参与账户匹配。
 18. **`EtcdRevocationStore` 传入 `kv_client` 时校验端点一致。** 两参数指向不同集群时立即抛 `ValueError`，而不是静默忽略 `endpoints`（检视意见）。
@@ -221,6 +221,22 @@ Windows、Python 3.14.0、pytest 9.1.1，`c958d3aaa` 与本次候选，隔离字
 `test_a_record_that_arrives_again_closes_the_account_once_more`，合计 12 项。
 后者两侧单独运行 8 秒后栈均停在 `BackgroundJobs.drain`；后台任务的完成回调调度不由本次订阅收尾修改。
 反向导入守卫含测试两侧同报 6 处，新增 0 处。
+
+### 2026-12-29 服务后断流的退避档位
+
+按 [S_02 第 5 章](../specs/agentos/S_02_auth_revocation_subscription.md) 和决策 15 校正选档。
+已服务轮结束时失败数归零，下一次尝试使用首档。失败数仍由 `_run` 管理，
+`_reconnect_delay` 只把它换算到首档至末档之间；不把已服务轮计为一次失败，否则下一次快照失败会提前加长等待。
+不改配置、暂停容忍期或入口行为。见[故障与对照](../bugfix/agentos/B_20261229_1442_revocation-reconnect-step.md)。
+
+Windows、Python 3.14.0、pytest 9.1.1，基线 `cbbb61efe` 与本分支，使用相同的 Gateway 虚拟环境。
+`python -m pytest --no-cov -q -o log_cli=false` 选择 `tests/unit_tests/extensions/` 下的
+`test_agentos_auth_revocation_` 系列 `service`、`assembly`、`connections`、`watch` 四个文件和
+`tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py`，127 项通过。
+另选 `tests/unit_tests/channel/` 的 `test_web_revocation_gate.py`、`test_web_proxy_revocation_gate.py`
+及 `tests/unit_tests/gateway/test_application_assembly_contract.py`，`-k revocation`，36 项通过。
+含测试的反向导入守卫与基线相同，仍报 6 处。本地 agent-core `4b98e7482`、security-mask `ea2aea1b2`
+与锁定版本不同。未验证真实 etcd 或全仓；更改退避策略或装配参数后需重验。
 
 ## 已知遗留
 

@@ -371,8 +371,9 @@ class RevocationSubscription:
                 self._enter(SubscriptionState.PAUSED, _STOPPED)
 
     def _reconnect_delay(self, failures: int) -> float:
-        """Wait before the next round; it lengthens with every round that ended without serving."""
-        return self._reconnect_delays[min(failures, len(self._reconnect_delays)) - 1]
+        """A served round and the first failed round both use the first delay."""
+        step = min(max(1, failures), len(self._reconnect_delays))
+        return self._reconnect_delays[step - 1]
 
     async def _subscribe(self) -> None:
         """One round: snapshot, watch from the next revision, confirm, then serve until something fails."""
