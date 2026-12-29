@@ -81,6 +81,7 @@ WebChannel verifies membership, instance access and Agent execution access befor
 | `AGENT_GATEWAY_DATA_DIR` | unset | Directly sets the instance root; takes priority over `AGENT_GATEWAY_HOME`. |
 | `AGENT_GATEWAY_RUNTIME_WORKSPACE_READY` | unset | Internal marker; set by parent processes such as the desktop app to skip duplicate workspace initialization |
 | `JIUWEN_HARMONY_RUNTIME` | unset | The HarmonyOS launcher sets this to `1` before starting the process. It must enforce one instance per workspace and serialize config initialization. Keep this flag out of `.env`. |
+| `GATEWAY_CACHE_ENABLED` | Unset | Set to `1` before startup to enable bounded process-local caching for integrated domains. Does not persist user queries. |
 | `AGENT_GATEWAY_CONFIG_DIR` | unset | Gateway config directory for `config-gateway.yaml`. Relative paths resolve against the default config directory. Set before starting Gateway. |
 | `BROWSER_PROFILE_NAME` | `jiuwenclaw` | Profile name for browser-related features |
 

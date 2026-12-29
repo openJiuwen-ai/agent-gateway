@@ -63,6 +63,7 @@ WebChannel 使用 `--host` 或 `WEB_HOST`，动态端口使用 `channels.web_pro
 | `AGENT_GATEWAY_DATA_DIR` | 未设置 | 直接指定实例根目录，优先级高于 `AGENT_GATEWAY_HOME` |
 | `AGENT_GATEWAY_RUNTIME_WORKSPACE_READY` | 未设置 | 内部标记；由桌面端等父进程设置，避免重复初始化工作区 |
 | `JIUWEN_HARMONY_RUNTIME` | 未设置 | 鸿蒙应用外壳在进程启动前注入 `1`，由外壳保证单实例和配置初始化顺序。请勿写入 `.env` |
+| `GATEWAY_CACHE_ENABLED` | 未设置 | 进程启动前设为 `1` 开启进程内有界缓存；仅对已接入的业务生效，不自动持久化用户问题 |
 | `AGENT_GATEWAY_CONFIG_DIR` | 未设置 | Gateway 专用配置目录，文件名固定为 `config-gateway.yaml`。相对路径按配置目录解析，必须在 Gateway 进程启动前设置 |
 | `BROWSER_PROFILE_NAME` | `jiuwenclaw` | 浏览器相关功能的 profile 名称 |
 
