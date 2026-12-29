@@ -5,11 +5,11 @@
 from __future__ import annotations
 
 import logging
-import os
 
 from agent_gateway.extensions.sdk.agent_server_client import AgentServerClientExtension
 from agent_gateway.extensions.types import ExtensionConfig
 from agent_gateway.southbound.client import AgentServerClient
+from agent_gateway.southbound.orchestration.mode import RequestedMode, read_requested_mode
 
 logger = logging.getLogger(__name__)
 
@@ -35,9 +35,7 @@ class RuntimeManagementExtension(AgentServerClientExtension):
 
 def runtime_client_requested(env: dict[str, str] | None = None) -> bool:
     """只有环境变量写成 runtime 时，这个扩展才占用南向客户端。"""
-    source = os.environ if env is None else env
-    mode = str(source.get("GATEWAY_AGENT_CLIENT_MODE") or "").strip().lower()
-    return mode == "runtime"
+    return read_requested_mode(env) is RequestedMode.REQUIRE_RUNTIME
 
 
 async def register_extensions(registry) -> list[RuntimeManagementExtension]:

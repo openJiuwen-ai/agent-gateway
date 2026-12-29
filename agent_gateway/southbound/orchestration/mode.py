@@ -6,11 +6,31 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
+from enum import Enum, auto
 from typing import Any
 
 
 class AgentClientModeError(RuntimeError):
     """启动时环境变量选的南向客户端不对。"""
+
+
+class RequestedMode(Enum):
+    """环境变量对客户端选择的要求，与扩展 ID 和客户端自身的能力声明分开。"""
+
+    PREFER_EXTENSION = auto()
+    REQUIRE_RUNTIME = auto()
+    UNSUPPORTED_HTTP = auto()
+
+    @classmethod
+    def parse(cls, mode: str) -> RequestedMode:
+        """解释已归一化的模式。空值、websocket 和未知值都保留扩展优先的行为。"""
+        match mode:
+            case "runtime":
+                return cls.REQUIRE_RUNTIME
+            case "http":
+                return cls.UNSUPPORTED_HTTP
+            case _:
+                return cls.PREFER_EXTENSION
 
 
 # ``gateway.agent_client.type`` 中走 router 扩展（非 WebSocket）的类型。
@@ -20,9 +40,14 @@ ROUTER_CLIENT_TYPES: frozenset[str] = frozenset({"agentos_router", "adx_router"}
 
 
 def read_agent_client_mode(env: dict[str, str] | None = None) -> str:
-    """读 GATEWAY_AGENT_CLIENT_MODE。没写就是空字符串，表示沿用现在的 WebSocket。"""
+    """读取并归一化 GATEWAY_AGENT_CLIENT_MODE，保留未知值，未设置时返回空字符串。"""
     source = os.environ if env is None else env
     return str(source.get("GATEWAY_AGENT_CLIENT_MODE") or "").strip().lower()
+
+
+def read_requested_mode(env: dict[str, str] | None = None) -> RequestedMode:
+    """供没有部署画像的入口按当前环境判断启动要求。"""
+    return RequestedMode.parse(read_agent_client_mode(env))
 
 
 def is_runtime_agent_client(client: Any) -> bool:
@@ -31,7 +56,7 @@ def is_runtime_agent_client(client: Any) -> bool:
 
 
 def validate_agent_client_configuration(
-    config: dict[str, Any], *, mode: str, enterprise: bool | None = None,
+    config: dict[str, Any], *, mode: RequestedMode | str, enterprise: bool | None = None,
 ) -> None:
     """在扩展加载前拒绝不成立/互相冲突的客户端选择。
 
@@ -42,7 +67,9 @@ def validate_agent_client_configuration(
     """
     gateway = config.get("gateway") or {}
     selected = str((gateway.get("agent_client") or {}).get("type") or "").strip().lower()
-    if mode == "runtime":
+    if isinstance(mode, str):
+        mode = RequestedMode.parse(mode)
+    if mode is RequestedMode.REQUIRE_RUNTIME:
         if selected in ROUTER_CLIENT_TYPES:
             raise AgentClientModeError(
                 f"GATEWAY_AGENT_CLIENT_MODE=runtime conflicts with gateway.agent_client.type={selected}"

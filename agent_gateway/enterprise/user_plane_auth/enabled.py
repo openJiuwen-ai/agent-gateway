@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+# 保留旧的字符串导出，启用判定使用 RequestedMode。
 RUNTIME_MODE = "runtime"
 
 # 握手时可以不带 bot_id 的唯一路径。
@@ -29,10 +30,10 @@ class UserPlaneConfigurationError(RuntimeError):
 
 def user_plane_enabled() -> bool:
     """用户面请求是否由 Gateway 认证和准入。"""
-    from agent_gateway.southbound.orchestration.mode import read_agent_client_mode
+    from agent_gateway.southbound.orchestration.mode import RequestedMode, read_requested_mode
     from agent_gateway.enterprise.edition import is_enterprise
 
-    return is_enterprise() and read_agent_client_mode() == RUNTIME_MODE
+    return is_enterprise() and read_requested_mode() is RequestedMode.REQUIRE_RUNTIME
 
 
 def bot_id_required(path: str, *, websocket: bool = False) -> bool:
