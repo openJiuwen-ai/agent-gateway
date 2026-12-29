@@ -219,6 +219,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [B_20261229_2354_team-store-call-deadline](enterprise/db/B_20261229_2354_team-store-call-deadline.md) | B | 团队库已结束的超时查询误触发断开和重连 | mingo007 | [D-20261229-2350-team-store-call-deadline](../designs/active/D-20261229-2350-team-store-call-deadline/design.md) |
 | [B_20261230_0002_team-store-reconnect-owner](enterprise/db/B_20261230_0002_team-store-reconnect-owner.md) | B | 共享团队库并发超时导致重复建连并遗留未接管连接 | mingo007 | [D-20261229-2359-team-store-reconnect-owner](../designs/active/D-20261229-2359-team-store-reconnect-owner/design.md) |
 
 <a id="module-enterprise-user_plane_auth"></a>

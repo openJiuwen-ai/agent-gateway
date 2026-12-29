@@ -162,6 +162,7 @@ generated: true
 
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
+| [D-20261229-2350-team-store-call-deadline](active/D-20261229-2350-team-store-call-deadline/design.md) | 区分团队共享库的操作超时和跨线程等待超时 | in-development | mingo007 | enterprise | 2026-12-29 |
 | [D-20261229-2359-team-store-reconnect-owner](active/D-20261229-2359-team-store-reconnect-owner/design.md) | 团队库按超时操作所属连接合并重连 | in-development | mingo007 | enterprise | 2026-12-30 |
 
 <a id="module-enterprise-user_plane_auth"></a>

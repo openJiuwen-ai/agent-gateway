@@ -232,12 +232,14 @@ class TeamStoreActor:
 
         fut = asyncio.run_coroutine_threadsafe(_wrapped(), self._loop)
         try:
-            return fut.result(timeout=self._call_timeout)
+            # exception() 返回操作自身的异常，只有等待超时才抛 TimeoutError。
+            fut.exception(timeout=self._call_timeout)
         except TimeoutError as exc:
             self._abandon_timed_out_call(fut, *running)
             raise TimeoutError(
                 f"TeamStoreActor.call timed out after {self._call_timeout:.0f}s"
             ) from exc
+        return fut.result()
 
     def _abandon_timed_out_call(
         self, fut: Any, task: asyncio.Task[Any] | None, handler: Any
@@ -248,7 +250,8 @@ class TeamStoreActor:
         else:
             fut.cancel()
         try:
-            fut.result(timeout=_CANCEL_GRACE_SEC)
+            # 取消期间操作以 TimeoutError 结束，不代表宽限期耗尽。
+            fut.exception(timeout=_CANCEL_GRACE_SEC)
         except TimeoutError:
             logger.warning("[TeamStore] timed out call did not cancel")
         except (asyncio.CancelledError, Exception):
