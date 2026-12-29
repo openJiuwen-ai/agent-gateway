@@ -751,6 +751,10 @@ class GitDiffWatcherRegistry:
                 result.append(watch)
         return result
 
+    def _is_active(self, watch: GitDiffWatch) -> bool:
+        """共享轮询跨过等待点后，快照中的订阅可能已被退订或清理。"""
+        return self._watches.get(watch.watch_id) is watch
+
     async def _poll_loop(self, project_id: str) -> None:
         """每个 project_id 一个轮询任务,共享 diff 计算。
 
@@ -963,7 +967,10 @@ class GitDiffWatcherRegistry:
         for watch in watches:
             session_groups.setdefault(watch.session_id, []).append(watch)
 
-        for session_id, group_watches in session_groups.items():
+        for session_id, group in session_groups.items():
+            group_watches = [watch for watch in group if self._is_active(watch)]
+            if not group_watches:
+                continue
             last_turn_need_files = any(
                 w.files_source == "last_turn"
                 or (w.detail_source == "last_turn" and w.detail_files)
@@ -1004,6 +1011,8 @@ class GitDiffWatcherRegistry:
             # 同一轮、同一会话共用状态快照，按来源只对文件列表排序、序列化一次。
             file_fingerprints: dict[str, str] = {}
             for watch in group_watches:
+                if not self._is_active(watch):
+                    continue
                 summary_fp = _summary_fingerprint(
                     status_dict, include_last_turn=watch.include_last_turn,
                 )
@@ -1012,6 +1021,8 @@ class GitDiffWatcherRegistry:
                     await self._push_diff_changed(
                         watch, status_dict, summary_fp, revision,
                     )
+                    if not self._is_active(watch):
+                        continue
 
                 source = watch.files_source
                 if source:
@@ -1024,6 +1035,8 @@ class GitDiffWatcherRegistry:
                         await self._push_files_changed(
                             watch, status_dict, files_dict, files_fp, revision,
                         )
+                        if not self._is_active(watch):
+                            continue
 
                 if watch.detail_source and watch.detail_files:
                     files_dict = extract_files_from_status(
@@ -1252,6 +1265,8 @@ class GitDiffWatcherRegistry:
             "retryable": bool(_attr("retryable", True)),
         }
         for watch in watches:
+            if not self._is_active(watch):
+                continue
             payload = {
                 "watch_id": watch.watch_id,
                 "project_id": project_id,
