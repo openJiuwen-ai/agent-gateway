@@ -1578,6 +1578,21 @@ async def test_service_graph_owns_only_its_redis_runtime(monkeypatch, redis_runt
     client.close.assert_awaited_once_with()
 
 
+@pytest.mark.parametrize("failed", [False, True])
+async def test_service_assembly_only_registers_storage_after_handoff(monkeypatch, failed):
+    from agent_gateway.storage_assembly import setup
+
+    events = []
+    services, profile, ctx, _ = _stub_service_assembly(monkeypatch, events, fail_health_start=True)
+    setup.start_gateway_storage.return_value = None
+    if failed:
+        setup.start_gateway_storage.side_effect = RuntimeError("storage failed")
+    with pytest.raises(RuntimeError, match="storage failed" if failed else "health failed"):
+        await services.assemble_services(profile, ctx)
+    setup.teardown_gateway_storage_repositories.assert_not_awaited()
+    assert "registry.reset" in events
+
+
 async def test_service_assembly_rolls_back_resources_when_health_start_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

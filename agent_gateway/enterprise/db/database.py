@@ -17,6 +17,8 @@ from openjiuwen_runtime.foundation.db.utils import is_mysql, is_postgresql, is_s
 
 from agent_gateway.config.enterprise.tables.table_init import init_all_tables
 from agent_gateway.enterprise.db.settings import Settings, get_settings
+from agent_gateway.storage.cleanup import wait_for_cleanup
+from agent_gateway.storage.errors import StorageUnavailableError
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +42,10 @@ class Database:
         self._handler: DBHandler | None = None
         self.tables_registered = False
         self._ready_lock = asyncio.Lock()
+        self._storage_users: set[object] = set()
+        self._storage_created = False
+        self._pending_owner: object | None = None
+        self._released = False
 
     @classmethod
     def current(cls) -> Database:
@@ -51,9 +57,14 @@ class Database:
     @classmethod
     async def release(cls) -> None:
         """断连时释放连接池。"""
-        if cls._current is not None:
-            await cls._current.close()
-            cls._current = None
+        db = cls._current
+        if db is not None:
+            async with db._ready_lock:
+                await db._close_locked()
+                # A waiter may already hold a reference to the old singleton.
+                db._released = True
+                if cls._current is db:
+                    cls._current = None
 
     @property
     def settings(self) -> Settings | Any:
@@ -61,6 +72,7 @@ class Database:
 
     @property
     def handler(self) -> DBHandler:
+        self._check_available()
         if self._handler is None:
             raise RuntimeError(
                 "Database handler is not initialized; call ensure_ready first."
@@ -137,6 +149,14 @@ class Database:
 
     def create_handler(self) -> DBHandler:
         """根据配置创建 ``DBHandler`` 并缓存在本实例上。"""
+        self._check_available()
+        return self._create_handler()
+
+    def _check_available(self) -> None:
+        if self._ready_lock.locked() or self._pending_owner is not None or self._released:
+            raise StorageUnavailableError("Database handler is not available for direct access")
+
+    def _create_handler(self) -> DBHandler:
         if self._handler is not None:
             return self._handler
 
@@ -163,36 +183,77 @@ class Database:
         log_prefix: str = "",
     ) -> DBHandler:
         """连接数据库并注册 Gateway 表定义（进程内幂等、并发安全）。"""
-        if self.tables_registered and self._handler is not None:
+        async with self._ready_lock:
+            return await self._ready_locked(log_prefix)
+
+    async def acquire_storage(self, owner: object, *, log_prefix: str = "") -> DBHandler:
+        """Reserve a new handler through validation, or borrow a published one."""
+        async with self._ready_lock:
+            created = self._handler is None
+            handler = await self._ready_locked(log_prefix)
+            if created:
+                self._storage_created = True
+                self._pending_owner = owner
+            self._storage_users.add(owner)
+            return handler
+
+    def publish_storage(self, owner: object) -> None:
+        if owner not in self._storage_users:
+            raise StorageUnavailableError("Storage connection is no longer active")
+        if self._pending_owner is owner:
+            self._pending_owner = None
+
+    async def release_storage(self, owner: object) -> None:
+        async with self._ready_lock:
+            if owner not in self._storage_users:
+                return
+            self._storage_users.remove(owner)
+            if not self._storage_users and self._storage_created:
+                await self._close_locked()
+
+    async def _ready_locked(self, log_prefix: str) -> DBHandler:
+        if self._released or self._pending_owner is not None:
+            raise StorageUnavailableError("Database is not available for reuse")
+        if self._handler is not None:
+            if not self.tables_registered:
+                raise StorageUnavailableError("Close the uninitialized database handler before use")
             return self._handler
 
-        async with self._ready_lock:
-            if self.tables_registered and self._handler is not None:
-                return self._handler
-
-            handler = self.create_handler()
+        handler = self._create_handler()
+        try:
             await handler.init_database()
             await handler.connect()
-
-            if not self.tables_registered:
-                await init_all_tables(handler)
-                self.tables_registered = True
-
+            await init_all_tables(handler)
             prefix = f"[{log_prefix}] " if log_prefix else ""
             logger.info("%sdatabase handler ready: %s", prefix, self.config_summary())
+            self.tables_registered = True
             return handler
+        except BaseException:
+            try:
+                await self._close_locked()
+            except (Exception, asyncio.CancelledError):
+                logger.warning("Database initialization cleanup interrupted")
+            raise
 
     async def close(self) -> None:
         """断开连接并释放 handler（CLI / 短生命周期脚本应在 event loop 关闭前调用）。"""
+        async with self._ready_lock:
+            await self._close_locked()
+
+    async def _close_locked(self) -> None:
+        if self._storage_users:
+            raise StorageUnavailableError("Database is in use by storage")
         if self._handler is None:
             return
         try:
-            await self._handler.disconnect()
-        except Exception as exc:
-            logger.warning("database disconnect error: %s", exc)
+            await wait_for_cleanup(asyncio.create_task(self._handler.disconnect()))
+        except Exception:
+            logger.warning("Database disconnect failed")
         finally:
             self._handler = None
             self.tables_registered = False
+            self._pending_owner = None
+            self._storage_created = False
 
 
 __all__ = (

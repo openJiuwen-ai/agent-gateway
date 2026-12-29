@@ -68,6 +68,7 @@ generated: true
 | [D-20261225-1045-managed-router-channel-boundary](active/D-20261225-1045-managed-router-channel-boundary/design.md) | 解除托管路由对北向渠道实现的依赖 | in-development | mingo007 | routing | 2026-12-25 |
 | [D-20261225-1152-cron-store-migration-capability](active/D-20261225-1152-cron-store-migration-capability/design.md) | 由 cron 存储声明启动迁移能力 | in-development | mingo007 | scheduler | 2026-12-25 |
 | [D-20261228-1631-agentos-northbound-tls](active/D-20261228-1631-agentos-northbound-tls/design.md) | AgentOS 证书模式下 Gateway 北向明文监听退场方案 | in-development | gcw_3GcDk5mt | security | 2026-12-28 |
+| [D-20261229-0928-enterprise-storage-rollback](active/D-20261229-0928-enterprise-storage-rollback/design.md) | 企业存储装配失败与取消回滚设计方案 | in-development | mingo007 | storage | 2026-12-29 |
 | [D-20261229-1014-application-shutdown](active/D-20261229-1014-application-shutdown/design.md) | 单进程 Gateway 停机故障隔离设计方案 | in-development | mingo007 | core | 2026-12-29 |
 | [D-20261229-2247-redis-service-lifetime](active/D-20261229-2247-redis-service-lifetime/design.md) | 企业服务图的 Redis 生命周期设计方案 | in-development | mingo007 | storage | 2026-12-29 |
 | [D-20261230-1346-persistent-output-io](active/D-20261230-1346-persistent-output-io/design.md) | 持久投递本地附件异步校验设计方案 | in-development | mingo007 | channel | 2026-12-30 |
@@ -176,6 +177,7 @@ generated: true
 
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
+| [D-20261229-0928-enterprise-storage-rollback](active/D-20261229-0928-enterprise-storage-rollback/design.md) | 企业存储装配失败与取消回滚设计方案 | in-development | mingo007 | storage | 2026-12-29 |
 | [D-20261230-0907-cluster-identity-publication](active/D-20261230-0907-cluster-identity-publication/design.md) | 集群身份异步读取与缓存发布设计方案 | in-development | mingo007 | enterprise | 2026-12-30 |
 
 <a id="module-cron"></a>
@@ -206,6 +208,7 @@ generated: true
 
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
+| [D-20261229-0928-enterprise-storage-rollback](active/D-20261229-0928-enterprise-storage-rollback/design.md) | 企业存储装配失败与取消回滚设计方案 | in-development | mingo007 | storage | 2026-12-29 |
 | [D-20261229-2336-team-store-startup-rollback](active/D-20261229-2336-team-store-startup-rollback/design.md) | 团队共享库启动失败时按尝试回收连接线程 | in-development | mingo007 | enterprise | 2026-12-29 |
 | [D-20261229-2350-team-store-call-deadline](active/D-20261229-2350-team-store-call-deadline/design.md) | 区分团队共享库的操作超时和跨线程等待超时 | in-development | mingo007 | enterprise | 2026-12-29 |
 | [D-20261229-2359-team-store-reconnect-owner](active/D-20261229-2359-team-store-reconnect-owner/design.md) | 团队库按超时操作所属连接合并重连 | in-development | mingo007 | enterprise | 2026-12-30 |
@@ -373,6 +376,7 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261218-1209-ag-ui-shared-thread-store](active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | in-development | Yukuan Jia | storage | 2026-12-22 |
+| [D-20261229-0928-enterprise-storage-rollback](active/D-20261229-0928-enterprise-storage-rollback/design.md) | 企业存储装配失败与取消回滚设计方案 | in-development | mingo007 | storage | 2026-12-29 |
 
 <a id="module-tests-unit_tests-extensions"></a>
 

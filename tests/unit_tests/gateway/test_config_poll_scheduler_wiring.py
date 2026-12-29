@@ -16,7 +16,8 @@ from agent_gateway.config_poll.scheduler import ConfigPollScheduler
 
 
 class _FakeCtx:
-    """teardown 只用到 ``shutdown()``；这里最小化模拟 StorageContext。"""
+    async def persistent(self):
+        return object()
 
     async def shutdown(self) -> None:
         return None
@@ -54,24 +55,18 @@ async def test_start_storage_starts_poll_and_teardown_stops_it(
 
     ctx = _FakeCtx()
 
-    async def _fake_setup_repositories(cfg=None):
-        return ctx
-
     monkeypatch.setattr(setup, "is_enterprise", lambda: True)
     # 固定 overlay 仓库开启，避免受 GATEWAY_STORAGE_REPOSITORIES 环境影响调度器是否启动。
     monkeypatch.setattr(setup, "is_storage_repositories_enabled", lambda cfg: True)
-    monkeypatch.setattr(setup, "setup_gateway_storage_repositories", _fake_setup_repositories)
-    # 与本测试无关的仓库清理，隔离出去，避免触碰全局 Repository 状态。
-    monkeypatch.setattr(setup, "_clear_config_repositories", lambda: None)
-    # audit 冷加载由 start_gateway_storage 内部的 try/except 兜底，且与调度器接线无关，
-    # 这里不额外 mock，任其命中兜底路径或真实冷加载均不影响断言。
+    monkeypatch.setattr(setup, "_create_context", lambda *args, **kwargs: ctx)
 
     result = await setup.start_gateway_storage({})
-    assert result is ctx
-    assert sched._running is True
-    assert sched._task is not None
-
-    await setup.teardown_gateway_storage_repositories(ctx)
+    try:
+        assert result is ctx
+        assert sched._running is True
+        assert sched._task is not None
+    finally:
+        await setup.teardown_gateway_storage_repositories(ctx)
     assert sched._running is False
     assert sched._task is None
 
@@ -89,18 +84,18 @@ async def test_start_storage_skips_poll_when_repositories_disabled(
 
     ctx = _FakeCtx()
 
-    async def _fake_setup_repositories(cfg=None):
-        return ctx
-
     monkeypatch.setattr(setup, "is_enterprise", lambda: True)
+    monkeypatch.setattr(setup, "is_session_map_repository_enabled", lambda cfg: True)
     monkeypatch.setattr(setup, "is_storage_repositories_enabled", lambda cfg: False)
-    monkeypatch.setattr(setup, "setup_gateway_storage_repositories", _fake_setup_repositories)
-    monkeypatch.setattr(setup, "_clear_config_repositories", lambda: None)
+    monkeypatch.setattr(setup, "_create_context", lambda *args, **kwargs: ctx)
 
     result = await setup.start_gateway_storage({})
-    assert result is ctx
-    assert sched._running is False
-    assert sched._task is None
+    try:
+        assert result is ctx
+        assert sched._running is False
+        assert sched._task is None
+    finally:
+        await setup.teardown_gateway_storage_repositories(ctx)
 
 
 @pytest.mark.asyncio

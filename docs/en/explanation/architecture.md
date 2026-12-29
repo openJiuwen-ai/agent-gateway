@@ -233,6 +233,7 @@ instance ID, agent type and status. The query never creates or wakes an instance
 - **Lazy channel loading**: only channels present under `channels` are initialized; unconfigured channels pull in no dependencies and hold no connections.
 - **Routing state lives in the gateway**: on reconnect or channel switch, the gateway preserves session, project, work mode, and channel bindings.
 - **One Gateway per workspace** prevents duplicate cron scheduling. By default the OS releases the file lock when the process exits. A HarmonyOS launcher that sets `JIUWEN_HARMONY_RUNTIME=1` must wait for the old process to exit before starting its replacement.
+- **Storage in embedded gateways**: only one context per process can publish global repositories. Overlapping setup raises `StorageUnavailableError`. Complete the matching teardown with the returned context on the original event loop before retrying. Failed or cancelled startup removes its own bindings but does not revert committed data or business caches. The caller that opened a database before startup remains responsible for closing it.
 - **Security boundary**: WebSocket Origin checks, `user_id` allow-list, explicit stripping of client-forged auth keys, and credentials forwarded only from authenticated channels.
 - **System task protection**: system-owned jobs such as `proactive.tick` cannot be created or edited manually.
 - **Execution neutrality**: the gateway never writes into the user's project directory; IM files are persisted by the AgentServer.

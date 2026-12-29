@@ -23,9 +23,11 @@ generated: true
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
+| [config_poll](#module-config_poll) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
 | [enterprise/config/manager_config/routers](#module-enterprise-config-manager_config-routers) |
+| [enterprise/db](#module-enterprise-db) |
 | [extensions/adx](#module-extensions-adx) |
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions/redis](#module-extensions-redis) |
@@ -39,6 +41,7 @@ generated: true
 | [southbound/orchestration/static](#module-southbound-orchestration-static) |
 | [startup](#module-startup) |
 | [storage](#module-storage) |
+| [storage_assembly](#module-storage_assembly) |
 
 <a id="module-agentos"></a>
 
@@ -57,6 +60,7 @@ generated: true
 | [S_01_application-shutdown](application/S_01_application-shutdown.md) | S | 单进程应用停机规约 | mingo007 | — |
 | [S_01_cron-store-capabilities](runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移判定 | mingo007 | — |
 | [S_01_redis-service-lifetime](application/S_01_redis-service-lifetime.md) | S | 服务图 Redis 生命周期规约 | mingo007 | — |
+| [S_02_assembly-lifecycle](storage/S_02_assembly-lifecycle.md) | S | 存储装配与释放规约 | mingo007 | — |
 | [S_03_persistent-output-io](channel_manager/S_03_persistent-output-io.md) | S | 持久投递本地附件校验规约 | mingo007 | — |
 
 <a id="module-channel_manager"></a>
@@ -122,6 +126,14 @@ generated: true
 | [S_01_processing-status-dedup](message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
 | [S_02_user_plane_expert_http](enterprise/S_02_user_plane_expert_http.md) | S | 企业版用户面专家包 HTTP 路径规约 | whds5279 | — |
 
+<a id="module-config_poll"></a>
+
+## config_poll
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_02_assembly-lifecycle](storage/S_02_assembly-lifecycle.md) | S | 存储装配与释放规约 | mingo007 | — |
+
 <a id="module-cron"></a>
 
 ## cron
@@ -147,6 +159,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_02_runtime-config-notify](enterprise/S_02_runtime-config-notify.md) | S | 企业运行时配置刷新通知规约 | mingo007 | — |
+
+<a id="module-enterprise-db"></a>
+
+## enterprise/db
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_02_assembly-lifecycle](storage/S_02_assembly-lifecycle.md) | S | 存储装配与释放规约 | mingo007 | — |
 
 <a id="module-extensions-adx"></a>
 
@@ -256,3 +276,12 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_async-bridge](storage/S_01_async-bridge.md) | S | 同步存储调用桥接规约 | mingo007 | — |
+| [S_02_assembly-lifecycle](storage/S_02_assembly-lifecycle.md) | S | 存储装配与释放规约 | mingo007 | — |
+
+<a id="module-storage_assembly"></a>
+
+## storage_assembly
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_02_assembly-lifecycle](storage/S_02_assembly-lifecycle.md) | S | 存储装配与释放规约 | mingo007 | — |

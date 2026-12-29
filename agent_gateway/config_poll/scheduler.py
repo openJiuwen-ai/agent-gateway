@@ -84,26 +84,52 @@ class ConfigPollScheduler:
         self._syncer = ConfigPollSyncer()
         self._running = False
         self._task: asyncio.Task[None] | None = None
+        self._owner: object | None = None
         self._lifecycle_lock = asyncio.Lock()
 
     async def start(self) -> None:
+        await self.start_owned(object())
+
+    async def start_owned(self, owner: object) -> bool:
+        """Claim only the loop started by this call, never an existing one."""
         if not self._enabled:
             logger.info("[ConfigPoll] disabled; scheduler not started")
-            return
+            return False
         async with self._lifecycle_lock:
             if self._running:
-                return
+                return False
             self._running = True
-            self._task = asyncio.create_task(self._run_loop(), name="gateway-config-poll")
+            loop = self._run_loop()
+            try:
+                self._task = asyncio.create_task(loop, name="gateway-config-poll")
+            except BaseException:
+                self._running = False
+                loop.close()
+                raise
+            self._owner = owner
             logger.info(
                 "[ConfigPoll] scheduler started interval=%ss tables=%s",
                 self._interval_seconds,
                 ",".join(POLL_TABLES),
             )
+            return True
 
     async def stop(self) -> None:
+        await self._stop(None)
+
+    async def stop_owned(self, owner: object) -> None:
+        """A stale storage cleanup must not stop a replacement loop."""
+        if owner is not None:
+            await self._stop(owner)
+
+    def owns_task(self, owner: object) -> bool:
+        return self._owner is owner and self._task is not None and not self._task.done()
+
+    async def _stop(self, owner: object | None) -> None:
         # Keep start() from replacing the task while its cancellation is draining.
         async with self._lifecycle_lock:
+            if owner is not None and self._owner is not owner:
+                return
             self._running = False
             task = self._task
             if task is None:
@@ -113,7 +139,10 @@ class ConfigPollScheduler:
                 await task
             except asyncio.CancelledError:
                 pass
-            self._task = None
+            finally:
+                if task.done():
+                    self._task = None
+                    self._owner = None
             logger.info("[ConfigPoll] scheduler stopped")
 
     async def run_once(self) -> None:

@@ -309,7 +309,8 @@ async def _assemble_services(
 
                 cleanups["redis"] = stop_redis
             storage_ctx = await start_gateway_storage(full_cfg)
-            cleanups["storage"] = lambda: teardown_gateway_storage_repositories(storage_ctx)
+            if storage_ctx is not None:
+                cleanups["storage"] = lambda: teardown_gateway_storage_repositories(storage_ctx)
         except Exception:
             logger.exception(
                 "[App] enterprise Gateway storage wiring failed; aborting startup"

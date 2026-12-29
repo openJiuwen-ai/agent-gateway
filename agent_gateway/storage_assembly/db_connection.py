@@ -4,13 +4,19 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from typing import TYPE_CHECKING, Any
 
+from agent_gateway.storage.cleanup import wait_for_cleanup
 from agent_gateway.storage.errors import StorageUnavailableError
 
 if TYPE_CHECKING:
     from openjiuwen_runtime.foundation.security.link_profile import LinkProfile
+
+    from agent_gateway.enterprise.db.database import Database
+
+logger = logging.getLogger(__name__)
 
 
 def resolve_gateway_replicas() -> int:
@@ -55,18 +61,13 @@ def assert_replicas_db_compat() -> None:
 class GatewayDbConnection:
     """绑定 ``Database`` 进程内单例。建表只在首次 ``ensure_ready`` 执行。"""
 
-    def __init__(self, *, link_profile: LinkProfile | None = None) -> None:
+    def __init__(self, *, link_profile: LinkProfile | None = None, defer_publish: bool = False) -> None:
         self._link_profile = link_profile
-        self._db_obj: Any | None = None
+        self._defer_publish = defer_publish
+        self._db_obj: Database | None = None
+        self._owner: object | None = None
         self._handler: Any | None = None
         self._lock = asyncio.Lock()
-
-    def _bind_database(self) -> Any:
-        from agent_gateway.enterprise.db.database import Database
-
-        db = Database.current()
-        self._db_obj = db
-        return db
 
     async def ensure_ready(self) -> Any:
         if self._handler is not None:
@@ -75,30 +76,53 @@ class GatewayDbConnection:
             if self._handler is not None:
                 return self._handler
             assert_replicas_db_compat()
-            db = self._db_obj or self._bind_database()
-            # ``Database.ensure_ready`` 已调用 ``init_all_tables``（幂等）。
-            handler = await db.ensure_ready(log_prefix="gateway_storage")
-            profile = self._link_profile
-            if profile is not None:
-                from openjiuwen_runtime.foundation.security.link_material_store import assert_managed_state
-                from openjiuwen_runtime.foundation.security.link_profile import cert_fingerprint
+            from agent_gateway.enterprise.db.database import Database
 
-                profile.current()
-                await assert_managed_state(
-                    handler, "gateway", profile, cert_fingerprint(profile.cert_file),
-                    required=True,
-                )
+            db = Database.current()
+            owner = object()
+            handler = await db.acquire_storage(owner, log_prefix="gateway_storage")
+            try:
+                await self._validate_binding(handler)
+                if not self._defer_publish:
+                    db.publish_storage(owner)
+            except BaseException:
+                try:
+                    await wait_for_cleanup(asyncio.create_task(db.release_storage(owner)))
+                except (Exception, asyncio.CancelledError):
+                    logger.warning("Storage binding cleanup interrupted")
+                raise
+            self._db_obj = db
+            self._owner = owner
             self._handler = handler
             return handler
 
+    async def _validate_binding(self, handler: Any) -> None:
+        profile = self._link_profile
+        if profile is None:
+            return
+        from openjiuwen_runtime.foundation.security.link_material_store import assert_managed_state
+        from openjiuwen_runtime.foundation.security.link_profile import cert_fingerprint
+
+        profile.current()
+        await assert_managed_state(
+            handler, "gateway", profile, cert_fingerprint(profile.cert_file), required=True,
+        )
+
+    def publish(self) -> None:
+        """Allow direct consumers only after the assembly has succeeded."""
+        if self._db_obj is None or self._owner is None:
+            raise StorageUnavailableError("Storage connection is not ready")
+        self._db_obj.publish_storage(self._owner)
+        self._defer_publish = False
+
     async def close(self) -> None:
         async with self._lock:
-            db = self._db_obj
+            db, owner = self._db_obj, self._owner
             self._db_obj = None
+            self._owner = None
             self._handler = None
-            if db is None:
-                return
-            await db.close()
+            if db is not None and owner is not None:
+                await wait_for_cleanup(asyncio.create_task(db.release_storage(owner)))
 
 
 __all__ = [
