@@ -25,10 +25,11 @@ from agent_gateway.southbound.control.local import (
 from agent_gateway.southbound.data.transport import StaticWebSocketTransport
 from agent_gateway.southbound.data.websocket import RequestNotSentError
 from agent_gateway.southbound.client import SouthboundAgentClient
+from agent_gateway.southbound.orchestration.route_policy import RoutePolicy
 from agent_gateway.southbound.orchestration.static.recovery import _PersonalRecovery
 from agent_gateway.southbound.orchestration.static.router import (
-    RoutePolicy,
     RouteRequest,
+    RouteSelection,
     StaticRouter,
 )
 
@@ -39,10 +40,16 @@ class StaticAgentClient(SouthboundAgentClient):
     agent_client_mode = "websocket"
     requires_initial_connection = True
 
-    def __init__(self, control: StaticControl, router: RoutePolicy, transport: StaticWebSocketTransport,
-                 *, shared_directory_layout: bool = False,
-                 restart_agentserver: RestartAgentServer | None = None,
-                 prepare_envelope: Callable[[E2AEnvelope], Awaitable[None]] | None = None) -> None:
+    def __init__(
+        self,
+        control: StaticControl,
+        router: RoutePolicy[RouteRequest, RouteSelection],
+        transport: StaticWebSocketTransport,
+        *,
+        shared_directory_layout: bool = False,
+        restart_agentserver: RestartAgentServer | None = None,
+        prepare_envelope: Callable[[E2AEnvelope], Awaitable[None]] | None = None,
+    ) -> None:
         self._control = control
         self._router = router
         self._transport = transport

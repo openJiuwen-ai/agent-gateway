@@ -6,12 +6,13 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import AsyncContextManager, AsyncIterator, Protocol
+from typing import AsyncIterator
 
 from e2a.models import E2AEnvelope
 
 from agent_gateway.southbound.contracts import ConnectionTarget, Source
 from agent_gateway.southbound.control.interfaces import TargetControl, TargetRequest
+from agent_gateway.southbound.orchestration.route_policy import RoutePolicy
 
 
 @dataclass(frozen=True)
@@ -37,21 +38,7 @@ class RouteSelection:
     route_request_id: str | None = None
 
 
-class RoutePolicy(Protocol):
-    def resolve(self, request: RouteRequest) -> AsyncContextManager[RouteSelection]:
-        """Resolve and protect targets for the duration of execution.
-
-        Enter acquires any needed activity references, exit releases them on
-        success, failure or cancellation. Static routing can be a no-op context;
-        delegated routing may coordinate touch without owning a local agent.
-        A failed entry must clean up partially acquired resources itself.
-        A supplied origin must be honored or rejected; it must not silently
-        fall back to a different target. allow_create=False forbids cold start.
-        """
-        ...
-
-
-class StaticRouter:
+class StaticRouter(RoutePolicy[RouteRequest, RouteSelection]):
     def __init__(self, control: TargetControl) -> None:
         self._control = control
 

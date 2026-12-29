@@ -122,7 +122,10 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 企业版在实际发送前按当前机器人绑定覆盖专家包，无绑定时写入空列表。接管或拒绝的请求不会触发默认查询和发送。
 企业直连支持断线重连，不共享本地目录，也不触发个人版的进程重启。
 
-排查直连请求，从 [static/client.py](../../../agent_gateway/southbound/orchestration/static/client.py) 查看地址选择和发送流程。
+排查直连请求，从 [static/client.py](../../../agent_gateway/southbound/orchestration/static/client.py) 的 `_resolved_target` 跟到
+[static/router.py](../../../agent_gateway/southbound/orchestration/static/router.py) 的 `StaticRouter.resolve`，查看固定地址和来源校验。
+`StaticRouter` 显式继承 [RoutePolicy](../../../agent_gateway/southbound/orchestration/route_policy.py)，以 `RouteRequest` 为输入，选址结果为 `RouteSelection`。
+客户端在 `async with` 内完成单次发送或读取响应流。
 个人版配置了 `restart_agentserver` 回调时，由 [static/recovery.py](../../../agent_gateway/southbound/orchestration/static/recovery.py) 处理实例故障。
 每轮恢复最多请求重启一次。等待替换实例就绪期间，客户端拒绝新请求，恢复后不会自动重放这些请求。
 
