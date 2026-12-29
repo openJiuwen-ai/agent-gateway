@@ -39,6 +39,8 @@ generated: true
 | [enterprise/config/effective](#module-enterprise-config-effective) |
 | [enterprise/config/manager_config](#module-enterprise-config-manager_config) |
 | [enterprise/config/manager_config/core/quota](#module-enterprise-config-manager_config-core-quota) |
+| [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
+| [extensions](#module-extensions) |
 | [extensions/adx](#module-extensions-adx) |
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
@@ -349,6 +351,22 @@ generated: true
 |---|---|---|---|---|
 | [F_20261219_1703_workspace-quota-topk](F_20261219_1703_workspace-quota-topk.md) | F | 工作区用量按页保留排名后再匹配配额策略 | mingo007 | 无独立 D：仅调整查询内部计算顺序，接口与用量存储契约不变。 |
 
+<a id="module-enterprise-user_plane_auth"></a>
+
+## enterprise/user_plane_auth
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261225_1631_southbound-readability](F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
+
+<a id="module-extensions"></a>
+
+## extensions
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261225_1631_southbound-readability](F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
+
 <a id="module-extensions-adx"></a>
 
 ## extensions/adx
@@ -378,6 +396,7 @@ generated: true
 |---|---|---|---|---|
 | [F_20261205_1754_enterprise_user_plane_auth](F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
 | [F_20261218_1455_ag-ui-shared-thread-store](F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+| [F_20261225_1631_southbound-readability](F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 
 <a id="module-extensions-sdk"></a>
 
@@ -562,6 +581,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261224_1535_retire-websocket-client](F_20261224_1535_retire-websocket-client.md) | F | 退役 WebSocket 兼容客户端并明确南向发送契约 | zhuyutong | 无独立 D：沿用 GitCode 议题 477 已确认的第三阶段，未另建独立设计。 |
+| [F_20261225_1631_southbound-readability](F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 
 <a id="module-storage"></a>
 

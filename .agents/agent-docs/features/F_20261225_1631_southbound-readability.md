@@ -4,7 +4,10 @@ title: 南向请求链路与客户端选择的可读性重构
 type: F
 author: zhuyutong
 author_email: zhuyutong8@huawei.com
-modules: [southbound, southbound/data, southbound/orchestration, southbound/orchestration/managed, southbound/orchestration/static, southbound/orchestration/delegated, extensions/adx, extensions/agentos, extensions_v2/handler_ops, runtime, message_handler]
+modules: [southbound, southbound/data, southbound/orchestration, southbound/orchestration/managed,
+  southbound/orchestration/static, southbound/orchestration/delegated, extensions/adx, extensions/agentos,
+  extensions_v2/handler_ops, runtime, message_handler, startup, extensions, extensions/runtime_management_extension,
+  enterprise/user_plane_auth]
 files:
   - agent_gateway/runtime/events.py
   - agent_gateway/southbound/client.py
@@ -13,6 +16,11 @@ files:
   - tests/unit_tests/gateway/test_gateway_lazy_exports.py
   - agent_gateway/southbound/orchestration/mode.py
   - agent_gateway/southbound/orchestration/assembly.py
+  - agent_gateway/startup/deployment_profile.py
+  - agent_gateway/extensions/manager.py
+  - agent_gateway/extensions/runtime_management_extension/extension.py
+  - agent_gateway/enterprise/user_plane_auth/enabled.py
+  - tests/unit_tests/gateway/test_cron_phase1_architecture.py
   - agent_gateway/southbound/orchestration/route_policy.py
   - agent_gateway/southbound/orchestration/static/client.py
   - agent_gateway/southbound/orchestration/static/router.py
@@ -131,6 +139,21 @@ P03 将两个模块保留在 `southbound/orchestration/`，当时计划后续一
 - 18 个文件共 670 项定向单测通过，覆盖配置、注册、启动、延迟导入、固定直连、ADX 和 Runtime。
 - `test_enterprise_static_network.py` 和 `test_link_tls_clients.py` 共 15 项本地集成测试通过。
 - 独立目录安装 wheel，从四个入口分别导入，验证函数与异常身份、装配补丁及扩展路径不加载直连实现。未运行全仓测试或部署真实服务。
+
+## P11 + P12　启动校验、装配和独立入口共用客户端选择规则
+
+2026-12-29。[!1440](https://gitcode.com/openJiuwen/agent-gateway/pull/1440) 将 P11 和 P12 一起交付，避免扩展注册和装配分别解释环境变量。
+`read_agent_client_mode()` 保留归一化字符串及未知值，供旧接口和漂移诊断使用。
+
+- 启动校验、画像中的用户面判定和客户端装配读取 `profile.requested_mode`。首次访问时从该画像的 `client_mode` 派生，
+  画像更新产生的新对象自行派生。构造参数不变，校验和选择函数的 `mode` 兼容枚举及原字符串。
+- Runtime 注册、扩展加载失败处理、企业用户面鉴权使用 `read_requested_mode()`，仍在调用时读环境。
+  企业版条件和可选扩展失败规则不变。SSH 仍按配置的扩展 ID 准入。装配后的业务能力判断留给 P13。
+- macOS、Python 3.11.18。基线 `develop@13aec9980` 与本次改动各通过 43 个文件的 1600 项测试，
+  叠加 !1439 的 `943782a98` 后同一组文件通过 1603 项。仅将 TLS 预检用例的画像替身换为真实画像，保留原断言。
+- 仓外对照三版源码与独立安装的 wheel，覆盖 12 组环境输入、160 次配置校验、96 次客户端选择、4 组装配、
+  24 组环境变化与 18 组扩展加载异常。比较错误信息、工厂和扩展调用次数、读取时机及旧入口兼容性。
+  未运行全仓测试或部署真实服务。
 
 ## P05a　统一取实例和引用交接，分离 ADX 准备
 

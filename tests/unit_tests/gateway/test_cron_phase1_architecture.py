@@ -275,7 +275,7 @@ async def test_tls_precheck_stays_only_in_deployment_profile(monkeypatch: pytest
     monkeypatch.setattr(etcd_client, "etcd_ssl_context", precheck)
     monkeypatch.setattr(client_mode, "validate_agent_client_configuration", Mock())
     monkeypatch.setattr(user_plane_enabled, "validate_user_plane_configuration", Mock())
-    profile = SimpleNamespace(client_mode="websocket", is_enterprise=False, user_plane_enabled=False)
+    profile = deployment_profile.DeploymentProfile("personal", "", "websocket", "websocket")
     deployment_profile._validate_static_profile(profile, {})
     assert precheck.call_count == 1
     monkeypatch.delenv("AGENTOS_WORKSPACE_AFFINITY", raising=False)

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from agent_gateway.southbound.client import AgentServerClient, SouthboundAgentClient as SouthboundAgentClient
 from agent_gateway.southbound.control.local import RestartAgentServer
-from agent_gateway.southbound.orchestration.mode import AgentClientModeError, is_runtime_agent_client
+from agent_gateway.southbound.orchestration.mode import AgentClientModeError, RequestedMode, is_runtime_agent_client
 
 if TYPE_CHECKING:
     from e2a.models import E2AEnvelope
@@ -49,14 +49,14 @@ def assemble_client(
         )
 
     return resolve_agent_server_client(
-        extension, mode=profile.client_mode, websocket_factory=websocket_factory,
+        extension, mode=profile.requested_mode, websocket_factory=websocket_factory,
     )
 
 
 def resolve_agent_server_client(
     extension: Any,
     *,
-    mode: str,
+    mode: RequestedMode | str,
     websocket_factory: Callable[[], Any],
 ) -> Any:
     """按环境变量选出往 Agent 发消息的客户端。
@@ -66,12 +66,14 @@ def resolve_agent_server_client(
     扩展未加载、get_client() 返回空、客户端缺能力标记三种情况分别给出可定位的报错。
     http：没有单独的 HTTP 客户端，启动失败。
     """
-    if mode == "http":
+    if isinstance(mode, str):
+        mode = RequestedMode.parse(mode)
+    if mode is RequestedMode.UNSUPPORTED_HTTP:
         raise AgentClientModeError(
             "GATEWAY_AGENT_CLIENT_MODE=http 不能启动：没有单独的 HTTP 客户端。"
             "发给 Pod 的网页请求由 runtime 客户端在内部完成，请改成 runtime 或 websocket。"
         )
-    if mode == "runtime":
+    if mode is RequestedMode.REQUIRE_RUNTIME:
         if extension is None:
             raise AgentClientModeError(
                 "GATEWAY_AGENT_CLIENT_MODE=runtime，但 runtime 扩展包未加载，启动失败。"
