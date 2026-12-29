@@ -1254,12 +1254,17 @@ class CronController:
                 raise ValueError(
                     "主动推荐定时任务由设置→主动推荐开关控制，不能删除；请到设置关闭开关。"
                 )
-            if delete_sessions:
-                if existing.enabled:
-                    await self._store.update_job(job_id, {"enabled": False})
-                    await self._scheduler.reload()
-                await self._scheduler.stop_job_runs(job_id)
-                await self._scheduler.delete_cron_sessions(job_id, existing.user_id)
+        if delete_sessions:
+            if existing.enabled:
+                await self._store.update_job(job_id, {"enabled": False})
+                await self._scheduler.reload()
+            await self._scheduler.stop_job_runs(job_id)
+            await self._scheduler.delete_cron_sessions(
+                job_id,
+                existing.user_id,
+                group_id=str(getattr(existing, "group_id", "") or "").strip(),
+                bot_id=str(getattr(existing, "bot_id", "") or "").strip(),
+            )
         deleted = await self._store.delete_job(job_id, force=force)
         if deleted:
             await self._scheduler.reload()
@@ -1270,7 +1275,7 @@ class CronController:
 
         供系统清理使用，例如账户被删除后清理它留下的任务。与 ``delete_job``
         不同：不核对三个身份，也不保留“主动推荐”任务（那是为还能修改设置的
-        用户保留的）；企业版的 ``delete_job`` 只删除任务记录，这里照样停止
+        用户保留的）。``delete_job`` 在 ``delete_sessions=True`` 时同样会停止
         正在执行的任务并删除会话。返回 ``False`` 表示存储里已经没有这个任务，
         或者存储读不到它。
         """
