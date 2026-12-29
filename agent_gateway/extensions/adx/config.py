@@ -17,6 +17,7 @@ from agent_gateway.extensions.agentos.agentos_router.config import (
 
 
 DEFAULT_RESTART_POLICY = {'maxAttempts': 3, 'initialBackoffSeconds': 1, 'maxBackoffSeconds': 30}
+SANDBOX_CA_CERT_PATH = '/run/agentos/certs/ca.crt'
 
 
 @dataclass(frozen=True)
