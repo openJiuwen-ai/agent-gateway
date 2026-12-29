@@ -10,7 +10,6 @@ from typing import Any
 
 from agent_gateway.enterprise import is_enterprise
 from agent_gateway.storage.backends.memory_ephemeral import MemoryEphemeralBackend
-from agent_gateway.storage.cache import get_cache_manager
 from agent_gateway.storage.context import StorageContext
 from agent_gateway.storage.errors import StorageUnavailableError
 from agent_gateway.storage.protocols.ephemeral import EphemeralStore
@@ -315,9 +314,6 @@ async def teardown_gateway_storage_repositories(ctx: StorageContext) -> None:
             "[StorageAssembly] config_poll scheduler stop failed",
             exc_info=True,
         )
-    manager = get_cache_manager()
-    if manager is not None:
-        manager.stop()
     clear_session_map_repository()
     _clear_config_repositories()
     await ctx.shutdown()
@@ -399,9 +395,6 @@ async def start_gateway_storage(
                 exc_info=True,
             )
 
-    manager = get_cache_manager()
-    if manager is not None:
-        manager.start()
     logger.info("[StorageAssembly] enterprise storage repositories wired")
     return ctx
 

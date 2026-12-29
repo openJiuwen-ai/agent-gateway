@@ -1,11 +1,12 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Budget conservation and deterministic expiry under a shared clock."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from agent_gateway.storage.cache import CacheManager, CachePolicy, MemoryBudget, Usage, get_cache_manager
+from agent_gateway.storage.cache import CacheManager, CachePolicy, MemoryBudget, Usage
 
 
 def test_budget_rejects_without_partial_charge():
@@ -91,12 +92,41 @@ def test_batched_watermarks():
         manager.register('small', CachePolicy(1, 1), lambda k, v: 1)
 
 
-def test_optional_process_manager(monkeypatch):
-    monkeypatch.delenv('GATEWAY_CACHE_ENABLED', raising=False)
-    assert get_cache_manager() is None
-    monkeypatch.setenv('GATEWAY_CACHE_ENABLED', '1')
-    manager = get_cache_manager()
-    assert manager is not None and get_cache_manager() is manager
+@pytest.mark.parametrize('cross_domain', [False, True])
+def test_large_admission_bounds_inline_eviction_and_invalidates_old_value(cross_domain):
+    manager = CacheManager(100, 100)
+    a = manager.register('a', CachePolicy(100, 100), lambda k, v: v)
+    b = manager.register('b', CachePolicy(100, 100), lambda k, v: v) if cross_domain else a
+    for key in range(99):
+        a.put(key, 1)
+    b.put('target', 1)
+    assert not b.put('target', 50)
+    assert b.get('target') is None
+    assert a.stats().evictions == 16
+    assert b.stats().rejected == 1
+    assert manager.usage() == Usage(83, 83)
+
+
+async def test_saturated_put_wakes_background_once_and_stop_cancels_it():
+    manager = CacheManager(1000, 1000)
+    cache = manager.register('test', CachePolicy(1000, 1000), lambda k, v: v)
+    for key in range(1000):
+        cache.put(key, 1)
+    manager.start()
+    try:
+        assert not cache.put('big', 500)
+        wake = manager._wake
+        assert wake is not None
+        assert not cache.put('big', 500)
+        assert manager._wake is wake
+        await asyncio.sleep(0)
+        assert manager.usage() == Usage(840, 840)
+        assert not cache.put('big', 500)
+        pending = manager._wake
+    finally:
+        manager.stop()
+    assert pending.cancelled()
+    assert manager.usage() == Usage(0, 0)
 
 
 async def test_restart_drops_clean_copies_and_cancels_timer():

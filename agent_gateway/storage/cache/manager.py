@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import math
-import os
 import time
 from collections import OrderedDict
 from collections.abc import Callable
@@ -14,6 +13,9 @@ from threading import RLock
 from typing import Generic, TypeVar
 
 from .budget import MemoryBudget, Usage
+
+_INLINE_EVICTIONS = 16
+_SWEEP_BATCH = 128
 
 K = TypeVar("K")
 V = TypeVar("V")
@@ -83,6 +85,7 @@ class ManagedCache(Generic[K, V]):
             return entry.value
 
     def put(self, key: K, value: V, *, touch: bool = True) -> bool:
+        """Return False to bypass caching; callers must retain a recoverable source."""
         if value is None:
             raise ValueError("None is reserved for misses")
         size = self._weigh(key, value)
@@ -105,7 +108,14 @@ class ManagedCache(Generic[K, V]):
             if size > min(self._budget.max_bytes, self._owner._budget.max_bytes):
                 self._rejected += 1
                 return False
+            # A large miss must not drain thousands of entries on the request thread.
+            remaining = _INLINE_EVICTIONS
             while not self._budget.try_reserve(size):
+                if not remaining:
+                    self._rejected += 1
+                    self._owner._request_sweep()
+                    return False
+                remaining -= 1
                 usage = self._budget.usage()
                 if usage.entries >= self._budget.max_entries or usage.bytes + size > self._budget.max_bytes:
                     self._drop(next(iter(self._data)))
@@ -172,24 +182,44 @@ class CacheManager:
         self._domains: dict[str, ManagedCache] = {}
         self._high = high
         self._low = low
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._timer: asyncio.TimerHandle | None = None
+        self._wake: asyncio.Handle | None = None
         self._reclaiming = False
 
     def start(self) -> None:
         """Schedule bounded maintenance on the owning event loop, once."""
-        if self._timer is None:
-            self._timer = asyncio.get_running_loop().call_later(30, self._tick)
+        with self._lock:
+            if self._loop is None:
+                self._loop = asyncio.get_running_loop()
+                self._timer = self._loop.call_later(30, self._tick)
+
+    def _request_sweep(self) -> None:
+        # Called under the manager lock, potentially from a non-loop thread.
+        if self._loop is not None and self._wake is None and not self._loop.is_closed():
+            self._wake = self._loop.call_soon_threadsafe(self._tick)
 
     def _tick(self) -> None:
-        # Yield between full batches rather than monopolising an event-loop turn.
-        removed = self.sweep()
-        self._timer = asyncio.get_running_loop().call_later(0.05 if removed == 128 else 30, self._tick)
+        with self._lock:
+            if self._loop is None:
+                return
+            self._cancel_callbacks()
+            removed = self.sweep()
+            delay = 0.05 if removed == _SWEEP_BATCH else 30
+            self._timer = self._loop.call_later(delay, self._tick)
 
-    def stop(self) -> None:
+    def _cancel_callbacks(self) -> None:
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
+        if self._wake is not None:
+            self._wake.cancel()
+            self._wake = None
+
+    def stop(self) -> None:
         with self._lock:
+            self._loop = None
+            self._cancel_callbacks()
             for cache in self._domains.values():
                 cache.clear()
             self._reclaiming = False
@@ -226,7 +256,7 @@ class CacheManager:
         victim[1]._drop(victim[2])
         return True
 
-    def sweep(self, limit: int = 128) -> int:
+    def sweep(self, limit: int = _SWEEP_BATCH) -> int:
         with self._lock:
             removed = 0
             while removed < limit:
@@ -240,18 +270,3 @@ class CacheManager:
                     break
                 removed += 1
             return removed
-
-
-_manager: CacheManager | None = None
-_manager_lock = RLock()
-
-
-def get_cache_manager() -> CacheManager | None:
-    """Opt-in process default. Explicit injection remains available to embedders."""
-    global _manager
-    if os.getenv("GATEWAY_CACHE_ENABLED") != "1":
-        return None
-    with _manager_lock:
-        if _manager is None:
-            _manager = CacheManager()
-        return _manager
