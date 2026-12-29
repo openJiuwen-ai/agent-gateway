@@ -262,8 +262,6 @@ async def test_timeout_cleans_real_agent_request_and_redelivery_keeps_host_contr
 
     monkeypatch.setattr(dingtalk_connect, "_LIFECYCLE_ACK_TIMEOUT_SECONDS", 0.01)
     client = WebSocketConnection()
-    # Skip the two-second tombstone cleanup delay; queue removal remains real.
-    monkeypatch.setattr(client, "_delayed_cleanup_cancelled_request_id", AsyncMock())
     sent = []
     reply = False
 
@@ -276,7 +274,7 @@ async def test_timeout_cleans_real_agent_request_and_redelivery_keeps_host_contr
                                      payload={"disposition": "handled"})
             await client._message_queues[rid].put(encode_agent_response_for_wire(response, response_id=rid))
 
-    client._ws = SimpleNamespace(send=send)
+    client._ws = SimpleNamespace(send=send, close=AsyncMock())
     host = SimpleNamespace(agent_client=client)
     channel = _channel()
 
@@ -291,6 +289,7 @@ async def test_timeout_cleans_real_agent_request_and_redelivery_keeps_host_contr
     reply = True
     assert (await DingTalkGroupEventHandler(channel).process(message))[0] == 200
     assert not client._message_queues
+    await client.disconnect()
     assert len(sent) == 2 and sent[0]["request_id"] != sent[1]["request_id"]
     for payload in sent:
         event = payload["params"]["event"]

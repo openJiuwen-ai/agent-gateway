@@ -8,7 +8,7 @@
 | 编号 / slug | `S_01 / gateway-extension-runtime` |
 | 所属模块 | `jiuwenswarm/gateway/extensions_v2/` |
 | 设计依据 | [详细架构](../designs/extensions-v2-architecture.md) |
-| 最近一次修订日期 | 2026-12-12 |
+| 最近一次修订日期 | 2026-12-28 |
 | 契约状态 | 已实现；本文是 Gateway 扩展对外契约的唯一维护位置 |
 
 本文维护 Gateway 扩展运行时的对外契约：入口函数、事件数据类、路由语义、错误码、配置键与不变量。具体实现方案与决策历史见对应 feature 文档。
@@ -167,7 +167,9 @@ Gateway 过了提交点会先完成收尾再抛出取消，调用方收到的仍
 `pending_conflict` 表示尚未批准开启，直接返回给前端展示弹窗。只有正常受理、已经进入加载流程的 `pending` 才等待加载回执，最长 30 秒，配置更短时取更短值。加载失败回传具体原因，到期仍无法确认时，回执错误码为
 `EXTENSION_ENABLE_TIMEOUT`。等待超时不取消宿主的加载，不改写安装状态，可通过查询取得后续结果。
 
-组合包管理请求转发期间，Gateway 在轮询本域成员同步时持有转发任务。调用方取消时，helper 先取消并等待转发任务真正结束，再把取消传播给调用方；独立 Gateway 包启用回执路径不创建额外转发任务。
+组合包管理请求转发期间，Web 管理入口和本机 CLI 安装入口在轮询本域成员同步时持有各自的转发任务。
+处理器被取消时，先取消并等待转发任务真正结束，再传播取消；这不代表 AgentServer 已撤销操作。
+独立 Gateway 包启用回执路径不创建额外转发任务。见[本机 CLI 取消记录](../../../../.agents/agent-docs/bugfix/extensions_v2/B_20261228_2139_cli-install-forwarding.md)。
 
 ## 4. 事件契约
 
@@ -288,6 +290,9 @@ USER handler 返回 `deny` 或 `consume` 时，内层 UI 分派器及 CORE 均�
 ## 9. 不变量
 
 1. 每个进程只有一个 `GatewayAssembly`；`shutdown_gateway_extensions` 之后可重新装配。
+   初始化未返回时，由装配层负责回滚。运行时启动或渠道钩子注册失败、装配被取消时，撤下本次实例并等待其关闭操作结束后才允许重新装配。
+   普通装配失败返回 `None`，取消仍向调用方传播；可选 CLI 启动的普通异常不影响运行时。
+   见[装配中断记录](../../../../.agents/agent-docs/bugfix/extensions_v2/B_20261228_2133_extension-install-rollback.md)。
 2. `ops.build` 只在 `runtime.start()` 内执行一次，先于任何包发布。
 3. `runtime.active` 只统计 USER handler。
 4. 帧拦截超时 5 秒；超时或异常按 `forward` 继续。
@@ -331,7 +336,7 @@ USER handler 返回 `deny` 或 `consume` 时，内层 UI 分派器及 CORE 均�
 
 | 契约 | 用例 |
 | --- | --- |
-| 入口幂等与降级 | `test_gateway_request.py` |
+| 入口幂等、降级与装配中断后的清理和重试 | `test_gateway_request.py`、`test_gateway_extension_runtime_lifecycle.py` |
 | 握手挂点、V1/V2 合并与连接身份绑定 | `test_gateway_auth_points.py` |
 | `entry`/`routing`、HTTP 业务分发合成帧与 verified 身份覆盖、演示包端到端 | `test_gateway_auth_points.py`、`test_auth_demo_packages.py` |
 | 渠道断线钩子（WebChannel 与 GatewayServer 的调用方式）释放连接状态 | `test_gateway_request.py` |
@@ -354,9 +359,9 @@ USER handler 返回 `deny` 或 `consume` 时，内层 UI 分派器及 CORE 均�
 
 Gateway 装配完成后创建本机管理入口，关闭运行时时撤销入口。
 
-- **包管理：** `extensions_v2/management/local_cli.py` 调用当前 Gateway 的包管理门面，不导入 AgentServer 扩展模块。
-- **宿主归属：** install 校验 ZIP 的 `package.domain` 为 gateway；query/reload/uninstall 仅处理本宿主包。
-- **界面通知：** install 与 reload 成功后广播 `extensions.v2.installed`（见第 3.2 节）。
+- **包管理：** `extensions_v2/management/local_cli.py` 在本机查询 Gateway 状态；安装、重载和卸载经 E2A 转发给 AgentServer，不导入其业务模块。
+- **宿主归属：** 安装入口校验本机 ZIP 路径，要求 AgentServer 等待所有成员结果，同时轮询本域成员同步。单次同步失败不能代替转发结果。
+- **界面通知：** 管理操作转发成功后同步本域成员，实际加载后的通知见第 3.2 节。
 - **访问权限：** 访问密钥与实例标识由宿主生成，只供当前操作系统账号使用。Web 登录和认证继续使用原有规则。
 
 公共命令和退出码见本机 CLI 契约（jiuwenswarm 仓 `jiuwenswarm/extensions_v2/docs/specs/S_02_backend-package-management.md#5-本机-cli`），

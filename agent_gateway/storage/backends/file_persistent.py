@@ -265,8 +265,10 @@ class FilePersistentBackend:
             return fn()
 
     @staticmethod
-    def _load_json(path: Path, layout: FileLayout, *, strict: bool = True) -> list[dict[str, Any]]:
-        """读 JSON：list 原样；map + key_fields 则把 mapping 拆成多条 record。"""
+    def _load_json(
+        path: Path, layout: FileLayout, *, strict: bool = True, map_key: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """读 JSON；仅映射格式可以按外层键缩小候选范围。"""
         if not path.exists():
             return []
         with open(path, "r", encoding="utf-8") as handle:
@@ -284,6 +286,10 @@ class FilePersistentBackend:
                 )
             return []
         if isinstance(data, dict) and layout.shape == "map" and layout.key_fields:
+            if map_key is not None:
+                if map_key not in data:
+                    return []
+                return [_inject_map_key(layout, map_key, data[map_key])]
             return [_inject_map_key(layout, str(key), value) for key, value in data.items()]
         return []
 
@@ -439,14 +445,23 @@ class FilePersistentBackend:
         values: dict[str, Any],
         *,
         strict: bool = True,
+        record_filters: dict[str, Any] | None = None,
     ) -> Iterator[tuple[Path, list[dict[str, Any]]]]:
         """逐文件读取；调用方须遍历完所有分区，避免漏报后续文件的解析错误。"""
         if any(name not in values for name in _PLACEHOLDER.findall(file_layout.path)):
             paths = self._glob_files(file_layout, values)
         else:
             paths = [self._resolve_file(file_layout, values)]
+
+        # 只读查询可缩小候选，写入始终加载完整文档。其他条件仍由 _filter_page 校验。
+        map_key = None
+        if file_layout.format == "json" and file_layout.key_fields and record_filters:
+            map_key = record_filters.get(file_layout.key_fields[0])
         for path in paths:
-            yield path, self._load_document(path, file_layout, strict=strict).records
+            if type(map_key) is str:
+                yield path, self._load_json(path, file_layout, strict=strict, map_key=map_key)
+            else:
+                yield path, self._load_document(path, file_layout, strict=strict).records
 
     @staticmethod
     def _filter_page(
@@ -507,7 +522,7 @@ class FilePersistentBackend:
 
         def _body() -> list[dict[str, Any]]:
             return self._filter_page(
-                self._iter_files(file_layout, values, strict=False),
+                self._iter_files(file_layout, values, strict=False, record_filters=record_filters),
                 filters=record_filters,
                 order_by=order_by,
                 limit=limit,

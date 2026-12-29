@@ -18,11 +18,14 @@ generated: true
 | [auth](#module-auth) |
 | [channel_manager](#module-channel_manager) |
 | [channel_manager/im_platforms/dingtalk](#module-channel_manager-im_platforms-dingtalk) |
+| [channel_manager/im_platforms/feishu](#module-channel_manager-im_platforms-feishu) |
 | [channel_manager/im_platforms/wechat](#module-channel_manager-im_platforms-wechat) |
+| [channel_manager/im_platforms/xiaoyi](#module-channel_manager-im_platforms-xiaoyi) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
 | [config/enterprise/tables](#module-config-enterprise-tables) |
+| [config/user_preference](#module-config-user_preference) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
 | [enterprise/config/effective](#module-enterprise-config-effective) |
@@ -49,6 +52,8 @@ generated: true
 |---|---|---|---|---|
 | [B_20261226_1845_channel-start-state](application/B_20261226_1845_channel-start-state.md) | B | 可选渠道启动任务完成时运行记录仍显示运行中，或迟到回调覆盖停止状态 | mingo007 | 无独立 D：修正 application 内自监听渠道启动任务的状态写入时点，沿用现有生命周期状态、停机流程和异常通知。 |
 | [B_20261228_1651_agentos_web_tls](channel_manager/B_20261228_1651_agentos_web_tls.md) | B | AgentOS Web TLS 仍对外提供明文入口 | gcw_3GcDk5mt | [D-20261228-1631-agentos-northbound-tls](../designs/active/D-20261228-1631-agentos-northbound-tls/design.md) |
+| [B_20261228_2033_startup-tcp-probe](application/B_20261228_2033_startup-tcp-probe.md) | B | 首连探测占用事件循环使启动取消晚于握手 | mingo007 | 无独立 D：落实已有异步 I/O 规则，不改变首连策略。 |
+| [B_20261229_0957_assembly-edition-isolation](application/B_20261229_0957_assembly-edition-isolation.md) | B | 应用装配测试把版本替身留在惰性导入的 Cron 工厂 | mingo007 | 无独立 D：只隔离一个测试的进程级输入，不改变版本判定、选库或对外行为。 |
 
 <a id="module-auth"></a>
 
@@ -77,6 +82,14 @@ generated: true
 |---|---|---|---|---|
 | [B_20261219_1541_dingtalk-file-delivery](channel_manager/B_20261219_1541_dingtalk-file-delivery.md) | B | 钉钉兜底文件复用原消息的投递上下文 | mingo007 | 无独立 D：在钉钉渠道内部恢复已有的兜底发送流程，沿用原有文件消息协议和上传开关。 |
 
+<a id="module-channel_manager-im_platforms-feishu"></a>
+
+## channel_manager/im_platforms/feishu
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261228_2040_feishu-reply-ack](channel_manager/B_20261228_2040_feishu-reply-ack.md) | B | 飞书停止后仍有数字分身回执在运行，迟到的主回复还能追加回执 | mingo007 | 无独立 D：恢复单渠道 stop 清理后台任务的职责，不修改消息或共享协议。 |
+
 <a id="module-channel_manager-im_platforms-wechat"></a>
 
 ## channel_manager/im_platforms/wechat
@@ -84,6 +97,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261203_0953_execution-completion-marker](message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
+
+<a id="module-channel_manager-im_platforms-xiaoyi"></a>
+
+## channel_manager/im_platforms/xiaoyi
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261228_1546_xiaoyi-processing-final](channel_manager/B_20261228_1546_xiaoyi-processing-final.md) | B | 小艺处理中快照提前关闭 A2A 任务 | zhongxiaotian | 无独立 D：复用现有整轮结束判定，局部纠正事件分类。 |
 
 <a id="module-channel_manager-protocol-ag_ui"></a>
 
@@ -109,6 +130,8 @@ generated: true
 | [B_20261220_1321_session-delete-completion](channel_manager/web/B_20261220_1321_session-delete-completion.md) | B | 会话删除失败时保留上下文，完成快照先到时仍能释放 | mingo007 | 无独立 D：修正既有会话删除结果的判断和轮询时序，不改变 RPC 或事件格式。 |
 | [B_20261224_1416_skill-metadata-status](channel_manager/web/B_20261224_1416_skill-metadata-status.md) | B | 技能元数据错误在 Web 导入时被映射为 HTTP 500 | zhangmeiliang | 无独立 D：沿用已有技能包输入错误的 HTTP 400 约定，保留 RPC 响应结构。 |
 | [B_20261226_2005_websocket-probe-close](channel_manager/web/B_20261226_2005_websocket-probe-close.md) | B | 共享端口测试的 WebSocket 探针未发送关闭帧 | mingo007 | 无独立 D：仅修正本地监听测试替身的连接生命周期，不修改 Web 渠道和企业链路策略。 |
+| [B_20261228_2218_git-watch-live-delivery](channel_manager/web/B_20261228_2218_git-watch-live-delivery.md) | B | Git 共享轮询在退订后仍向旧订阅推送 | mingo007 | 无独立 D：修正注册表内部对已清理订阅的使用，不改变 /ws/git 协议或轮询策略。 |
+| [B_20261228_2243_web-test-runtime-isolation](channel_manager/web/B_20261228_2243_web-test-runtime-isolation.md) | B | 直接连接单测意外启动扩展与本机 CLI 并间歇丢失 ping 响应 | mingo007 | 无独立 D：测试夹具限定原生协议场景，不改变通道启动或请求排空策略。 |
 
 <a id="module-common"></a>
 
@@ -119,6 +142,7 @@ generated: true
 | [B_20261215_1553_parallel-swarmflow-round](cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
 | [B_20261217_0823_duplicate-processing-status](message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [B_20261222_1718_harmonyos-startup](startup/B_20261222_1718_harmonyos-startup.md) | B | 鸿蒙沙箱中 Gateway 配置初始化失败和单实例锁超时 | zhuyutong | 无独立 D：修复 #471 的启动故障，沿用原有配置和锁标记格式。 |
+| [B_20261228_2205_cli-control-drain](common/B_20261228_2205_cli-control-drain.md) | B | 本机管理关停等待连接导致排空超时失效 | mingo007 | 无独立 D：修复内部监听与连接清理顺序，保留现有宽限期和授权边界。 |
 
 <a id="module-config-enterprise-tables"></a>
 
@@ -127,6 +151,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261225_1743_team-quota-int32max](enterprise/B_20261225_1743_team-quota-int32max.md) | B | 团队配额三参数上限 1000 且 X/Y 无不限制表达 | zmingh | 无独立 D：范围/归一/兼容方案与用户逐项确认后直接实施；manager 侧与用户面配套改动分别在 agent-runtime、jiuwenswarm 仓，见各仓 INDEX 备注。 |
+
+<a id="module-config-user_preference"></a>
+
+## config/user_preference
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261228_2109_preference-cache-fill](config/B_20261228_2109_preference-cache-fill.md) | B | 较早的语言查询在保存完成后把本机缓存改回旧值 | mingo007 | 无独立 D：复用现有缓存锁保护已保存的条目，不改变持久化和公开契约。 |
 
 <a id="module-cron"></a>
 
@@ -139,6 +171,7 @@ generated: true
 | [B_20261215_1553_parallel-swarmflow-round](cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
 | [B_20261219_1749_cron-redis-publisher](cron/B_20261219_1749_cron-redis-publisher.md) | B | 定时任务直播的 Redis 发布任务在排空后退出 | mingo007 | 无独立 D：仅调整进程内串行发布任务的生命周期，不改变订阅接口和 Redis 协议。 |
 | [B_20261221_2130_cron-default-project-update](cron/B_20261221_2130_cron-default-project-update.md) | B | 默认项目下的定时任务编辑后无法保存 | zhuyutong | 无独立 D：修复默认项目回传时的校验错误，沿用既有接口和存储格式。 |
+| [B_20261228_2146_cron-remote-replay-expiry](cron/B_20261228_2146_cron-remote-replay-expiry.md) | B | 只接收远端 Cron 直播帧的副本未回收去重记录 | mingo007 | 无独立 D：沿用既有空闲回放过期和订阅隔离规则，不改变帧格式与 Redis 协议。 |
 
 <a id="module-enterprise"></a>
 
@@ -190,6 +223,8 @@ generated: true
 | [B_20261221_1623_theme-surface-slots](extensions_v2/B_20261221_1623_theme-surface-slots.md) | B | 外观包无法设置侧栏、悬停和对话气泡的颜色 | Song Haoran | 无独立 D：在 S_08 已有的 tokens 白名单上增加变量，配色部件与快照格式不变；产品取舍记录在本文。 |
 | [B_20261228_1214_bundle-member-switches](extensions_v2/B_20261228_1214_bundle-member-switches.md) | B | 组合包重新启用时 Gateway 成员未恢复 | lizhiyuan | 无独立 D：沿用 S_01 的安装记录和运行报告约定，修正释放实例时对成员开关的写入。 |
 | [B_20261228_1215_presentation-ready](extensions_v2/B_20261228_1215_presentation-ready.md) | B | 没有应用形态插件时页面就绪通知被误转发 | lizhiyuan | 无独立 D：沿用 S_11 的槽位归属和 WebUI 既有回执，不新增协议。 |
+| [B_20261228_2133_extension-install-rollback](extensions_v2/B_20261228_2133_extension-install-rollback.md) | B | 扩展初始化中断后遗留运行时或包存储绑定 | mingo007 | 无独立 D：修复既有装配失败降级与单例释放流程，不改公开接口。 |
+| [B_20261228_2139_cli-install-forwarding](extensions_v2/B_20261228_2139_cli-install-forwarding.md) | B | 本机 CLI 安装处理器取消后转发任务仍在运行 | mingo007 | 无独立 D：落实 S_01 已有的组合包转发任务清理规则，不改安装协议。 |
 
 <a id="module-hooks"></a>
 
@@ -236,6 +271,7 @@ generated: true
 | [B_20261221_1122_team-catalog-quota-deleted-session](southbound/B_20261221_1122_team-catalog-quota-deleted-session.md) | B | 企业版团队目录态 team.list 被网关亲和号带入会话分支 | zmingh | 无独立 D：无独立 D，跨两仓定点修复；Worker 侧分发与生命周期守卫见 jiuwenswarm B_20261221_1122_team-catalog-quota-deleted-session。 |
 | [B_20261226_1931_websocket-push-task-owner](southbound/B_20261226_1931_websocket-push-task-owner.md) | B | WebSocket 退订时遗漏同轮推送任务 | mingo007 | 无独立 D：按现有 WebSocket 连接规约修复推送任务收尾，不改变接口、线协议或排序键。 |
 | [B_20261226_1941_http-sse-cancellation-owner](southbound/B_20261226_1941_http-sse-cancellation-owner.md) | B | HTTP 流重试后旧清理任务提前解除迟到帧过滤 | mingo007 | 无独立 D：仅修正 HTTP 连接内取消标记与到期清理的归属，沿用原有重试条件、两秒窗口和帧格式。 |
+| [B_20261228_2050_websocket-cancel-expiry](southbound/B_20261228_2050_websocket-cancel-expiry.md) | B | WebSocket 连续超时后旧清理任务误删下一轮取消标记 | mingo007 | 无独立 D：恢复连接内已有的两秒迟到帧过滤，不改变请求 ID 复用策略。 |
 
 <a id="module-southbound-orchestration"></a>
 

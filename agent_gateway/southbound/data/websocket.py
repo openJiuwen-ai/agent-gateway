@@ -33,7 +33,7 @@ from agent_gateway.common.ws_diagnostics import (
 )
 from agent_gateway.common.ws_limits import AGENT_WS_MAX_MESSAGE_BYTES
 from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES, is_failed_agent_chunk
-from agent_gateway.southbound.data.constants import AGENT_REQUEST_TIMEOUT_SECONDS
+from agent_gateway.southbound.data.constants import AGENT_REQUEST_TIMEOUT_SECONDS, CANCELLED_RID_TTL_SECONDS
 from agent_gateway.telemetry import (
     AgentDeliveryTrace,
     bind_agent_request_trace,
@@ -175,7 +175,7 @@ class WebSocketConnection:
         # 消息分发机制：根据 request_id 路由到对应队列
         self._message_queues: dict[str, asyncio.Queue] = {}
         self._queue_lock = asyncio.Lock()  # 保护队列操作的锁
-        self._cancelled_request_ids: set[str] = set()  # 已取消但等待清理的 request_id
+        self._cancelled_request_ids: dict[str, asyncio.TimerHandle] = {}
         self._receiver_task: asyncio.Task | None = None
         self._running = False
         self._connection_generation = 0
@@ -183,7 +183,6 @@ class WebSocketConnection:
         self._on_server_push: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         self._server_push_tails: dict[str, asyncio.Task] = {}
         self._server_push_tasks: set[asyncio.Task[None]] = set()
-        self._cleanup_tasks: set[asyncio.Task] = set()
         # receiver 致命错误（连接断开 / ping 超时 / 发送失败）后的断连通知回调
         self._on_disconnect: Callable[[BaseException], Awaitable[None]] | None = None
         self._disconnect_tasks: set[asyncio.Task[None]] = set()
@@ -525,9 +524,9 @@ class WebSocketConnection:
 
         async def deliver() -> None:
             try:
-                if previous is not None:
-                    # Ordering must not propagate cancellation back to a handler unsubscribing itself.
-                    await asyncio.shield(previous)
+                if previous is not None and not previous.done():
+                    # Ordering needs completion only. Cancellation belongs to each delivery.
+                    await asyncio.wait((previous,))
                 if handler is not None:
                     await handler(data)
             except Exception:
@@ -611,10 +610,8 @@ class WebSocketConnection:
                 queue.put_nowait(_ReceiverFailure(RuntimeError("connection disconnected")))
             self._message_queues.clear()
         await self._clear_push_tasks()
-        cleanup = list(self._cleanup_tasks)
-        for task in cleanup:
-            task.cancel()
-        await asyncio.gather(*cleanup, return_exceptions=True)
+        for expiry in self._cancelled_request_ids.values():
+            expiry.cancel()
         self._cancelled_request_ids.clear()
 
         # 关闭 WebSocket
@@ -999,12 +996,13 @@ class WebSocketConnection:
             queue = self._message_queues.get(rid)
             if queue is None or (expected_queue is not None and queue is not expected_queue):
                 return
-            # 1. 弃单路径：先标记为已取消，阻止迟到消息进入后续复用者的队列
-            if mark_cancelled:
-                self._cancelled_request_ids.add(rid)
-            # 2. 删除队列注册
+            # 同一窗口只登记一次，避免重复弃单的旧回调清掉下一轮标记。
+            if mark_cancelled and rid not in self._cancelled_request_ids:
+                self._cancelled_request_ids[rid] = asyncio.get_running_loop().call_later(
+                    CANCELLED_RID_TTL_SECONDS, self._expire_cancelled_request_id, rid,
+                )
             del self._message_queues[rid]
-            # 3. 清空队列中的残余消息（非阻塞）
+            # 清空队列中的残余消息（非阻塞）
             drained_count = 0
             while True:
                 try:
@@ -1017,25 +1015,10 @@ class WebSocketConnection:
                 rid,
                 drained_count,
             )
-            # 4. 异步延迟清理已取消标记（给 AgentServer 一点时间发送残余消息）
-            if rid in self._cancelled_request_ids:
-                task = asyncio.create_task(self._delayed_cleanup_cancelled_request_id(rid))
-                self._cleanup_tasks.add(task)
-                task.add_done_callback(self._cleanup_tasks.discard)
 
-    async def _delayed_cleanup_cancelled_request_id(self, rid: str) -> None:
-        """延迟清理已取消的 request_id 标记.
-
-        等待一段时间后清理，确保 AgentServer 的残余消息能够被静默丢弃而不打印日志。
-        """
-        # 等待足够时间让 AgentServer 的残余消息被接收和丢弃
-        await asyncio.sleep(2.0)  # 2秒应该足够
-        async with self._queue_lock:
-            self._cancelled_request_ids.discard(rid)
-            logger.debug(
-                "[WebSocketConnection] 已取消标记已清理: request_id=%s",
-                rid,
-            )
+    def _expire_cancelled_request_id(self, rid: str) -> None:
+        self._cancelled_request_ids.pop(rid, None)
+        logger.debug("[WebSocketConnection] 已取消标记已清理: request_id=%s", rid)
 
 
 # ---------------------------------------------------------------------------

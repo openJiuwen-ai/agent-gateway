@@ -788,10 +788,14 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
     enterprise: bool, extension_client: bool, etcd: bool, reconcile: bool | None,
 ) -> None:
+    # Lazy imports such as cron.factory keep their reference to is_enterprise.
+    edition = "enterprise" if enterprise else "personal"
+    monkeypatch.setenv("JIUWENSWARM_EDITION", edition)
+
     from agent_gateway.application import services
     from agent_gateway.application import cron_startup
     from agent_gateway.common import config, external_providers
-    from agent_gateway import cron, enterprise as enterprise_module, health_check, heartbeat, cleanup
+    from agent_gateway import cron, health_check, heartbeat, cleanup
     from agent_gateway.cron import FileCronJobStore
     from agent_gateway.cron.storage.db_store import GatewayDbCronJobStore
     from agent_gateway.extensions import registry, manager
@@ -811,11 +815,10 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     if reconcile is not None:
         snapshots['gateway'] = {'cron': {'reconcile_owner_on_login': reconcile}}
     monkeypatch.setattr(config, 'get_config', lambda: snapshots)
-    monkeypatch.setattr(enterprise_module, 'is_enterprise', lambda: enterprise)
     from agent_gateway.startup.deployment_profile import DeploymentProfile
     from agent_gateway.startup.startup_context import StartupContext
     profile = DeploymentProfile(
-        edition="enterprise" if enterprise else "personal",
+        edition=edition,
         runtime_profile="",
         client_mode="",
         agent_client_type="websocket",

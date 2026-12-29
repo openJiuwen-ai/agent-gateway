@@ -4,8 +4,8 @@ title: Runtime 原生 ADX 数据面
 type: S
 author: neatline
 author_email: fuyipeng3@huawei.com
-modules: [southbound]
-files: [agent_gateway/southbound/adx.py, agent_gateway/southbound/control/runtime.py, agent_gateway/southbound/data/http_sse.py, agent_gateway/southbound/orchestration/delegated/client.py, agent_gateway/extensions/runtime_management_extension/runtime_routed_client.py]
+modules: [southbound, extensions/runtime_management_extension]
+files: [agent_gateway/extensions/runtime_management_extension/adx.py, agent_gateway/southbound/control/runtime.py, agent_gateway/southbound/data/http_sse.py, agent_gateway/southbound/orchestration/delegated/client.py, agent_gateway/extensions/runtime_management_extension/runtime_routed_client.py]
 ---
 
 # Runtime 原生 ADX 数据面

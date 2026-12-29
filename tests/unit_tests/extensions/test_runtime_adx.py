@@ -5,9 +5,9 @@ from unittest.mock import AsyncMock
 import pytest
 
 from agent_gateway.extensions.runtime_management_extension import runtime_routed_client as runtime
-from agent_gateway.southbound.adx import AdxIngress
+from agent_gateway.extensions.runtime_management_extension.adx import AdxHttpClient, AdxIngress, AdxTargetControl
 from agent_gateway.southbound.control.interfaces import TargetRequest
-from agent_gateway.southbound.control.runtime import FatalRouteError, RouteResult, RuntimeTargetControl
+from agent_gateway.southbound.control.runtime import FatalRouteError, RouteResult
 from agent_gateway.southbound.data import http_sse
 
 
@@ -30,7 +30,7 @@ async def test_invalid_route(policy, base):
     route = AsyncMock()
     route.route.return_value = RouteResult(base + "/api/v1/events/stream", "a", "r")
     with pytest.raises(FatalRouteError, match="invalid ADX route"):
-        await RuntimeTargetControl(route, policy).resolve_target(TargetRequest())
+        await AdxTargetControl(route, policy).resolve_target(TargetRequest())
 
 
 @pytest.mark.parametrize(("name", "value"), [
@@ -55,8 +55,9 @@ def test_adx_rejects_link_mtls(policy, monkeypatch):
     monkeypatch.setattr(runtime, "load_gateway_link_profile", lambda: profile)
     with pytest.raises(ValueError, match="without link mTLS"):
         runtime.RuntimeRoutedAgentClient()
-    with pytest.raises(ValueError, match="dedicated HTTPS client"):
-        http_sse.HttpSseConnection(adx=policy, link_profile=profile)
+    # The dedicated factory accepts neither a link profile nor a custom transport.
+    with pytest.raises(TypeError):
+        AdxHttpClient(policy, link_profile=profile)
 
 
 def test_runtime_only_and_rpc_token(policy, monkeypatch):
@@ -64,22 +65,24 @@ def test_runtime_only_and_rpc_token(policy, monkeypatch):
     extra = {"x-agent-rpc-token": "spoof"}
     direct = http_sse.HttpSseConnection(extra_headers=extra)
     assert direct._request_headers() == {"X-Agent-RPC-Token": "ab" * 32}
-    routed = http_sse.HttpSseConnection(adx=policy, extra_headers=extra)
+    routed = AdxHttpClient(policy)
     root = "https://ingress/a/8766/api/v1"
-    assert routed._request_headers({}, root, root + "/health") == {
+    assert routed._outbound_headers(extra, "https://ingress/a/8766", root + "/health") == {
         "X-Agent-RPC-Token": "ab" * 32, "X-Auth": "test-only",
     }
 
 
 def test_guard(policy):
-    root = "https://ingress/a/8766/api/v1"
+    base = "https://ingress/a/8766"
+    root = base + "/api/v1"
+    routed = AdxHttpClient(policy)
     assert "test-only" not in repr(policy)
-    for header in ("aUtHoRization", "x-AUTH", "Host", "X-ADX-Auth"):
+    for header in ("aUtHoRization", "x-AUTH", "Host", "X-ADX-Auth", "Proxy-Authorization"):
         with pytest.raises(ValueError):
-            policy.authorize(root, root + "/health", {header: "conflict"})
+            routed._outbound_headers({header: "conflict"}, base, root + "/health")
     for url in ("https://evil/", root.replace("/a/", "/b/") + "/health", root + "/%2e%2e/other"):
         with pytest.raises(ValueError):
-            policy.authorize(root, url, {})
+            routed._outbound_headers({}, base, url)
     with pytest.raises(ValueError):
         runtime.RuntimeRoutedAgentClient(http_client=AsyncMock())
 
@@ -91,4 +94,4 @@ async def test_adx_rejects_route_binding(policy):
         "https://ingress/a/8766/api/v1/events/stream", "a", "r", mtls_binding_id="other",
     )
     with pytest.raises(FatalRouteError, match="mTLS"):
-        await RuntimeTargetControl(route, policy).resolve_target(TargetRequest())
+        await AdxTargetControl(route, policy).resolve_target(TargetRequest())

@@ -206,6 +206,8 @@ async def test_session_delete_results_missing_ok_default_success(monkeypatch):
 
 
 def _http_client(assembled):
+    client = HttpSseConnection.__new__(HttpSseConnection)
+
     async def prepare(envelope, base_url, is_stream):
         return assembled
 
@@ -216,8 +218,9 @@ def _http_client(assembled):
         def stream(self, *args, **kwargs):
             return _OpenStream()
 
-    client = HttpSseConnection(http_client=_Http())
     client._prepare_rest_call = prepare
+    client._ensure_http = lambda: _Http()
+    client._request_headers = lambda headers: headers
     return client
 
 

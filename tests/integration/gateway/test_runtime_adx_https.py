@@ -15,7 +15,6 @@ from e2a.constants import E2A_WIRE_SERVER_PUSH_KEY
 from e2a.models import E2AEnvelope
 from e2a.wire_codec import encode_agent_chunk_for_wire
 from agent_gateway.extensions.runtime_management_extension import runtime_routed_client as runtime
-from agent_gateway.southbound.adx import AdxIngress
 from agent_gateway.southbound.data import http_sse
 
 
@@ -98,6 +97,8 @@ async def test_extension_https(monkeypatch, pki, caplog):
         async with asyncio.timeout(10):
             await asyncio.gather(chat("a"), chat("b"))
             await client.send_request(E2AEnvelope(method="agent.reload_config", request_id="admin"))
+            admin = E2AEnvelope(method="agent.reload_config", request_id="admin-stream")
+            assert [chunk async for chunk in client.send_request_stream(admin)]
             drop.set()
             await asyncio.gather(*(event.wait() for event in reconnected.values()))
         assert len(client._pod_clients) == 2
@@ -109,7 +110,8 @@ async def test_extension_https(monkeypatch, pki, caplog):
         routes = calls.pop("/api/session/route")
         assert len(routes) == 4 and all("X-Auth" not in h for _, h in routes)
         assert all("X-Auth" not in h for _, h in calls.pop("/api/session/touch", []))
-        assert "X-Auth" not in calls.pop("/api/v1/config/actions/agent-reload")[0][1]
+        direct = calls.pop("/api/v1/config/actions/agent-reload")
+        assert len(direct) == 2 and all("X-Auth" not in headers for _, headers in direct)
         for pod in reconnected:
             base = f"/{pod}/8766"
             await client.send_request(E2AEnvelope(
@@ -134,15 +136,11 @@ async def test_extension_https(monkeypatch, pki, caplog):
             for _, headers in requests:
                 assert headers.getall("X-Auth") == ["test-only"]
                 assert "Authorization" not in headers
-        probe = http_sse.HttpSseConnection(adx=AdxIngress.from_env())
-        try:
-            with pytest.raises(RuntimeError, match="307"):
-                await probe.connect(origin + "/redirect/8766")
-            assert "/unexpected" not in calls
-            with pytest.raises(ValueError):
-                await probe.connect("https://untrusted/a/8766")
-        finally:
-            await probe.disconnect()
+        with pytest.raises(RuntimeError, match="307"):
+            await client._http.connect(origin + "/redirect/8766")
+        assert "/unexpected" not in calls
+        with pytest.raises(ValueError):
+            await client._http.connect("https://untrusted/a/8766")
         assert "test-only" not in caplog.text
     finally:
         stop.set()

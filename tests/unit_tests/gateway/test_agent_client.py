@@ -391,6 +391,30 @@ async def test_new_push_does_not_wait_on_already_cancelled_handler(push_receiver
 
 
 @pytest.mark.asyncio
+async def test_queued_pushes_survive_cancelled_predecessor_in_wire_order(push_receiver):
+    client, ws = push_receiver
+    handled = []
+    finished = asyncio.Event()
+
+    async def on_push(frame):
+        if frame["index"] == 1:
+            await ws.read_both.wait()
+            await asyncio.sleep(0)  # Let the queued deliveries start waiting.
+            raise asyncio.CancelledError
+        if frame["index"] == 2:
+            await asyncio.sleep(0)
+        handled.append(frame["index"])
+        if frame["index"] == 3:
+            finished.set()
+
+    client.set_server_push_handler(on_push)
+    for index in (1, 2, 3):
+        ws.enqueue_push(index)
+    await asyncio.wait_for(finished.wait(), _OUTER_WAIT_TIMEOUT)
+    assert handled == [2, 3]
+
+
+@pytest.mark.asyncio
 async def test_push_handler_can_unsubscribe_with_a_successor_waiting(push_receiver):
     client, ws = push_receiver
     stopped = asyncio.Event()
@@ -970,6 +994,70 @@ async def test_send_request_timeout_keeps_cancel_guard_for_reused_request_id(cap
         target_logger.removeHandler(caplog.handler)
         receiver.cancel()
         await receiver
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_repeated_timeout_cannot_expire_a_later_window_for_the_same_id(monkeypatch, disconnect):
+    client = AgentClientHarness()
+    ws = ManualResponseWebSocket()
+    client.set_ws_for_test(ws)
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    monkeypatch.setattr(loop, "time", lambda: now)
+
+    async def advance(seconds):
+        nonlocal now
+        await asyncio.sleep(0)
+        now += seconds
+        reached = asyncio.Event()
+        loop.call_at(now, reached.set)
+        await reached.wait()
+
+    def request(timeout):
+        envelope = e2a_from_agent_fields(
+            request_id="shared", channel_id="acp", session_id="s", params={"message": "hello"},
+        )
+        return client.send_request(envelope, timeout=timeout)
+
+    with pytest.raises(AgentServerUnaryTimeout):
+        await request(0)
+    await advance(1)
+    with pytest.raises(AgentServerUnaryTimeout):
+        await request(0)
+    if disconnect:
+        await client.disconnect()
+        assert client._diagnostic_state()["cancelled_requests"] == 0
+        ws = ManualResponseWebSocket()
+        client.set_ws_for_test(ws)
+        # Reuse before the disconnected socket's original deadline at t=2.
+        await advance(0.25)
+    else:
+        # The repeated timeout must not extend the first window beyond t=2.
+        await advance(1.25)
+        assert client._diagnostic_state()["cancelled_requests"] == 0
+    with pytest.raises(AgentServerUnaryTimeout):
+        await request(0)
+    # Cross the old deadline while the new window still has one second left.
+    await advance(1)
+    client.set_running_for_test(True)
+    receiver = asyncio.create_task(client.run_message_receiver_loop_for_test())
+    pending = asyncio.create_task(request(5))
+    try:
+        await asyncio.sleep(0)
+        assert client.has_message_queue_for_test("shared")
+        ws.respond_unary("shared", {"echo": "late"})
+        await advance(1.25)
+        ws.respond_unary("shared", {"echo": "fresh"})
+        # Let the receiver dispatch before advancing past the request deadline.
+        await advance(0)
+        await advance(5)
+        assert (await pending).payload == {"echo": "fresh"}
+    finally:
+        receiver.cancel()
+        pending.cancel()
+        await asyncio.gather(receiver, pending, return_exceptions=True)
+        await client.disconnect()
 
 
 @pytest.mark.asyncio

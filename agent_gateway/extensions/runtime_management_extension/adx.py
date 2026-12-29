@@ -9,6 +9,11 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from agent_gateway.extensions.runtime_management_extension.pod_http_client import HttpSseAgentServerClient
+from agent_gateway.southbound.contracts import ConnectionTarget, TransportKind
+from agent_gateway.southbound.control.interfaces import DelegatedControl, ResolvedTarget
+from agent_gateway.southbound.control.runtime import FatalRouteError, RouteResult, RuntimeTargetControl
+
 
 @dataclass(frozen=True)
 class AdxIngress:
@@ -61,3 +66,43 @@ class AdxIngress:
         if any(name.lower() in reserved for name in headers):
             raise ValueError("conflicting ADX headers")
         headers["X-Auth"] = self.key
+
+
+class AdxTargetControl(RuntimeTargetControl):
+    def __init__(self, client: DelegatedControl[RouteResult], ingress: AdxIngress) -> None:
+        super().__init__(client)
+        self._ingress = ingress
+
+    def _resolve_route(self, result: RouteResult) -> ResolvedTarget:
+        if result.mtls_deployment_id or result.mtls_binding_id or result.mtls_binding_epoch:
+            raise FatalRouteError("ADX cannot use link mTLS binding", code="VALIDATION")
+        try:
+            endpoint = self._ingress.endpoint(result.pod_id, result.pod_sse_url)
+        except ValueError:
+            raise FatalRouteError("invalid ADX route", code="VALIDATION") from None
+        target = ConnectionTarget(TransportKind.HTTP_SSE, endpoint, instance_id=result.pod_id)
+        return ResolvedTarget(target, result.request_id)
+
+
+class AdxHttpClient(HttpSseAgentServerClient):
+    """Only routed traffic may use this connection, including push reconnects."""
+
+    def __init__(self, ingress: AdxIngress, *, retry_push_connect: bool = True) -> None:
+        super().__init__(retry_push_connect=retry_push_connect)
+        self._ingress = ingress
+
+    async def connect(self, uri: str) -> None:
+        self._ingress.validate_base(uri)
+        await super().connect(uri)
+
+    def _resolve_api_root(self, base_url: str | None) -> str:
+        if base_url:
+            self._ingress.validate_base(base_url)
+        return super()._resolve_api_root(base_url)
+
+    def _outbound_headers(
+        self, headers: dict[str, str], base_url: str | None, url: str,
+    ) -> dict[str, str]:
+        merged = self._request_headers(headers)
+        self._ingress.authorize(self._resolve_api_root(base_url), url, merged)
+        return merged
