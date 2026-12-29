@@ -20,6 +20,7 @@ generated: true
 | [channel_manager/im_platforms/dingtalk](#module-channel_manager-im_platforms-dingtalk) |
 | [channel_manager/im_platforms/feishu](#module-channel_manager-im_platforms-feishu) |
 | [channel_manager/im_platforms/wechat](#module-channel_manager-im_platforms-wechat) |
+| [channel_manager/protocol/acp](#module-channel_manager-protocol-acp) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
@@ -95,6 +96,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261203_0953_execution-completion-marker](message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
+
+<a id="module-channel_manager-protocol-acp"></a>
+
+## channel_manager/protocol/acp
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261229_0801_acp-gateway-close](channel_manager/B_20261229_0801_acp-gateway-close.md) | B | ACP 会话退出时未向 Gateway 发送 WebSocket 关闭帧 | Beehtrix | 无独立 D：修复 ACP 渠道关闭 Gateway WebSocket 的收尾顺序，不改变消息帧、重连策略或外部接口。 |
 
 <a id="module-channel_manager-protocol-ag_ui"></a>
 
