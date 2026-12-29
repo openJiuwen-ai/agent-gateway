@@ -122,7 +122,8 @@ Gateway 向 Runtime 查询目标 Pod，通过 HTTP/SSE 转发请求并维护租�
 
 排查直连请求，从 [static/client.py](../../../agent_gateway/southbound/orchestration/static/client.py) 的 `_resolved_target` 跟到
 [static/router.py](../../../agent_gateway/southbound/orchestration/static/router.py) 的 `StaticRouter.resolve`，查看固定地址和来源校验。
-客户端按 [RoutePolicy](../../../agent_gateway/southbound/orchestration/route_policy.py) 的约定，在 `async with` 内完成单次发送或读取响应流。
+`StaticRouter` 显式继承 [RoutePolicy](../../../agent_gateway/southbound/orchestration/route_policy.py)，以 `RouteRequest` 为输入，选址结果为 `RouteSelection`。
+客户端在 `async with` 内完成单次发送或读取响应流。
 个人版配置了 `restart_agentserver` 回调时，由 [static/recovery.py](../../../agent_gateway/southbound/orchestration/static/recovery.py) 处理实例故障。
 每轮恢复最多请求重启一次。等待替换实例就绪期间，客户端拒绝新请求，恢复后不会自动重放这些请求。
 

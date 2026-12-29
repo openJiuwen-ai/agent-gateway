@@ -12,6 +12,7 @@ from e2a.models import E2AEnvelope
 
 from agent_gateway.southbound.contracts import ConnectionTarget, Source
 from agent_gateway.southbound.control.interfaces import TargetControl, TargetRequest
+from agent_gateway.southbound.orchestration.route_policy import RoutePolicy
 
 
 @dataclass(frozen=True)
@@ -37,7 +38,7 @@ class RouteSelection:
     route_request_id: str | None = None
 
 
-class StaticRouter:
+class StaticRouter(RoutePolicy[RouteRequest, RouteSelection]):
     def __init__(self, control: TargetControl) -> None:
         self._control = control
 

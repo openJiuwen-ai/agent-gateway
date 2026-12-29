@@ -91,12 +91,12 @@ design_note: 沿用 GitCode 议题 489 的分阶段方案，未另建独立设�
 
 2026-12-29。原 `RoutePolicy` 依赖固定直连的请求和结果类型。将协议提到 `orchestration/route_policy.py`，
 用两个类型参数约定一次发送尝试的输入和选址结果。`StaticAgentClient` 使用 `RoutePolicy[RouteRequest, RouteSelection]`。
-请求和结果留在 `static/router.py`，现有 `StaticRouter` 已满足协议，无需新增父类或转发对象。
+请求和结果留在 `static/router.py`。`StaticRouter` 显式继承该协议，便于从类定义直接查看选址约定和类型参数。装配时仍只创建原有的路由器。
 固定目标和来源校验见[直连规约](../specs/southbound/S_03_static-client.md)。本步不修改控制面或另外两个场景。
 
 - macOS、Python 3.11.18，`develop@7c541de9b`、R1 和与 [!1393](https://gitcode.com/openJiuwen/agent-gateway/pull/1393) 的 `5a5e96e04` 试合并版各通过相同的 27 个文件、996 项测试，覆盖装配、来源校验、业务分发、企业直连预处理、TLS 和消息追踪。
 - 仓外对比单次、完整流、提前关流、预处理失败、传输异常、取消时的预处理次数与退出顺序，并用本地 WebSocket 验证个人版恢复。独立安装 wheel 后复验一致，加载直连未引入 ADX 或 Runtime 扩展。未跑全仓或部署真实服务。
-- 协议文件按类型名命名为 `route_policy.py`，各场景的 `router.py` 放具体实现。改名后本分支和 `develop@f9384dd1a` 试合并版各通过上述 996 项测试，独立安装 wheel 后复验新路径导入和 WebSocket 回环。
+- 协议文件按类型名命名为 `route_policy.py`，各场景的 `router.py` 放具体实现。模块改名和显式继承两次调整后，本分支与 `develop@f9384dd1a` 试合并版均各通过上述 996 项测试。独立安装 wheel 后复验导入和 WebSocket 回环，Python 3.11 和 3.14 均确认直接父类及两个类型参数符合声明。
 
 ## P02　让数据面独立判断流式分片是否失败
 

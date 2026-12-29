@@ -130,8 +130,9 @@ the AgentServer process.
 
 To check the fixed target and its origin, follow `_resolved_target` in [static/client.py](../../../agent_gateway/southbound/orchestration/static/client.py)
 to `StaticRouter.resolve` in [static/router.py](../../../agent_gateway/southbound/orchestration/static/router.py).
-The client follows [RoutePolicy](../../../agent_gateway/southbound/orchestration/route_policy.py) by keeping the `async with` block
-open until the unary request finishes or the response stream closes.
+`StaticRouter` explicitly inherits [RoutePolicy](../../../agent_gateway/southbound/orchestration/route_policy.py)
+with `RouteRequest` as input and `RouteSelection` as the result.
+The client keeps the `async with` block open until the unary request finishes or the response stream closes.
 In the personal edition, [static/recovery.py](../../../agent_gateway/southbound/orchestration/static/recovery.py) handles terminal instance failures when a `restart_agentserver` callback is configured.
 Each recovery attempt requests at most one restart. The client rejects new requests until the replacement is ready and does not replay them afterward.
 
