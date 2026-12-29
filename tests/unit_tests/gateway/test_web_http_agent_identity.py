@@ -14,6 +14,8 @@ from agent_gateway.channel_manager.web import client_trust
 from agent_gateway.channel_manager.web import web_http_dispatch as dispatch_mod
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
 
+pytestmark = pytest.mark.usefixtures("native_web_transport")
+
 
 def test_http_dispatch_injects_agent_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(dispatch_mod, "is_enterprise", lambda: True)

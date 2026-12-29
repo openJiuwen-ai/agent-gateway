@@ -872,6 +872,7 @@ async def test_schedule_writeback_does_not_block_response(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("native_web_transport")
 async def test_http_entry_forwards_upload_credentials(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
