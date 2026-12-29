@@ -4,7 +4,7 @@ title: 南向请求链路与客户端选择的可读性重构
 type: F
 author: zhuyutong
 author_email: zhuyutong8@huawei.com
-modules: [southbound, southbound/data, southbound/orchestration, southbound/orchestration/managed, southbound/orchestration/static, extensions/adx, extensions/agentos, extensions_v2/handler_ops, runtime, message_handler]
+modules: [southbound, southbound/data, southbound/orchestration, southbound/orchestration/managed, southbound/orchestration/static, southbound/orchestration/delegated, extensions/adx, extensions/agentos, extensions_v2/handler_ops, runtime, message_handler]
 files:
   - agent_gateway/runtime/events.py
   - agent_gateway/southbound/client.py
@@ -28,8 +28,10 @@ files:
   - tests/integration/gateway/test_link_tls_clients.py
   - tests/unit_tests/gateway/test_application_assembly_contract.py
   - tests/unit_tests/gateway/test_static_southbound_client.py
+  - agent_gateway/southbound/orchestration/delegated/router.py
   - agent_gateway/southbound/orchestration/delegated/rpc_origins.py
   - tests/unit_tests/extensions/test_runtime_route_errors.py
+  - tests/unit_tests/extensions/test_runtime_unary_resend_and_retry_budget.py
   - agent_gateway/southbound/orchestration/managed/channel_sync.py
   - tests/unit_tests/gateway/test_channel_sync.py
   - agent_gateway/southbound/orchestration/delegated/client.py
@@ -176,3 +178,25 @@ WebSocket 就绪，因此普通路径先解析再调用 `resolve_or_create`。�
   发送前消费来源，失败不改投。保留 30 分钟有效期和 8192 条上限。广播只读有效来源，断连清空。
 - 在 macOS、Python 3.11.18 上，`develop@bedd325e4`、P10 和与 [!1386](https://gitcode.com/openJiuwen/agent-gateway/pull/1386) 的 `2e7a7f36f` 合并版各运行 32 个测试文件，均为 1095 项通过。双向试合并结果相同，改动随改名落在 `delegated/client.py`。
 - 仓外用两个回环 HTTP 服务模拟不同 Pod。三版对照同键覆盖后取消、跨会话同 ID、过期、鉴权和 HTTP 失败等场景，收到的 12 次请求一致，均未重新查询路由。分别独立安装 P10 和合并版的 wheel 复验通过。未跑全仓或连接真实企业 Runtime。
+
+## P10a　拆出委托场景的 Pod 选址
+
+2026-12-28。P09a 迁走原客户端后，`delegated/router.py` 中的 `DelegatedRouter` 只负责选址。
+每个 `DelegatedAgentClient` 创建一个路由器，复用现有 Runtime 连接和 P10 的 `RpcOriginTable`。
+扩展仍装配 `RuntimeRoutedAgentClient`，客户端保留鉴权、业务重发判断、保活、改绑和清理。
+
+- `resolve` 只重试 Runtime 查询，同一轮共用请求 ID 和截止时间。免路由管理请求仍直接取配置地址。
+- `resolve_reply` 在客户端鉴权后消费一次来源，工具应答不改投。中断前客户端先记录本会话的推流地址，
+  再等待连接池返回端点。`interrupt_targets` 按最近推流、当前路由、其他已连接端点的顺序去重。
+  客户端依次尝试，确认停止即结束。拆分没有增加网络请求或逐分片选址。
+- macOS、Python 3.11.18，`develop@81ebaeed6` 与拆分版运行相同的 42 个测试文件，各 1311 项通过。
+  独立安装 wheel 验证延迟加载、扩展注册、共享来源表和独立导入。
+- 仓外对照基线、源码和 wheel。HTTP/SSE 回环中三版各有 10 次查询、11 次业务请求、8 次保活和 1 次改绑，
+  顺序一致。11 组反向 RPC 场景各版均收到 12 次 HTTP 请求，未查路由。另对照 20 组超时、取消、
+  推流中断和资源清理等场景，结果一致。未跑全仓、压力测试或连接真实企业 Runtime。
+
+2026-12-29 检视后，路由模块通过 `default_http_base()` 读取可选地址。单次和流式免路由请求
+在发送前直接检查地址，广播仍可跳过缺失的默认地址。原先直接调用校验函数的用例改从
+`send_request` 进入，保留原有错误码和配置提示断言。重跑上述 1311 项均通过。
+源码和独立安装的 wheel 复验中，5 种免路由方法在缺地址时均未发出单次或流式请求，
+广播仍能列出已有连接。两种异常经扩展入口导入时仍指向原来的类。
