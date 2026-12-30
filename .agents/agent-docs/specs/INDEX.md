@@ -94,6 +94,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_wecom-ack-lifecycle](channel_manager/S_01_wecom-ack-lifecycle.md) | S | WeCom 数字分身回执生命周期规约 | mingo007 | — |
+| [S_11_wecom-upload-preparation](channel_manager/S_11_wecom-upload-preparation.md) | S | 企微出站文件准备与连接归属规约 | mingo007 | — |
 
 <a id="module-channel_manager-protocol-ag_ui"></a>
 

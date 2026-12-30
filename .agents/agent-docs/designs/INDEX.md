@@ -19,6 +19,7 @@ generated: true
 | [channel_manager](#module-channel_manager) |
 | [channel_manager/im_platforms/dingtalk](#module-channel_manager-im_platforms-dingtalk) |
 | [channel_manager/im_platforms/feishu](#module-channel_manager-im_platforms-feishu) |
+| [channel_manager/im_platforms/wecom](#module-channel_manager-im_platforms-wecom) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
@@ -115,6 +116,16 @@ generated: true
 |---|---|---|---|---|---|
 | [D-20261230-1139-feishu-card-finalization](active/D-20261230-1139-feishu-card-finalization/design.md) | 飞书流式卡片收尾归属设计方案 | in-development | mingo007 | channel | 2026-12-30 |
 | [D-20261230-1442-feishu-upload-receipt](active/D-20261230-1442-feishu-upload-receipt/design.md) | 飞书附件上传回执与文件句柄绑定设计方案 | in-development | mingo007 | channel | 2026-12-30 |
+
+<a id="module-channel_manager-im_platforms-wecom"></a>
+
+## channel_manager/im_platforms/wecom
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261230-1640-wecom-upload-preparation](active/D-20261230-1640-wecom-upload-preparation/design.md) | 企微出站文件准备与连接归属设计方案 | in-development | mingo007 | channel | 2026-12-30 |
 
 <a id="module-channel_manager-protocol-ag_ui"></a>
 
