@@ -1144,20 +1144,25 @@ async def test_a_snapshot_of_many_records_does_not_look_stalled_once_it_is_appli
 async def test_reconnects_start_from_the_shortest_delay(
     make_subscription: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    store = FakeStore(snapshot_error=EtcdError("etcd unreachable"))  # Every round fails at once.
-    failures: list[int] = []
+    store = FakeStore(snapshot_error=EtcdError("etcd unreachable"))
+    subscription = make_subscription(store, reconnect_delays=(0.25, 1.0, 4.0))
+    select_delay = subscription._reconnect_delay
+    requested: list[tuple[int, float]] = []
 
-    def spy(self: RevocationSubscription, count: int) -> float:
-        failures.append(count)
-        return 0.0
+    def record_delay(failures: int) -> float:
+        requested.append((failures, select_delay(failures)))
+        if len(requested) == 4:  # Recover after reaching the last step twice.
+            store.snapshot_error = None
+        return 0.0  # Skip the wait, not the delay selection.
 
-    monkeypatch.setattr(RevocationSubscription, "_reconnect_delay", spy)
-    subscription = make_subscription(store)
+    monkeypatch.setattr(subscription, "_reconnect_delay", record_delay)
     await subscription.start()
+    stream = await _bring_ready(subscription, store)
+    assert requested == [(1, 0.25), (2, 1.0), (3, 4.0), (4, 4.0)]
 
-    await _until(lambda: len(failures) >= 2)
-
-    assert failures[:2] == [1, 2]  # The first failure already waits the shortest delay.
+    stream.fail(EtcdWatchClosed("watch ended after serving"))
+    await _bring_ready(subscription, store, 2)
+    assert requested[4:] == [(0, 0.25)]
 
 
 async def test_an_async_state_observer_is_notified_and_a_failing_one_is_tolerated(
