@@ -1,12 +1,15 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Exercise Gateway Web proxy startup and listener reconciliation."""
+import asyncio
 from asyncio import Event
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from agent_gateway.application.channel_runtime import LifecycleState
 from agent_gateway.application.optional_channels import OptionalChannels
+from agent_gateway.application.web_proxy_mount import WebProxyMount
 from agent_gateway.channel_manager.channel_manager import ChannelManager
 from agent_gateway.channel_manager.protocol.web_proxy import web_proxy_listen
 from agent_gateway.common import config
@@ -91,3 +94,128 @@ async def test_web_proxy_starts_registry_driven_listeners(monkeypatch, router, e
         assert channel.web_registry_watcher is watchers[0]
         await watchers[0].on_desired({})
         assert managers[0].desired == {}
+
+
+@pytest.mark.parametrize('mode', ['reload', 'shutdown', 'listener-failure'])
+async def test_watcher_stop_cancellation_drains_web_resources(mode):
+    from agent_gateway.channel_manager.base import RobotMessageRouter
+    from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+
+    started, closing, release, closed = Event(), Event(), Event(), Event()
+    draining, finish = Event(), Event()
+
+    async def watch(_handler):
+        started.set()
+        await Event().wait()
+
+    async def close():
+        closing.set()
+        await release.wait()
+        closed.set()
+
+    async def close_ports():
+        assert closed.is_set()
+        draining.set()
+        await finish.wait()
+
+    web = WebChannel(WebChannelConfig(host='127.0.0.1', port=0), RobotMessageRouter())
+    mount = WebProxyMount(web_channel=web, agent_server_ext=None, deployment_profile=None)
+    web.web_proxy_enabled = True
+    web.web_registry_watcher = service.RegistryWatcherService(
+        etcd_endpoints=['http://etcd.test:2379'], on_desired=AsyncMock(),
+        client=SimpleNamespace(watch_loop=watch, aclose=close),
+    )
+    web.web_port_manager = SimpleNamespace(close_all=AsyncMock(side_effect=close_ports))
+    shutdown = mode != 'reload'
+    error = RuntimeError('listener failed') if mode == 'listener-failure' else None
+    web._listener = SimpleNamespace(stop=AsyncMock(side_effect=error))
+    web._shutdown_all_writers = AsyncMock()
+    ws = web.web_proxy_session = SimpleNamespace(closed=False, close=AsyncMock())
+    http = web.web_proxy_http_session = SimpleNamespace(closed=False, close=AsyncMock())
+    await web.web_registry_watcher.start()
+    await asyncio.wait_for(started.wait(), 2)
+    task = asyncio.create_task(web.stop() if shutdown else mount.reconcile(None))
+    try:
+        await asyncio.wait_for(closing.wait(), 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        await asyncio.wait_for(draining.wait(), 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+        finish.set()
+        await asyncio.gather(task, return_exceptions=True)
+    assert task.cancelled() and web.web_registry_watcher is None
+    web.web_port_manager.close_all.assert_awaited_once()
+    if shutdown:
+        ws.close.assert_awaited_once()
+        http.close.assert_awaited_once()
+        web._listener.stop.assert_awaited_once()
+        web._shutdown_all_writers.assert_awaited_once()
+    else:
+        assert mount.runtime.state is LifecycleState.FAILED and mount.runtime.effective is None
+        assert not web.web_proxy_enabled
+        web._listener.stop.assert_not_awaited()
+
+
+@pytest.mark.parametrize('stage', ['ports', 'session'])
+async def test_watcher_stop_late_cancellation_still_drains_listeners(stage):
+    from agent_gateway.channel_manager.base import RobotMessageRouter
+    from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+
+    entered, finish, completed = Event(), Event(), Event()
+
+    async def slow_close():
+        entered.set()
+        await finish.wait()
+        completed.set()
+
+    web = WebChannel(WebChannelConfig(host='127.0.0.1', port=0), RobotMessageRouter())
+    if stage == 'ports':
+        web.web_registry_watcher = SimpleNamespace(stop=AsyncMock())
+    ports = AsyncMock(side_effect=slow_close if stage == 'ports' else None)
+    session = AsyncMock(side_effect=slow_close if stage == 'session' else None)
+    web.web_port_manager = SimpleNamespace(close_all=ports)
+    web.web_proxy_session = SimpleNamespace(closed=False, close=session)
+    web._listener = SimpleNamespace(stop=AsyncMock())
+    web._shutdown_all_writers = AsyncMock()
+    task = asyncio.create_task(web.stop())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+    finally:
+        finish.set()
+        await asyncio.gather(task, return_exceptions=True)
+    assert task.cancelled() and completed.is_set()
+    ports.assert_awaited_once()
+    session.assert_awaited_once()
+    web._listener.stop.assert_awaited_once()
+    web._shutdown_all_writers.assert_awaited_once()
+
+
+@pytest.mark.parametrize('starting', [False, True], ids=['release', 'rollback'])
+async def test_watcher_stop_failure_still_closes_manager(monkeypatch, starting):
+    watcher = SimpleNamespace(start=AsyncMock(side_effect=RuntimeError('start failed')),
+                              stop=AsyncMock(side_effect=RuntimeError('stop failed')))
+    manager = SimpleNamespace(start=Mock(), reconcile=AsyncMock(), close_all=AsyncMock())
+    web = SimpleNamespace() if starting else SimpleNamespace(web_registry_watcher=watcher, web_port_manager=manager)
+    mount = WebProxyMount(web_channel=web, agent_server_ext=SimpleNamespace(resolve_web_endpoint=AsyncMock()),
+                          deployment_profile=SimpleNamespace(agent_client_type='agentos_router'))
+    monkeypatch.setattr(config, 'get_config', lambda: {})
+    monkeypatch.setattr(factory, 'load_cron_store_settings', lambda cfg: SimpleNamespace(endpoints=[]))
+    monkeypatch.setattr(web_proxy_listen, 'WebPortManager', Mock(return_value=manager))
+    monkeypatch.setattr(service, 'RegistryWatcherService', Mock(return_value=watcher))
+    with pytest.raises(RuntimeError, match='start failed' if starting else 'stop failed'):
+        await mount.reconcile({'enabled': True})
+    assert mount.runtime.state is LifecycleState.FAILED
+    assert not web.web_proxy_enabled and web.web_registry_watcher is None
+    assert watcher.start.await_count == int(starting)
+    watcher.stop.assert_awaited_once()
+    manager.close_all.assert_awaited_once()

@@ -616,6 +616,11 @@ class OptionalChannels:
             return True
         if old_channel_conf is None:
             return False
+        if channel_name == ChannelType.WEB_PROXY.value:
+            # Cancellation keeps the published snapshot, not a live proxy.
+            runtime = self._web_proxy_mount.runtime
+            if runtime.state is LifecycleState.FAILED and runtime.desired == new_channel_conf:
+                return True
         return old_channel_conf != new_channel_conf
 
     async def _stop_channel(

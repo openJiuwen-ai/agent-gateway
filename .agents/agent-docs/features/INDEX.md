@@ -98,6 +98,7 @@ generated: true
 | [F_20261229_1035_application-shutdown](F_20261229_1035_application-shutdown.md) | F | 单进程 Gateway 停机故障隔离 | mingo007 | [D-20261229-1014-application-shutdown](../designs/active/D-20261229-1014-application-shutdown/design.md) |
 | [F_20261229_2254_redis-service-lifetime](F_20261229_2254_redis-service-lifetime.md) | F | 企业服务图接管 Redis 运行时的回滚与停止 | mingo007 | [D-20261229-2247-redis-service-lifetime](../designs/active/D-20261229-2247-redis-service-lifetime/design.md) |
 | [F_20261230_1352_persistent-output-io](F_20261230_1352_persistent-output-io.md) | F | 将持久投递内置附件校验移出事件循环 | mingo007 | [D-20261230-1346-persistent-output-io](../designs/active/D-20261230-1346-persistent-output-io/design.md) |
+| [F_20261231_0558_agentos-watcher-stop](F_20261231_0558_agentos-watcher-stop.md) | F | 两类 AgentOS 监听共享停止等待与 Web 回收 | mingo007 | [D-20261231-0536-agentos-watcher-stop](../designs/active/D-20261231-0536-agentos-watcher-stop/design.md) |
 | [F_20261231_0704_optional-import-join](F_20261231_0704_optional-import-join.md) | F | 可选渠道配置等待同一次模块导入结束后再传递取消 | mingo007 | 无独立 D：仅修正 application 内私有导入等待的取消隔离，不改变渠道接口、停机顺序或已发布配置的归属。 |
 
 <a id="module-channel_manager"></a>
@@ -251,6 +252,7 @@ generated: true
 | [F_20261230_1116_workspace-refresh-expiry](F_20261230_1116_workspace-refresh-expiry.md) | F | 工作区用量刷新按完成时间清理过期尝试 | mingo007 | 无独立 D：只优化单模块内部重试时间索引，既有退避、缓存和转发契约不变。 |
 | [F_20261230_1931_web-registration-order](F_20261230_1931_web-registration-order.md) | F | Web 重连按物理连接首次注册顺序认领在途回复 | mingo007 | 无独立 D：仅修正 Web 通道内部的连接先后判定，沿用既有续投契约。 |
 | [F_20261230_2247_listener-extension-isolation](F_20261230_2247_listener-extension-isolation.md) | F | 共享端口监听测试隔离进程级扩展启动 | mingo007 | 无独立 D：单文件测试夹具修复，不改变生产代码、配置或通信契约。 |
+| [F_20261231_0558_agentos-watcher-stop](F_20261231_0558_agentos-watcher-stop.md) | F | 两类 AgentOS 监听共享停止等待与 Web 回收 | mingo007 | [D-20261231-0536-agentos-watcher-stop](../designs/active/D-20261231-0536-agentos-watcher-stop/design.md) |
 
 <a id="module-common"></a>
 
@@ -435,6 +437,7 @@ generated: true
 | [F_20261210_1341_agentos_auth_revocation_subscription](F_20261210_1341_agentos_auth_revocation_subscription.md) | F | AgentOS 账户吊销订阅实施与决策归档 | yechenzhen | [D-20261210-1341-agentos-auth-revocation](../designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
 | [F_20261225_1631_southbound-readability](F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 | [F_20261229_1435_revocation-round-isolation](F_20261229_1435_revocation-round-isolation.md) | F | AgentOS 吊销订阅轮次隔离实施与决策归档 | mingo007 | [D-20261229-1429-revocation-round-isolation](../designs/active/D-20261229-1429-revocation-round-isolation/design.md) |
+| [F_20261231_0558_agentos-watcher-stop](F_20261231_0558_agentos-watcher-stop.md) | F | 两类 AgentOS 监听共享停止等待与 Web 回收 | mingo007 | [D-20261231-0536-agentos-watcher-stop](../designs/active/D-20261231-0536-agentos-watcher-stop/design.md) |
 
 <a id="module-extensions-agentos-agentos_router"></a>
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -228,7 +229,7 @@ class _FakeWatcherClient:
         self.closed = True
 
 
-@pytest.mark.parametrize(
+_watcher_services = pytest.mark.parametrize(
     "factory",
     [
         lambda endpoints, client: ConfigUpdaterService(
@@ -243,6 +244,9 @@ class _FakeWatcherClient:
         ),
     ],
 )
+
+
+@_watcher_services
 async def test_agentos_watcher_services_share_task_lifecycle(factory: Any) -> None:
     disabled = factory(["  ", ""], None)
     assert isinstance(disabled, EtcdWatcherServiceBase)
@@ -262,3 +266,134 @@ async def test_agentos_watcher_services_share_task_lifecycle(factory: Any) -> No
     assert fake_client.cancelled is True
     assert fake_client.closed is True
     await service.stop()
+
+
+class _ClosingClient(_FakeWatcherClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self.closing = asyncio.Event()
+        self.release = asyncio.Event()
+        self.starts = 0
+        self.closes = 0
+        self.finish_watch = False
+        self.fail_close = False
+
+    async def watch_loop(self, handler: Any) -> None:
+        self.starts += 1
+        if not self.finish_watch:
+            await super().watch_loop(handler)
+
+    async def aclose(self) -> None:
+        self.closes += 1
+        self.closing.set()
+        await self.release.wait()
+        if self.fail_close:
+            raise RuntimeError("close failed")
+        self.closed = True
+
+
+@_watcher_services
+@pytest.mark.parametrize("interruptions", [0, 1, 2])
+async def test_watcher_stop_joins_cleanup_before_return_or_cancellation(factory: Any, interruptions: int) -> None:
+    client = _ClosingClient()
+    service = factory(["http://etcd.test:2379"], client)
+    await service.start()
+    await asyncio.wait_for(client.watch_called.wait(), 2)
+    first = asyncio.create_task(service.stop())
+    waiters = [first]
+    try:
+        await asyncio.wait_for(client.closing.wait(), 2)
+        second = asyncio.create_task(service.stop())
+        waiters.append(second)
+        await asyncio.sleep(0)
+        for _ in range(interruptions):
+            first.cancel()
+            await asyncio.sleep(0)
+        await service.start()
+        await asyncio.sleep(0)
+        assert not first.done() and not second.done()
+        assert client.starts == 1 and not client.closed
+    finally:
+        client.release.set()
+        await asyncio.gather(*waiters, return_exceptions=True)
+        await service.stop()
+    assert first.cancelled() == bool(interruptions)
+    assert second.result() is None
+    assert client.closed and client.closes == 1
+
+    client.watch_called.clear()
+    await service.start()
+    await asyncio.wait_for(client.watch_called.wait(), 2)
+    await service.stop()
+    assert client.starts == client.closes == 2
+
+
+@_watcher_services
+@pytest.mark.parametrize("fail_close", [False, True])
+async def test_watcher_stop_during_natural_exit_observes_close(factory: Any, fail_close: bool) -> None:
+    client = _ClosingClient()
+    client.finish_watch = True
+    client.fail_close = fail_close
+    service = factory(["http://etcd.test:2379"], client)
+    await service.start()
+    await asyncio.wait_for(client.closing.wait(), 2)
+    stop = asyncio.create_task(service.stop())
+    await asyncio.sleep(0)
+    client.release.set()
+    if fail_close:
+        with pytest.raises(RuntimeError, match="close failed"):
+            await stop
+    else:
+        await stop
+        assert client.closed
+    assert client.closes == 1
+    client.finish_watch = client.fail_close = False
+    await service.start()
+    await asyncio.wait_for(client.watch_called.wait(), 2)
+    await service.stop()
+    assert client.starts == client.closes == 2
+
+
+@_watcher_services
+async def test_watcher_stop_before_first_turn_allows_restart(factory: Any) -> None:
+    client = _FakeWatcherClient()
+    service = factory(["http://etcd.test:2379"], client)
+    await service.start()
+    await service.stop()
+    assert not client.watch_called.is_set()
+    await service.start()
+    await asyncio.wait_for(client.watch_called.wait(), 2)
+    await service.stop()
+    assert client.closed
+
+
+@pytest.mark.parametrize("kind", ["registry", "config"])
+async def test_watcher_stop_from_delivery_does_not_join_itself(kind: str) -> None:
+    endpoints = ["http://etcd.test:2379"]
+    delivered = asyncio.Event()
+
+    async def stop_from_callback(_value):
+        delivered.set()
+        await service.stop()
+
+    class DeliveringClient(_ClosingClient):
+        async def watch_loop(self, handler: Any) -> None:
+            if kind == "registry":
+                await handler({"openclaw": 19107})
+            else:
+                await handler(SimpleNamespace(section={"agent_sandbox": {"idle_timeout": 120}}, mod_revision=1))
+            await asyncio.Event().wait()
+
+    client = DeliveringClient()
+    if kind == "registry":
+        service = RegistryWatcherService(etcd_endpoints=endpoints, client=client, on_desired=stop_from_callback)
+    else:
+        service = ConfigUpdaterService(
+            etcd_endpoints=endpoints, config={}, client=client, refresh_handler=stop_from_callback,
+        )
+    await service.start()
+    await asyncio.wait_for(delivered.wait(), 2)
+    await asyncio.wait_for(client.closing.wait(), 2)
+    client.release.set()
+    await service.stop()
+    assert client.closed and client.closes == 1

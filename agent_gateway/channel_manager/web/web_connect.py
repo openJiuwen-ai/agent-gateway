@@ -2031,13 +2031,31 @@ class WebChannel(BaseWsChannel):
         if callable(stop_lifecycle_watches):
             await stop_lifecycle_watches()
 
+        cancelled = None
         watcher = getattr(self, "web_registry_watcher", None)
         if watcher is not None:
             try:
                 await watcher.stop()
+            except asyncio.CancelledError as exc:
+                cancelled = exc
             except Exception:  # noqa: BLE001
                 logger.debug("[WebChannel] registry watcher shutdown ignored", exc_info=True)
             self.web_registry_watcher = None
+
+        # Cancellation can first arrive during port or session shutdown, even without a watcher.
+        cleanup = asyncio.create_task(self._stop_web_listeners(), name="web-listener-cleanup")
+        while not cleanup.done():
+            try:
+                await asyncio.wait({cleanup})
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        if cancelled is not None:
+            if not cleanup.cancelled() and (error := cleanup.exception()) is not None:
+                logger.warning("[WebChannel] listener cleanup failed after cancellation: %s", type(error).__name__)
+            raise cancelled
+        cleanup.result()
+
+    async def _stop_web_listeners(self) -> None:
         manager = getattr(self, "web_port_manager", None)
         if manager is not None:
             try:
@@ -2054,13 +2072,15 @@ class WebChannel(BaseWsChannel):
             except Exception:  # noqa: BLE001
                 pass
             setattr(self, attr, None)
-        if self._listener is not None:
-            await self._listener.stop()
-        else:
-            self._listener_start_error = RuntimeError("WebChannel stopped before becoming ready")
-            self._listener_available.set()
-        # 兜底清理未走正常断连路径的 writer 协程（正常断连已由 unregister_ws 清理）
-        await self._shutdown_all_writers()
+        try:
+            if self._listener is not None:
+                await self._listener.stop()
+            else:
+                self._listener_start_error = RuntimeError("WebChannel stopped before becoming ready")
+                self._listener_available.set()
+        finally:
+            # 兜底清理未走正常断连路径的 writer 协程（正常断连已由 unregister_ws 清理）
+            await self._shutdown_all_writers()
         logger.info("WebChannel 已停止")
 
     def _stop_trajectory_hints(self) -> None:
