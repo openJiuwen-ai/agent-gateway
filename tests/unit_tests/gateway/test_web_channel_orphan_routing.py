@@ -9,11 +9,14 @@
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from e2a.message import EventType, Message
-from agent_gateway.channel_manager.web.web_connect import WebChannel
+from agent_gateway.channel_manager.base import RobotMessageRouter
+from agent_gateway.channel_manager.web import web_connect
+from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
 from agent_gateway.routing.keys import AgentRef, RoutingKey
 
 
@@ -49,9 +52,9 @@ def _bind_lineage(
     """Record the old socket's drop and let the new socket inherit its output."""
     old_ws = _FakeWs(old_ws_id)
     old_ws._web_connection_user_id = user_id
-    old_ws._web_registered_at = 1.0
+    old_ws._web_registration_order = 1
     successor._web_connection_user_id = user_id
-    successor._web_registered_at = 2.0
+    successor._web_registration_order = 2
     channel._ws_by_id[successor._jiuwen_ws_id] = successor
     channel._remember_detached_origin(old_ws, {session_id})
     channel._claim_detached_origin(successor, session_id)
@@ -130,6 +133,40 @@ async def _capture_broadcast(channel: WebChannel):
 
     channel._broadcast_to = _fake_broadcast  # type: ignore[method-assign]
     return calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("registration", ["before_disconnect", "after_disconnect", "ambiguous"])
+async def test_same_tick_reconnect_delivers_only_to_unique_new_socket(monkeypatch, registration) -> None:
+    """同一时钟刻度内重连，旧窗口重复绑定不能抢走回复，多后继时不猜测。"""
+    monkeypatch.setattr(web_connect, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    calls = await _capture_broadcast(channel)
+    key = RoutingKey(
+        user_id="u1", channel_id="web", app_id="default",
+        agent_ref=AgentRef(mode="agent", id="default"), session_id="sess-1",
+    )
+    older, origin, successor, extra = (_FakeWs(name) for name in ("older", "origin", "successor", "extra"))
+    for peer in (older, origin, successor, extra):
+        peer._web_connection_user_id = "u1"
+    try:
+        await channel.register_ws(older, None)
+        await channel.register_ws(origin, key)
+        if registration == "after_disconnect":
+            await channel.unregister_ws(origin)
+        await channel.register_ws(older, key)
+        await channel.register_ws(successor, key)
+        if registration == "ambiguous":
+            await channel.register_ws(extra, key)
+        if registration != "after_disconnect":
+            await channel.unregister_ws(origin)
+
+        await channel.send(_chat_final_msg(origin._jiuwen_ws_id))
+
+        expected = [] if registration == "ambiguous" else [{successor}]
+        assert [clients for _, clients in calls] == expected
+    finally:
+        await channel._shutdown_all_writers()
 
 
 def _register_test_peer(
@@ -568,7 +605,7 @@ async def test_pruning_expired_origins_keeps_claimed_lineage() -> None:
 
     other = _FakeWs("ws-other")
     other._web_connection_user_id = "u2"
-    other._web_registered_at = 3.0
+    other._web_registration_order = 3
     channel._remember_detached_origin(other, {"sess-2"})
 
     assert "ws-old" in channel._detached_origins
@@ -594,7 +631,7 @@ async def test_claimed_lineage_chain_delivers_to_final_successor_after_expiry() 
     channel._ws_by_id.pop("ws-1", None)
     channel._ws_by_id["ws-2"] = second
     second._web_connection_user_id = "u1"
-    second._web_registered_at = 3.0
+    second._web_registration_order = 3
 
     channel._remember_detached_origin(first, {"sess-1"})
     channel._claim_detached_origin(second, "sess-1")
@@ -625,13 +662,13 @@ async def test_detached_origin_capacity_drops_unresolvable_before_live_lineage(m
 
     dead = _FakeWs("ws-dead")
     dead._web_connection_user_id = "u2"
-    dead._web_registered_at = 1.0
+    dead._web_registration_order = 1
     channel._remember_detached_origin(dead, {"sess-2"})
     channel._detached_origins["ws-dead"].successor_ws_id = "gone"
 
     newcomer = _FakeWs("ws-3")
     newcomer._web_connection_user_id = "u1"
-    newcomer._web_registered_at = 3.0
+    newcomer._web_registration_order = 3
     channel._remember_detached_origin(newcomer, {"sess-1"})
 
     assert "ws-old" in channel._detached_origins
@@ -653,13 +690,13 @@ async def test_detached_origin_capacity_keeps_newer_record(monkeypatch) -> None:
     for index, ws_id in enumerate(("ws-a", "ws-b", "ws-c"), start=1):
         ws = _FakeWs(ws_id)
         ws._web_connection_user_id = "u1"
-        ws._web_registered_at = float(index)
+        ws._web_registration_order = index
         channel._remember_detached_origin(ws, {"sess-1"})
 
     assert set(channel._detached_origins) == {"ws-b", "ws-c"}
     dropped = _FakeWs("ws-d")
     dropped._web_connection_user_id = "u1"
-    dropped._web_registered_at = 4.0
+    dropped._web_registration_order = 4
     channel._remember_detached_origin(dropped, {"sess-1"})
 
     # 新记录不会被下一次断连立即挤出；淘汰按插入顺序选择更早的记录。

@@ -240,6 +240,7 @@ generated: true
 | [F_20261230_1002_web-registration-lifetime](F_20261230_1002_web-registration-lifetime.md) | F | Web 主连接从注册成功起统一收尾 | mingo007 | [D-20261230-0956-web-registration-lifetime](../designs/active/D-20261230-0956-web-registration-lifetime/design.md) |
 | [F_20261230_1110_workspace-error-isolation](F_20261230_1110_workspace-error-isolation.md) | F | Web 工作区异常匹配复用本地能力探测 | mingo007 | 无独立 D：限定既有个人版宿主探测的使用范围，不改变本地或转发路径选择、请求格式与错误契约。 |
 | [F_20261230_1116_workspace-refresh-expiry](F_20261230_1116_workspace-refresh-expiry.md) | F | 工作区用量刷新按完成时间清理过期尝试 | mingo007 | 无独立 D：只优化单模块内部重试时间索引，既有退避、缓存和转发契约不变。 |
+| [F_20261230_1931_web-registration-order](F_20261230_1931_web-registration-order.md) | F | Web 重连按物理连接首次注册顺序认领在途回复 | mingo007 | 无独立 D：仅修正 Web 通道内部的连接先后判定，沿用既有续投契约。 |
 | [F_20261230_2247_listener-extension-isolation](F_20261230_2247_listener-extension-isolation.md) | F | 共享端口监听测试隔离进程级扩展启动 | mingo007 | 无独立 D：单文件测试夹具修复，不改变生产代码、配置或通信契约。 |
 
 <a id="module-common"></a>

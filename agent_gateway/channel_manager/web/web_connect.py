@@ -104,8 +104,7 @@ logger = logging.getLogger(__name__)
 _WEB_CONNECTION_USER_ID_ATTR = "_web_connection_user_id"
 # 吊销登记使用的 IAM UUID（握手认证值）：断连时凭它注销引用。
 _WEB_REVOKATION_UUID_ATTR = "_web_revocation_uuid"
-# 连接注册时刻：断连清理晚于新连接注册时，用它区分「重连后继」与「早已在的其他窗口」。
-_WEB_REGISTERED_AT_ATTR = "_web_registered_at"
+_WEB_REGISTRATION_ORDER_ATTR = "_web_registration_order"
 # 断连窗口的重连宽限期：断连后只有在宽限期内、同一主体同一会话的新连接才被认作
 # 原连接的后继并继承在途输出；已认领的后继在线期间续投不受该宽限限制，其他窗口
 # 仍不继承。与 TUI 共用同一取值。
@@ -126,7 +125,7 @@ class _DetachedWebOrigin:
     session_ids: frozenset[str]
     expires_at: float
     successor_ws_id: str = ""
-    registered_at: float | None = None  # 被断开连接自身的建立时刻，用于「后注册」判定。
+    registration_order: int | None = None
 
 
 def _trace_context_from_ws(ws: Any) -> dict[str, str]:
@@ -409,6 +408,7 @@ class WebChannel(BaseWsChannel):
         # turn 的终态事件送达后解除绑定。
         self._a4p_rebound_ws: dict[str, str] = {}
         # 已断连连接为在途输出保留的续投资格，仅同一主体、同一会话的后继连接可接管。
+        self._registration_order = 0
         self._detached_origins: dict[str, _DetachedWebOrigin] = {}
         # Bounded, connection-independent hints; Host remains authorization authority.
         self._a4p_request_routes: OrderedDict[tuple[str, str, str, str], RoutingKey] = OrderedDict()
@@ -953,10 +953,10 @@ class WebChannel(BaseWsChannel):
         *,
         evict_previous: bool = False,
     ) -> None:
-        if getattr(ws, _WEB_REGISTERED_AT_ATTR, None) is None:
-            # 只记连接建立时刻：带显式 session_id 的每条请求都会重新 register_ws，
-            # 若每次刷新，早已在的窗口会被误判成「后注册」的重连后继。
-            setattr(ws, _WEB_REGISTERED_AT_ATTR, time.monotonic())
+        if getattr(ws, _WEB_REGISTRATION_ORDER_ATTR, None) is None:
+            # 同一时钟刻度内也可能重连。只记物理连接首次注册的顺序，重绑会话不刷新。
+            self._registration_order += 1
+            setattr(ws, _WEB_REGISTRATION_ORDER_ATTR, self._registration_order)
         await super().register_ws(ws, routing_key, evict_previous=evict_previous)
         if routing_key is not None and routing_key.session_id:
             self._claim_detached_origin(ws, routing_key.session_id)
@@ -977,7 +977,7 @@ class WebChannel(BaseWsChannel):
             user_id=self.connection_user_id(ws),
             session_ids=frozenset(session_ids),
             expires_at=now + _WEB_REATTACH_GRACE_SECONDS,
-            registered_at=getattr(ws, _WEB_REGISTERED_AT_ATTR, None),
+            registration_order=getattr(ws, _WEB_REGISTRATION_ORDER_ATTR, None),
         )
         # 先登记新记录，使旧谱系在本次断连过渡期间仍可沿新记录的下标继续解析。
         self._detached_origins[ws_id] = record
@@ -1024,20 +1024,19 @@ class WebChannel(BaseWsChannel):
         只认领比被断开的连接注册更晚、同一主体、同一会话的唯一连接；更早就在的
         其他窗口不算重连后继，不继承在途输出。
         """
-        dropped_at = getattr(ws, _WEB_REGISTERED_AT_ATTR, None)
-        if dropped_at is None:
+        if record.registration_order is None:
             return
         candidates: dict[int, Any] = {}
         for rk, ws_list in self._clients_by_key.items():
             if rk.session_id not in record.session_ids:
                 continue
             for peer in ws_list:
-                registered_at = getattr(peer, _WEB_REGISTERED_AT_ATTR, None)
+                peer_order = getattr(peer, _WEB_REGISTRATION_ORDER_ATTR, None)
                 if (
                     peer is ws
                     or getattr(peer, "closed", False)
-                    or registered_at is None
-                    or registered_at <= dropped_at
+                    or peer_order is None
+                    or peer_order <= record.registration_order
                     or self.connection_user_id(peer) != record.user_id
                 ):
                     continue
@@ -1062,16 +1061,17 @@ class WebChannel(BaseWsChannel):
             return
         now = time.monotonic()
         user_id = self.connection_user_id(ws)
-        registered_at = getattr(ws, _WEB_REGISTERED_AT_ATTR, None)
+        order = getattr(ws, _WEB_REGISTRATION_ORDER_ATTR, None)
+        if order is None:
+            return
         matches = [
             record for record in self._detached_origins.values()
             if not record.successor_ws_id
             and record.expires_at > now
             and session_id in record.session_ids
             and record.user_id == user_id
-            and registered_at is not None
-            and record.registered_at is not None
-            and registered_at > record.registered_at
+            and record.registration_order is not None
+            and order > record.registration_order
         ]
         if len(matches) != 1:
             return
