@@ -103,6 +103,30 @@ design_note: null
 58. **web_proxy 的新隧道在被接受之前同样回 503，不用 1013。** 被接受之前调用 `websocket.close`，uvicorn 会按 ASGI 规范回 HTTP 403，客户端会把它当成终局（甚至清凭据），与“稍后重试”相反。改用拒绝应答（`send_denial_response`）回 503，与 Web 入口一致（12-25 检视意见；决策 56 里“隧道已接受、以 1013 关闭”的说法只适用于进行中的隧道）。既有的 1008 拒绝路径同样在 accept 之前 close，客户端拿到的同样是 403；语义上 1008 本来就是终局（客户端清凭据），403 造成的差别只有状态码，不在本 MR 里改动。
 59. **计时只在进程开始服务之后武装，关停时最先解除。** 启动阶段的第一轮不算暂停：启动超时与暂停时限同为 30 秒，第一轮失败时两条错误会同时出现且含义冲突，现在只有 `revocation.start_timeout`。`stop()` 先清 `_serving` 再取消计时、最后才停订阅：订阅停止时同步通知的最后一次暂停不会武装新计时，已在走的计时也不会在等待订阅停止的期间到期（12-25 检视意见）。
 
+### 2026-12-29 等待后台任务的完成回调
+
+补充决定 40 和[订阅规约](../specs/agentos/S_02_auth_revocation_subscription.md) 4.2f：
+`BackgroundJobs.drain` 发现登记中的任务都已结束时让出事件循环，再检查同键补跑。
+移除登记和决定补跑仍只由 `_finished` 执行。保留在途任务的等待、取消、并发上限和关闭后拒绝登记行为。
+连接关闭与 Cron 清理共用此路径；不影响记录订阅和正常请求。原因和超时栈见[故障记录](../bugfix/agentos/B_20261229_1057_revocation-job-drain.md)。
+
+Windows、Python 3.14.0、pytest 9.1.1，`c958d3aaa` 加本次变更。隔离字节码时基线和候选
+均因未修改的 `service.py:374` 在严格模式下收集失败。仅对诊断命令加
+`-W "ignore:'return' in a 'finally' block:SyntaxWarning"`，未改仓库设置：
+
+- `python -m pytest --no-cov` 运行 `tests/unit_tests/extensions/test_agentos_auth_revocation_*.py`、
+  `tests/unit_tests/channel/` 的 `test_web_revocation_gate.py`、`test_web_proxy_revocation_gate.py` 和
+  `tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py`，289 项通过，含两条新增用例。
+  其中后台任务文件和重复关闭用例独立复跑 14 项通过。回环 HTTP 不是实际 etcd。
+- 用 `runpy.run_path` 单独加载只依赖标准库的 `jobs.py`，Python 3.11.18 和 3.14.0 各在 `-Werror` 下运行 100 轮。
+  每轮 8 个键各连续提交 3 次，两名等待者同时等待，核对按序执行两遍、关闭后不再接收任务及登记表清空。
+  这不是 Python 3.11 的整包回归。反向导入守卫含测试两侧均为既有 6 处。
+
+变基到 `cbbb61efe` 后，主仓已修正上述 `service.py` 告警。同一平台和 Python 版本下隔离字节码，
+按仓库严格告警配置重跑上述 pytest 范围，290 项全部通过，无排除、无告警豁免。含测试的反向导入守卫
+与新基线相同，仍报 6 处。复用环境中的 agent-core `4b98e7482`、security-mask `ea2aea1b2`
+不同于当前锁定的 `386ec4188`、`40cc6de26`；未做全仓或真实 etcd、AgentServer 联调。
+
 ## 与设计的偏差
 
 | # | 设计 | 实际做法 | 原因与影响 |
