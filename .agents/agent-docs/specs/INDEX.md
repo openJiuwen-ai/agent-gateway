@@ -22,11 +22,13 @@ generated: true
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
 | [enterprise/config/manager_config/routers](#module-enterprise-config-manager_config-routers) |
+| [extensions](#module-extensions) |
 | [extensions/adx](#module-extensions-adx) |
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
 | [extensions_v2/handler_ops](#module-extensions_v2-handler_ops) |
 | [message_handler](#module-message_handler) |
+| [peer](#module-peer) |
 | [southbound/data](#module-southbound-data) |
 | [southbound/orchestration](#module-southbound-orchestration) |
 | [southbound/orchestration/managed](#module-southbound-orchestration-managed) |
@@ -102,6 +104,14 @@ generated: true
 |---|---|---|---|---|
 | [S_02_runtime-config-notify](enterprise/S_02_runtime-config-notify.md) | S | 企业运行时配置刷新通知规约 | mingo007 | — |
 
+<a id="module-extensions"></a>
+
+## extensions
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_01_basic_peer](peer/S_01_basic_peer.md) | S | 内置 OPA 基础通信与私有端口规约 | simonkorl28 | — |
+
 <a id="module-extensions-adx"></a>
 
 ## extensions/adx
@@ -142,6 +152,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_processing-status-dedup](message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
+
+<a id="module-peer"></a>
+
+## peer
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_01_basic_peer](peer/S_01_basic_peer.md) | S | 内置 OPA 基础通信与私有端口规约 | simonkorl28 | — |
 
 <a id="module-southbound-data"></a>
 

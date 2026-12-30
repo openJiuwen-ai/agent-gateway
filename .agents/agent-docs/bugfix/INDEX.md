@@ -24,10 +24,12 @@ generated: true
 | [cron](#module-cron) |
 | [enterprise/config/effective](#module-enterprise-config-effective) |
 | [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
+| [extensions](#module-extensions) |
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions_v2](#module-extensions_v2) |
 | [hooks](#module-hooks) |
 | [message_handler](#module-message_handler) |
+| [peer](#module-peer) |
 | [routing](#module-routing) |
 | [southbound/control](#module-southbound-control) |
 | [southbound/data](#module-southbound-data) |
@@ -132,6 +134,15 @@ generated: true
 |---|---|---|---|---|
 | [B_20261209_1710_user-plane-no-organization-admission](enterprise/user_plane_auth/B_20261209_1710_user-plane-no-organization-admission.md) | B | 不属于任何组织的用户被 Gateway 的组织归属核对拒绝 | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
 
+<a id="module-extensions"></a>
+
+## extensions
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261230_1727_peer-commit-dependencies](peer/B_20261230_1727_peer-commit-dependencies.md) | B | Peer 拆分提交缺失延迟导入依赖的修复与回归 | simonkorl28 | 无独立 D：修正现有特性的提交依赖边界并补充回归，完整版本的公开契约和生产实现保持不变。 |
+| [B_20261230_1806_pr1511-peer-foundation](peer/B_20261230_1806_pr1511-peer-foundation.md) | B | PR 1511 Peer 基础连接生命周期与信任回归修复 | simonkorl28 | 无独立 D：按现有 Peer SDK 契约修复检视确认的边界问题并补充回归，无独立新设计。 |
+
 <a id="module-extensions-agentos"></a>
 
 ## extensions/agentos
@@ -167,6 +178,15 @@ generated: true
 | [B_20261207_1444_team-pause-stream-scope](message_handler/B_20261207_1444_team-pause-stream-scope.md) | B | 团队暂停被拒或回包迟到时误撤接收流 | Yoggaboomin | 无独立 D：按任务中已确认的修复方案落实，沿用现有暂停事件与协议。 |
 | [B_20261217_0823_duplicate-processing-status](message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [B_20261220_1152_persistent-round-terminal](message_handler/B_20261220_1152_persistent-round-terminal.md) | B | 持久团队流第二轮结束状态被上一轮去重记录拦截 | wangxiaolong100 | [D-20261217-0115-processing-status-dedup](../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
+
+<a id="module-peer"></a>
+
+## peer
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261230_1727_peer-commit-dependencies](peer/B_20261230_1727_peer-commit-dependencies.md) | B | Peer 拆分提交缺失延迟导入依赖的修复与回归 | simonkorl28 | 无独立 D：修正现有特性的提交依赖边界并补充回归，完整版本的公开契约和生产实现保持不变。 |
+| [B_20261230_1806_pr1511-peer-foundation](peer/B_20261230_1806_pr1511-peer-foundation.md) | B | PR 1511 Peer 基础连接生命周期与信任回归修复 | simonkorl28 | 无独立 D：按现有 Peer SDK 契约修复检视确认的边界问题并补充回归，无独立新设计。 |
 
 <a id="module-routing"></a>
 

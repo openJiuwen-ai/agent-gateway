@@ -8,6 +8,8 @@ from agent_gateway.southbound.orchestration.mode import AgentClientModeError
 from agent_gateway.extensions.callback_compat import unregister_callback_sync
 from agent_gateway.extensions.sdk.crypto_utility import CryptoUtility
 from agent_gateway.extensions.types import ExtensionConfig
+from agent_gateway.extensions.sdk.peer import PeerBindingError, PeerPort, PeerProvider
+from agent_gateway.peer.runtime import PeerRuntime
 from agent_gateway.extensions import base_crypto
 from agent_gateway.extensions.base_crypto import CryptoProvider
 
@@ -104,6 +106,7 @@ class ExtensionRegistry:
         self._agent_server_client: AgentServerClientExtension | None = None
         self._crypto_tool: CryptoUtility | None = None
         self._third_agent: ThirdAgentExtension | None = None
+        self._peers = PeerRuntime()
         self._application_plugins: dict[str, ApplicationPluginExtension] = {}
         # provider_type → SkillSourceExtension factory (Skill Source SPI v2)
         self._skill_source_extensions: dict[str, SkillSourceExtension] = {}
@@ -178,6 +181,7 @@ class ExtensionRegistry:
             # Synchronous Python imports cannot be forcibly cancelled safely.
             await asyncio.gather(self._callback_import_task, return_exceptions=True)
         self._pending_callbacks.clear()
+        await self.close_peers()
 
     @classmethod
     def get_instance(cls) -> "ExtensionRegistry":
@@ -234,6 +238,27 @@ class ExtensionRegistry:
 
     def register_third_agent(self, extension: ThirdAgentExtension) -> None:
         self._third_agent = extension
+
+    def register_peer_provider(self, provider: PeerProvider) -> None:
+        self._peers.register(provider)
+
+    def prepare_peer_bindings(self, bindings: dict) -> None:
+        self._peers.prepare(bindings)
+
+    def bind_peer(
+        self, owner: ApplicationPluginExtension, binding: str, protocol: str, context: Any = None,
+    ) -> PeerPort:
+        """Create the configured port for its registered owner."""
+        application = owner.plugin_id
+        if self._application_plugins.get(application) is not owner:
+            raise PeerBindingError("Peer binding requires a registered application")
+        return self._peers.bind(binding, application, protocol, context)
+
+    def check_peer_bindings(self) -> None:
+        self._peers.check_bindings()
+
+    async def close_peers(self) -> None:
+        await self._peers.close()
 
     def register_application_plugin(
         self,
