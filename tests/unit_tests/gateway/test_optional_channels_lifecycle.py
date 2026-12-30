@@ -251,6 +251,171 @@ async def test_configuration_enable_unchanged_update_disable_owns_one_instance(m
         await _close(owner)
 
 
+@pytest.mark.parametrize('disable', [True, False], ids=['disable', 'replace'])
+async def test_cancelled_reload_finishes_stop_before_reusing_same_key(monkeypatch, disable):
+    from agent_gateway.application.channel_runtime import LifecycleState
+
+    instances = _telegram(monkeypatch)
+    owner, manager = _owner()
+    key = ChannelKey('telegram', 'default')
+    entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def stop():
+        entered.set()
+        await release.wait()
+        finished.set()
+
+    replacement = {'enabled': True, 'bot_token': 'second'}
+    published = {'enabled': False} if disable else replacement
+    saving = None
+    try:
+        await manager.set_conf('telegram', {'enabled': True, 'bot_token': 'first'})
+        previous = owner._runtimes[key]
+        await asyncio.wait_for(instances[0].started.wait(), 2)
+        instances[0].stop.side_effect = stop
+        saving = asyncio.create_task(manager.set_conf('telegram', published))
+        await asyncio.wait_for(entered.wait(), 2)
+        saving.cancel()
+        await asyncio.sleep(0)
+        saving.cancel()
+        await asyncio.sleep(0)
+        assert not saving.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await saving
+        assert finished.is_set()
+        instances[0].stop.assert_awaited_once()
+        assert previous.state is LifecycleState.STOPPED
+        assert manager.get_by_key(key) is None
+        assert manager.get_conf('telegram') == published
+
+        await manager.set_conf('telegram', replacement)
+        assert len(instances) == 2
+        assert manager.get_by_key(key) is instances[1]
+        await asyncio.wait_for(instances[1].started.wait(), 2)
+    finally:
+        release.set()
+        if saving is not None:
+            await asyncio.gather(saving, return_exceptions=True)
+        await _close(owner)
+
+
+async def test_retry_cancelled_replacement_applies_remaining_families_without_restarting_siblings(monkeypatch):
+    instances = _dingtalk(monkeypatch)
+    telegram = _telegram(monkeypatch)
+    owner, manager = _owner()
+    default = {'enabled': True, 'client_id': 'ordinary', 'client_secret': 'old'}
+    sibling = {'enabled': True, 'client_id': 'other', 'client_secret': 's', 'persistent_agent_id': 'p'}
+    updated = {
+        'dingtalk': {'apps': [{**default, 'client_secret': 'new'}, sibling]},
+        'telegram': {'enabled': True, 'bot_token': 'second'},
+    }
+    try:
+        await manager.set_conf('dingtalk', {'apps': [default, sibling]})
+        await asyncio.wait_for(asyncio.gather(*(ch.started.wait() for ch in instances)), 2)
+        old = manager.get_by_key(ChannelKey('dingtalk', 'default'))
+        keep = manager.get_by_key(ChannelKey('dingtalk', 'other'))
+        old.stop.side_effect = asyncio.CancelledError
+        with pytest.raises(asyncio.CancelledError):
+            await manager.set_config(updated)
+        assert not telegram
+
+        await manager.set_config(updated)
+        assert manager.get_by_key(ChannelKey('dingtalk', 'default')).config.client_secret == 'new'
+        assert manager.get_by_key(ChannelKey('dingtalk', 'other')) is keep
+        keep.stop.assert_not_awaited()
+        assert len(telegram) == 1
+        assert manager.get_by_key(ChannelKey('telegram', 'default')) is telegram[0]
+    finally:
+        await _close(owner)
+
+
+async def test_cancel_during_start_task_exit_still_joins_before_stop():
+    from agent_gateway.application.channel_runtime import ChannelSpec, constant_factory
+
+    owner, manager = _owner()
+    key = ChannelKey('telegram', 'default')
+    started, exiting, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    events = []
+
+    async def start():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            exiting.set()
+            await release.wait()
+            events.append('exited')
+
+    channel = SimpleNamespace(
+        channel_id='telegram', on_message=Mock(), start=start,
+        stop=AsyncMock(side_effect=lambda: events.append('stopped')),
+    )
+    await owner.mount_runtime(ChannelSpec(key, {}, constant_factory(channel)))
+    await asyncio.wait_for(started.wait(), 2)
+    stopping = asyncio.create_task(owner.unmount_runtime(key))
+    try:
+        await asyncio.wait_for(exiting.wait(), 2)
+        stopping.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await stopping
+        assert events == ['exited', 'stopped']
+        assert manager.get_by_key(key) is None
+    finally:
+        release.set()
+        await asyncio.gather(stopping, return_exceptions=True)
+        await _close(owner)
+
+
+@pytest.mark.parametrize('replace', [False, True])
+async def test_cancelled_stop_hook_releases_only_its_own_registration(replace):
+    from agent_gateway.application.channel_runtime import ChannelSpec, LifecycleState, constant_factory
+
+    owner, manager = _owner()
+    key = ChannelKey('telegram', 'default')
+    old = SimpleNamespace(channel_id='telegram', on_message=Mock())
+    replacement = SimpleNamespace(channel_id='telegram')
+    cleanup = Mock()
+    owner._runtime_cleanup_hooks['telegram'] = cleanup
+
+    async def stop(rt):
+        if replace:
+            manager.unregister_channel(key)
+            manager.register_external_channel(key, replacement)
+        raise asyncio.CancelledError
+
+    rt = await owner.mount_runtime(ChannelSpec(
+        key, {}, constant_factory(old), on_start=AsyncMock(), on_stop=stop,
+    ))
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await owner.unmount_runtime(key)
+        await owner.unmount_runtime(key)
+        assert manager.get_by_key(key) is (replacement if replace else None)
+        assert rt.state is LifecycleState.STOPPED
+        cleanup.assert_called_once_with(rt)
+    finally:
+        await _close(owner)
+
+
+async def test_unmount_cancels_queued_start_before_yielding():
+    from agent_gateway.application.channel_runtime import ChannelSpec, constant_factory
+
+    owner, manager = _owner()
+    key = ChannelKey('telegram', 'default')
+    channel = SimpleNamespace(channel_id='telegram', on_message=Mock(), start=AsyncMock(), stop=AsyncMock())
+    try:
+        await owner.mount_runtime(ChannelSpec(key, {}, constant_factory(channel)))
+        await owner.unmount_runtime(key)
+        channel.start.assert_not_awaited()
+        channel.stop.assert_awaited_once()
+        assert manager.get_by_key(key) is None
+    finally:
+        await _close(owner)
+
+
 async def test_failed_channel_save_does_not_drop_another_active_channel(monkeypatch):
     from agent_gateway.application import optional_channels
 
@@ -516,6 +681,8 @@ async def test_retry_failure_resets_then_backs_off_until_success(monkeypatch):
 
 
 async def test_shutdown_cancels_configuration_and_joins_background_stop(monkeypatch):
+    from agent_gateway.application.channel_runtime import ChannelSpec, constant_factory
+
     owner, manager = _owner()
     task = owner.schedule_initial_configuration()
     owner._schedule_channel_config_retry('example', {'enabled': True}, expected_revision=0)
@@ -529,10 +696,12 @@ async def test_shutdown_cancels_configuration_and_joins_background_stop(monkeypa
         finally:
             finished.set()
 
-    channel_task = asyncio.create_task(run())
+    key = ChannelKey('temporary', 'default')
+    channel = SimpleNamespace(channel_id='temporary', on_message=Mock(), start=run, stop=AsyncMock())
+    await owner.mount_runtime(ChannelSpec(key, {}, constant_factory(channel)))
     await started.wait()
-    channel = SimpleNamespace(channel_id='temporary', stop=AsyncMock())
-    await owner._stop_channel(channel, channel_task, 'temporary', background_wait=True)
+    await owner.unmount_runtime(key, background_wait=True)
+    assert manager.get_by_key(key) is None
     await owner.stop_configuration()
     await owner.stop_a2a()
     await owner.stop_channels()
@@ -837,16 +1006,13 @@ async def test_a2a_stop_uses_graceful_wait_without_timeout(monkeypatch):
     monkeypatch.setenv('A2A_SERVER_PORT', '0')
     owner, manager = _owner()
     captured = {}
-    original = owner._stop_channel
+    original = owner._finish_channel_stop
 
-    async def spy(channel, task, channel_name, background_wait=False, *, unregister=True, stop_timeout=10.0):
+    async def spy(channel, task, channel_name, background_wait=False, *, stop_timeout=10.0):
         captured['stop_timeout'] = stop_timeout
-        await original(
-            channel, task, channel_name, background_wait,
-            unregister=unregister, stop_timeout=stop_timeout,
-        )
+        await original(channel, task, channel_name, background_wait, stop_timeout=stop_timeout)
 
-    monkeypatch.setattr(owner, '_stop_channel', spy)
+    monkeypatch.setattr(owner, '_finish_channel_stop', spy)
     owner.start_a2a()
     await asyncio.wait_for(instances[0].started.wait(), timeout=1)
     stop_task = asyncio.create_task(owner.stop_a2a())
@@ -1257,6 +1423,44 @@ async def test_force_restart_pending_rebuilds_unchanged_config(monkeypatch):
         assert len(instances) == 2
         instances[0].stop.assert_awaited_once()
         await instances[1].started.wait()
+    finally:
+        await _close(owner)
+
+
+async def test_cancelled_apply_retries_only_outstanding_unsuperseded_restarts(monkeypatch):
+    owner, manager = _owner()
+    applied = AsyncMock()
+    pending = AsyncMock()
+    superseded = AsyncMock()
+
+    async def interrupt(*, force):
+        await manager.set_conf('web_proxy', {'enabled': False})
+        raise asyncio.CancelledError
+
+    async def save_other_family(*, force):
+        await manager.set_conf('slack', {'enabled': False})
+
+    monkeypatch.setitem(owner._family_appliers, 'dingtalk', applied)
+    monkeypatch.setitem(owner._family_appliers, 'telegram', interrupt)
+    monkeypatch.setitem(owner._family_appliers, 'discord', pending)
+    monkeypatch.setitem(owner._family_appliers, 'web_proxy', superseded)
+    for family in ('dingtalk', 'discord', 'web_proxy'):
+        manager.mark_channel_restart_pending(family)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await manager.set_config({'telegram': {'enabled': False}, 'web_proxy': {'enabled': True}})
+        monkeypatch.setitem(owner._family_appliers, 'telegram', AsyncMock(side_effect=RuntimeError('retry failed')))
+        with pytest.raises(RuntimeError, match='retry failed'):
+            await manager.set_config({'telegram': {'enabled': False}, 'web_proxy': {'enabled': False}})
+        retry = AsyncMock(side_effect=save_other_family)
+        monkeypatch.setitem(owner._family_appliers, 'telegram', retry)
+        await manager.set_conf('telegram', {'enabled': False})
+        await manager.set_conf('telegram', {'enabled': False})
+        applied.assert_awaited_once_with(force=True)
+        retry.assert_awaited_once_with(force=False)
+        pending.assert_awaited_once_with(force=True)
+        superseded.assert_awaited_once_with(force=False)
+        assert manager.get_conf('web_proxy') == {'enabled': False}
     finally:
         await _close(owner)
 

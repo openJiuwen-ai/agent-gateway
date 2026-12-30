@@ -16,6 +16,7 @@ from typing import Any
 
 from agent_gateway.startup.deployment_profile import DeploymentProfile
 
+from agent_gateway.application._shutdown import run_shutdown
 from agent_gateway.application.channel_runtime import (
     ChannelRuntime,
     ChannelSpec,
@@ -516,6 +517,7 @@ class OptionalChannels:
             ChannelType.SSH.value: self._cleanup_runtime_ssh,
         }
         self._last_channels_conf: dict = {}
+        self._interrupted_families: set[str] = set()
 
     def install(self) -> None:
         """Install at the original single-host configuration callback boundary."""
@@ -618,13 +620,12 @@ class OptionalChannels:
             return False
         return old_channel_conf != new_channel_conf
 
-    async def _stop_channel(
+    async def _finish_channel_stop(
         self, channel, task, channel_name: str, background_wait: bool = False, *,
-        unregister: bool = True,
         stop_timeout: float | None = _DEFAULT_CHANNEL_STOP_TIMEOUT_SECONDS,
     ) -> None:
+        """Join an already cancelled start task and stop the channel itself."""
         if task is not None:
-            task.cancel()
             if background_wait:
 
                 async def wait_cancel():
@@ -666,8 +667,6 @@ class OptionalChannels:
                 logger.warning("[App] timeout while stopping %sChannel", channel_name.capitalize())
             except Exception as e:  # noqa: BLE001
                 logger.warning("[App] failed to stop previous %sChannel: %s", channel_name.capitalize(), e)
-            if unregister:
-                self._channel_manager.unregister_channel(channel.channel_id)
 
     # ---- 统一生命周期：按 ChannelKey 建运行记录 + diff/reconcile ----
 
@@ -763,7 +762,7 @@ class OptionalChannels:
                 find = getattr(self._channel_manager, "get_by_key", None)
                 if callable(find) and find(key) is channel:
                     adapter.unregister(self._channel_manager, key)
-                await self._stop_channel(channel, None, key.channel_id, unregister=False)
+                await self._finish_channel_stop(channel, None, key.channel_id)
                 if self._runtimes.get(key) is rt:
                     self._runtimes.pop(key, None)
                 self._cleanup_runtime(rt)
@@ -829,6 +828,20 @@ class OptionalChannels:
         if rt is None:
             return
         rt.state = LifecycleState.STOPPING
+        # Cancel before scheduling the drain: a queued start must not run after unmount.
+        if rt.on_stop is None and rt.start_task is not None:
+            rt.start_task.cancel()
+        try:
+            await run_shutdown((
+                ("channel listener", lambda: self._stop_listener(rt, background_wait)),
+                ("channel registration", lambda: self._unregister_runtime(rt)),
+                ("channel resources", lambda: self._cleanup_runtime(rt)),
+            ))
+        finally:
+            rt.state = LifecycleState.STOPPED
+
+    async def _stop_listener(self, rt: ChannelRuntime, background_wait: bool | None) -> None:
+        key = rt.key
         if rt.on_stop is not None:
             try:
                 await rt.on_stop(rt)
@@ -838,12 +851,14 @@ class OptionalChannels:
             if background_wait is None:
                 background_wait = resolve_family(key.channel_id) in _BACKGROUND_STOP_FAMILIES
             mount = rt.descriptor.mount if rt.descriptor is not None else DEFAULT_CHANNEL_MOUNT
-            await self._stop_channel(
+            await self._finish_channel_stop(
                 rt.channel, rt.start_task, key.channel_id,
                 background_wait=background_wait,
-                unregister=False,
                 stop_timeout=mount.stop_timeout_sec,
             )
+
+    def _unregister_runtime(self, rt: ChannelRuntime) -> None:
+        key = rt.key
         if rt.channel is not None:
             # 仅注销仍由该实例占用的精确键：启动任务被取消或冲突跳过时，不得误删同键其它实例。
             find = getattr(self._channel_manager, "get_by_key", None)
@@ -852,8 +867,6 @@ class OptionalChannels:
                     rt.adapter.unregister(self._channel_manager, key)
                 else:
                     self._channel_manager.unregister_channel(key)
-        self._cleanup_runtime(rt)
-        rt.state = LifecycleState.STOPPED
 
     async def _stop_family_runtimes(self, family: str, *, background_wait: bool | None = None) -> None:
         """停止并移除一族运行记录；background_wait=None 时按目录停止声明选择。"""
@@ -1207,11 +1220,29 @@ class OptionalChannels:
     async def _apply_channel_config(self, conf: dict) -> None:
         _normalize_channel_conf_in_place(conf)
         restart_pending = self._channel_manager.pop_channel_restart_pending()
-        changed_channels = self._collect_changed_channels(conf, restart_pending)
+        # Claim retries before awaiting: an unrelated save must not join this callback's work.
+        retries = self._interrupted_families
+        remaining = retries.union(self._collect_changed_channels(conf, restart_pending))
+        self._interrupted_families = set()
         self._last_channels_conf = dict(conf or {})
-        for family, applier in self._family_appliers.items():
-            if family in changed_channels:
+        try:
+            for family, applier in self._family_appliers.items():
+                if family not in remaining:
+                    continue
                 await applier(force=family in restart_pending)
+                remaining.remove(family)
+        except (asyncio.CancelledError, Exception) as exc:
+            # Cancellation keeps the published snapshot. On rollback, only restore outstanding requests.
+            if not isinstance(exc, asyncio.CancelledError):
+                remaining.intersection_update(retries | restart_pending)
+            for family in remaining:
+                if self._last_channels_conf.get(family) != conf.get(family):
+                    continue
+                if family in restart_pending:
+                    self._channel_manager.mark_channel_restart_pending(family)
+                else:
+                    self._interrupted_families.add(family)
+            raise
         self._schedule_agent_prewarm_sync(
             "agent-prewarm-sync-after-channel-change",
             delay_seconds=1.0,
@@ -1457,7 +1488,7 @@ class OptionalChannels:
         if key not in self._runtimes:
             # 启动任务尚未接管实例即被取消：直接停止未登记实例，避免泄漏。
             if channel is not None:
-                await self._stop_channel(channel, None, key.channel_id, unregister=False)
+                await self._finish_channel_stop(channel, None, key.channel_id)
             return
         await self._stop_runtime(key)
 
