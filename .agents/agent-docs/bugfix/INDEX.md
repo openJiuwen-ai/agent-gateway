@@ -327,6 +327,7 @@ generated: true
 | [B_20261226_1931_websocket-push-task-owner](southbound/B_20261226_1931_websocket-push-task-owner.md) | B | WebSocket 退订时遗漏同轮推送任务 | mingo007 | 无独立 D：按现有 WebSocket 连接规约修复推送任务收尾，不改变接口、线协议或排序键。 |
 | [B_20261226_1941_http-sse-cancellation-owner](southbound/B_20261226_1941_http-sse-cancellation-owner.md) | B | HTTP 流重试后旧清理任务提前解除迟到帧过滤 | mingo007 | 无独立 D：仅修正 HTTP 连接内取消标记与到期清理的归属，沿用原有重试条件、两秒窗口和帧格式。 |
 | [B_20261228_2050_websocket-cancel-expiry](southbound/B_20261228_2050_websocket-cancel-expiry.md) | B | WebSocket 连续超时后旧清理任务误删下一轮取消标记 | mingo007 | 无独立 D：恢复连接内已有的两秒迟到帧过滤，不改变请求 ID 复用策略。 |
+| [B_20261230_1201_southbound-pool-retirement](southbound/B_20261230_1201_southbound-pool-retirement.md) | B | 南向断开等待者取消后再次停机漏关连接 | mingo007 | [D-20261230-1155-southbound-pool-retirement](../designs/active/D-20261230-1155-southbound-pool-retirement/design.md) |
 
 <a id="module-southbound-orchestration"></a>
 

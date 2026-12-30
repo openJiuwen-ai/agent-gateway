@@ -34,6 +34,7 @@ generated: true
 | [routing](#module-routing) |
 | [runtime/cron](#module-runtime-cron) |
 | [southbound](#module-southbound) |
+| [southbound/data](#module-southbound-data) |
 | [southbound/orchestration](#module-southbound-orchestration) |
 | [southbound/orchestration/managed](#module-southbound-orchestration-managed) |
 | [storage_assembly](#module-storage_assembly) |
@@ -263,6 +264,16 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261210-0927-gateway-forwarding-perf](active/D-20261210-0927-gateway-forwarding-perf/design.md) | Gateway 转发性能基线设计 | in-development | Yoggaboomin | tooling | 2026-12-10 |
+
+<a id="module-southbound-data"></a>
+
+## southbound/data
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261230-1155-southbound-pool-retirement](active/D-20261230-1155-southbound-pool-retirement/design.md) | 南向连接池在等待者取消后继续释放连接的设计方案 | in-development | mingo007 | protocol | 2026-12-30 |
 
 <a id="module-southbound-orchestration"></a>
 

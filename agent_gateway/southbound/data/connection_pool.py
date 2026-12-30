@@ -5,11 +5,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Awaitable, Callable, Generic, TypeVar
 
 from agent_gateway.southbound.contracts import ConnectionTarget
 
+logger = logging.getLogger(__name__)
 C = TypeVar("C")
+_Retirement = asyncio.Future[list[BaseException | None]]
 
 
 class ConnectionPool(Generic[C]):
@@ -26,13 +29,22 @@ class ConnectionPool(Generic[C]):
         self._entries: dict[ConnectionTarget, asyncio.Task[C]] = {}
         self._running = False
         self._closing = asyncio.Lock()
+        self._retiring: _Retirement | None = None
+
+    async def _wait_for_retirement(self) -> None:
+        # A cancelled owner released the lock, but the static transport reuses
+        # the same connection object. Its previous disconnect must finish first.
+        if self._retiring is not None:
+            await asyncio.shield(self._retiring)
 
     async def start(self) -> None:
         async with self._closing:
+            await self._wait_for_retirement()
             self._running = True
 
     async def get(self, target: ConnectionTarget) -> C:
         async with self._closing:
+            await self._wait_for_retirement()
             if not self._running:
                 raise RuntimeError("transport is not started")
             task = self._entries.get(target)
@@ -73,17 +85,35 @@ class ConnectionPool(Generic[C]):
 
     async def disconnect(self, target: ConnectionTarget) -> None:
         async with self._closing:
+            await self._wait_for_retirement()
             task = self._entries.pop(target, None)
             if task is not None:
-                await self._dispose(task)
+                await self._retire([task])
 
     async def close(self) -> None:
         async with self._closing:
+            await self._wait_for_retirement()
             self._running = False
             tasks = list(self._entries.values())
             self._entries.clear()
-            results = await asyncio.gather(*(self._dispose(task) for task in tasks),
-                                           return_exceptions=True)
-            for result in results:
-                if isinstance(result, BaseException):
-                    raise result
+            if tasks:
+                await self._retire(tasks)
+
+    async def _retire(self, tasks: list[asyncio.Task[C]]) -> None:
+        batch = asyncio.gather(*(self._dispose(task) for task in tasks), return_exceptions=True)
+        try:
+            results = await asyncio.shield(batch)
+        except asyncio.CancelledError:
+            self._retiring = batch
+            batch.add_done_callback(self._retired)
+            raise
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+
+    def _retired(self, batch: _Retirement) -> None:
+        if self._retiring is batch:
+            self._retiring = None
+        for result in batch.result():
+            if isinstance(result, BaseException):
+                logger.warning("Connection cleanup failed after waiter cancellation (%s)", type(result).__name__)
