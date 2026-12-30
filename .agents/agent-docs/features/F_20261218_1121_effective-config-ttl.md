@@ -9,6 +9,7 @@ modules:
 files:
   - agent_gateway/enterprise/config/effective/loader.py
   - tests/unit_tests/enterprise/test_effective_config_cache.py
+  - tests/unit_tests/enterprise/test_effective_config_lock_release.py
 designs: []
 design_note: 单模块内部重构，沿用已有 TTL、并发查询与失效语义。
 ---
@@ -41,3 +42,11 @@ design_note: 单模块内部重构，沿用已有 TTL、并发查询与失效语
   和 `tests/unit_tests/gateway/test_app_web_handlers.py`，320 项通过。
 - 通过实际配置加载入口和模拟数据库验证 TTL 边界、批量读取顺序、并发查询和刷新期间的旧值回填。
   未连接真实企业数据库。若引入可变 TTL 或命中续期，需重新验证按写入顺序清理的前提。
+
+## 2026-12-30：零 TTL 边界回归
+
+基于 `2616fd3d5`，Refs #121。按键锁测试沿用本模块的局部可控时钟做法，明确区分
+写入当刻与过期之后。保留真实加载、锁释放和清理，不调整生产 TTL 或事件循环时钟。
+Windows Python 3.11.18 运行 `python -m pytest --no-cov tests/unit_tests/enterprise`，
+873 项通过；Python 3.14.0 运行上述两个缓存测试文件，10 项通过。依赖守卫对照基线新增 0 处。
+未跑全仓或连接真实企业数据库。复现与断言见[按键锁故障记录](../bugfix/enterprise/B_20261219_1710_effective-config-lock-release.md)。

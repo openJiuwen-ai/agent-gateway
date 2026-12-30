@@ -43,3 +43,13 @@ Windows、Python 3.14.0、agent-core `c08d6f8a`。新增的 4 个用例在基线
 改动后执行 `python -m pytest --no-cov`：`tests/unit_tests/enterprise` 共
 622 项通过，`tests/unit_tests/gateway/test_cron_model_validation.py` 共
 21 项通过。未连接真实数据库。
+
+## 2026-12-30：过期用例依赖真实时钟前进
+
+`2616fd3d5` 上 Windows Python 3.11.18 的全量和定向 UT 均在
+`test_purge_expired_releases_locks_without_entries` 看到 `row-1` 未删除。
+写入和清理可能读到相同的单调时间。年龄等于 TTL 时条目仍有效，即使 TTL 为零；
+锁则随最后一个使用者退出而释放，与清理时间无关。
+
+仅替换 `loader.time`，写入当刻清理后检查条目仍在且锁表为空，推进一秒再清理并检查两者都为空。
+不靠真实等待跨刻度，也不放宽清理断言或改变过期比较。结果见[缓存实施记录](../../features/F_20261218_1121_effective-config-ttl.md)。
