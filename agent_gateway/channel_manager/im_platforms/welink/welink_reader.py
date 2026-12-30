@@ -6,15 +6,14 @@ import asyncio
 import hashlib
 import json
 import logging
-import os
 import time
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 
 from .facts import welink_connection_key
+from .welink_checkpoint import write_checkpoint
 from .welink_cli import WelinkCli
 from .welink_messages import WelinkHistoryMessage, WelinkMedia, parse_auth_status, select_new_messages
 from .welink_poller import CursorStore, WelinkPoller
@@ -53,24 +52,6 @@ async def refresh_reader_auth(cli: WelinkCli, account: str, last_success: float)
 
 def read_checkpoint(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
-
-
-def write_checkpoint(path: Path, value: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    staged = None
-    try:
-        with NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False,
-        ) as stream:
-            staged = Path(stream.name)
-            json.dump(value, stream, ensure_ascii=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        staged.replace(path)
-    except BaseException:
-        if staged is not None:
-            staged.unlink(missing_ok=True)
-        raise
 
 
 class WelinkReader:

@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Protocol
 
+from agent_gateway.channel_manager.im_platforms.welink.welink_checkpoint import write_checkpoint
 from agent_gateway.channel_manager.im_platforms.welink.welink_messages import (
     WelinkHistoryMessage,
     parse_cli_json,
@@ -69,14 +70,9 @@ class CursorStore:
         return value or None
 
     def set(self, group_id: str, message_id: str) -> None:
-        self._data[group_id] = message_id
-        self._write()
-
-    def _write(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self._path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(self._data, ensure_ascii=False), encoding="utf-8")
-        temporary.replace(self._path)
+        updated = {**self._data, group_id: message_id}
+        write_checkpoint(self._path, updated, sync=False)
+        self._data = updated
 
 
 class MembershipStore:
@@ -107,11 +103,10 @@ class MembershipStore:
         return float(value) if isinstance(value, (int, float)) else 0.0
 
     def set(self, group_id: str, *, shared: bool, assistants: set[str]) -> None:
-        self._data[group_id] = {"shared": bool(shared), "assistants": sorted(assistants), "checked_at": time.time()}
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self._path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(self._data, ensure_ascii=False), encoding="utf-8")
-        temporary.replace(self._path)
+        record = {"shared": bool(shared), "assistants": sorted(assistants), "checked_at": time.time()}
+        updated = {**self._data, group_id: record}
+        write_checkpoint(self._path, updated, sync=False)
+        self._data = updated
 
 
 class WelinkPoller:
