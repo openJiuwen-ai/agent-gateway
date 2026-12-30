@@ -39,6 +39,7 @@ generated: true
 | [extensions_v2](#module-extensions_v2) |
 | [extensions_v2/management](#module-extensions_v2-management) |
 | [extensions_v2/webui](#module-extensions_v2-webui) |
+| [gateway_lock.py](#module-gateway_lock-py) |
 | [hooks](#module-hooks) |
 | [message_handler](#module-message_handler) |
 | [resources](#module-resources) |
@@ -311,6 +312,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261229_2208_upload-preparation-owner](extensions_v2/B_20261229_2208_upload-preparation-owner.md) | B | 上传准备与后台撤销重复删除同一目录 | mingo007 | 无独立 D：落实 S_10 第 6 节既有错误码、并发限额与目录清理职责，单模块修复。 |
+
+<a id="module-gateway_lock-py"></a>
+
+## gateway_lock.py
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261230_2023_windows-holder-probe](startup/B_20261230_2023_windows-holder-probe.md) | B | Windows 进程查询失败时漏报存活的工作区锁持有者 | mingo007 | 无独立 D：仅修复 Windows 上已有持锁诊断的进程检查，系统锁与标记契约不变。 |
 
 <a id="module-hooks"></a>
 
