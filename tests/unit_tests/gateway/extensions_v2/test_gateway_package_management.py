@@ -654,6 +654,72 @@ async def test_startup_conflict_disables_the_selected_newest_version(tmp_path):
         await runtime.shutdown()
 
 
+@pytest.mark.parametrize("direct_close", [False, True])
+async def test_stopping_conflict_retry_keeps_staged_work_for_restart(tmp_path, direct_close):
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    try:
+        archive = _package_zip(tmp_path, requires={"host": ">=99.0.0"})
+        assert await manager.install([archive]) == []
+        staged = manager._diagnostics.candidates("gateway")
+        manager._diagnostics.set_pending_enable("gateway", "demo.other", "0.1.0")
+        pending = manager._diagnostics.pending_enables()
+        retry = manager._conflict_retry_task
+        assert staged and retry is not None
+
+        if direct_close:
+            await manager.close()
+        else:
+            await manager.begin_shutdown()
+        assert retry.cancelled()
+        manager._start_conflict_retry()
+        assert manager._conflict_retry_task is None
+        assert manager._diagnostics.candidates("gateway") == staged
+        assert manager._diagnostics.pending_enables() == pending
+        assert all(root.is_dir() for _, root in staged)
+    finally:
+        await manager.close()
+        await runtime.shutdown()
+
+
+async def test_runtime_keeps_handlers_until_conflict_retry_cleanup_finishes(tmp_path, monkeypatch):
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    runtime._management = manager
+    entered, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    closing = []
+
+    async def retry():
+        async with manager._lock:
+            entered.set()
+            try:
+                await release.wait()
+            finally:
+                cancelling.set()
+                await release.wait()
+
+    try:
+        assert (await manager.install([_package_zip(tmp_path)]))[0].status == "SUCCESS"
+        monkeypatch.setattr(manager, "_retry_conflicts", retry)
+        manager._start_conflict_retry()
+        await asyncio.wait_for(entered.wait(), 2)
+        closing.append(asyncio.create_task(runtime.shutdown()))
+        await asyncio.wait_for(cancelling.wait(), 2)
+        closing.append(asyncio.create_task(manager.begin_shutdown()))
+        await asyncio.sleep(0)
+        assert not any(task.done() for task in closing)
+        assert manager._conflict_retry_task.cancelling() == 1
+        assert runtime.user_handler_count == 1
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*closing), 2)
+        assert runtime.user_handler_count == 0
+        assert manager._conflict_retry_task is None
+    finally:
+        release.set()
+        await asyncio.gather(*closing, return_exceptions=True)
+        await runtime.shutdown()
+
+
 async def test_cancelled_conflict_replay_preserves_staged_candidate(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock
 

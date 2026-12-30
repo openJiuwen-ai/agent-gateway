@@ -308,8 +308,21 @@ class GatewayPackageManager:
         return issues
 
     def _start_conflict_retry(self) -> None:
+        if self._stopping:
+            return
         if self._conflict_retry_task is None or self._conflict_retry_task.done():
             self._conflict_retry_task = asyncio.create_task(self._retry_conflicts())
+
+    async def _stop_conflict_retry(self) -> None:
+        """Drain recovery while its report and runtime handlers are still available."""
+        task = self._conflict_retry_task
+        if not self._stopping:
+            self._stopping = True
+            if task is not None:
+                task.cancel()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+            self._conflict_retry_task = None
 
     async def _retry_conflicts(self) -> None:
         delay = 1
@@ -488,21 +501,17 @@ class GatewayPackageManager:
         return True
 
     async def begin_shutdown(self) -> None:
-        """Reject new operations before the runtime releases handlers."""
+        """Stop conflict recovery before the runtime releases handlers."""
 
-        if self._stopping:
-            return
-        self._stopping = True
-        if self._report is not None:
-            await self._report.mark_stopping()
+        report = None if self._stopping else self._report
+        await self._stop_conflict_retry()
+        if report is not None:
+            await report.mark_stopping()
 
     async def close(self) -> None:
         """Release the process lock held by the shared report."""
 
-        if self._conflict_retry_task is not None:
-            self._conflict_retry_task.cancel()
-            await asyncio.gather(self._conflict_retry_task, return_exceptions=True)
-            self._conflict_retry_task = None
+        await self._stop_conflict_retry()
         if self._report is None:
             return
         await self._report.close()
