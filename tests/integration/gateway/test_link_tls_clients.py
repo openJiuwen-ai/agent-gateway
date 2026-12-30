@@ -242,7 +242,8 @@ async def test_registry_and_auth_clients_present_gateway_certificate(
         assert result.success and result.user_id == "alice"
     finally:
         await registry.close()
-        await auth._auth_client.aclose()
+        await auth.aclose()
+    assert auth._auth_client.is_closed
 
 
 def _adx_config(monkeypatch: pytest.MonkeyPatch, ingress_url: str, workspace_root: Path, **overrides):

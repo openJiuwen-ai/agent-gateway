@@ -48,6 +48,7 @@ generated: true
 | [extensions](#module-extensions) |
 | [extensions/adx](#module-extensions-adx) |
 | [extensions/agentos](#module-extensions-agentos) |
+| [extensions/agentos/agentos_router](#module-extensions-agentos-agentos_router) |
 | [extensions/redis](#module-extensions-redis) |
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
 | [extensions/sdk](#module-extensions-sdk) |
@@ -547,6 +548,16 @@ generated: true
 | [S_01_workspace_placement](specs/agentos/S_01_workspace_placement.md) | S | 一体机 workspace 归属规约 | Yoggaboomin | — |
 | [S_02_adx-managed-client](specs/southbound/S_02_adx-managed-client.md) | S | 一体机 ADX 托管客户端规约 | zhuyutong | — |
 | [S_02_auth_revocation_subscription](specs/agentos/S_02_auth_revocation_subscription.md) | S | AgentOS 账户吊销订阅规约 | yechenzhen | — |
+
+<a id="module-extensions-agentos-agentos_router"></a>
+
+## extensions/agentos/agentos_router
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [D-20261230-1236-agentos-iam-transport-close](designs/active/D-20261230-1236-agentos-iam-transport-close/design.md) | D | AgentOS 认证器接入托管客户端关停 | mingo007 | — |
+| [F_20261230_1242_agentos-iam-transport-close](features/F_20261230_1242_agentos-iam-transport-close.md) | F | AgentOS 认证器随托管客户端释放 IAM 连接 | mingo007 | [D-20261230-1236-agentos-iam-transport-close](designs/active/D-20261230-1236-agentos-iam-transport-close/design.md) |
+| [B_20261230_1242_agentos-iam-transport-close](bugfix/agentos/B_20261230_1242_agentos-iam-transport-close.md) | B | AgentOS 扩展正常关停遗留 IAM 长连接 | mingo007 | [D-20261230-1236-agentos-iam-transport-close](designs/active/D-20261230-1236-agentos-iam-transport-close/design.md) |
 
 <a id="module-extensions-redis"></a>
 

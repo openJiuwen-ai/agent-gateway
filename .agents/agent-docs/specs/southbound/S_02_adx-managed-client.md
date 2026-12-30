@@ -8,6 +8,7 @@ modules: [extensions/adx, extensions/agentos, southbound/orchestration, southbou
 files:
   - agent_gateway/application/channel_mount.py
   - agent_gateway/extensions/adx/router_client.py
+  - agent_gateway/extensions/agentos/agentos_router/agentos_authenticator.py
   - agent_gateway/extensions/agentos/agentos_router/router_client.py
   - agent_gateway/southbound/orchestration/route_policy.py
   - agent_gateway/southbound/orchestration/managed/client.py
@@ -18,7 +19,7 @@ files:
 
 # 一体机 ADX 托管客户端规约
 
-修订于 2026-12-29。适用于 `agentos_router` 扩展装配的 ADX 客户端。见[客户端合并](../../features/F_20261221_1037_adx-managed-client.md)、[托管连接解耦](../../features/F_20261223_1552_adx-websocket-connection.md)和[渠道边界设计](../../designs/active/D-20261225-1045-managed-router-channel-boundary/design.md)。
+修订于 2026-12-30。适用于 `agentos_router` 扩展装配的 ADX 客户端。见[客户端合并](../../features/F_20261221_1037_adx-managed-client.md)、[托管连接解耦](../../features/F_20261223_1552_adx-websocket-connection.md)、[渠道边界设计](../../designs/active/D-20261225-1045-managed-router-channel-boundary/design.md)和[IAM 资源释放](../../features/F_20261230_1242_agentos-iam-transport-close.md)。
 
 ## 装配与职责
 
@@ -45,6 +46,7 @@ files:
 
 ## 请求与资源边界
 
+- 启用 IAM 时，`AgentOSAuthenticator` 持有校验和刷新共用的 HTTP 客户端。普通 `disconnect` 不关闭认证器；最终 `shutdown` 通过可选的 `aclose` 释放它，首次连接前也适用。关闭不等同于禁用鉴权：有效格式的非空令牌校验返回 `IAM_UNAVAILABLE`，刷新返回 `None`，退避结束后不再发起请求。见[故障记录](../../bugfix/agentos/B_20261230_1242_agentos-iam-transport-close.md)。
 - 普通单次和流式请求各进入一次 `gateway.southbound_dispatch`。ADX 单次健康检查在客户端本地响应，关闭状态返回 `ADX_ROUTER_CLOSED` 错误。健康检查不进入业务分发，不激活用户实例。
 - `ManagedAgentClient` 持有的 `ManagedRouter` 与客户端共享同一 `AgentManager`。允许创建实例的请求保留创建回调、会话键和追踪标识。信封中的实例类型优先取 `params`，缺省时取 `channel_context`，沿用 `AgentRuntime` 的归一规则。
 - `ManagedRouter` 显式继承 `RoutePolicy[ManagedRouteRequest, AgentRuntime]`。普通单次和流式入口直接使用 `async with self._instance_router.resolve(request) as runtime`。Router 以 `acquire=True` 取得实例，准备成功后交给客户端。单次响应返回、流结束、提前关闭、出错或取消时，Router 按实例键和 `expected_agent_id` 归还一次引用，同键新实例不受影响。
@@ -56,6 +58,7 @@ files:
 
 ## 验证入口
 
+- IAM 生命周期与双向 TLS 见 `tests/unit_tests/gateway/test_adx_gateway_identity.py` 和 `tests/integration/gateway/test_link_tls_clients.py`。
 - 装配、文件挂载与健康检查见 `tests/unit_tests/extensions/test_adx_router.py`、`test_adx_control_files.py`。
 - 连接复用、推送、断线、预处理和渠道同步见 `tests/unit_tests/extensions/test_adx_router_network.py`、`test_agentos_router.py` 和 `tests/unit_tests/gateway/test_channel_sync.py`。
 - 分发与资源查询见 `tests/unit_tests/gateway/test_business_southbound_dispatch.py`、`extensions_v2/test_resource_queries.py`。
