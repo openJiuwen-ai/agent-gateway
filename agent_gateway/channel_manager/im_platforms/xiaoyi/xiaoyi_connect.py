@@ -16,6 +16,7 @@ import re
 import ssl
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional
 from urllib.parse import urlparse
@@ -495,16 +496,16 @@ class XiaoyiChannel(BaseChannel):
         # 注销全局实例
         _unregister_xiaoyi_channel(self)
         logger.info("XiaoyiChannel 已注销")
-        # Cancel all heartbeat tasks
-        for url_key in list(self._heartbeat_tasks.keys()):
-            if self._heartbeat_tasks[url_key]:
-                self._heartbeat_tasks[url_key].cancel()
-                self._heartbeat_tasks[url_key] = None
-        # Cancel all connection tasks
-        for url_key in list(self._connect_tasks.keys()):
-            if self._connect_tasks[url_key]:
-                self._connect_tasks[url_key].cancel()
-                self._connect_tasks[url_key] = None
+        # 先撤销本轮登记。网络关闭可能挂起，此后只操作旧连接。
+        connections = self._ws_connections
+        self._ws_connections = {}
+        self._send_locks.clear()
+        for task in self._heartbeat_tasks.values():
+            task.cancel()
+        self._heartbeat_tasks.clear()
+        for task in self._connect_tasks.values():
+            task.cancel()
+        self._connect_tasks.clear()
         # Cancel all session heartbeat tasks
         for session_id in list(self._session_heartbeat_tasks.keys()):
             if self._session_heartbeat_tasks[session_id]:
@@ -520,20 +521,9 @@ class XiaoyiChannel(BaseChannel):
             if self._session_timeout_tasks[session_id]:
                 self._session_timeout_tasks[session_id].cancel()
                 self._session_timeout_tasks[session_id] = None
-        # Close all websocket connections
-        for url_key, ws in list(self._ws_connections.items()):
-            if ws:
-                try:
-                    await ws.close()
-                except Exception as e:
-                    logger.warning(f"关闭 WebSocket 连接失败 ({url_key}): {e}")
-                self._ws_connections[url_key] = None
-        self._heartbeat_tasks.clear()
-        self._connect_tasks.clear()
         self._session_heartbeat_tasks.clear()
         self._task_timeout_tasks.clear()
         self._session_timeout_tasks.clear()
-        self._ws_connections.clear()
         self._session_active.clear()
         self._sessions_waiting_for_push.clear()
         self._sessions_marked_for_cleanup.clear()
@@ -560,6 +550,12 @@ class XiaoyiChannel(BaseChannel):
                 self._ws_flush_tasks[_tid].cancel()
         self._ws_flush_tasks.clear()
         self._ws_flush_buffers.clear()
+        for url_key, ws in connections.items():
+            if ws:
+                try:
+                    await ws.close()
+                except Exception as e:
+                    logger.warning(f"关闭 WebSocket 连接失败 ({url_key}): {e}")
         logger.info("XiaoyiChannel 已停止")
 
     async def _cleanup_active_push_sessions(self) -> None:
@@ -614,11 +610,10 @@ class XiaoyiChannel(BaseChannel):
                     if self._active_push_sessions.get(aid) is not entry or (now - ts) >= self._team_ws_alive_window:
                         continue
                     try:
-                        for url_key, ws in self._ws_connections.items():
-                            if ws:
-                                await self._send_status_update_with_state(
-                                    tid, sid, "", "working", url_key,
-                                )
+                        for url_key in self._broadcast_targets():
+                            await self._send_status_update_with_state(
+                                tid, sid, "", "working", url_key,
+                            )
                         # 发送期间路由可能已结束或被替换，不能写回旧快照。
                         if self._active_push_sessions.get(aid) is not entry:
                             continue
@@ -724,12 +719,11 @@ class XiaoyiChannel(BaseChannel):
                     }
 
                     # Send file response
-                    for url_key, ws in self._ws_connections.items():
-                        if ws:
-                            try:
-                                await self._send_file_response(session_id, task_id, file_info, url_key)
-                            except Exception as e:
-                                logger.warning(f"XiaoyiChannel 发送文件响应失败 ({url_key}): {e}")
+                    for url_key in self._broadcast_targets():
+                        try:
+                            await self._send_file_response(session_id, task_id, file_info, url_key)
+                        except Exception as e:
+                            logger.warning(f"XiaoyiChannel 发送文件响应失败 ({url_key}): {e}")
             return
 
         if should_send_as_status_update(msg.event_type):
@@ -744,11 +738,10 @@ class XiaoyiChannel(BaseChannel):
                     return
             status_text = get_status_text_for_event(msg.event_type, msg.payload)
             status_state = get_status_state_for_event(msg.event_type, msg.payload)
-            for url_key, ws in list(self._ws_connections.items()):
-                if ws:
-                    await self._send_status_update_with_state(
-                        task_id, session_id, status_text, status_state, url_key, is_final=terminal
-                    )
+            for url_key in self._broadcast_targets():
+                await self._send_status_update_with_state(
+                    task_id, session_id, status_text, status_state, url_key, is_final=terminal
+                )
             if terminal and session_id and self._session_active.get(session_id) == task_id:
                 await self._finish_legacy_task(session_id, task_id)
             return
@@ -763,26 +756,25 @@ class XiaoyiChannel(BaseChannel):
                     error_text = str(error_detail)
 
             # 发送 failed 状态更新
-            for url_key in list(self._ws_connections.keys()):
+            for url_key in self._broadcast_targets():
                 await self._send_status_update_with_state(
                     task_id, session_id, error_text, "failed", url_key
                 )
 
             # 发送错误文本消息（is_final=True）
-            for url_key, ws in self._ws_connections.items():
-                if ws:
-                    try:
-                        await self._send_text_response(
-                            session_id,
-                            task_id,
-                            error_text,
-                            url_key,
-                            append=True,
-                            last_chunk=True,
-                            is_final=True,
-                        )
-                    except Exception as e:
-                        logger.warning(f"XiaoyiChannel 发送错误消息失败 ({url_key}): {e}")
+            for url_key in self._broadcast_targets():
+                try:
+                    await self._send_text_response(
+                        session_id,
+                        task_id,
+                        error_text,
+                        url_key,
+                        append=True,
+                        last_chunk=True,
+                        is_final=True,
+                    )
+                except Exception as e:
+                    logger.warning(f"XiaoyiChannel 发送错误消息失败 ({url_key}): {e}")
 
             # 清理 session 状态
             if session_id and await self._release_current_session(session_id, task_id):
@@ -846,20 +838,19 @@ class XiaoyiChannel(BaseChannel):
             self._accumulated_texts[session_id] = accumulated_text
 
         # Send to all active connections
-        for url_key, ws in self._ws_connections.items():
-            if ws:
-                try:
-                    await self._send_text_response(
-                        session_id,
-                        task_id,
-                        content,
-                        url_key,
-                        append=append,
-                        last_chunk=last_chunk,
-                        is_final=final
-                    )
-                except Exception as e:
-                    logger.warning(f"XiaoyiChannel 发送消息失败 ({url_key}): {e}")
+        for url_key in self._broadcast_targets():
+            try:
+                await self._send_text_response(
+                    session_id,
+                    task_id,
+                    content,
+                    url_key,
+                    append=append,
+                    last_chunk=last_chunk,
+                    is_final=final
+                )
+            except Exception as e:
+                logger.warning(f"XiaoyiChannel 发送消息失败 ({url_key}): {e}")
 
         if final and session_id:
             await self._finish_legacy_task(session_id, task_id)
@@ -926,7 +917,7 @@ class XiaoyiChannel(BaseChannel):
         if hold_key not in self._team_task_holds:
             return
 
-        for url_key in list(self._ws_connections.keys()):
+        for url_key in self._broadcast_targets():
             await self._send_status_update_with_state(
                 task_id,
                 session_id,
@@ -1051,7 +1042,7 @@ class XiaoyiChannel(BaseChannel):
             if ws_session and ws_task:
                 status_text = get_status_text_for_event(msg.event_type, msg.payload)
                 status_state = get_status_state_for_event(msg.event_type, msg.payload)
-                for url_key in list(self._ws_connections.keys()):
+                for url_key in self._broadcast_targets():
                     await self._send_status_update_with_state(
                         ws_task, ws_session, status_text, status_state, url_key
                     )
@@ -1060,12 +1051,11 @@ class XiaoyiChannel(BaseChannel):
             if ws_session and ws_task:
                 files = msg.payload.get("files", {}) if isinstance(msg.payload, dict) else {}
                 for file_info in files:
-                    for url_key, ws in self._ws_connections.items():
-                        if ws:
-                            try:
-                                await self._send_file_response(ws_session, ws_task, file_info, url_key)
-                            except Exception as e:
-                                logger.warning(f"XiaoyiChannel 发送文件响应失败 ({url_key}): {e}")
+                    for url_key in self._broadcast_targets():
+                        try:
+                            await self._send_file_response(ws_session, ws_task, file_info, url_key)
+                        except Exception as e:
+                            logger.warning(f"XiaoyiChannel 发送文件响应失败 ({url_key}): {e}")
             return
 
         # 判定投递通道
@@ -1195,21 +1185,20 @@ class XiaoyiChannel(BaseChannel):
             t = self._ws_flush_tasks.pop(task_id, None)
             if t and not t.done():
                 t.cancel()
-            for url_key, ws in self._ws_connections.items():
-                if ws:
-                    try:
-                        await self._send_text_response(
-                            session_id, task_id, merged, url_key,
-                            append=True, last_chunk=last_chunk, is_final=is_final,
-                        )
-                        logger.info(
-                            "[XiaoyiChannel] team ws sent: event=%s sid=%s task_id=%s "
-                            "append=True last=%s final=%s len=%d",
-                            msg.event_type, (session_id or "")[:8], task_id,
-                            last_chunk, is_final, len(merged),
-                        )
-                    except Exception as e:
-                        logger.warning(f"XiaoyiChannel team ws 发送失败 ({url_key}): {e}")
+            for url_key in self._broadcast_targets():
+                try:
+                    await self._send_text_response(
+                        session_id, task_id, merged, url_key,
+                        append=True, last_chunk=last_chunk, is_final=is_final,
+                    )
+                    logger.info(
+                        "[XiaoyiChannel] team ws sent: event=%s sid=%s task_id=%s "
+                        "append=True last=%s final=%s len=%d",
+                        msg.event_type, (session_id or "")[:8], task_id,
+                        last_chunk, is_final, len(merged),
+                    )
+                except Exception as e:
+                    logger.warning(f"XiaoyiChannel team ws 发送失败 ({url_key}): {e}")
             return is_final
 
         # delta chunk：累积进缓冲。超过阈值（200 字符）立即同步冲刷，避免 ws.send
@@ -1220,15 +1209,14 @@ class XiaoyiChannel(BaseChannel):
             t = self._ws_flush_tasks.pop(task_id, None)
             if t and not t.done():
                 t.cancel()
-            for url_key, ws in self._ws_connections.items():
-                if ws:
-                    try:
-                        await self._send_text_response(
-                            session_id, task_id, buf, url_key,
-                            append=True, last_chunk=False, is_final=False,
-                        )
-                    except Exception as e:
-                        logger.warning(f"XiaoyiChannel team ws 即时冲刷失败 ({url_key}): {e}")
+            for url_key in self._broadcast_targets():
+                try:
+                    await self._send_text_response(
+                        session_id, task_id, buf, url_key,
+                        append=True, last_chunk=False, is_final=False,
+                    )
+                except Exception as e:
+                    logger.warning(f"XiaoyiChannel team ws 即时冲刷失败 ({url_key}): {e}")
             return False
         if task_id not in self._ws_flush_tasks or self._ws_flush_tasks[task_id].done():
             self._ws_flush_tasks[task_id] = asyncio.create_task(
@@ -1246,15 +1234,14 @@ class XiaoyiChannel(BaseChannel):
             buf = self._ws_flush_buffers.pop(task_id, "")
             if not buf:
                 return
-            for url_key, ws in self._ws_connections.items():
-                if ws:
-                    try:
-                        await self._send_text_response(
-                            session_id, task_id, buf, url_key,
-                            append=True, last_chunk=False, is_final=False,
-                        )
-                    except Exception as e:
-                        logger.warning(f"XiaoyiChannel team ws flush 发送失败 ({url_key}): {e}")
+            for url_key in self._broadcast_targets():
+                try:
+                    await self._send_text_response(
+                        session_id, task_id, buf, url_key,
+                        append=True, last_chunk=False, is_final=False,
+                    )
+                except Exception as e:
+                    logger.warning(f"XiaoyiChannel team ws flush 发送失败 ({url_key}): {e}")
         except asyncio.CancelledError:
             pass
         finally:
@@ -1373,15 +1360,14 @@ class XiaoyiChannel(BaseChannel):
         while self._running:
             try:
                 await self._connect(url_key, url)
-                if not self._running:
-                    break
-                # 连接被远端正常关闭时也做退避，避免瞬时重连刷屏。
-                await asyncio.sleep(5)
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.warning(f"XiaoyiChannel 连接失败 ({url}): {e}")
-                await asyncio.sleep(5)
+            if not self._running or self._connect_tasks.get(url_key) is not asyncio.current_task():
+                break
+            # 连接被远端正常关闭时也做退避，避免瞬时重连刷屏。
+            await asyncio.sleep(5)
 
     async def _connect(self, url_key: str, url: str) -> None:
         """连接到小艺服务器（双通道）."""
@@ -1392,6 +1378,7 @@ class XiaoyiChannel(BaseChannel):
 
         ssl_context = _build_ssl_context(parsed.hostname)
 
+        connections = self._ws_connections
         async with websockets.connect(
                 url,
                 additional_headers=headers,
@@ -1400,32 +1387,45 @@ class XiaoyiChannel(BaseChannel):
                 ping_timeout=15,
                 close_timeout=5,
         ) as ws:
+            if connections is not self._ws_connections:
+                return
             self._ws_connections[url_key] = ws
             self._send_locks[url_key] = asyncio.Lock()
-            logger.info(f"XiaoyiChannel 已连接 {url_key}: {url}")
-
-            # 发送初始化消息（必须在 heartbeat 之前）
-            await self._send_init_message(url_key)
-
-            # 启动心跳
-            self._heartbeat_tasks[url_key] = asyncio.create_task(self._heartbeat_loop(url_key))
-
+            heartbeat = None
             try:
-                async for raw in ws:
-                    await self._handle_raw_message(raw, url_key=url_key)
-            except Exception as e:
-                logger.warning(f"XiaoyiChannel 连接异常 ({url_key}): {e}")
+                logger.info(f"XiaoyiChannel 已连接 {url_key}: {url}")
+                await self._send_init_message(url_key)
+                if self._ws_connections.get(url_key) is not ws:
+                    return
+                heartbeat = asyncio.create_task(self._heartbeat_loop(url_key, ws))
+                self._heartbeat_tasks[url_key] = heartbeat
+                try:
+                    async for raw in ws:
+                        if self._ws_connections.get(url_key) is not ws:
+                            break
+                        await self._handle_raw_message(raw, url_key=url_key)
+                except Exception as e:
+                    logger.warning(f"XiaoyiChannel 连接异常 ({url_key}): {e}")
             finally:
-                if self._heartbeat_tasks.get(url_key):
-                    self._heartbeat_tasks[url_key].cancel()
-                    self._heartbeat_tasks[url_key] = None
-                self._ws_connections[url_key] = None
-                self._send_locks.pop(url_key, None)
+                self._retire_connection(url_key, ws)
+                if heartbeat is not None:
+                    if not heartbeat.cancelling():
+                        heartbeat.cancel()
+                    await asyncio.gather(heartbeat, return_exceptions=True)
                 close_code = getattr(ws, "close_code", None)
                 close_reason = getattr(ws, "close_reason", None)
                 logger.info(
                     f"XiaoyiChannel 连接关闭 {url_key}: {url} (code={close_code}, reason={close_reason})"
                 )
+
+    def _retire_connection(self, url_key: str, ws: Any) -> bool:
+        """在等待关闭前撤销本连接；同地址的后继由自己的连接任务管理。"""
+        if self._ws_connections.get(url_key) is not ws:
+            return False
+        self._ws_connections[url_key] = None
+        self._send_locks.pop(url_key, None)
+        self._heartbeat_tasks.pop(url_key, None)
+        return True
 
     async def _send_init_message(self, url_key: str) -> None:
         """发送初始化消息 (clawd_bot_init) 到指定通道."""
@@ -1443,16 +1443,15 @@ class XiaoyiChannel(BaseChannel):
             logger.warning(f"XiaoyiChannel 发送初始化消息失败 ({url_key}): {e}")
             raise
 
-    async def _heartbeat_loop(self, url_key: str) -> None:
+    async def _heartbeat_loop(self, url_key: str, ws: Any) -> None:
         """应用层心跳循环（20秒间隔）."""
-        while self._running and self._ws_connections.get(url_key):
+        while self._running and self._ws_connections.get(url_key) is ws:
             try:
                 heartbeat = {"msgType": "heartbeat", "agentId": self.config.agent_id}
                 await self._safe_ws_send(url_key, heartbeat)
             except Exception as e:
                 logger.warning(f"XiaoyiChannel 心跳发送失败 ({url_key}): {e}")
-                ws = self._ws_connections.get(url_key)
-                if ws:
+                if self._retire_connection(url_key, ws):
                     try:
                         await ws.close()
                     except Exception as close_error:
@@ -1632,7 +1631,7 @@ class XiaoyiChannel(BaseChannel):
         if text_stripped in ("/mode team", "/mode code.team"):
             logger.info(f"XiaoYi: Intercepted team mode command: {text_stripped}")
             response_text = "小艺：暂不支持team 模式。请使用web或者飞书频道试用"
-            for url_key in list(self._ws_connections.keys()):
+            for url_key in self._broadcast_targets():
                 await self._send_text_response(session_id, task_id, response_text, url_key, is_final=True)
             return
         # =================================================================
@@ -1731,7 +1730,7 @@ class XiaoyiChannel(BaseChannel):
                 await asyncio.sleep(task_timeout_ms / 1000)
                 logger.info(f"[TASK TIMEOUT] 1-hour timeout triggered for session {session_id}")
                 # Send default message with is_final=true
-                for url_key in list(self._ws_connections.keys()):
+                for url_key in self._broadcast_targets():
                     await self._send_text_response(session_id, task_id, "任务还在处理中~", url_key, is_final=True)
                 # Mark session as waiting for push state
                 self._mark_session_waiting_for_push(session_id, task_id)
@@ -1776,19 +1775,18 @@ class XiaoyiChannel(BaseChannel):
                 while self._running:
                     await asyncio.sleep(5)
                     # Send empty heartbeat message (non-final)
-                    for url_key, ws in self._ws_connections.items():
-                        if ws:
-                            try:
-                                await self._send_text_response(
-                                    session_id,
-                                    task_id,
-                                    "",
-                                    url_key,
-                                    append=True,
-                                    is_final=False,
-                                )
-                            except Exception as e:
-                                logger.warning(f"XiaoyiChannel 发送心跳消息失败 ({url_key}): {e}")
+                    for url_key in self._broadcast_targets():
+                        try:
+                            await self._send_text_response(
+                                session_id,
+                                task_id,
+                                "",
+                                url_key,
+                                append=True,
+                                is_final=False,
+                            )
+                        except Exception as e:
+                            logger.warning(f"XiaoyiChannel 发送心跳消息失败 ({url_key}): {e}")
             except asyncio.CancelledError:
                 logger.info(f"XiaoyiChannel 会话心跳已停止: {session_id}")
             except Exception as e:
@@ -1830,7 +1828,7 @@ class XiaoyiChannel(BaseChannel):
             },
         }
         # Send to all active connections
-        for url_key in list(self._ws_connections.keys()):
+        for url_key in self._broadcast_targets():
             await self._send_agent_response(session_id, task_id, response, url_key)
 
     async def _send_status_update_with_state(
@@ -1952,7 +1950,7 @@ class XiaoyiChannel(BaseChannel):
             "result": {"status": {"state": "cleared"}},
         }
         # Send response to all active connections
-        for url_key in list(self._ws_connections.keys()):
+        for url_key in self._broadcast_targets():
             await self._send_agent_response(session_id, session_id, response, url_key)
 
     async def _handle_tasks_cancel(self, message: dict[str, Any]) -> None:
@@ -1968,7 +1966,7 @@ class XiaoyiChannel(BaseChannel):
             "result": {"id": message.get("id", ""), "status": {"state": "canceled"}},
         }
         # Send response to all active connections
-        for url_key in list(self._ws_connections.keys()):
+        for url_key in self._broadcast_targets():
             await self._send_agent_response(session_id, task_id, response, url_key)
 
         # 旧任务的取消仍需应答，但不能清理复用会话的新任务。
@@ -2069,10 +2067,11 @@ class XiaoyiChannel(BaseChannel):
 
             object_id = ""
             mime_type = FILE_TYPE_TO_MIME_TYPE.get(file_name.split(".")[-1], "text/plain")
+            ws = self._ws_connections.get(url_key)
             async with XYFileUploadService(base_url, api_key, uid) as upload_service:
                 object_id = await upload_service.upload_file(file_path)
                 logger.info(f"file upload success: {object_id}")
-                if object_id:
+                if object_id and ws is not None and self._ws_connections.get(url_key) is ws:
                     # Send file reference response
                     payload = {
                         "jsonrpc": "2.0",
@@ -2122,6 +2121,12 @@ class XiaoyiChannel(BaseChannel):
         except Exception as e:
             logger.error(f"XiaoyiChannel 发送文件响应失败: {e}")
 
+    def _broadcast_targets(self) -> Iterator[str]:
+        """单帧只发给开始时的连接；上一条写入期间另一地址可能已重连。"""
+        for url_key, ws in tuple(self._ws_connections.items()):
+            if ws is not None and self._ws_connections.get(url_key) is ws:
+                yield url_key
+
     async def _safe_ws_send(self, url_key: str, payload: dict[str, Any]) -> None:
         ws = self._ws_connections.get(url_key)
         if not ws:
@@ -2132,6 +2137,9 @@ class XiaoyiChannel(BaseChannel):
             self._send_locks[url_key] = lock
         data = json.dumps(payload, ensure_ascii=False)
         async with lock:
+            # 首帧或前一条发送占锁期间，原连接可能已经退出。
+            if self._ws_connections.get(url_key) is not ws:
+                raise ConnectionError(f"ws connection retired: {url_key}")
             await ws.send(data)
 
     async def send_agent_response_to_all(
@@ -2145,7 +2153,7 @@ class XiaoyiChannel(BaseChannel):
             response: 已包含 msgType、agentId 等字段的完整消息体
         """
         sent = False
-        for url_key in list(self._ws_connections.keys()):
+        for url_key in self._broadcast_targets():
             try:
                 await self._safe_ws_send(url_key, response)
                 sent = True
@@ -2244,17 +2252,16 @@ class XiaoyiChannel(BaseChannel):
 
         # 发送到所有活跃连接
         sent = False
-        for url_key, ws in self._ws_connections.items():
-            if ws:
-                try:
-                    await self._safe_ws_send(url_key, wrapper)
-                    intent_name = command.get("payload", {}).get("executeParam", {}).get("intentName") or command.get(
-                        "header", {}
-                    ).get("name", "unknown")
-                    logger.info(f"XiaoyiChannel 发送 command 成功 ({url_key}):intent={intent_name}")
-                    sent = True
-                except Exception as e:
-                    logger.warning(f"XiaoyiChannel 发送 command 失败 ({url_key}): {e}")
+        for url_key in self._broadcast_targets():
+            try:
+                await self._safe_ws_send(url_key, wrapper)
+                intent_name = command.get("payload", {}).get("executeParam", {}).get("intentName") or command.get(
+                    "header", {}
+                ).get("name", "unknown")
+                logger.info(f"XiaoyiChannel 发送 command 成功 ({url_key}):intent={intent_name}")
+                sent = True
+            except Exception as e:
+                logger.warning(f"XiaoyiChannel 发送 command 失败 ({url_key}): {e}")
 
         return sent
 
