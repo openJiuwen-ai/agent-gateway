@@ -54,6 +54,7 @@ generated: true
 | [heartbeat](#module-heartbeat) |
 | [hooks](#module-hooks) |
 | [message_handler](#module-message_handler) |
+| [peer](#module-peer) |
 | [routing](#module-routing) |
 | [runtime](#module-runtime) |
 | [runtime/cron](#module-runtime-cron) |
@@ -420,6 +421,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [D-20261205-1646-enterprise-user-plane-auth](designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) | D | 企业版用户面认证与准入收进 Gateway 设计方案 | yechenzhen | — |
+| [B_20261230_1806_pr1511-peer-foundation](bugfix/peer/B_20261230_1806_pr1511-peer-foundation.md) | B | PR 1511 Peer 基础连接生命周期与信任回归修复 | simonkorl28 | 无独立 D：按现有 Peer SDK 契约修复检视确认的边界问题并补充回归，无独立新设计。 |
 
 <a id="module-extensions-adx"></a>
 
@@ -530,6 +532,14 @@ generated: true
 | [B_20261217_0823_duplicate-processing-status](bugfix/message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [B_20261220_1152_persistent-round-terminal](bugfix/message_handler/B_20261220_1152_persistent-round-terminal.md) | B | 持久团队流第二轮结束状态被上一轮去重记录拦截 | wangxiaolong100 | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [S_01_processing-status-dedup](specs/message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
+
+<a id="module-peer"></a>
+
+## peer
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261230_1806_pr1511-peer-foundation](bugfix/peer/B_20261230_1806_pr1511-peer-foundation.md) | B | PR 1511 Peer 基础连接生命周期与信任回归修复 | simonkorl28 | 无独立 D：按现有 Peer SDK 契约修复检视确认的边界问题并补充回归，无独立新设计。 |
 
 <a id="module-routing"></a>
 
