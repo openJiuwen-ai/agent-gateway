@@ -121,6 +121,7 @@ generated: true
 | [F_20261229_1035_application-shutdown](features/F_20261229_1035_application-shutdown.md) | F | 单进程 Gateway 停机故障隔离 | mingo007 | [D-20261229-1014-application-shutdown](designs/active/D-20261229-1014-application-shutdown/design.md) |
 | [F_20261229_2254_redis-service-lifetime](features/F_20261229_2254_redis-service-lifetime.md) | F | 企业服务图接管 Redis 运行时的回滚与停止 | mingo007 | [D-20261229-2247-redis-service-lifetime](designs/active/D-20261229-2247-redis-service-lifetime/design.md) |
 | [F_20261230_1352_persistent-output-io](features/F_20261230_1352_persistent-output-io.md) | F | 将持久投递内置附件校验移出事件循环 | mingo007 | [D-20261230-1346-persistent-output-io](designs/active/D-20261230-1346-persistent-output-io/design.md) |
+| [F_20261231_0704_optional-import-join](features/F_20261231_0704_optional-import-join.md) | F | 可选渠道配置等待同一次模块导入结束后再传递取消 | mingo007 | 无独立 D：仅修正 application 内私有导入等待的取消隔离，不改变渠道接口、停机顺序或已发布配置的归属。 |
 | [B_20261226_1845_channel-start-state](bugfix/application/B_20261226_1845_channel-start-state.md) | B | 可选渠道启动任务完成时运行记录仍显示运行中，或迟到回调覆盖停止状态 | mingo007 | 无独立 D：修正 application 内自监听渠道启动任务的状态写入时点，沿用现有生命周期状态、停机流程和异常通知。 |
 | [B_20261228_1651_agentos_web_tls](bugfix/channel_manager/B_20261228_1651_agentos_web_tls.md) | B | AgentOS Web TLS 仍对外提供明文入口 | gcw_3GcDk5mt | [D-20261228-1631-agentos-northbound-tls](designs/active/D-20261228-1631-agentos-northbound-tls/design.md) |
 | [B_20261228_2033_startup-tcp-probe](bugfix/application/B_20261228_2033_startup-tcp-probe.md) | B | 首连探测占用事件循环使启动取消晚于握手 | mingo007 | 无独立 D：落实已有异步 I/O 规则，不改变首连策略。 |
@@ -131,6 +132,7 @@ generated: true
 | [B_20261229_2254_redis-service-lifetime](bugfix/application/B_20261229_2254_redis-service-lifetime.md) | B | 企业服务图退出后仍保留 Redis 客户端和健康任务 | mingo007 | [D-20261229-2247-redis-service-lifetime](designs/active/D-20261229-2247-redis-service-lifetime/design.md) |
 | [B_20261230_0929_agentos-ssh-default-off](bugfix/application/B_20261230_0929_agentos-ssh-default-off.md) | B | AgentOS 模板开启 SSH，省略开关时端口配置也会触发监听 | gcw_3GcDk5mt | 无独立 D：修正现有 SSH 布尔开关的模板和缺省行为，沿用原有渠道生命周期。 |
 | [B_20261230_1352_persistent-output-io](bugfix/channel_manager/B_20261230_1352_persistent-output-io.md) | B | 后台投递任务同步校验文件阻塞同一事件循环 | mingo007 | [D-20261230-1346-persistent-output-io](designs/active/D-20261230-1346-persistent-output-io/design.md) |
+| [B_20261231_0704_optional-import-join](bugfix/application/B_20261231_0704_optional-import-join.md) | B | 可选渠道导入期间重复取消会提前放行配置清理 | mingo007 | 无独立 D：恢复私有导入函数等待线程结束的既有约定，不修改配置回滚或停机规约。 |
 | [B_20261231_0854_web-start-rollback](bugfix/application/B_20261231_0854_web-start-rollback.md) | B | Web 启动回滚中断后残留注册或丢失启动错误 | mingo007 | [D-20261229-1014-application-shutdown](designs/active/D-20261229-1014-application-shutdown/design.md) |
 | [S_01_application-shutdown](specs/application/S_01_application-shutdown.md) | S | 单进程应用停机规约 | mingo007 | — |
 | [S_01_cron-store-capabilities](specs/runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移判定 | mingo007 | — |
