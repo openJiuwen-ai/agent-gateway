@@ -106,6 +106,7 @@ generated: true
 |---|---|---|---|---|
 | [B_20261228_2040_feishu-reply-ack](channel_manager/B_20261228_2040_feishu-reply-ack.md) | B | 飞书停止后仍有数字分身回执在运行，迟到的主回复还能追加回执 | mingo007 | 无独立 D：恢复单渠道 stop 清理后台任务的职责，不修改消息或共享协议。 |
 | [B_20261230_1148_feishu-card-finalization](channel_manager/B_20261230_1148_feishu-card-finalization.md) | B | 飞书卡片写失败漏关及并发收尾重复请求 | mingo007 | [D-20261230-1139-feishu-card-finalization](../designs/active/D-20261230-1139-feishu-card-finalization/design.md) |
+| [B_20261230_1451_feishu-upload-receipt](channel_manager/B_20261230_1451_feishu-upload-receipt.md) | B | 飞书图片回退上传后清理临时文件导致漏发 | mingo007 | [D-20261230-1442-feishu-upload-receipt](../designs/active/D-20261230-1442-feishu-upload-receipt/design.md) |
 
 <a id="module-channel_manager-im_platforms-wechat"></a>
 

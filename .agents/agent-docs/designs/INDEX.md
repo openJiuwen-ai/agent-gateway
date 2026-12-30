@@ -109,6 +109,7 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261230-1139-feishu-card-finalization](active/D-20261230-1139-feishu-card-finalization/design.md) | 飞书流式卡片收尾归属设计方案 | in-development | mingo007 | channel | 2026-12-30 |
+| [D-20261230-1442-feishu-upload-receipt](active/D-20261230-1442-feishu-upload-receipt/design.md) | 飞书附件上传回执与文件句柄绑定设计方案 | in-development | mingo007 | channel | 2026-12-30 |
 
 <a id="module-channel_manager-protocol-ag_ui"></a>
 
