@@ -22,7 +22,9 @@ generated: true
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
+| [config](#module-config) |
 | [config/enterprise/tables](#module-config-enterprise-tables) |
+| [config_poll](#module-config_poll) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
 | [enterprise/db](#module-enterprise-db) |
@@ -139,6 +141,16 @@ generated: true
 |---|---|---|---|---|---|
 | [D-20261217-0115-processing-status-dedup](proposals/D-20261217-0115-processing-status-dedup/design.md) | 版本化下行帧的单调去重 | draft | liangfuqi | messaging | 2026-12-17 |
 
+<a id="module-config"></a>
+
+## config
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261230-0907-cluster-identity-publication](active/D-20261230-0907-cluster-identity-publication/design.md) | 集群身份异步读取与缓存发布设计方案 | in-development | mingo007 | enterprise | 2026-12-30 |
+
 <a id="module-config-enterprise-tables"></a>
 
 ## config/enterprise/tables
@@ -148,6 +160,16 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261218-1209-ag-ui-shared-thread-store](active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | in-development | Yukuan Jia | storage | 2026-12-22 |
+
+<a id="module-config_poll"></a>
+
+## config_poll
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261230-0907-cluster-identity-publication](active/D-20261230-0907-cluster-identity-publication/design.md) | 集群身份异步读取与缓存发布设计方案 | in-development | mingo007 | enterprise | 2026-12-30 |
 
 <a id="module-cron"></a>
 

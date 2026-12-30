@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 
+from agent_gateway.config.cluster_identity import ClusterIdentity, peek_cluster_identity
 from agent_gateway.storage.revision import POLL_REVISION_TABLES
 
 from .appliers import TABLE_APPLIERS, TableApplyContext
@@ -25,6 +26,7 @@ class ConfigPollSyncer:
 
     def __init__(self) -> None:
         self._last_rows: dict[str, dict[str, str]] = {}
+        self._last_identity: ClusterIdentity | None = None
 
     async def run_once(self) -> None:
         for table in POLL_TABLES:
@@ -48,10 +50,16 @@ class ConfigPollSyncer:
             logger.exception("[ConfigPoll] user_preference cache refresh failed")
 
     async def _sync_table(self, table: str, apply_fn) -> None:
+        identity = peek_cluster_identity() if table == "cluster_identity" else None
         rows = await list_table_records(table)
+        if identity is not None and identity is not peek_cluster_identity():
+            # 读库期间已发布新身份；丢弃本次结果，下轮重新核对。
+            return
+
         current = row_snapshot(table, rows)
         previous = self._last_rows.get(table, {})
-        if current == previous:
+        # 身份还可能由冷加载、点查或管理面更新，单看行版本不足以跳过。
+        if current == previous and (identity is None or identity is self._last_identity):
             return
 
         removed_channel_ids = frozenset()
@@ -62,6 +70,8 @@ class ConfigPollSyncer:
         await apply_fn(ctx)
         # 仅在 apply 成功后更新快照，避免读成功但 apply 失败后反复空转
         self._last_rows[table] = current
+        if identity is not None:
+            self._last_identity = peek_cluster_identity()
 
         logger.info(
             "[ConfigPoll] table synced table=%s rows=%d removed=%d",
