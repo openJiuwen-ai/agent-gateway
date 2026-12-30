@@ -33,6 +33,7 @@ _BROADCAST_FALLBACK_CHANNEL_IDS: frozenset[str] = frozenset()
 _SEND_QUEUE_MAX_FRAMES = 512
 # 单帧发送的超时上限；调用方在连接收尾等场景下可以传更短的值。
 SEND_TIMEOUT_SECONDS = 10.0
+_WRITER_DRAIN_SECONDS = 5.0
 _TRACE_LIMIT = 1024
 # Bound observation after a delivered final, including the 700 ms E2A tail window.
 _FINAL_TRACE_GRACE_SECONDS = 1.0
@@ -600,39 +601,36 @@ class BaseWsChannel(BaseWebChannel):
         """
         return [first_frame]
 
-    async def _drain_and_cleanup_writer(self, ws: Any, ws_id: str) -> None:
-        """收尾：flush 残余帧 → 取消 writer → 移除队列。
+    def _discard_writer(self, ws_id: str, writer: asyncio.Task | None) -> None:
+        """注销和停机可能同时等待旧任务，不能删掉后来注册的队列。"""
+        if self._writers.get(ws_id) is writer:
+            self._writers.pop(ws_id, None)
+            self._send_queues.pop(ws_id, None)
 
-        顺序关键：先投 None 哨兵让 writer 把残余帧发完再退出；若 ws 已断，
-        writer 的 ws.send 会快速失败退出，flush 立即结束，不会卡住。
-        最后 cancel 兜底（writer 可能已自行退出）+ pop 队列防止泄漏。
-        """
+    async def _drain_and_cleanup_writer(self, ws: Any, ws_id: str) -> None:
+        """先让 writer 发完残余帧再退出；超时或注销被取消时也要成对回收。"""
         q = self._send_queues.get(ws_id)
         writer = self._writers.get(ws_id)
-        if q is not None and writer is not None and not writer.done():
-            try:
-                q.put_nowait(None)  # 哨兵：发完残余帧后退出
-            except asyncio.QueueFull:
-                pass
-            try:
-                # 给 writer 一个 flush 窗口；ws 已断时它会快速失败退出
-                await asyncio.wait_for(writer, timeout=5.0)
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "[%s] writer flush timed out 5s, cancelling ws_id=%s", self.channel_id, ws_id,
-                )
+        try:
+            if writer is None or writer.done():
+                return
+            if q is None:
                 writer.cancel()
-                # await 一个"已被取消"的 task 会向等待方抛 CancelledError。用 gather
-                # 收集子任务的取消结果，既能等它真正退出，又不会把子任务的取消误当成
-                # 本协程被取消而向上传播；本协程真被取消时 gather 仍会照常抛出。
+            else:
+                try:
+                    q.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
+            # gather 收集 writer 自身的取消；注销被取消时仍会取消 writer 并向上传播。
+            async with asyncio.timeout(_WRITER_DRAIN_SECONDS):
                 await asyncio.gather(writer, return_exceptions=True)
-            except Exception:
-                pass  # writer 内部异常已记录，此处吞掉避免影响断连流程
-        if writer is not None and not writer.done():
-            writer.cancel()
-        self._writers.pop(ws_id, None)
-        self._send_queues.pop(ws_id, None)
-        self._finish_ws_traces(ws, "connection_closed")
+        except TimeoutError:
+            logger.warning(
+                "[%s] writer flush timed out %gs, cancelling ws_id=%s", self.channel_id, _WRITER_DRAIN_SECONDS, ws_id,
+            )
+        finally:
+            self._discard_writer(ws_id, writer)
+            self._finish_ws_traces(ws, "connection_closed")
 
     async def _shutdown_all_writers(self) -> None:
         """通道关闭时批量清理所有 writer 协程 + 队列，防止泄漏。
@@ -640,25 +638,23 @@ class BaseWsChannel(BaseWebChannel):
         正常断连由 _connection_handler finally → unregister_ws 逐个清理；
         此处兜底处理 stop() 时未走正常断连路径的残留 writer。
         """
-        ws_ids = list(self._writers.keys())
-        if not ws_ids:
-            for ws in list(self._trace_sockets.values()):
-                self._finish_ws_traces(ws, "channel_stopped")
-            return
-        for ws_id in ws_ids:
-            writer = self._writers.get(ws_id)
-            if writer is not None and not writer.done():
+        writers = self._writers.copy()
+        try:
+            if not writers:
+                return
+            pending = [writer for writer in writers.values() if not writer.done()]
+            for writer in pending:
                 writer.cancel()
-        for ws_id in ws_ids:
-            writer = self._writers.pop(ws_id, None)
-            if writer is not None and not writer.done():
-                # 同 _drain_and_cleanup_writer：等子任务退出，但不吞本协程的取消。
-                await asyncio.gather(writer, return_exceptions=True)
-            self._send_queues.pop(ws_id, None)
-        for ws in list(self._trace_sockets.values()):
-            self._finish_ws_traces(ws, "channel_stopped")
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        finally:
+            for ws_id, writer in writers.items():
+                self._discard_writer(ws_id, writer)
+            for ws in list(self._trace_sockets.values()):
+                if getattr(ws, "_jiuwen_ws_id", None) not in self._writers:
+                    self._finish_ws_traces(ws, "channel_stopped")
         logger.info(
-            "[%s] shutdown %d writers on channel stop", self.channel_id, len(ws_ids),
+            "[%s] shutdown %d writers on channel stop", self.channel_id, len(writers),
         )
 
     # ── 子类覆写 ──
