@@ -413,6 +413,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [F_20261229_2243_redis-subscription-lifetime](F_20261229_2243_redis-subscription-lifetime.md) | F | 内置 Redis 客户端覆盖订阅全程的连接回收 | mingo007 | 无独立 D：单一异步迭代器内配对资源的取得与释放，不改变接口、帧内容或重连决策。 |
 | [F_20261229_2254_redis-service-lifetime](F_20261229_2254_redis-service-lifetime.md) | F | 企业服务图接管 Redis 运行时的回滚与停止 | mingo007 | [D-20261229-2247-redis-service-lifetime](../designs/active/D-20261229-2247-redis-service-lifetime/design.md) |
 
 <a id="module-extensions-runtime_management_extension"></a>

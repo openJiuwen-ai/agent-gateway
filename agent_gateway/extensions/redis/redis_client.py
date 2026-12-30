@@ -419,31 +419,33 @@ class RedisClient:
         """订阅频道，仅 yield ``type==message`` 的字符串载荷。"""
         r = self._connection()
         self._ensure_pubsub_capable(r)
-        pubsub = r.pubsub()
         ch = self._cfg.effective_key(channel)
-        await pubsub.subscribe(ch)
-        # 普通命令的读超时（默认 10 秒）不能用在这条长订阅上。
-        # 改用有界空闲超时：安静可重订，死连接也能被发现（勿设 None）。
-        restore_read_timeout = _block_pubsub_until_message(
-            pubsub,
-            idle_timeout=self._cfg.health_check_interval,
-        )
+        pubsub = r.pubsub()
+        # SUBSCRIBE may already own a pooled connection when it fails or is cancelled.
         try:
-            async for msg in pubsub.listen():
-                if not isinstance(msg, dict):
-                    continue
-                if msg.get("type") != "message":
-                    continue
-                text = self._as_text(msg.get("data"))
-                if text:
-                    yield text
-        finally:
-            if restore_read_timeout is not None:
-                restore_read_timeout()
+            await pubsub.subscribe(ch)
+            restore_read_timeout = None
             try:
-                await pubsub.unsubscribe(ch)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("[RedisClient] unsubscribe: %s", exc)
+                restore_read_timeout = _block_pubsub_until_message(
+                    pubsub,
+                    idle_timeout=self._cfg.health_check_interval,
+                )
+                async for msg in pubsub.listen():
+                    if not isinstance(msg, dict):
+                        continue
+                    if msg.get("type") != "message":
+                        continue
+                    text = self._as_text(msg.get("data"))
+                    if text:
+                        yield text
+            finally:
+                if restore_read_timeout is not None:
+                    restore_read_timeout()
+                try:
+                    await pubsub.unsubscribe(ch)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("[RedisClient] unsubscribe: %s", exc)
+        finally:
             try:
                 await pubsub.aclose()
             except Exception as exc:  # noqa: BLE001
