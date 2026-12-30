@@ -158,6 +158,7 @@ async def test_missing_credentials_fail_closed(monkeypatch: pytest.MonkeyPatch) 
         ),
     ],
 )
+@pytest.mark.usefixtures("native_web_transport")
 async def test_http_entry_uses_platform_credential(
     monkeypatch: pytest.MonkeyPatch, headers: dict[str, str], expected: str
 ) -> None:

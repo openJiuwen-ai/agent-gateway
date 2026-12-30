@@ -40,3 +40,9 @@ design_note: 按已确认的调度排期与重载内部职责收敛方案实施�
 - 分组回归（返回码均 0）：D 237 passed（基线 D 为 231，净增 6 个新增用例全部通过）、E 20 passed、F 1 passed、Cleanup（账户撤销定时清理）39 passed、Trace（`test_cron_traces_only_the_executed_chat`）3 passed；A 115 passed、B 219 passed、G 106 passed、core 735 passed（相对基线净增 6 个新增节点，未减少既有覆盖）。基线与候选同范围干净归档对照结果另存本地交接证据。
 - basedpyright（统一指定 `.venv/bin/python`，按消息指纹比对）：`scheduler.py` 基线 63 errors（61 条行内 + 2 条文件级循环导入提示），改造后与新增 `planning.py` 合并扫描同为 63 errors，新增错误指纹 0，`planning.py` 自身 0 诊断。临时安装的类型检查依赖未写入 `pyproject.toml`/`uv.lock`。
 - import 顺序检查变更文件违规 0；公开签名、`_schedule_event`、`_enqueue_event`、`_drop_run_events`、`_use_db_schedule` 与认领/推送入口名称均保留。
+
+## 2026-12-29 验证修订
+
+幽灵任务取消测试在 `reload()` 返回时核对本地清理和后台登记，另用事件观察远端取消启动，再放行并验证自动移除。
+只修正测试对事件循环调度顺序的假设，不改变上述托管决策。Python 3.14 回归与负向对照见
+[故障记录](../bugfix/cron/B_20261229_2300_cron-reload-cancel-sync.md)。

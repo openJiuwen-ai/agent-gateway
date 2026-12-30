@@ -16,6 +16,7 @@ import yaml
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, StreamingResponse
 from e2a.message import ReqMethod
+from starlette.requests import ClientDisconnect
 
 from agent_gateway.channel_manager.web import app_web_handlers, web_http_routes
 from agent_gateway.channel_manager.web.app_web_handlers import (
@@ -4471,6 +4472,133 @@ async def test_run_notification_subscription_applies_access_checks(monkeypatch):
     web_http_routes.register_web_http_api_routes(app, object(), enterprise=True)
     endpoint = next(route.endpoint for route in app.routes if route.path == "/api/v1/cron/runs/live")
     assert await endpoint(SimpleNamespace()) is denied
+
+
+@pytest.fixture(params=["runs", "session"])
+def cron_live_http(request, monkeypatch):
+    from agent_gateway.common.cron_events import cron_notification_scope
+    from agent_gateway.cron.delivery import live_bus
+
+    bus = live_bus.CronLiveBus()
+    monkeypatch.setattr(live_bus, "cron_live_bus", bus)
+    monkeypatch.setattr(live_bus, "_redis_client", lambda: None)
+    monkeypatch.setattr(bus, "unsubscribe", Mock(wraps=bus.unsubscribe))
+    lookup = AsyncMock(return_value=JSONResponse({"ok": True, "data": {"cron_id": "job"}}))
+    monkeypatch.setattr(web_http_routes, "_unary", lookup)
+    app = FastAPI()
+    web_http_routes.register_web_http_api_routes(app, object(), enterprise=True)
+    runs = request.param == "runs"
+    key = cron_notification_scope(user_id="owner", group_id="group", bot_id="bot", app_id="app") if runs else "s1"
+    scope = {
+        "type": "http", "asgi": {"spec_version": "2.4"}, "method": "GET", "query_string": b"",
+        "path": "/api/v1/cron/runs/live" if runs else "/api/v1/sessions/s1/live",
+        "headers": [
+            (b"x-user-id", b"owner"), (b"x-group-id", b"group"), (b"x-bot-id", b"bot"), (b"x-app-id", b"app"),
+        ],
+        "client": ("127.0.0.1", 1234),
+    }
+    return app, scope, bus, key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+async def test_cron_live_header_interruption_stops_last_bridge(cron_live_http, monkeypatch, error):
+    app, scope, bus, key = cron_live_http
+    listening = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def subscribe(_channel):
+        try:
+            listening.set()
+            await asyncio.Event().wait()
+            yield ""
+        finally:
+            stopped.set()
+
+    redis = SimpleNamespace(subscribe=subscribe, lrange=AsyncMock(return_value=[]))
+    monkeypatch.setattr("agent_gateway.cron.delivery.live_bus._redis_client", lambda: redis)
+
+    async def send(message):
+        assert message["type"] == "http.response.start" and message["status"] == 200
+        await asyncio.wait_for(listening.wait(), timeout=2)
+        raise error("interrupted headers")
+
+    try:
+        with pytest.raises(error, match="interrupted headers"):
+            await app(scope, asyncio.Event().wait, send)
+        bus.unsubscribe.assert_called_once()
+        assert key not in bus._subscribers
+        await asyncio.wait_for(stopped.wait(), timeout=2)
+    finally:
+        for queue in list(bus._subscribers.get(key, ())):
+            bus.unsubscribe(key, queue)
+        if listening.is_set():
+            await asyncio.wait_for(stopped.wait(), timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_cron_live_disconnect_while_sending_headers_before_asgi_24(cron_live_http):
+    app, scope, bus, key = cron_live_http
+    scope["asgi"]["spec_version"] = "2.3"
+    sending = asyncio.Event()
+
+    async def send(message):
+        assert message["type"] == "http.response.start" and message["status"] == 200
+        assert key in bus._subscribers
+        sending.set()
+        await asyncio.Event().wait()
+
+    async def receive():
+        await sending.wait()
+        return {"type": "http.disconnect"}
+
+    await asyncio.wait_for(app(scope, receive, send), timeout=2)
+    bus.unsubscribe.assert_called_once()
+    assert key not in bus._subscribers
+
+
+@pytest.mark.asyncio
+async def test_cron_live_body_send_failure_preserves_other_viewer_and_early_frame(cron_live_http):
+    app, scope, bus, key = cron_live_http
+    other = bus.subscribe(key, replay=False)
+    frame = {"event": "chat.delta", "payload": {"event_id": "early", "content": "first"}}
+    bodies = []
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            assert message["status"] == 200
+            bus.publish(key, frame)
+            return
+        bodies.append(message["body"].decode())
+        if not bodies[-1].startswith(":"):
+            raise OSError("disconnected")
+
+    try:
+        with pytest.raises(ClientDisconnect):
+            await asyncio.wait_for(app(scope, asyncio.Event().wait, send), timeout=2)
+        bus.unsubscribe.assert_called_once()
+        assert bus._subscribers[key] == {other}
+        assert other.get_nowait() == frame
+        if key == "s1":
+            assert bodies[0].startswith("id: s1\nevent: chat.delta\n")
+            assert '"live_replay": false' in bodies[0]
+        else:
+            assert bodies[0] == ": connected\n\n"
+            assert bodies[1].startswith("id: early\nevent: cron.run.updated\n")
+        bus.publish(key, {"event": "next"})
+        assert other.get_nowait() == {"event": "next"}
+    finally:
+        bus.unsubscribe(key, other)
+
+
+@pytest.mark.asyncio
+async def test_cron_live_normal_completion_unsubscribes_once(cron_live_http):
+    app, scope, bus, key = cron_live_http
+    send = AsyncMock()
+    await asyncio.wait_for(app(scope, AsyncMock(return_value={"type": "http.disconnect"}), send), timeout=2)
+    assert send.await_args.args[0] == {"type": "http.response.body", "body": b"", "more_body": False}
+    bus.unsubscribe.assert_called_once()
+    assert key not in bus._subscribers
 
 
 @pytest.mark.asyncio

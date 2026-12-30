@@ -213,6 +213,7 @@ async def test_acp_session_prompt_message_has_no_identity_fields() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("native_web_transport")
 async def test_ws_anonymous_request_keeps_null_user_id_key() -> None:
     """Web WS 历史基线：匿名连接的 metadata 固定带顶层 user_id=None（随 E2A 信封上线）。"""
     from agent_gateway.channel_manager.base import RobotMessageRouter
@@ -337,6 +338,7 @@ async def test_tui_route_projects_connection_user_id(
         ("127.0.0.1", {"X-Auth-Session": "login-1"}, ""),
     ],
 )
+@pytest.mark.usefixtures("native_web_transport")
 async def test_http_auth_session_requires_gate_subject(
     monkeypatch: pytest.MonkeyPatch,
     client_host: str,

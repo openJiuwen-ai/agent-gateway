@@ -26,6 +26,22 @@ def _channel() -> WebChannel:
     return make_web_channel()
 
 
+@pytest.mark.parametrize("large_first", [True, False])
+def test_large_stream_frame_is_written_separately(large_first):
+    channel = _channel()
+    budget = ws_outbound_buffer.OutboundBudget(normal_bytes=128, message_bytes=256)
+    buffer = ws_outbound_buffer.WsOutboundBuffer(budget)
+    frames = [{"type": "event", "event": "chat.delta", "payload": {"content": text}}
+              for text in ("x" * 185, "y" * 30)]
+    if not large_first:
+        frames.reverse()
+    for frame in frames:
+        assert buffer.admit(frame) is ws_outbound_buffer.AdmitResult.ADMITTED
+    for frame in frames:
+        assert channel._coalesce(buffer.get_nowait(), buffer) == [frame]
+        buffer.finish_round()
+
+
 @pytest.mark.asyncio
 async def test_register_ws_bounds_the_outbound_queue():
     from agent_gateway.routing import ws_outbound_buffer
@@ -218,6 +234,7 @@ class _Peer:
         self.sent: list[dict] = []
         self.close_requests: list[tuple[int, str]] = []
         self.started = asyncio.Event()
+        self.first_sent = asyncio.Event()
         self.release = asyncio.Event()
         self.delay = delay
         if not block:
@@ -231,6 +248,7 @@ class _Peer:
         else:
             await asyncio.sleep(0)
         self.sent.append(json.loads(data))
+        self.first_sent.set()
 
     async def close(self, code: int, reason: str) -> None:
         self.closed = True
@@ -289,9 +307,10 @@ async def test_slow_connection_overloads_alone_and_is_closed_with_1013():
 
         # The other connection is served at once and stays open.
         await asyncio.wait_for(channel._broadcast_to(_event("chat.final", content="done"), {fast}), timeout=1)
-        await asyncio.wait_for(fast.started.wait(), timeout=1)
+        await asyncio.wait_for(fast.first_sent.wait(), timeout=1)
         assert fast.events == ["chat.final"]
         assert fast.close_requests == []
+        assert slow.sent == []
 
         slow.release.set()
         await _finish_writer(channel, slow)
