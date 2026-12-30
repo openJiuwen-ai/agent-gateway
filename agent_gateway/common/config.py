@@ -21,6 +21,7 @@ import yaml
 from ruamel.yaml import YAML
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString, PlainScalarString
 
+from agent_gateway.common.logging_yaml import normalize_logging_paths_yaml
 from agent_gateway.common.paths import (
     get_bundled_resources_dir,
     get_config_dir,
@@ -231,7 +232,7 @@ def _read_with_retry(filepath: Path, max_attempts: int = 3) -> dict[str, Any]:
                     parsed_stamp = _yaml_stamp_from_stat(os.fstat(f.fileno()))
                 except OSError:
                     parsed_stamp = None
-                parsed = yaml.safe_load(f) or {}
+                parsed = yaml.safe_load(normalize_logging_paths_yaml(f.read())) or {}
             if parsed_stamp is not None:
                 with _YAML_PARSE_CACHE_LOCK:
                     _YAML_PARSE_CACHE[cache_key] = (parsed_stamp, deepcopy(parsed))
@@ -300,8 +301,7 @@ def load_yaml_round_trip(config_path: Path):
     """ruamel 加载 config，保留注释与格式。"""
     rt = YAML()
     rt.preserve_quotes = True
-    with open(config_path, "r", encoding="utf-8") as f:
-        return rt.load(f)
+    return rt.load(normalize_logging_paths_yaml(config_path.read_text(encoding="utf-8")))
 
 
 def dump_yaml_round_trip(config_path: Path, data: Any) -> None:
