@@ -479,6 +479,68 @@ async def test_import_under_a_stubbed_edition_check_does_not_lock_welink_owner_m
 
 
 @pytest.mark.asyncio
+async def test_welink_replaced_qr_cannot_save_a_late_login(colleagues, tmp_path, monkeypatch):
+    import threading
+
+    from agent_gateway.channel_manager.im_platforms.welink import facts, welink_login
+    from agent_gateway.channel_manager.im_platforms.welink.welink_cli import WelinkCliResult
+
+    manager = welink_login.WelinkLoginManager()
+    monkeypatch.setattr(welink_login, "LOGIN_MANAGER", manager)
+    monkeypatch.setattr(facts, "credential_dir_for", lambda key: tmp_path / key)
+    processes = [MagicMock(stdout=None), MagicMock(stdout=None)]
+    for process in processes:
+        process.poll.return_value = None
+    monkeypatch.setattr(welink_login, "subprocess", SimpleNamespace(
+        Popen=MagicMock(side_effect=processes), PIPE=-1, STDOUT=-2,
+    ))
+    checking, release = threading.Event(), threading.Event()
+    accounts = {}
+
+    def status(credential_dir):
+        account = accounts.get(credential_dir)
+        if account == "first":
+            checking.set()
+            assert release.wait(5)
+        text = f"authenticated\nUID: {account}" if account else "not authenticated"
+        return WelinkCliResult(returncode=0, stdout=text, stderr="")
+
+    def cli(path, credential_dir, *, env_name):
+        return SimpleNamespace(auth_status=lambda: status(credential_dir))
+
+    monkeypatch.setattr(welink_login, "WelinkCli", cli)
+
+    async def start(account):
+        result = await colleagues.invoke("welink.login_start", {"config_id": "mate", "account": account})
+        session = manager.get(result["payload"]["session_id"])
+        accounts[session.credential_dir] = account
+        (session.credential_dir / "marker").write_text(account)
+        return session
+
+    first = await start("first")
+    pending = asyncio.create_task(colleagues.invoke("welink.login_status", {"session_id": first.session_id}))
+    try:
+        assert await asyncio.to_thread(checking.wait, 5)
+        second = await start("second")
+        assert first.snapshot()["status"] == "cancelled"
+    finally:
+        release.set()
+    result = await pending
+    assert result["payload"]["status"] == "cancelled"
+    assert not first.saved
+    processes[0].terminate.assert_called_once()
+    colleagues.service.send_request.assert_not_awaited()
+    assert not (tmp_path / "shared-reader").exists()
+    assert yaml.safe_load(colleagues.path.read_text())["channels"] == {}
+
+    result = await colleagues.invoke("welink.login_status", {"session_id": second.session_id})
+    assert result["payload"]["status"] == "success"
+    assert second.saved
+    assert (tmp_path / "shared-reader" / "marker").read_text() == "second"
+    assert colleagues.cm.get_conf("welink")["account"] == "second"
+
+
+@pytest.mark.asyncio
 async def test_welink_status_revoke_and_colleague_delete_keep_shared_reader(owner):
     section = {
         "account": "reader", "reader_credential_dir": "/reader", "cli_authorized": True,

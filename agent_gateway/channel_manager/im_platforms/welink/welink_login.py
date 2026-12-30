@@ -43,8 +43,17 @@ class WelinkLoginSession:
     restarts: int = 0
     saved: bool = False
     _process: subprocess.Popen[str] | None = field(default=None, repr=False)
-    _stopped: bool = field(default=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def _owns(self, process: subprocess.Popen[str]) -> bool:
+        """Caller holds the lock. A retry reuses the session but not the process."""
+        return self.status == "pending" and self._process is process
+
+    def _fail_if_pending(self, message: str) -> None:
+        with self._lock:
+            if self.status == "pending":
+                self.status = "failed"
+                self.error = message
 
     def snapshot(self) -> dict[str, str]:
         with self._lock:
@@ -65,17 +74,20 @@ class WelinkLoginManager:
         self._lock = threading.Lock()
 
     def start(self, *, agent_id: str, account: str, credential_dir: Path, cli_path: str, env_name: str) -> WelinkLoginSession:
+        previous = None
         with self._lock:
-            for existing in list(self._sessions.values()):
-                if existing.agent_id != agent_id or existing.status != "pending":
+            for existing in self._sessions.values():
+                if existing.agent_id != agent_id:
                     continue
-                # A second click used to kill the QR process. On Windows that
-                # wait()s with exit code 1, which the dialog showed as a failure
-                # even though the code was still on screen.
-                if _same_account(existing.account, account):
-                    return existing
-                self._stop_process(existing)
-                existing.status = "cancelled"
+                with existing._lock:
+                    if existing.status != "pending":
+                        continue
+                    if _same_account(existing.account, account):
+                        return existing
+                    existing.status = "cancelled"
+                    previous = existing._process
+                    existing._process = None
+                    break
             session = WelinkLoginSession(
                 session_id=uuid.uuid4().hex,
                 agent_id=agent_id,
@@ -85,11 +97,10 @@ class WelinkLoginManager:
                 env_name=env_name,
             )
             self._sessions[session.session_id] = session
-        self._logout_other_account(session, cli_path, env_name)
-        with self._lock:
-            if session.status != "pending":
-                return session
-        self._spawn(session, cli_path, env_name)
+        if previous is not None:
+            self._stop_process(previous)
+        self._logout_other_account(session)
+        self._spawn(session)
         return session
 
     def get(self, session_id: str) -> WelinkLoginSession | None:
@@ -97,35 +108,29 @@ class WelinkLoginManager:
             return self._sessions.get(session_id)
 
     def refresh(self, session: WelinkLoginSession, cli_path: str, env_name: str) -> dict[str, str]:
-        if session.status == "pending":
-            self._read_output(session)
-            try:
-                status = WelinkCli(cli_path, session.credential_dir, env_name=env_name).auth_status()
-            except Exception as exc:
-                logger.warning("[Welink] auth status failed: %s", type(exc).__name__)
-                status = None
-            if status is not None and status.ok:
-                logged_in, resolved = parse_auth_status(status.stdout, status.stderr)
-                if logged_in:
-                    process = session._process
-                    if (
-                        session.replaced_account
-                        and _same_account(resolved, session.replaced_account)
-                        and process is not None
-                        and process.poll() is None
-                    ):
-                        return session.snapshot()
-                    _accept_login(session, True, resolved)
-                    self._stop_process(session)
+        with session._lock:
+            process = session._process if session.status == "pending" else None
+            replaced = session.replaced_account
+        if process is None:
+            return session.snapshot()
+        logged_in, resolved = self._probe_auth(session, cli_path, env_name)
+        if not logged_in or (replaced and _same_account(resolved, replaced) and process.poll() is None):
+            return session.snapshot()
+        with session._lock:
+            accepted = session._owns(process) and _accept_login(session, True, resolved)
+            if accepted:
+                session._process = None
+        if accepted:
+            self._stop_process(process)
         return session.snapshot()
 
-    def _logout_other_account(self, session: WelinkLoginSession, cli_path: str, env_name: str) -> None:
+    def _logout_other_account(self, session: WelinkLoginSession) -> None:
         """Drop a previous login before showing a QR for a different account.
 
         ``auth status`` otherwise reports the account already stored in this
         colleague's directory, and the new login is rejected before a QR exists.
         """
-        cli = WelinkCli(cli_path, session.credential_dir, env_name=env_name)
+        cli = WelinkCli(session.cli_path, session.credential_dir, env_name=session.env_name)
         try:
             status = cli.auth_status()
         except Exception as exc:
@@ -136,24 +141,27 @@ class WelinkLoginManager:
         logged_in, resolved = parse_auth_status(status.stdout, status.stderr)
         if not logged_in or not resolved or _same_account(resolved, session.account):
             return
-        session.replaced_account = resolved
+        with session._lock:
+            if session.status != "pending":
+                return
+            session.replaced_account = resolved
         try:
             logout = cli.run(["auth", "logout"], timeout=20)
         except Exception as exc:
             logger.warning("[Welink] auth logout failed: %s", type(exc).__name__)
-            session.status = "failed"
-            session.error = f"当前登录的是 {resolved}，注销失败，无法换成 {session.account}"
-            return
-        if not logout.ok:
-            session.status = "failed"
-            session.error = f"当前登录的是 {resolved}，注销失败，无法换成 {session.account}"
+            logout = None
+        if logout is None or not logout.ok:
+            session._fail_if_pending(f"当前登录的是 {resolved}，注销失败，无法换成 {session.account}")
             return
         logger.info("[Welink] logged out previous account before a new QR login")
 
-    def _spawn(self, session: WelinkLoginSession, cli_path: str, env_name: str) -> None:
-        session.credential_dir.mkdir(parents=True, exist_ok=True)
-        command = build_command(cli_path, ["auth", "login", "--env", env_name])
+    def _spawn(self, session: WelinkLoginSession) -> None:
+        with session._lock:
+            if session.status != "pending":
+                return
         try:
+            session.credential_dir.mkdir(parents=True, exist_ok=True)
+            command = build_command(session.cli_path, ["auth", "login", "--env", session.env_name])
             process = subprocess.Popen(
                 command,
                 cwd=str(session.credential_dir),
@@ -165,16 +173,37 @@ class WelinkLoginManager:
                 errors="replace",
             )
         except OSError as exc:
-            session.status = "failed"
-            session.error = f"无法启动 welink-cli：{exc}"
+            session._fail_if_pending(f"无法启动 welink-cli：{exc}")
             return
-        session._process = process
-        thread = threading.Thread(target=self._drain, args=(session,), name=f"welink-login-{session.session_id[:8]}", daemon=True)
-        thread.start()
+        with session._lock:
+            if session.status == "pending":
+                try:
+                    threading.Thread(
+                        target=self._drain, args=(session, process),
+                        name=f"welink-login-{session.session_id[:8]}", daemon=True,
+                    ).start()
+                except RuntimeError:
+                    session.status = "failed"
+                    session.error = "无法启动 welink-cli 输出读取线程"
+                else:
+                    session._process = process
+                    return
+        # Cancelled during Popen, or no reader to reap the child.
+        self._stop_process(process)
+        try:
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning("[Welink] login process cleanup failed: %s", type(exc).__name__)
+        finally:
+            if process.stdout is not None:
+                process.stdout.close()
 
-    def _drain(self, session: WelinkLoginSession) -> None:
-        process = session._process
-        if process is None or process.stdout is None:
+    def _drain(self, session: WelinkLoginSession, process: subprocess.Popen[str]) -> None:
+        if process.stdout is None:
             return
         chunks: list[str] = []
         try:
@@ -183,6 +212,8 @@ class WelinkLoginManager:
                 text = redact_secrets("".join(chunks))
                 qr_url, qr_text = extract_login_prompt(text)
                 with session._lock:
+                    if not session._owns(process):
+                        break
                     session.output = text
                     if qr_url:
                         session.qr_url = qr_url
@@ -190,73 +221,56 @@ class WelinkLoginManager:
                         session.qr_text = qr_text
         except Exception:
             logger.warning("[Welink] login output reader stopped")
+        finally:
+            process.stdout.close()
         code = process.wait()
         with session._lock:
-            if session._stopped or session.status != "pending":
+            if not session._owns(process):
                 return
-            output = session.output
-        if code in (0, None):
-            self._finish_from_auth_status(session)
-            return
-        logged_in, resolved = self._probe_auth(session)
+        logged_in, resolved = self._probe_auth(session, session.cli_path, session.env_name)
         with session._lock:
-            if session._stopped or session.status != "pending":
+            if not session._owns(process):
                 return
+            session._process = None
             if _accept_login(session, logged_in, resolved):
                 return
-            message = _login_failure_message(output, code)
-            if _should_retry_login(output, message) and session.restarts < 2:
-                session.restarts += 1
-                session.qr_url = ""
-                session.qr_text = ""
-                session.error = ""
-                session._stopped = False
-                retry = True
-            else:
+            if code in (0, None):
+                session.status = "failed"
+                session.error = "扫码进程已结束，但没有拿到登录状态"
+                return
+            message = _login_failure_message(session.output, code)
+            if session.restarts >= 2 or not _should_retry_login(session.output, message):
                 session.status = "failed"
                 session.error = message
                 logger.warning("[Welink] auth login failed: %s", message)
-                retry = False
-        if retry:
-            logger.info("[Welink] auth login ended before the scan completed, requesting a new QR")
-            self._spawn(session, session.cli_path, session.env_name)
-
-    def _finish_from_auth_status(self, session: WelinkLoginSession) -> None:
-        logged_in, resolved = self._probe_auth(session)
-        with session._lock:
-            if session._stopped or session.status != "pending":
                 return
-            if _accept_login(session, logged_in, resolved):
-                return
-            session.status = "failed"
-            session.error = "扫码进程已结束，但没有拿到登录状态"
+            session.restarts += 1
+            session.qr_url = ""
+            session.qr_text = ""
+            session.output = ""
+        logger.info("[Welink] auth login ended before the scan completed, requesting a new QR")
+        self._spawn(session)
 
-    def _probe_auth(self, session: WelinkLoginSession) -> tuple[bool, str]:
+    @staticmethod
+    def _probe_auth(session: WelinkLoginSession, cli_path: str, env_name: str) -> tuple[bool, str]:
         try:
-            status = WelinkCli(session.cli_path or "welink-cli", session.credential_dir, env_name=session.env_name).auth_status()
+            status = WelinkCli(cli_path, session.credential_dir, env_name=env_name).auth_status()
         except Exception as exc:
-            logger.warning("[Welink] auth status after login failed: %s", type(exc).__name__)
+            logger.warning("[Welink] auth status failed: %s", type(exc).__name__)
             return False, ""
         if not status.ok:
             return False, ""
         return parse_auth_status(status.stdout, status.stderr)
 
-    def _read_output(self, session: WelinkLoginSession) -> None:
-        with session._lock:
-            qr_url, qr_text = extract_login_prompt(session.output)
-            if qr_url:
-                session.qr_url = qr_url
-            if qr_text:
-                session.qr_text = qr_text
-
     @staticmethod
-    def _stop_process(session: WelinkLoginSession) -> None:
-        with session._lock:
-            session._stopped = True
-            process = session._process
-        if process is None or process.poll() is not None:
-            return
-        process.terminate()
+    def _stop_process(process: subprocess.Popen[str]) -> None:
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass  # Exited between poll and terminate.
+            except OSError as exc:
+                logger.warning("[Welink] login process termination failed: %s", type(exc).__name__)
 
 
 def _same_account(left: str, right: str) -> bool:
