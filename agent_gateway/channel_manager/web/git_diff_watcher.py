@@ -15,6 +15,7 @@ import hashlib
 import logging
 import time
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -964,14 +965,10 @@ class GitDiffWatcherRegistry:
                         "user_id": user_id,
                     }
                 )
-                if ok:
-                    status_dict = session_status
-                else:
-                    # last_turn 获取失败：降级为仅 current（last_turn=None），
-                    # 与本地路径 get_turn_diff_summaries 异常兜底一致。
-                    status_dict = dict(current_status)
-                    status_dict["session_id"] = session_id
-                    status_dict["last_turn"] = None
+                # 会话查询只按 last_turn 的需求取数，它的 current 可能不含文件或 hunk。
+                status_dict = dict(current_status)
+                status_dict["session_id"] = session_id
+                status_dict["last_turn"] = session_status.get("last_turn") if ok else None
 
             # 同一轮、同一会话共用状态快照，按来源只对文件列表排序、序列化一次。
             file_fingerprints: dict[str, str] = {}
@@ -1010,8 +1007,12 @@ class GitDiffWatcherRegistry:
                     detail_fp = _detail_fingerprint(files_dict, watch.detail_files)
                     if detail_fp != watch.last_detail_fingerprint:
                         watch.last_detail_fingerprint = detail_fp
-                        # 详情事件直接传递原始文件条目，出站处理后不能再假定条目未变。
-                        file_fingerprints.pop(watch.detail_source, None)
+                        if watch.detail_source == "current" and len(session_groups) > 1 and files_dict:
+                            # 只隔离实际推送的条目，避免出站改写影响共享项目快照的其他会话。
+                            files_dict = {path: deepcopy(files_dict.get(path)) for path in watch.detail_files}
+                        else:
+                            # 直接传递原始条目时，出站处理后不能再假定条目未变。
+                            file_fingerprints.pop(watch.detail_source, None)
                         await self._push_detail_changed(
                             watch, status_dict, files_dict, detail_fp, revision,
                         )
@@ -1048,7 +1049,7 @@ class GitDiffWatcherRegistry:
                 "transient": repo.get("transient", False),
                 "repo_is_parent_of_project": repo.get("repo_is_parent_of_project", False),
             },
-            "current": self._summary_entry(current) if current else None,
+            "current": deepcopy(self._summary_entry(current)) if current else None,
             "last_turn": self._turn_summary_entry(last_turn) if last_turn else None,
         }
         try:
