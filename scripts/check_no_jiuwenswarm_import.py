@@ -38,8 +38,8 @@ def iter_sources(root: Path, include_tests: bool) -> list[Path]:
     return sorted(files)
 
 
-def scan_source(text: str) -> list[tuple[int, str]]:
-    """返回 (行号, 模块名) 列表；语法错误按 0 行上报。"""
+def scan_source(text: str | bytes) -> list[tuple[int, str]]:
+    """返回 (行号, 模块名) 列表；语法错误没有行号时用 0。"""
     try:
         tree = ast.parse(text)
     except SyntaxError as exc:
@@ -75,7 +75,8 @@ def collect(root: Path, include_tests: bool) -> list[dict]:
     rows: list[dict] = []
     for path in iter_sources(root, include_tests):
         rel = path.relative_to(root).as_posix()
-        for line, module in scan_source(path.read_text(encoding="utf-8")):
+        # 让 Python 按源码规则处理 UTF-8 BOM 和编码声明。
+        for line, module in scan_source(path.read_bytes()):
             rows.append({"file": rel, "line": line, "module": module})
     return rows
 

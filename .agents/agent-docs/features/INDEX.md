@@ -54,6 +54,7 @@ generated: true
 | [routing](#module-routing) |
 | [runtime](#module-runtime) |
 | [runtime/cron](#module-runtime-cron) |
+| [scripts](#module-scripts) |
 | [scripts/gateway_perf](#module-scripts-gateway_perf) |
 | [southbound](#module-southbound) |
 | [southbound/control](#module-southbound-control) |
@@ -511,6 +512,14 @@ generated: true
 | [F_20261223_1744_cron-job-builder](F_20261223_1744_cron-job-builder.md) | F | Cron 统一使用 build_cron_job 构建任务 | mingo007 | 无独立 D：移除文件后端的 build_job 浅封装，共享构建函数更名为 build_cron_job；参数契约和存储格式不变。 |
 | [F_20261224_1721_cron-layered-store-factory](F_20261224_1721_cron-layered-store-factory.md) | F | Cron 目录分层与统一存储工厂实施与决策归档 | d-0771 | 无独立 D：基于已确认的目录分层、工厂收敛与接口兼容方案实施，未在仓内另建独立设计提案。 |
 | [F_20261225_1155_cron-store-migration-capability](F_20261225_1155_cron-store-migration-capability.md) | F | Cron 启动迁移改由存储能力驱动 | mingo007 | [D-20261225-1152-cron-store-migration-capability](../designs/active/D-20261225-1152-cron-store-migration-capability/design.md) |
+
+<a id="module-scripts"></a>
+
+## scripts
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261230_1101_import-guard-source-encoding](F_20261230_1101_import-guard-source-encoding.md) | F | 反向依赖守卫按 Python 源码规则识别编码 | mingo007 | 无独立 D：仅修正既有 AST 守卫的源码输入，不改变依赖规则、命令参数、基线键或报告格式。 |
 
 <a id="module-scripts-gateway_perf"></a>
 
