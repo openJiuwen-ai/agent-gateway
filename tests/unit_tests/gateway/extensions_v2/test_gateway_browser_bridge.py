@@ -47,9 +47,15 @@ def _channel():
     )
 
 
-async def _runtime(tmp_path: Path, policy=None, action=None):
-    runtime = GatewayRuntime(channel=_channel(), config=GatewayExtensionConfig(install_dir=tmp_path, data_dir=tmp_path / "data"))
+async def _start_empty_runtime(tmp_path: Path) -> GatewayRuntime:
+    config = GatewayExtensionConfig(install_dir=tmp_path, data_dir=tmp_path / "data")
+    runtime = GatewayRuntime(channel=_channel(), config=config)
     await runtime.start()
+    return runtime
+
+
+async def _runtime(tmp_path: Path, policy=None, action=None):
+    runtime = await _start_empty_runtime(tmp_path)
 
     async def ready(event, ops, next_handler):
         return UiActionOutput(accepted=True, status="ready")
@@ -226,8 +232,7 @@ def _presentation_ready():
 
 
 async def test_presentation_mount_stays_local_before_and_after_plugin_activation(tmp_path):
-    runtime = GatewayRuntime(channel=_channel(), config=GatewayExtensionConfig(install_dir=tmp_path))
-    await runtime.start()
+    runtime = await _start_empty_runtime(tmp_path)
     try:
         ws = SimpleNamespace(closed=False)
         assert not runtime.active
@@ -252,6 +257,7 @@ async def test_presentation_mount_stays_local_before_and_after_plugin_activation
             ui={"apiVersion": 1, "items": [{"type": "web.slot.contribution", "slot": "application.presentation"}]},
             handlers=(HandlerDeclaration("ui.ready", ready, {"target.package_id": PACKAGE}, "ready"),),
         ))
+        assert (tmp_path / "data" / "host" / "appearance.json").is_file()
         visited, _ = await runtime.intercept(ws, "installed", WEBUI_DISPATCH_METHOD, _presentation_ready())
         assert visited and runtime.channel.responses[-1]["payload"] == {"accepted": True, "status": "ready"}
     finally:
@@ -264,8 +270,7 @@ async def test_presentation_mount_without_provider_still_checks_policy_and_schem
             return GatewayRequestOutput(handled=True, route="deny", error={"code": "POLICY_DENIED"})
         return await next_handler(event)
 
-    runtime = GatewayRuntime(channel=_channel(), config=GatewayExtensionConfig(install_dir=tmp_path))
-    await runtime.start()
+    runtime = await _start_empty_runtime(tmp_path)
     try:
         runtime.publish(LoadedPackage(
             package_id=PACKAGE, version="1.0.0", root=tmp_path, client={}, ui={},
@@ -325,8 +330,7 @@ async def test_disabled_gateway_package_ui_is_answered_without_forwarding(tmp_pa
 
 async def test_request_dispatch_handler_answers_a_stale_frame_when_no_application_is_active(tmp_path):
     """Directly cover application_enabled=False: stale Gateway frames answer locally, others forward."""
-    runtime = GatewayRuntime(channel=_channel(), config=GatewayExtensionConfig(install_dir=tmp_path))
-    await runtime.start()
+    runtime = await _start_empty_runtime(tmp_path)
     try:
         _retire(runtime, "retired.package")
         assert runtime.browser.application_enabled is False
