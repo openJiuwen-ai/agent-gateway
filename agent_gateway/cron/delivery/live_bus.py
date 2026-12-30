@@ -28,6 +28,7 @@ import os
 import time
 import uuid
 from collections import OrderedDict, defaultdict, deque
+from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
 logger = logging.getLogger(__name__)
@@ -241,6 +242,12 @@ def _remember_fingerprint(window: OrderedDict[str, None], fingerprint: str, limi
         window.popitem(last=False)
 
 
+@dataclass(slots=True)
+class _PendingReplay:
+    task: asyncio.Task[None]
+    live_seen: OrderedDict[str, None] = field(default_factory=OrderedDict)
+
+
 class CronLiveBus:
     """Session-keyed queues with local + optional Redis replay/fanout."""
 
@@ -261,8 +268,8 @@ class CronLiveBus:
         self._origin = _gateway_origin_id()
         self._bridge_tasks: dict[str, asyncio.Task[None]] = {}
         self._seen: defaultdict[str, OrderedDict[str, None]] = defaultdict(OrderedDict)
-        # Only pending Redis replays need to remember live deliveries to their queue.
-        self._queue_seen: dict[asyncio.Queue[dict[str, Any]], OrderedDict[str, None]] = {}
+        # A viewer owns its Redis read and live dedup window until the read exits.
+        self._pending_replays: dict[asyncio.Queue[dict[str, Any]], _PendingReplay] = {}
         # Track fingerprints for a full replay window (plus headroom for in-flight).
         self._seen_size = max(256, self._replay_size * 2)
         # Only pending operations outlive the worker, never a loop-bound queue waiter.
@@ -325,18 +332,20 @@ class CronLiveBus:
             if _redis_client() is not None:
                 task = self._schedule(self._redis_replay_into(sid, queue, replay_seen))
                 if task is not None and not task.done():
-                    self._queue_seen[queue] = OrderedDict()
-                    task.add_done_callback(lambda _: self._queue_seen.pop(queue, None))
+                    self._pending_replays[queue] = _PendingReplay(task)
+                    task.add_done_callback(lambda _: self._pending_replays.pop(queue, None))
         self._schedule(self._ensure_redis_bridge(sid))
         return queue
 
     def unsubscribe(self, session_id: str, queue: asyncio.Queue[dict[str, Any]]) -> None:
         sid = str(session_id or "").strip()
         bucket = self._subscribers.get(sid)
-        if bucket is None:
+        if bucket is None or queue not in bucket:
             return
-        bucket.discard(queue)
-        self._queue_seen.pop(queue, None)
+        bucket.remove(queue)
+        pending = self._pending_replays.get(queue)
+        if pending is not None:
+            pending.task.cancel()
         if not bucket:
             self._subscribers.pop(sid, None)
             # A subscriber-only replica remembers Redis frames without a local replay buffer.
@@ -369,9 +378,9 @@ class CronLiveBus:
             if not _queue_put(queue, frame):
                 continue
             delivered = True
-            window = self._queue_seen.get(queue)
-            if window is not None:
-                _remember_fingerprint(window, fingerprint, self._seen_size)
+            pending = self._pending_replays.get(queue)
+            if pending is not None:
+                _remember_fingerprint(pending.live_seen, fingerprint, self._seen_size)
         # Only remember after a successful put — otherwise QueueFull + mark_seen
         # would permanently erase the frame (Redis same-origin echo is skipped too).
         if mark_seen and delivered:
@@ -402,7 +411,8 @@ class CronLiveBus:
         fingerprint = _frame_fingerprint(frame)
         if fingerprint in replay_seen:
             return
-        if fingerprint in self._queue_seen.get(queue, ()):
+        pending = self._pending_replays.get(queue)
+        if pending is not None and fingerprint in pending.live_seen:
             replay_seen.add(fingerprint)
             return
         # Only replay copies carry this marker; live fanout and the stored
