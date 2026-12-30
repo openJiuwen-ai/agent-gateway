@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from agent_gateway.startup.deployment_profile import DeploymentProfile
     from agent_gateway.startup.startup_context import StartupContext
 
+from agent_gateway.application._shutdown import run_shutdown
 from agent_gateway.application.configuration import _load_gateway_runtime_config
 from agent_gateway.common.log_sanitize import mask_sensitive
 from agent_gateway.telemetry import configure_gateway_telemetry
@@ -129,16 +130,26 @@ class GatewayServices:
             self._callback_task = asyncio.create_task(prepare(), name="gateway-callback-preparation")
 
     async def stop(self) -> None:
-        try:
-            await self._stop_dependents()
-        finally:
-            if self._stop_redis is not None:
-                try:
-                    await self._stop_redis()
-                except Exception:
-                    logger.exception("[App] Redis shutdown failed")
+        await run_shutdown((
+            ("revocation", self._stop_revocation),
+            ("cron preparation", lambda: self.cron_startup.stop()),
+            ("callback preparation", lambda: _stop_background_task(self._callback_task)),
+            ("cron", lambda: self.cron_scheduler.stop()),
+            ("dispatch", lambda: self.channel_manager.stop_dispatch()),
+            ("health", lambda: self.heartbeat_service.stop()),
+            ("forwarding", lambda: self.message_handler.stop_forwarding()),
+            ("extensions", lambda: self.extension_manager.shutdown_all_extensions()),
+            ("registry close", lambda: self.extension_registry.aclose()),
+            ("user plane gate", self._close_user_plane_gate),
+            ("registry reset", self._reset_registry),
+            ("client", lambda: self.client.disconnect()),
+            ("storage", self._teardown_storage),
+            ("abandoned holds", lambda: _stop_background_task(self._hold_release_task, report_failure=True)),
+            ("background cleanup", lambda: _stop_background_task(self._cleanup_task)),
+            ("redis", self._close_redis),
+        ))
 
-    async def _stop_dependents(self) -> None:
+    async def _stop_revocation(self) -> None:
         # 先停订阅：之后不会再登记新的清理；手头的清理在吊销自己的收尾里等待，有上限。
         # 订阅要在定时任务和 AgentServer 客户端之前停，清理会用到它们。
         if self.revocation is not None:
@@ -146,16 +157,8 @@ class GatewayServices:
                 await self.revocation.stop()
             except Exception:
                 logger.exception("[App] revocation stop failed")
-        await self.cron_startup.stop()
-        if self._callback_task is not None:
-            self._callback_task.cancel()
-            await asyncio.gather(self._callback_task, return_exceptions=True)
-        await self.cron_scheduler.stop()
-        await self.channel_manager.stop_dispatch()
-        await self.heartbeat_service.stop()
-        await self.message_handler.stop_forwarding()
-        await self.extension_manager.shutdown_all_extensions()
-        await self.extension_registry.aclose()
+
+    async def _close_user_plane_gate(self) -> None:
         # 用户面门禁持有身份中心的连接池和 Manager 库的连接；关闭失败不影响其余的停止步骤。
         if self.deployment_profile is not None:
             user_plane_on = self.deployment_profile.user_plane_enabled
@@ -170,11 +173,14 @@ class GatewayServices:
                 await close_user_plane_gate()
             except Exception:  # noqa: BLE001
                 logger.exception("[App] user plane gate close failed")
+
+    def _reset_registry(self) -> None:
         from agent_gateway.extensions.registry import ExtensionRegistry
+
         if ExtensionRegistry._instance is self.extension_registry:
             ExtensionRegistry.reset_instance()
-        await self.client.disconnect()
 
+    async def _teardown_storage(self) -> None:
         if self.storage_ctx is not None:
             try:
                 from agent_gateway.storage_assembly.setup import (
@@ -185,19 +191,27 @@ class GatewayServices:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[App] gateway storage teardown failed: %s", exc)
 
-        self._hold_release_task.cancel()
-        try:
-            await self._hold_release_task
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            logger.exception("[App] abandoned hold release task failed")
-        self._cleanup_task.cancel()
-        try:
-            await self._cleanup_task
-        except (asyncio.CancelledError, Exception):
-            pass
+    async def _close_redis(self) -> None:
+        if self._stop_redis is not None:
+            try:
+                await self._stop_redis()
+            except Exception:
+                logger.exception("[App] Redis shutdown failed")
 
+
+async def _stop_background_task(task: asyncio.Task | None, *, report_failure: bool = False) -> None:
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        if not task.cancelled():
+            raise
+    except Exception:
+        if report_failure:
+            logger.exception("[App] abandoned hold release task failed")
 
 
 async def assemble_services(

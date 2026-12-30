@@ -150,7 +150,11 @@ System directories and existing logs remain in place; logs are neither moved nor
 | --- | --- |
 | Workspace lock already held | Prints `[App] Another Gateway is already serving this workspace` and exits non-zero |
 | `--name` instance missing or workspace absent | Fails before startup with a non-zero exit |
-| `Ctrl+C` | Shuts down WebChannel, channels, and background tasks, then exits |
+| `Ctrl+C` | Requests an orderly stop of listeners, channels and background tasks. Cleanup continues after a step fails. A second shutdown signal forces an exit. |
+
+After service assembly, the original startup or runtime error is preserved. If only shutdown fails,
+the first non-tolerated error is reported after cleanup. An exit request or critical cleanup error
+during shutdown prevents a pending Gateway restart.
 
 ---
 
