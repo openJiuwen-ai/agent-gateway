@@ -288,6 +288,7 @@ generated: true
 | [F_20261228_2243_web-test-runtime-isolation](features/F_20261228_2243_web-test-runtime-isolation.md) | F | Web 原生传输与请求分发单测隔离进程级扩展装配 | mingo007 | 无独立 D：仅限定原生传输单测的运行环境，不改变生产路径或扩展契约。 |
 | [F_20261228_2321_web-config-finite-numbers](features/F_20261228_2321_web-config-finite-numbers.md) | F | Web 探活与微信配置共用有限数解析 | mingo007 | 无独立 D：Web 模块内落实既有数值输入和 BAD_REQUEST 约定，不改各字段范围和配置格式。 |
 | [F_20261229_2309_web-cron-live-response](features/F_20261229_2309_web-cron-live-response.md) | F | Web Cron 通知与会话直播共用响应级订阅 | mingo007 | [D-20261229-2304-web-cron-live-response](designs/active/D-20261229-2304-web-cron-live-response/design.md) |
+| [F_20261230_0946_web-outbound-send-sync](features/F_20261230_0946_web-outbound-send-sync.md) | F | 快慢连接隔离测试按首帧写入完成同步 | mingo007 | 无独立 D：只修正测试替身的同步点，不变更出站流控实现或对外约定。 |
 | [B_20261202_1401_standalone-enable-result](bugfix/extensions_v2/B_20261202_1401_standalone-enable-result.md) | B | 独立 Gateway 扩展重新启用的加载回执 | Song Haoran | 无独立 D：修复既有启用操作的回执与实际激活语义。 |
 | [B_20261203_0953_execution-completion-marker](bugfix/message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
 | [B_20261207_1444_team-pause-stream-scope](bugfix/message_handler/B_20261207_1444_team-pause-stream-scope.md) | B | 团队暂停被拒或回包迟到时误撤接收流 | Yoggaboomin | 无独立 D：按任务中已确认的修复方案落实，沿用现有暂停事件与协议。 |
@@ -300,6 +301,7 @@ generated: true
 | [B_20261228_2243_web-test-runtime-isolation](bugfix/channel_manager/web/B_20261228_2243_web-test-runtime-isolation.md) | B | 原生 Web 单测意外启动扩展与本机 CLI，影响 ping 与后续 WSS 停机 | mingo007 | 无独立 D：测试夹具限定原生协议场景，不改变通道启动或请求排空策略。 |
 | [B_20261228_2321_web-config-finite-numbers](bugfix/channel_manager/web/B_20261228_2321_web-config-finite-numbers.md) | B | Web 配置转换接受非有限间隔或抛出溢出异常 | mingo007 | 无独立 D：修复现有 Web 配置入口的数值转换，不改变渠道业务规则。 |
 | [B_20261229_2309_web-cron-live-response](bugfix/channel_manager/web/B_20261229_2309_web-cron-live-response.md) | B | Web Cron 直播发送中断后残留订阅和 Redis 桥接 | mingo007 | [D-20261229-2304-web-cron-live-response](designs/active/D-20261229-2304-web-cron-live-response/design.md) |
+| [B_20261230_0946_web-outbound-send-sync](bugfix/channel_manager/web/B_20261230_0946_web-outbound-send-sync.md) | B | 出站隔离用例在快连接记录最终帧前误报丢帧 | mingo007 | 无独立 D：测试等待开始信号却断言完成状态，不涉及生产契约。 |
 | [S_01_user_plane_auth](specs/enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
 | [S_02_user_plane_expert_http](specs/enterprise/S_02_user_plane_expert_http.md) | S | 企业版用户面专家包 HTTP 路径规约 | whds5279 | — |
 
