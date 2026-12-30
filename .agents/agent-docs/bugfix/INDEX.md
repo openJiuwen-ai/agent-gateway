@@ -355,6 +355,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261218_1725_ag-ui-claim-recovery](ag_ui/B_20261218_1725_ag-ui-claim-recovery.md) | B | AG-UI 未派发请求的占用恢复与主备选库 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+| [B_20261228_2254_runtime-affinity-owner](southbound/B_20261228_2254_runtime-affinity-owner.md) | B | 断开后缓冲的团队延迟帧重新启动 Runtime 保活 | mingo007 | 无独立 D：单模块修复已结束的保活引用仍能申请团队占用的问题，不改变 SSE 交付。 |
 
 <a id="module-startup"></a>
 

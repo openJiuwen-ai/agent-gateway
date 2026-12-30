@@ -606,6 +606,7 @@ generated: true
 |---|---|---|---|---|
 | [F_20261218_1455_ag-ui-shared-thread-store](F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 | [F_20261225_1631_southbound-readability](F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
+| [F_20261228_2254_runtime-affinity-owner](F_20261228_2254_runtime-affinity-owner.md) | F | Runtime 流保活按当前实例续期 | mingo007 | 无独立 D：仅在委托客户端内落实断开时回收保活的既有职责，不改消息、路由、重试和团队终态契约。 |
 
 <a id="module-southbound-orchestration-managed"></a>
 
