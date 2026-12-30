@@ -28,6 +28,10 @@ channels: {}
 
 Feishu and WeCom additionally support the group Digital Avatar feature (`group_digital_avatar: true`).
 
+With Digital Avatar enabled, WeCom briefly batches consecutive group and direct text messages in memory.
+Disabling the channel or changing its configuration in a way that restarts it discards batches that have not
+yet reached the message handler. They are not replayed. If you get no reply, resend the message after the channel restarts.
+
 ## Common configuration example
 
 Replace the placeholder credentials with real values; other fields can keep their defaults:

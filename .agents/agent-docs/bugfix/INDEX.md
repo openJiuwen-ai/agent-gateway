@@ -17,9 +17,11 @@ generated: true
 | [application](#module-application) |
 | [auth](#module-auth) |
 | [channel_manager](#module-channel_manager) |
+| [channel_manager/im_platforms](#module-channel_manager-im_platforms) |
 | [channel_manager/im_platforms/dingtalk](#module-channel_manager-im_platforms-dingtalk) |
 | [channel_manager/im_platforms/feishu](#module-channel_manager-im_platforms-feishu) |
 | [channel_manager/im_platforms/wechat](#module-channel_manager-im_platforms-wechat) |
+| [channel_manager/im_platforms/wecom](#module-channel_manager-im_platforms-wecom) |
 | [channel_manager/im_platforms/welink](#module-channel_manager-im_platforms-welink) |
 | [channel_manager/im_platforms/xiaoyi](#module-channel_manager-im_platforms-xiaoyi) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
@@ -98,6 +100,14 @@ generated: true
 | [B_20261230_1343_persistent-output-fixtures](channel_manager/B_20261230_1343_persistent-output-fixtures.md) | B | 会话附件测试因目录符号链接权限而中断 | mingo007 | 无独立 D：只修正本地文件测试的前置条件，不改变附件投递契约。 |
 | [B_20261230_1352_persistent-output-io](channel_manager/B_20261230_1352_persistent-output-io.md) | B | 后台投递任务同步校验文件阻塞同一事件循环 | mingo007 | [D-20261230-1346-persistent-output-io](../designs/active/D-20261230-1346-persistent-output-io/design.md) |
 
+<a id="module-channel_manager-im_platforms"></a>
+
+## channel_manager/im_platforms
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261230_1628_wecom-batch-retirement](channel_manager/B_20261230_1628_wecom-batch-retirement.md) | B | 企业微信热重配后原实例继续投递合并文本 | mingo007 | [D-20261230-1622-wecom-batch-retirement](../designs/active/D-20261230-1622-wecom-batch-retirement/design.md) |
+
 <a id="module-channel_manager-im_platforms-dingtalk"></a>
 
 ## channel_manager/im_platforms/dingtalk
@@ -125,6 +135,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261203_0953_execution-completion-marker](message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
+
+<a id="module-channel_manager-im_platforms-wecom"></a>
+
+## channel_manager/im_platforms/wecom
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261230_1628_wecom-batch-retirement](channel_manager/B_20261230_1628_wecom-batch-retirement.md) | B | 企业微信热重配后原实例继续投递合并文本 | mingo007 | [D-20261230-1622-wecom-batch-retirement](../designs/active/D-20261230-1622-wecom-batch-retirement/design.md) |
 
 <a id="module-channel_manager-im_platforms-welink"></a>
 

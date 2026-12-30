@@ -50,6 +50,7 @@ from agent_gateway.routing.session_sharing import RoutingTarget
 logger = logging.getLogger(__name__)
 
 _SYSTEM_SESSION_PREFIXES = ("__", "health_check_", "healthcheck_", "cron")
+_BATCH_DRAIN_TIMEOUT_SECONDS = 1.0
 
 try:
     from wecom_aibot_sdk import WSClient
@@ -122,6 +123,8 @@ class WecomChannel(BaseChannel):
         self._main_loop: asyncio.AbstractEventLoop | None = None
         self._pending_message_batches: dict[tuple[str, str], dict[str, Any]] = {}
         self._pending_message_lock = asyncio.Lock()
+        # 持有至任务结束；只有尚未移交或撤销的批次可以领取交付资格。
+        self._batch_delivery_pending: dict[asyncio.Task[None], bool] = {}
         self._group_progress = GroupProgressTracker(
             chat_id_key="wecom_chat_id",
             task_name_prefix="wecom-progress",
@@ -613,9 +616,43 @@ class WecomChannel(BaseChannel):
                 old_task.cancel()
 
             delay_seconds = merge_window_ms / 1000
-            batch["flush_task"] = asyncio.create_task(
-                self._flush_message_batch_after_delay(batch_key, delay_seconds)
+            task = asyncio.create_task(
+                self._flush_message_batch_after_delay(batch_key, delay_seconds),
+                name="wecom-message-batch",
             )
+            batch["flush_task"] = task
+            self._batch_delivery_pending[task] = True
+            task.add_done_callback(self._on_batch_done)
+
+    def _on_batch_done(self, task: asyncio.Task[None]) -> None:
+        self._batch_delivery_pending.pop(task, None)
+        error = None if task.cancelled() else task.exception()
+        if error is not None:
+            logger.error("[WecomChannel] 消息批次转发失败: %s", type(error).__name__)
+
+    def _claim_batch_delivery(self) -> bool:
+        task = asyncio.current_task()
+        if task is None or not self._batch_delivery_pending.get(task):
+            return False
+        self._batch_delivery_pending[task] = False
+        return True
+
+    async def _retire_message_batches(self) -> None:
+        # 与入批、出表同一事件循环，首次挂起前撤销全部资格，包括正在等待准入的任务。
+        self._pending_message_batches.clear()
+        current = asyncio.current_task()
+        tasks = []
+        for task, pending in self._batch_delivery_pending.items():
+            if not pending:
+                continue
+            self._batch_delivery_pending[task] = False
+            if task is not current and not task.done():
+                task.cancel()
+                tasks.append(task)
+        if tasks:
+            _, remaining = await asyncio.wait(tasks, timeout=_BATCH_DRAIN_TIMEOUT_SECONDS)
+            if remaining:
+                logger.warning("[WecomChannel] 等待消息批次退出超时: count=%d", len(remaining))
 
     async def _flush_message_batch_after_delay(
         self, batch_key: tuple[str, str], delay_seconds: float
@@ -674,6 +711,7 @@ class WecomChannel(BaseChannel):
             merged_content=merged_content,
             timestamp_ms=int(last_item["timestamp_ms"]),
             metadata=merged_metadata,
+            claim_delivery=self._claim_batch_delivery,
         )
 
     async def _process_batched_message(
@@ -684,6 +722,7 @@ class WecomChannel(BaseChannel):
         merged_content: str,
         timestamp_ms: int,
         metadata: dict[str, Any],
+        claim_delivery: Callable[[], bool] | None = None,
     ) -> None:
         """对单条或合并后的消息做平台整理后转发。"""
         chat_type = metadata.get("chat_type", "")
@@ -701,6 +740,7 @@ class WecomChannel(BaseChannel):
             user_id=user_id,
             content=merged_content,
             metadata=enriched_metadata,
+            claim_delivery=claim_delivery,
         )
 
     async def _handle_incoming_message_internal(
@@ -709,6 +749,8 @@ class WecomChannel(BaseChannel):
         user_id: str,
         content: str,
         metadata: dict[str, Any],
+        *,
+        claim_delivery: Callable[[], bool] | None = None,
     ) -> None:
         """内部消息处理入口。"""
         from agent_gateway.routing.interaction_context import PendingInteraction
@@ -755,6 +797,7 @@ class WecomChannel(BaseChannel):
                         msg,
                         router=self.bus,
                         callback=self._message_callback,
+                        claim_delivery=claim_delivery,
                     )
                     return
 
@@ -776,6 +819,7 @@ class WecomChannel(BaseChannel):
             msg,
             router=self.bus,
             callback=self._message_callback,
+            claim_delivery=claim_delivery,
         )
 
     async def _handle_incoming_message(self, frame: dict) -> None:
@@ -897,7 +941,10 @@ class WecomChannel(BaseChannel):
                     except Exception as e:
                         logger.warning("[WecomChannel] 群聊简短确认发送失败: %s", e)
                 else:
+                    client = self._ws_client
                     await self._send_stream_placeholder(req_id_final)
+                    if not self._running or self._ws_client is not client:
+                        return
 
         # 数字分身模式：走消息批次合并；否则直接处理
         _ts = int(time.time() * 1000)
@@ -1290,7 +1337,8 @@ class WecomChannel(BaseChannel):
         client = WSClient(**opts)
 
         async def on_text(frame: dict) -> None:
-            await self._handle_incoming_message(frame)
+            if self._running and self._ws_client is client:
+                await self._handle_incoming_message(frame)
 
         async def on_image(frame: dict) -> None:
             await self._handle_image_message(frame)
@@ -1305,7 +1353,8 @@ class WecomChannel(BaseChannel):
             await self._handle_video_message(frame)
 
         async def on_mixed(frame: dict) -> None:
-            await self._handle_mixed_message(frame)
+            if self._running and self._ws_client is client:
+                await self._handle_mixed_message(frame)
 
         client.on("message.text", on_text)
         client.on("message.image", on_image)
@@ -1383,10 +1432,9 @@ class WecomChannel(BaseChannel):
         """停止企业微信通道。"""
         self._running = False
         self._stopping = True
-        self._stream_text_buffers.clear()
-        self._stream_completed_requests.clear()
 
         self._group_progress.cancel_all()
+        await self._retire_message_batches()
         await self._drain_ack_tasks()
 
         if self._connect_task:
@@ -1404,6 +1452,10 @@ class WecomChannel(BaseChannel):
                 logger.warning("WecomChannel 停止时断开异常: %s", e)
             self._ws_client = None
 
+        # 断开前已交付请求仍可能收到终帧，不能提前让它们退回普通消息发送。
+        self._pending_streams.clear()
+        self._stream_text_buffers.clear()
+        self._stream_completed_requests.clear()
         logger.info("WecomChannel 已停止")
         self._stopping = False
 
