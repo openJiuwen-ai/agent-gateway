@@ -34,6 +34,7 @@ from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
     WEB_PROXY_USER_COOKIE,
     WebProxyAuthError,
     WebProxyChannelConfig,
+    _WebRuntimeBinding,
     _append_tail,
     _resolve_web_proxy_identity,
     _auth_error_response,
@@ -673,7 +674,8 @@ async def _forward_http(
     iam_user_id: str,
     operation: TraceOperation | None,
 ) -> Response:
-    resolver = getattr(channel, "web_resolver", None)
+    binding = _WebRuntimeBinding.capture(channel)
+    resolver = binding.web_resolver
 
     held = False
     hold = None
@@ -816,7 +818,7 @@ async def _forward_http(
                 try:
                     await ctx.__aexit__(None, None, None)
                 finally:
-                    await _release_web_runtime(channel, user_id, agent_type, hold)
+                    await _release_web_runtime(binding, user_id, agent_type, hold)
                     _unregister_proxied(channel, iam_user_id, request)
 
             response = _ProxyEventStream(
@@ -870,7 +872,7 @@ async def _forward_http(
         )
     finally:
         if held and not defer_release:
-            await _release_web_runtime(channel, user_id, agent_type, hold)
+            await _release_web_runtime(binding, user_id, agent_type, hold)
         # 流式响应由 close_stream 在流结束或断连时摘除登记。
         if not defer_release:
             _unregister_proxied(channel, iam_user_id, request)
@@ -929,7 +931,8 @@ async def _proxy_ws(
         logger.warning("[WebProxy] tunnel from revoked account refused agent=%s", agent_type)
         await websocket.close(code=1008, reason="account revoked")
         return
-    resolver = getattr(channel, "web_resolver", None)
+    binding = _WebRuntimeBinding.capture(channel)
+    resolver = binding.web_resolver
 
     held = False
     hold = None
@@ -1063,7 +1066,7 @@ async def _proxy_ws(
         if operation is not None and not operation.finished:
             operation.finish("failed", reason="handshake_rejected")
         if held:
-            await _release_web_runtime(channel, user_id, agent_type, hold)
+            await _release_web_runtime(binding, user_id, agent_type, hold)
         _unregister_proxied(channel, iam_user_id, websocket)
 
 
@@ -1225,7 +1228,8 @@ async def handle_3rdagent_web(
         )
         return
 
-    resolver = getattr(channel, "web_resolver", None)
+    binding = _WebRuntimeBinding.capture(channel)
+    resolver = binding.web_resolver
     held = False
     hold = None
     try:
@@ -1291,7 +1295,7 @@ async def handle_3rdagent_web(
         )
     finally:
         if held:
-            await _release_web_runtime(channel, uid, agent_type, hold)
+            await _release_web_runtime(binding, uid, agent_type, hold)
 
 
 def _manager_for(channel: Any) -> WebPortManager:

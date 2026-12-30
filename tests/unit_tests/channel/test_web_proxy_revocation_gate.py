@@ -18,6 +18,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
@@ -405,6 +406,84 @@ async def test_without_a_gate_nothing_is_registered_and_everything_flows() -> No
     response = await _handle_http_proxy(_app(channel), _request(), tail="")
 
     assert response.status_code == 200
+
+
+@pytest.mark.parametrize("mode", ["legacy", "tuple", "dedicated", "unconfigured", "not_found"])
+async def test_http_release_binding_survives_remount_during_resolution(mode: str) -> None:
+    gate = RecordingGate()
+    channel, _ = _channel(gate, http=_HttpSession(_UpstreamResponse()))
+    original, replacement, dedicated = AsyncMock(), AsyncMock(), AsyncMock()
+    endpoint = "http://upstream/alice"
+
+    async def resolve(user_id, agent_type, protocol):
+        channel.web_resolver = AsyncMock(return_value=endpoint)
+        channel.web_runtime_release = replacement
+        if mode == "not_found":
+            return None
+        if mode == "dedicated":
+            return endpoint, dedicated
+        return (endpoint, None) if mode == "tuple" else endpoint
+
+    channel.web_resolver = resolve
+    channel.web_runtime_release = None if mode == "unconfigured" else original
+    response = await _handle_http_proxy(_app(channel), _request(), tail="")
+    assert response.status_code == (404 if mode == "not_found" else 200)
+    replacement.assert_not_awaited()
+    if mode in ("legacy", "tuple"):
+        original.assert_awaited_once_with("alice", "openclaw")
+    else:
+        original.assert_not_awaited()
+    if mode == "dedicated":
+        dedicated.assert_awaited_once_with()
+    else:
+        dedicated.assert_not_awaited()
+
+    response = await _handle_http_proxy(_app(channel), _request(), tail="")
+    assert response.status_code == 200
+    replacement.assert_awaited_once_with("alice", "openclaw")
+    assert len(gate.registered) == 2 and gate.unregistered == gate.registered
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_stream_keeps_release_binding_until_asgi_exit(cancel: bool) -> None:
+    gate = RecordingGate()
+    session = _HttpSession(_UpstreamResponse(chunks=["one", "two"]))
+    channel, _ = _channel(gate, http=session)
+    release = AsyncMock()
+    channel.web_runtime_release = release
+    request = _request()
+    response = await _handle_http_proxy(_app(channel), request, tail="")
+    channel.web_runtime_release = None
+    release.assert_not_awaited()
+    assert gate.unregistered == []
+    if cancel:
+        scope = dict(request.scope, asgi={"spec_version": "2.4"})
+        with pytest.raises(asyncio.CancelledError):
+            await response(scope, asyncio.Queue().get, AsyncMock(side_effect=asyncio.CancelledError))
+    else:
+        assert await _stream_body(response) == [b"one", b"two"]
+    assert session.context.closed == 1
+    release.assert_awaited_once_with("alice", "openclaw")
+    assert gate.unregistered == [(ALICE, request)]
+
+
+async def test_tunnel_keeps_release_binding_across_remount() -> None:
+    gate = RecordingGate()
+    original, replacement = AsyncMock(), AsyncMock()
+    channel, _ = _channel(gate, ws=_WsSession(_UpstreamWebSocket(["reply"])))
+
+    async def resolve(user_id, agent_type, protocol):
+        channel.web_runtime_release = replacement
+        return "ws://upstream/alice", None
+
+    channel.web_resolver = resolve
+    channel.web_runtime_release = original
+    browser = _WebSocket()
+    await web_proxy_listen._handle_ws_proxy(_app(channel), browser, tail="")
+    assert browser.sent == ["reply"]
+    original.assert_awaited_once_with("alice", "openclaw")
+    replacement.assert_not_awaited()
+    assert gate.unregistered == [(ALICE, browser)]
 
 
 # ── WebSocket tunnels ─────────────────────────────────────────────────────────
