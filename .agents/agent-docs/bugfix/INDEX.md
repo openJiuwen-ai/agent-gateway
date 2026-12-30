@@ -401,6 +401,7 @@ generated: true
 | [B_20261228_2050_websocket-cancel-expiry](southbound/B_20261228_2050_websocket-cancel-expiry.md) | B | WebSocket 连续超时后旧清理任务误删下一轮取消标记 | mingo007 | 无独立 D：恢复连接内已有的两秒迟到帧过滤，不改变请求 ID 复用策略。 |
 | [B_20261230_1201_southbound-pool-retirement](southbound/B_20261230_1201_southbound-pool-retirement.md) | B | 南向断开等待者取消后再次停机漏关连接 | mingo007 | [D-20261230-1155-southbound-pool-retirement](../designs/active/D-20261230-1155-southbound-pool-retirement/design.md) |
 | [B_20261230_1300_managed-ws-retry-guard](southbound/B_20261230_1300_managed-ws-retry-guard.md) | B | 托管 WebSocket 退役后仍向旧目标重试握手 | mingo007 | [D-20261230-1257-managed-ws-retry-guard](../designs/active/D-20261230-1257-managed-ws-retry-guard/design.md) |
+| [B_20261230_1312_websocket-handshake-retirement](southbound/B_20261230_1312_websocket-handshake-retirement.md) | B | 固定目标显式断开后旧握手仍能发出请求 | mingo007 | [D-20261230-1308-websocket-handshake-retirement](../designs/active/D-20261230-1308-websocket-handshake-retirement/design.md) |
 | [B_20261230_1329_websocket-callback-drain](southbound/B_20261230_1329_websocket-callback-drain.md) | B | 断连通知已结束但登记未移除时网关退出忙等 | mingo007 | 无独立 D：落实已有断连通知等待契约，修正同一组件内的任务终态判断，无新增接口或方案变更。 |
 
 <a id="module-southbound-orchestration"></a>

@@ -179,6 +179,7 @@ class WebSocketConnection:
         self._receiver_task: asyncio.Task | None = None
         self._running = False
         self._connection_generation = 0
+        self._last_disconnect_generation = 0
         # AgentServer send_push：旁路投递，勿进入与 request_id 绑定的 RPC 等待队列
         self._on_server_push: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         self._server_push_tails: dict[str, asyncio.Task] = {}
@@ -359,18 +360,25 @@ class WebSocketConnection:
                 connect_fn = websockets.connect
                 if cleaned_headers:
                     connect_kwargs["additional_headers"] = cleaned_headers
-            self._ws = await connect_fn(uri, **connect_kwargs)
+            generation = self._connection_generation
+            ws = await connect_fn(uri, **connect_kwargs)
+            if generation != self._connection_generation:
+                # disconnect() could not close a socket still owned by the dialer.
+                await self._close_socket(ws)
+                raise RequestNotSentError("AgentServer WebSocket retired during handshake")
+            self._ws = ws
             logger.info("[WebSocketConnection] 已连接: %s", uri)
 
             # 读取 AgentServer 的 connection.ack 事件
             try:
-                raw = await asyncio.wait_for(self._ws.recv(), timeout=5.0)
+                raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
                 logger.debug("[WebSocketConnection] connect 首帧(raw): %s", raw)
                 data = json.loads(raw)
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.debug("[WebSocketConnection] connect 首帧(parsed): %s", _to_json(data))
                 if data.get("type") == "event" and data.get("event") == "connection.ack":
-                    self._apply_connection_ack(data)
+                    if generation == self._connection_generation:
+                        self._apply_connection_ack(data)
                 else:
                     if operation is not None:
                         operation.record_outcome("incomplete", reason="connection_ack_missing")
@@ -388,6 +396,11 @@ class WebSocketConnection:
                 logger.warning("[WebSocketConnection] 读取 connection.ack 失败: %s", e)
 
             # 启动消息接收和分发任务
+            if generation != self._connection_generation:
+                # Transport failure drops the reference without closing the handshake socket.
+                if self._last_disconnect_generation <= generation:
+                    await self._close_socket(ws)
+                raise RequestNotSentError("AgentServer WebSocket retired during handshake")
             self._running = True
             with (bind_request_trace(None) if current_request_trace() is not None else nullcontext()):
                 self._receiver_task = asyncio.create_task(self._message_receiver_loop())
@@ -589,13 +602,21 @@ class WebSocketConnection:
         task.add_done_callback(self._disconnect_tasks.discard)
 
     async def disconnect(self) -> None:
+        self._connection_generation += 1
+        self._last_disconnect_generation = self._connection_generation
+        await self._clear_connection()
+
+    async def _clear_connection(self) -> None:
         # 停止接收任务
         self._running = False
-        self._connection_generation += 1
         ws = self._ws
         self._ws = None
         self._uri = None
         self._reconnect_enabled = False
+        self._extra_headers = {}
+        self._server_ready = False
+        self._agent_ready = False
+        self._readiness_state = None
         if self._receiver_task and not self._receiver_task.done():
             self._receiver_task.cancel()
             try:
@@ -614,10 +635,14 @@ class WebSocketConnection:
             expiry.cancel()
         self._cancelled_request_ids.clear()
 
-        # 关闭 WebSocket
+        if ws is not None:
+            await self._close_socket(ws)
+        await self._drain_disconnect_tasks()
+        logger.info("[WebSocketConnection] 已断开")
+
+    async def _close_socket(self, ws: Any) -> None:
         try:
-            if ws is not None:
-                await ws.close()
+            await ws.close()
         except Exception as e:
             logger.warning(
                 "关闭 AgentServer WebSocket 时异常: %s",
@@ -626,16 +651,6 @@ class WebSocketConnection:
                     describe_ws_exception(e),
                 ),
             )
-        finally:
-            self._ws = None
-            self._reconnect_enabled = False
-            self._uri = None
-            self._extra_headers = {}
-            self._server_ready = False
-            self._agent_ready = False
-            self._readiness_state = None
-        await self._drain_disconnect_tasks()
-        logger.info("[WebSocketConnection] 已断开")
 
     async def _drain_disconnect_tasks(self) -> None:
         current = asyncio.current_task()
@@ -680,7 +695,10 @@ class WebSocketConnection:
         # Other requests must wait until that attempt has finished.
         if self._ws is not None and not self._reconnect_lock.locked():
             return
+        generation = self._connection_generation
         async with self._reconnect_lock:
+            if generation != self._connection_generation:
+                raise RequestNotSentError("AgentServer WebSocket retired while waiting for reconnect")
             if self.admit_request is not None and not self.admit_request():
                 raise RequestNotSentError("AgentServer unavailable during lifecycle recovery")
             if self._ws is not None:
@@ -697,17 +715,15 @@ class WebSocketConnection:
             try:
                 await self.connect(uri, extra_headers=headers)
             except (Exception, asyncio.CancelledError):
-                # A request timeout can interrupt the acknowledgement handshake.
-                # Close any partial socket and retain configuration for the next
-                # request; never replay a business request already sent.
+                # A late transport error retires the handshake, not its configuration.
                 try:
-                    await self.disconnect()
+                    if generation == self._connection_generation:
+                        await self._clear_connection()
                 finally:
-                    # Cleanup can itself be cancelled; future requests must not
-                    # lose the last successful connection's retry capability.
-                    self._uri = uri
-                    self._extra_headers = headers
-                    self._reconnect_enabled = reconnect_enabled
+                    if self._last_disconnect_generation <= generation and self._ws is None:
+                        self._uri = uri
+                        self._extra_headers = headers
+                        self._reconnect_enabled = reconnect_enabled
                 raise
 
     async def _send_wire_payload(self, payload: dict[str, Any]) -> None:

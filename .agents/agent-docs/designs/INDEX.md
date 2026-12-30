@@ -342,6 +342,7 @@ generated: true
 |---|---|---|---|---|---|
 | [D-20261230-1155-southbound-pool-retirement](active/D-20261230-1155-southbound-pool-retirement/design.md) | 南向连接池在等待者取消后继续释放连接的设计方案 | in-development | mingo007 | protocol | 2026-12-30 |
 | [D-20261230-1257-managed-ws-retry-guard](active/D-20261230-1257-managed-ws-retry-guard/design.md) | 托管 WebSocket 按建连尝试校验重试资格 | in-development | mingo007 | routing | 2026-12-30 |
+| [D-20261230-1308-websocket-handshake-retirement](active/D-20261230-1308-websocket-handshake-retirement/design.md) | 南向 WebSocket 握手沿用原连接代次 | in-development | mingo007 | routing | 2026-12-30 |
 
 <a id="module-southbound-orchestration"></a>
 

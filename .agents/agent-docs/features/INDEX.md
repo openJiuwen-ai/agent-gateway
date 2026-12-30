@@ -618,6 +618,7 @@ generated: true
 | [F_20261228_2328_websocket-push-order-wait](F_20261228_2328_websocket-push-order-wait.md) | F | WebSocket 同轮推送只等待前帧结束 | mingo007 | 无独立 D：在现有连接任务归属下修正排序等待，不改变线协议、排序键或退订策略。 |
 | [F_20261230_1201_southbound-pool-retirement](F_20261230_1201_southbound-pool-retirement.md) | F | 南向连接池持有等待取消后尚未结束的释放批次 | mingo007 | [D-20261230-1155-southbound-pool-retirement](../designs/active/D-20261230-1155-southbound-pool-retirement/design.md) |
 | [F_20261230_1300_managed-ws-retry-guard](F_20261230_1300_managed-ws-retry-guard.md) | F | 托管连接池在冷启动重试前复查建连尝试 | mingo007 | [D-20261230-1257-managed-ws-retry-guard](../designs/active/D-20261230-1257-managed-ws-retry-guard/design.md) |
+| [F_20261230_1312_websocket-handshake-retirement](F_20261230_1312_websocket-handshake-retirement.md) | F | 南向 WebSocket 按连接代次管理在途握手和失败清理 | mingo007 | [D-20261230-1308-websocket-handshake-retirement](../designs/active/D-20261230-1308-websocket-handshake-retirement/design.md) |
 
 <a id="module-southbound-orchestration"></a>
 
