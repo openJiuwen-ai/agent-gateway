@@ -106,7 +106,7 @@ health_check:
 
 ### WebSocket 消息和积压限制
 
-在 `config.yaml` 中配置，重启 Gateway 生效。各项均为可选正整数，以下为默认值：
+在 `config-gateway.yaml` 中配置，重启 Gateway 生效。各项均为可选正整数，以下为默认值：
 
 ```yaml
 gateway:

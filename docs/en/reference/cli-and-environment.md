@@ -124,7 +124,7 @@ health_check:
 
 ### WebSocket message and backlog limits
 
-Set these optional positive integers in `config.yaml` and restart Gateway. Defaults:
+Set these optional positive integers in `config-gateway.yaml` and restart Gateway. Defaults:
 
 ```yaml
 gateway:

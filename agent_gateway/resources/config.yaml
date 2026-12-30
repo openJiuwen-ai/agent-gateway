@@ -93,6 +93,12 @@ gateway:
   # 取值：per_chat_bot（默认，同 chat+bot 共享会话）, per_chat_bot_user（按 user 分会话）
   session_map_scope: per_chat_bot
 
+  websocket:
+    web_max_message_bytes: 157286400  # Web 接收上限，150 MiB
+    agent_max_message_bytes: 8388608  # 南向接收及 Web 出站单条上限，8 MiB
+    outbound_queue_max_bytes: 2097152  # Web 单连接普通积压字节数，2 MiB
+    outbound_queue_max_events: 512  # Web 单连接普通积压消息数
+
   # Cron 作业定义持久化，默认本地文件。etcd 仅 AgentOS 一体机模板配置。
   cron:
     store_backend: ${CRON_STORE_BACKEND:-file}
