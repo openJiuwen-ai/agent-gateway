@@ -219,7 +219,7 @@ generated: true
 | [F_20261226_1920_web-maintenance-task-owner](F_20261226_1920_web-maintenance-task-owner.md) | F | Web 后台任务统一持有配置刷新与项目预热 | mingo007 | 无独立 D：复用 Web 模块已有任务登记入口，不改变 RPC 和南向契约或停机策略。 |
 | [F_20261228_2028_web-cron-request-checks](F_20261228_2028_web-cron-request-checks.md) | F | 统一 Web 定时任务的控制器和任务 ID 检查 | mingo007 | 无独立 D：Web 注册函数内部的单模块重构，沿用现有请求和响应契约。 |
 | [F_20261228_2236_git-watch-project-wakeup](F_20261228_2236_git-watch-project-wakeup.md) | F | Git 差异轮询按项目持有唤醒事件 | mingo007 | 无独立 D：注册表内部对齐唤醒与轮询的生命周期，保留项目共享、周期、去抖和协议约定。 |
-| [F_20261228_2243_web-test-runtime-isolation](F_20261228_2243_web-test-runtime-isolation.md) | F | Web 原生双协议单测隔离进程级扩展装配 | mingo007 | 无独立 D：仅限定原生传输单测的运行环境，不改变生产路径或扩展契约。 |
+| [F_20261228_2243_web-test-runtime-isolation](F_20261228_2243_web-test-runtime-isolation.md) | F | Web 原生传输与请求分发单测隔离进程级扩展装配 | mingo007 | 无独立 D：仅限定原生传输单测的运行环境，不改变生产路径或扩展契约。 |
 | [F_20261228_2321_web-config-finite-numbers](F_20261228_2321_web-config-finite-numbers.md) | F | Web 探活与微信配置共用有限数解析 | mingo007 | 无独立 D：Web 模块内落实既有数值输入和 BAD_REQUEST 约定，不改各字段范围和配置格式。 |
 | [F_20261229_2309_web-cron-live-response](F_20261229_2309_web-cron-live-response.md) | F | Web Cron 通知与会话直播共用响应级订阅 | mingo007 | [D-20261229-2304-web-cron-live-response](../designs/active/D-20261229-2304-web-cron-live-response/design.md) |
 

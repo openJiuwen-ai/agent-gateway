@@ -166,6 +166,7 @@ async def test_invalid_publish_kind_is_a_client_error(portal):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("native_web_transport")
 async def test_keycloak_http_publish_uses_authenticated_owner(portal, monkeypatch):
     from unittest.mock import AsyncMock
 
@@ -237,6 +238,7 @@ async def test_keycloak_http_publish_uses_authenticated_owner(portal, monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("native_web_transport")
 async def test_publish_commit_with_verified_portal_session(portal, monkeypatch):
     from unittest.mock import AsyncMock
 
@@ -416,6 +418,7 @@ async def test_keycloak_publish_merges_extension_fields_but_keeps_trusted(portal
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("native_web_transport")
 async def test_publish_unexpected_error_logs_traceback_and_emits_audit(portal, monkeypatch, caplog):
     from unittest.mock import AsyncMock, Mock
 

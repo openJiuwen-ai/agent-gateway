@@ -444,6 +444,7 @@ async def test_pause_ack_only_closes_streams_registered_before_request(gateway, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("native_web_transport")
 async def test_confirmed_pause_ends_only_the_original_sse_without_clearing_busy(gateway, monkeypatch):
     monkeypatch.setattr(outbound, "is_enterprise", lambda: True)
     handler, client = gateway
@@ -506,6 +507,7 @@ async def test_confirmed_pause_ends_only_the_original_sse_without_clearing_busy(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("native_web_transport")
 @pytest.mark.parametrize("start_new_round", ["before_ack", "during_publish", None])
 async def test_http_pause_settles_original_request_without_freezing_new_round(gateway, start_new_round):
     handler, client = gateway

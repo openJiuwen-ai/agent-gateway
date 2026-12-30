@@ -483,6 +483,7 @@ def test_http_outbound_close_signals_queue_once(outbound_type):
     asyncio.run(_run())
 
 
+@pytest.mark.usefixtures("native_web_transport")
 def test_http_dispatch_registers_outbound_not_ws(monkeypatch: pytest.MonkeyPatch):
     """HTTP path must use request Outbound tables, not register_ws."""
     from agent_gateway.channel_manager.base import RobotMessageRouter
@@ -606,6 +607,7 @@ def test_http_dispatch_sse_consume_finishes_the_stream(monkeypatch: pytest.Monke
     assert frames[0]["payload"] == {"pong": True}
 
 
+@pytest.mark.usefixtures("native_web_transport")
 def test_http_dispatch_session_create_emits_resolve_identity(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -1993,6 +1995,7 @@ def test_user_answer_result_wait_unregisters_after_cancellation(app_with_mock):
     asyncio.run(_run())
 
 
+@pytest.mark.usefixtures("native_web_transport")
 def test_user_answer_result_route_uses_real_dispatch_and_releases_outbound():
     from agent_gateway.channel_manager.base import RobotMessageRouter
     from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
