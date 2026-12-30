@@ -46,7 +46,9 @@ connection. Explicit `disconnect()` clears the reconnect configuration.
 Requests still reconnecting or waiting for that handshake will not be sent on
 a late or replacement connection. The old handshake cannot restore the cleared configuration.
 Business requests already sent are never replayed automatically, avoiding side
-effects such as duplicate session creation. This is Gateway transport behavior;
+effects such as duplicate session creation. Send and receive failures on the same
+connection trigger only one disconnect notification. Late errors from the old
+connection do not interrupt requests on its replacement. This is Gateway transport behavior;
 it changes neither the E2A wire protocol nor Agent Runtime readiness semantics.
 
 For a fixed personal deployment with an injected recovery adapter, Gateway

@@ -1111,7 +1111,7 @@ async def test_real_websocket_wire_has_sdk_parent(monkeypatch, stream):
     client._ws = await connect(f'ws://127.0.0.1:{port}')
     client._server_ready = True
     client._running = True
-    client._receiver_task = asyncio.create_task(client._message_receiver_loop())
+    client._receiver_task = asyncio.create_task(client._message_receiver_loop(client._connection_generation))
     envelope = E2AEnvelope(request_id='child', method='chat.send', channel='web',
                            channel_context={'business': 'preserved'},
                            traceparent='00-11111111111111111111111111111111-2222222222222222-01')
