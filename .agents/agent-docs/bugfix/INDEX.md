@@ -49,6 +49,7 @@ generated: true
 | [southbound/data](#module-southbound-data) |
 | [southbound/orchestration](#module-southbound-orchestration) |
 | [southbound/orchestration/delegated](#module-southbound-orchestration-delegated) |
+| [southbound/orchestration/managed](#module-southbound-orchestration-managed) |
 | [startup](#module-startup) |
 | [storage_assembly](#module-storage_assembly) |
 | [tests/unit_tests/extensions](#module-tests-unit_tests-extensions) |
@@ -391,6 +392,7 @@ generated: true
 | [B_20261226_1941_http-sse-cancellation-owner](southbound/B_20261226_1941_http-sse-cancellation-owner.md) | B | HTTP 流重试后旧清理任务提前解除迟到帧过滤 | mingo007 | 无独立 D：仅修正 HTTP 连接内取消标记与到期清理的归属，沿用原有重试条件、两秒窗口和帧格式。 |
 | [B_20261228_2050_websocket-cancel-expiry](southbound/B_20261228_2050_websocket-cancel-expiry.md) | B | WebSocket 连续超时后旧清理任务误删下一轮取消标记 | mingo007 | 无独立 D：恢复连接内已有的两秒迟到帧过滤，不改变请求 ID 复用策略。 |
 | [B_20261230_1201_southbound-pool-retirement](southbound/B_20261230_1201_southbound-pool-retirement.md) | B | 南向断开等待者取消后再次停机漏关连接 | mingo007 | [D-20261230-1155-southbound-pool-retirement](../designs/active/D-20261230-1155-southbound-pool-retirement/design.md) |
+| [B_20261230_1300_managed-ws-retry-guard](southbound/B_20261230_1300_managed-ws-retry-guard.md) | B | 托管 WebSocket 退役后仍向旧目标重试握手 | mingo007 | [D-20261230-1257-managed-ws-retry-guard](../designs/active/D-20261230-1257-managed-ws-retry-guard/design.md) |
 | [B_20261230_1329_websocket-callback-drain](southbound/B_20261230_1329_websocket-callback-drain.md) | B | 断连通知已结束但登记未移除时网关退出忙等 | mingo007 | 无独立 D：落实已有断连通知等待契约，修正同一组件内的任务终态判断，无新增接口或方案变更。 |
 
 <a id="module-southbound-orchestration"></a>
@@ -410,6 +412,14 @@ generated: true
 |---|---|---|---|---|
 | [B_20261218_1725_ag-ui-claim-recovery](ag_ui/B_20261218_1725_ag-ui-claim-recovery.md) | B | AG-UI 未派发请求的占用恢复与主备选库 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 | [B_20261228_2254_runtime-affinity-owner](southbound/B_20261228_2254_runtime-affinity-owner.md) | B | 断开后缓冲的团队延迟帧重新启动 Runtime 保活 | mingo007 | 无独立 D：单模块修复已结束的保活引用仍能申请团队占用的问题，不改变 SSE 交付。 |
+
+<a id="module-southbound-orchestration-managed"></a>
+
+## southbound/orchestration/managed
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261230_1300_managed-ws-retry-guard](southbound/B_20261230_1300_managed-ws-retry-guard.md) | B | 托管 WebSocket 退役后仍向旧目标重试握手 | mingo007 | [D-20261230-1257-managed-ws-retry-guard](../designs/active/D-20261230-1257-managed-ws-retry-guard/design.md) |
 
 <a id="module-startup"></a>
 

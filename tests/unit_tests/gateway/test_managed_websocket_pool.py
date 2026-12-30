@@ -66,6 +66,44 @@ async def test_retired_instance_cannot_publish_connection():
     assert not pool.clients and not pool.connecting
 
 
+async def test_replacement_during_async_validation_prevents_stale_dial():
+    pool = ManagedWebSocketPool()
+    checking, release = asyncio.Event(), asyncio.Event()
+    dial = AsyncMock(return_value=Mock(disconnect=AsyncMock()))
+    replacement = Mock(disconnect=AsyncMock())
+
+    async def validate():
+        if pool.is_connecting("instance"):
+            checking.set()
+            await release.wait()
+
+    async def connect(check):
+        await check()
+        return await dial()
+
+    old = asyncio.create_task(pool.get(
+        "instance", validate=validate, connect=connect,
+        retired_error=lambda: RuntimeError("retired"), on_failure=Mock(),
+    ))
+    try:
+        await asyncio.wait_for(checking.wait(), 3)
+        await pool.close("instance")
+        assert await pool.get(
+            "instance", validate=AsyncMock(), connect=AsyncMock(return_value=replacement),
+            retired_error=lambda: RuntimeError("retired"), on_failure=Mock(),
+        ) is replacement
+        release.set()
+        with pytest.raises(RuntimeError, match="retired"):
+            await asyncio.wait_for(old, 3)
+        dial.assert_not_awaited()
+        assert pool.clients["instance"] is replacement
+        replacement.disconnect.assert_not_awaited()
+    finally:
+        release.set()
+        await asyncio.gather(old, return_exceptions=True)
+        await pool.close_all()
+
+
 @pytest.mark.parametrize('close_all', [False, True])
 async def test_late_connection_cannot_retire_replacement_or_its_trace(monkeypatch, close_all):
     pool = ManagedWebSocketPool()
