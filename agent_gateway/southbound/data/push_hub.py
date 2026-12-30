@@ -43,7 +43,8 @@ class EndpointPushPool:
         self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._guard = asyncio.Lock()
         self._drop_tasks: set[asyncio.Task[None]] = set()
-        self._pending: set[asyncio.Task] = set()
+        # None while cancellable; a shared completion signal once draining.
+        self._pending: dict[asyncio.Task, asyncio.Future[None] | None] = {}
         self._running = False
 
     def start(self) -> None:
@@ -56,12 +57,18 @@ class EndpointPushPool:
                 lock = self._locks[endpoint] = asyncio.Lock()
             return lock
 
+    def _begin_drain(self, task: asyncio.Task) -> asyncio.Future[None]:
+        done = self._pending[task]
+        if done is None:
+            done = self._pending[task] = asyncio.get_running_loop().create_future()
+        return done
+
     async def ensure(self, endpoint: str, handler: Callable[[dict], Awaitable[None]]) -> None:
         if not self._running:
             raise RuntimeError("client not connected")
         task = asyncio.current_task()
-        if task is not None:
-            self._pending.add(task)
+        assert task is not None
+        self._pending[task] = None
         stale = None
         try:
             async with await self._lock_for(endpoint):
@@ -80,6 +87,7 @@ class EndpointPushPool:
                         if not self._running:
                             raise RuntimeError("client not connected")
                     except BaseException:
+                        self._begin_drain(task)
                         await client.disconnect()
                         raise
                     self.clients[endpoint] = client
@@ -89,9 +97,15 @@ class EndpointPushPool:
         finally:
             try:
                 if stale is not None:
+                    self._begin_drain(task)
                     await self._close_client(stale)
             finally:
-                self._pending.discard(task)
+                done = self._pending.pop(task)
+                if done is not None:
+                    done.set_result(None)
+        if not self._running:
+            # Shutdown may have waited for stale cleanup instead of cancelling it.
+            raise RuntimeError("client not connected")
 
     def _schedule_drop(self, endpoint: str, client: HttpSseConnection) -> None:
         if self._running:
@@ -119,10 +133,18 @@ class EndpointPushPool:
 
     async def close(self) -> None:
         self._running = False
-        pending = [task for task in self._pending if task is not asyncio.current_task()]
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+        # A stream consumer can outlive ensure() and itself wait for shutdown.
+        current = asyncio.current_task()
+        pending = []
+        for task, done in self._pending.items():
+            if task is current:
+                continue
+            if done is None:
+                done = self._begin_drain(task)
+                task.cancel()
+            pending.append(done)
+        if pending:
+            await asyncio.wait(pending)
         async with self._guard:
             clients = list(self.clients.values())
             self.clients.clear()

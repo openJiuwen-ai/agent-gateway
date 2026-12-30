@@ -617,6 +617,7 @@ generated: true
 | [F_20261228_2050_websocket-cancel-expiry](F_20261228_2050_websocket-cancel-expiry.md) | F | WebSocket 按请求 ID 持有取消标记的到期动作 | mingo007 | 无独立 D：仅整理南向数据面内部到期动作的归属，不调整协议、业务重试、超时或队列分发契约。 |
 | [F_20261228_2328_websocket-push-order-wait](F_20261228_2328_websocket-push-order-wait.md) | F | WebSocket 同轮推送只等待前帧结束 | mingo007 | 无独立 D：在现有连接任务归属下修正排序等待，不改变线协议、排序键或退订策略。 |
 | [F_20261230_1201_southbound-pool-retirement](F_20261230_1201_southbound-pool-retirement.md) | F | 南向连接池持有等待取消后尚未结束的释放批次 | mingo007 | [D-20261230-1155-southbound-pool-retirement](../designs/active/D-20261230-1155-southbound-pool-retirement/design.md) |
+| [F_20261230_1227_runtime-push-drain](F_20261230_1227_runtime-push-drain.md) | F | Runtime 订阅准备和流式续租按操作收尾 | mingo007 | [D-20261230-1219-runtime-push-drain](../designs/active/D-20261230-1219-runtime-push-drain/design.md) |
 | [F_20261230_1300_managed-ws-retry-guard](F_20261230_1300_managed-ws-retry-guard.md) | F | 托管连接池在冷启动重试前复查建连尝试 | mingo007 | [D-20261230-1257-managed-ws-retry-guard](../designs/active/D-20261230-1257-managed-ws-retry-guard/design.md) |
 
 <a id="module-southbound-orchestration"></a>
@@ -640,6 +641,7 @@ generated: true
 | [F_20261218_1455_ag-ui-shared-thread-store](F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 | [F_20261225_1631_southbound-readability](F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 | [F_20261228_2254_runtime-affinity-owner](F_20261228_2254_runtime-affinity-owner.md) | F | Runtime 流保活按当前实例续期 | mingo007 | 无独立 D：仅在委托客户端内落实断开时回收保活的既有职责，不改消息、路由、重试和团队终态契约。 |
+| [F_20261230_1227_runtime-push-drain](F_20261230_1227_runtime-push-drain.md) | F | Runtime 订阅准备和流式续租按操作收尾 | mingo007 | [D-20261230-1219-runtime-push-drain](../designs/active/D-20261230-1219-runtime-push-drain/design.md) |
 
 <a id="module-southbound-orchestration-managed"></a>
 

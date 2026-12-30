@@ -11,11 +11,14 @@ from __future__ import annotations
 import asyncio
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
+from e2a.models import E2AEnvelope
 
 from agent_gateway.extensions.runtime_management_extension import runtime_routed_client as routed
+from agent_gateway.extensions.runtime_management_extension.extension import RuntimeManagementExtension
 from agent_gateway.extensions.runtime_management_extension.runtime_routed_client import (
     RuntimeRoutedAgentClient,
 )
@@ -40,6 +43,149 @@ async def test_startup_is_not_pod_connection_and_shutdown_preserves_borrowed_cli
     assert not instance.agent_ready
     route.aclose.assert_not_awaited()
     http.disconnect.assert_not_awaited()
+
+
+@pytest.mark.parametrize("ready_during_stop", [False, True])
+async def test_shutdown_drains_subscription_and_last_touch_but_not_stream_consumer(monkeypatch, ready_during_stop):
+    waiting, touching, finish_touch = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    outside, release = asyncio.Event(), asyncio.Event()
+    ready, release_keepalive = asyncio.Event(), asyncio.Event()
+
+    async def wait_ready():
+        waiting.set()
+        await ready.wait()
+
+    async def keepalive(*args):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            ready.set()
+            await release_keepalive.wait()
+
+    async def touch(**kwargs):
+        touching.set()
+        await finish_touch.wait()
+        return True
+
+    route = AsyncMock()
+    route.route.return_value = RouteResult(
+        pod_sse_url="http://pod:8766/api/v1/sse", pod_id="pod", request_id="route-1",
+    )
+    route.touch.side_effect = touch
+    http = Mock(disconnect=AsyncMock())
+    push = Mock(connect=AsyncMock(), wait_push_ready=wait_ready, disconnect=AsyncMock())
+    monkeypatch.setattr(routed_impl, "RuntimeSessionRouteClient", Mock(return_value=route))
+    monkeypatch.setattr(routed, "HttpSseAgentServerClient", Mock(side_effect=[http, push]))
+    monkeypatch.setattr(routed, "authorize_agent", AsyncMock(return_value=("g", "b", "u")))
+    instance = RuntimeRoutedAgentClient(touch_interval_seconds=30)
+    extension = RuntimeManagementExtension(instance)
+    instance.set_server_push_handler(AsyncMock())
+    await instance.connect("")
+    if ready_during_stop:
+        monkeypatch.setattr(instance, "_keep_stream_affinity", AsyncMock(side_effect=keepalive))
+        instance.hold_busy_session_affinity(
+            session_id="other", route_id="other-route", base_url="http://other", group_id="g", bot_id="b", user_id="u",
+        )
+
+    pool_drained = asyncio.Event()
+    close_pool = instance._push_pool.close
+
+    async def drain_pool():
+        await close_pool()
+        pool_drained.set()
+
+    monkeypatch.setattr(instance._push_pool, "close", drain_pool)
+
+    async def consume():
+        envelope = E2AEnvelope(
+            method="chat.send", channel="web", session_id="s", request_id="r", user_id="u",
+            channel_context={"routing": {"group_id": "g", "bot_id": "b"}},
+        )
+        try:
+            async for _ in instance.send_request_stream(envelope):
+                pytest.fail("business request should not have been sent")
+        except (asyncio.CancelledError, RuntimeError) as exc:
+            if ready_during_stop:
+                assert isinstance(exc, RuntimeError) and str(exc) == "client not connected"
+            else:
+                assert isinstance(exc, asyncio.CancelledError)
+            outside.set()
+            await release.wait()
+            raise
+
+    consumer = asyncio.create_task(consume())
+    stopping = None
+    try:
+        await asyncio.wait_for(waiting.wait(), 2)
+        stopping = asyncio.create_task(extension.shutdown())
+        await asyncio.wait_for(touching.wait(), 2)
+        http.send_request_stream.assert_not_called()
+        if ready_during_stop:
+            instance._keep_stream_affinity.assert_called_once()
+            release_keepalive.set()
+        await asyncio.wait_for(pool_drained.wait(), 2)
+        assert not stopping.done()
+        push.disconnect.assert_awaited_once()
+        http.disconnect.assert_not_awaited()
+        route.aclose.assert_not_awaited()
+        finish_touch.set()
+        await asyncio.wait_for(outside.wait(), 2)
+        await asyncio.wait_for(asyncio.shield(stopping), 1)
+        assert not consumer.done()
+        route.touch.assert_awaited_once_with(session_id="s", request_id="route-1")
+        route.aclose.assert_awaited_once()
+        http.disconnect.assert_awaited_once()
+        http.send_request_stream.assert_not_called()
+        assert not instance.agent_ready
+    finally:
+        release_keepalive.set()
+        finish_touch.set()
+        release.set()
+        if not outside.is_set():
+            consumer.cancel()
+        result, = await asyncio.gather(consumer, return_exceptions=True)
+        if stopping is not None:
+            await stopping
+    assert isinstance(result, RuntimeError if ready_during_stop else asyncio.CancelledError)
+    assert consumer.cancelled() is not ready_during_stop
+
+
+async def test_shutdown_during_failed_subscription_keeps_last_route(monkeypatch):
+    cleaning, release = asyncio.Event(), asyncio.Event()
+
+    async def disconnect():
+        cleaning.set()
+        await release.wait()
+
+    route, http = AsyncMock(), AsyncMock()
+    route.route.return_value = RouteResult("http://pod/api/v1/sse", "pod", "route-1")
+    failure = httpx.ConnectError("unreachable pod")
+    push = Mock(connect=AsyncMock(side_effect=failure), disconnect=disconnect)
+    monkeypatch.setattr(routed, "HttpSseAgentServerClient", Mock(return_value=push))
+    monkeypatch.setattr(routed, "authorize_agent", AsyncMock(return_value=("g", "b", "u")))
+    instance = RuntimeRoutedAgentClient(route_client=route, http_client=http)
+    instance.set_server_push_handler(AsyncMock())
+    await instance.connect("")
+    envelope = E2AEnvelope(
+        method="chat.send", channel="web", request_id="r", session_id="s", user_id="u",
+        channel_context={"routing": {"group_id": "g", "bot_id": "b"}},
+    )
+    request = asyncio.create_task(anext(instance.send_request_stream(envelope)))
+    try:
+        await asyncio.wait_for(cleaning.wait(), 2)
+        stopping = asyncio.create_task(instance.disconnect())
+        await asyncio.sleep(0)
+        assert not instance.server_ready
+    finally:
+        release.set()
+    await stopping
+    with pytest.raises(httpx.ConnectError) as caught:
+        await request
+    assert caught.value is failure
+    route.route.assert_awaited_once()
+    route.touch.assert_awaited_once_with(session_id="s", request_id="route-1")
+    http.clear_stream_cancelled.assert_not_awaited()
+    http.send_request_stream.assert_not_called()
 
 
 @pytest.fixture()

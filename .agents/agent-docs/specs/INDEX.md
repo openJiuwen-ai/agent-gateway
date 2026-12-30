@@ -35,6 +35,7 @@ generated: true
 | [runtime/cron](#module-runtime-cron) |
 | [southbound/data](#module-southbound-data) |
 | [southbound/orchestration](#module-southbound-orchestration) |
+| [southbound/orchestration/delegated](#module-southbound-orchestration-delegated) |
 | [southbound/orchestration/managed](#module-southbound-orchestration-managed) |
 | [southbound/orchestration/static](#module-southbound-orchestration-static) |
 | [startup](#module-startup) |
@@ -214,6 +215,7 @@ generated: true
 |---|---|---|---|---|
 | [S_02_adx-managed-client](southbound/S_02_adx-managed-client.md) | S | 一体机 ADX 托管客户端规约 | zhuyutong | — |
 | [S_04_websocket-connection](southbound/S_04_websocket-connection.md) | S | 南向 WebSocket 连接规约 | mingo007 | — |
+| [S_05_runtime-push-drain](southbound/S_05_runtime-push-drain.md) | S | Runtime 推送订阅关停规约 | mingo007 | — |
 
 <a id="module-southbound-orchestration"></a>
 
@@ -224,6 +226,14 @@ generated: true
 | [S_01_agentos-instance-admission](southbound/S_01_agentos-instance-admission.md) | S | AgentOS 实例创建准入规约 | ruiqiang2 | — |
 | [S_02_adx-managed-client](southbound/S_02_adx-managed-client.md) | S | 一体机 ADX 托管客户端规约 | zhuyutong | — |
 | [S_03_static-client](southbound/S_03_static-client.md) | S | 固定目标 WebSocket 客户端规约 | zhuyutong | — |
+
+<a id="module-southbound-orchestration-delegated"></a>
+
+## southbound/orchestration/delegated
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_05_runtime-push-drain](southbound/S_05_runtime-push-drain.md) | S | Runtime 推送订阅关停规约 | mingo007 | — |
 
 <a id="module-southbound-orchestration-managed"></a>
 
