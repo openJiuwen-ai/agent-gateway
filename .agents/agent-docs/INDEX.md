@@ -324,9 +324,12 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [D-20261230-0907-cluster-identity-publication](designs/active/D-20261230-0907-cluster-identity-publication/design.md) | D | 集群身份异步读取与缓存发布设计方案 | mingo007 | — |
 | [F_20261218_1202_section-write-snapshot](features/F_20261218_1202_section-write-snapshot.md) | F | 配置段写入复用同一次读取的正文、主键和版本 | mingo007 | 无独立 D：配置仓储内部读写路径优化，并为无主键 YAML 替换补充存储层快照条件删除；无独立设计。 |
 | [F_20261221_2102_gateway-logging-rework](features/F_20261221_2102_gateway-logging-rework.md) | F | 网关日志 | hh0205 | 无独立 D：网关与 JiuwenSwarm 使用相同的服务日志目录和消息关联字段。 |
 | [F_20261224_1638_cluster-identity-repository](features/F_20261224_1638_cluster-identity-repository.md) | F | 集群身份读取直接使用配置域已注入的仓储 | mingo007 | 无独立 D：配置域内部去除对管理面路由包的反向依赖，不改变装配、数据格式或准入契约。 |
+| [F_20261230_0912_cluster-identity-publication](features/F_20261230_0912_cluster-identity-publication.md) | F | 集群身份按读库前的缓存对象确认发布资格 | mingo007 | [D-20261230-0907-cluster-identity-publication](designs/active/D-20261230-0907-cluster-identity-publication/design.md) |
+| [B_20261230_0912_cluster-identity-publication](bugfix/config/B_20261230_0912_cluster-identity-publication.md) | B | 迟到的集群身份读取覆盖本机已完成的变更 | mingo007 | [D-20261230-0907-cluster-identity-publication](designs/active/D-20261230-0907-cluster-identity-publication/design.md) |
 
 <a id="module-config-channel"></a>
 
@@ -371,7 +374,10 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [D-20261230-0907-cluster-identity-publication](designs/active/D-20261230-0907-cluster-identity-publication/design.md) | D | 集群身份异步读取与缓存发布设计方案 | mingo007 | — |
 | [F_20261224_1947_config-poll-table-order](features/F_20261224_1947_config-poll-table-order.md) | F | 企业配置按处理器注册顺序轮询 | mingo007 | 无独立 D：轮询模块内部复用现有处理器顺序，保留版本表约束、读取顺序和快照语义。 |
+| [F_20261230_0912_cluster-identity-publication](features/F_20261230_0912_cluster-identity-publication.md) | F | 集群身份按读库前的缓存对象确认发布资格 | mingo007 | [D-20261230-0907-cluster-identity-publication](designs/active/D-20261230-0907-cluster-identity-publication/design.md) |
+| [B_20261230_0912_cluster-identity-publication](bugfix/config/B_20261230_0912_cluster-identity-publication.md) | B | 迟到的集群身份读取覆盖本机已完成的变更 | mingo007 | [D-20261230-0907-cluster-identity-publication](designs/active/D-20261230-0907-cluster-identity-publication/design.md) |
 
 <a id="module-cron"></a>
 
