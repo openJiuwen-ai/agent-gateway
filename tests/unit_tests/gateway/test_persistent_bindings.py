@@ -1,5 +1,6 @@
 """Contracts that must work in the independent gateway process."""
 import hashlib
+import os
 
 import pytest
 from e2a.message import ReqMethod
@@ -22,25 +23,57 @@ def test_gateway_wire_method_decodes(method):
     assert ReqMethod(method).value == method
 
 
-def test_only_matching_original_session_file_can_be_delivered(tmp_path, monkeypatch):
+_OUTPUT_KEY = "local/mate_1/sessions/session_1/output/report.txt"
+_FILE_REF = "sha256:" + hashlib.sha256(b"ok").hexdigest()
+
+
+@pytest.fixture
+def session_output(tmp_path, monkeypatch):
     from agent_gateway.channel_manager import persistent_output
 
     profile = tmp_path / "profile"
     monkeypatch.setattr(persistent_output, "get_profile_data_dir", lambda: profile)
-    key = "local/mate_1/sessions/session_1/output/report.txt"
-    dest = profile / "jiuwenmate" / "workspaces" / key
-    dest.parent.mkdir(parents=True)
+    workspace = profile / "jiuwenmate" / "workspaces"
+    (workspace / _OUTPUT_KEY).parent.parent.mkdir(parents=True)
+    return persistent_output.resolve_output_file, workspace
+
+
+def test_only_matching_original_session_file_can_be_delivered(session_output):
+    resolve, workspace = session_output
+    dest = workspace / _OUTPUT_KEY
+    dest.parent.mkdir()
     dest.write_bytes(b"ok")
-    digest = "sha256:" + hashlib.sha256(b"ok").hexdigest()
-    assert persistent_output.resolve_output_file(key, digest, 2) == dest
-    assert persistent_output.resolve_output_file(key, digest, 3) is None
+    assert resolve(_OUTPUT_KEY, _FILE_REF, 2) == dest
+    assert resolve(_OUTPUT_KEY, _FILE_REF, 3) is None
     dest.write_bytes(b"no")
-    assert persistent_output.resolve_output_file(key, digest, 2) is None
+    assert resolve(_OUTPUT_KEY, _FILE_REF, 2) is None
+
+
+def test_parent_segment_is_rejected_even_when_file_matches(session_output):
+    resolve, workspace = session_output
+    other = workspace / "local/mate_1/output/report.txt"
+    other.parent.mkdir()
+    other.write_bytes(b"ok")
+    key = _OUTPUT_KEY.replace("session_1", "..")
+    assert (workspace / key).samefile(other)
+    assert resolve(key, _FILE_REF, 2) is None
+
+
+def test_redirected_output_directory_is_rejected(session_output, tmp_path):
+    resolve, workspace = session_output
+    dest = workspace / _OUTPUT_KEY
     outside = tmp_path / "outside"
     outside.mkdir()
-    (outside / "report.txt").write_bytes(b"ok")
-    dest.unlink()
-    dest.parent.rmdir()
-    dest.parent.symlink_to(outside, target_is_directory=True)
-    assert persistent_output.resolve_output_file(key, digest, 2) is None
-    assert persistent_output.resolve_output_file(key.replace("session_1", ".."), digest, 2) is None
+    target = outside / dest.name
+    target.write_bytes(b"ok")
+    try:
+        dest.parent.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+            raise
+        # A real directory junction exercises the Windows reparse-point check.
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(dest.parent))
+    assert dest.samefile(target)
+    assert resolve(_OUTPUT_KEY, _FILE_REF, 2) is None
