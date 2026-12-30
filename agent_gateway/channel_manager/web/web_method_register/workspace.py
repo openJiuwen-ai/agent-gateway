@@ -9,6 +9,7 @@ import base64
 import logging
 import os
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,7 +30,7 @@ _USAGE_REFRESH_INFLIGHT: set[tuple[str, str, str]] = set()
 _USAGE_REFRESH_TASKS: set[asyncio.Task[None]] = set()
 # 失败后 reported_at 不会推进；限制同一三元组的后台重试频率，避免轮询打穿「不 forward」。
 _USAGE_REFRESH_MIN_INTERVAL_SECONDS = 30.0
-_USAGE_REFRESH_LAST_ATTEMPT: dict[tuple[str, str, str], float] = {}
+_USAGE_REFRESH_LAST_ATTEMPT: OrderedDict[tuple[str, str, str], float] = OrderedDict()
 _USAGE_REFRESH_ATTEMPT_TTL_SECONDS = 3600.0
 
 # preview 契约：缺省 512KiB，硬顶 1MiB（本地与转发必须一致）。
@@ -582,9 +583,12 @@ def _schedule_usage_cache_refresh(
         return
     now = time.monotonic()
     stale_before = now - _USAGE_REFRESH_ATTEMPT_TTL_SECONDS
-    for stale_key, attempted_at in list(_USAGE_REFRESH_LAST_ATTEMPT.items()):
-        if attempted_at < stale_before:
-            _USAGE_REFRESH_LAST_ATTEMPT.pop(stale_key, None)
+    # 固定 TTL 下，按刷新完成时间排序，只需清理过期前缀。
+    while _USAGE_REFRESH_LAST_ATTEMPT:
+        _, attempted_at = next(iter(_USAGE_REFRESH_LAST_ATTEMPT.items()))
+        if attempted_at >= stale_before:
+            break
+        _USAGE_REFRESH_LAST_ATTEMPT.popitem(last=False)
     last_attempt = _USAGE_REFRESH_LAST_ATTEMPT.get(key)
     if (
         last_attempt is not None
@@ -651,6 +655,7 @@ def _schedule_usage_cache_refresh(
         finally:
             _USAGE_REFRESH_INFLIGHT.discard(key)
             _USAGE_REFRESH_LAST_ATTEMPT[key] = time.monotonic()
+            _USAGE_REFRESH_LAST_ATTEMPT.move_to_end(key)
 
     refresh_coro = _refresh()
     try:
