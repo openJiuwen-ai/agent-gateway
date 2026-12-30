@@ -68,6 +68,10 @@ JM 路径另写一遍任务创建、登记和完成移除。现在两条路径�
 处理器不再读写集合。保留原有非阻塞 ACK、停机取消顺序和等待上限。群生命周期事件需等宿主确认，
 SDK 连接有独立的 `_stream_task`，两者都不纳入入站后台集合。
 
+2026-12-30 补充：上述回调排空仍独立于 SDK 流。流任务取消与等待上限的实现已由
+[钉钉 Stream 任务取消归属](F_20261230_1429_dingtalk-stream-cancel.md) 更新，
+不再依赖 `wait_for` 超时触发第二次取消。
+
 在 `0aca99c8d` 与候选上使用相同的 Windows、Python 3.14.0 和锁定依赖（test、enterprise）。
 `python -m pytest --no-cov -q -o log_cli=false` 运行 `tests/unit_tests` 下全部 `*dingtalk*.py`、
 `test_im_inbound_allow_and_dedup.py`、`test_im_stream_whitespace.py`、`test_im_telemetry_events.py`、

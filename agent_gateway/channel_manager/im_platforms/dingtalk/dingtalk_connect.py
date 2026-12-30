@@ -45,6 +45,7 @@ _LIFECYCLE_ACK_TIMEOUT_SECONDS = 120.0
 # Shared upper bound for the cancellation waits in stop(); a callback that ignores
 # cancellation must not keep shutdown waiting forever.
 _STOP_CANCEL_TIMEOUT_SECONDS = 5.0
+_STREAM_CANCEL_GRACE_SECONDS = 0.1
 
 # Reuse compiled patterns on the chat.final fallback-file path.
 _WORKSPACE_FILENAME_PATTERN = re.compile(
@@ -388,7 +389,7 @@ class DingTalkChannel(BaseChannel):
         self._inbound_session = _InboundSession()
         self._persistent_inbound_callback = None
         self._token_retry_at = 0.0
-        self._stream_task: asyncio.Task | None = None  # 用于跟踪 SDK start() 任务
+        self._stream_task: asyncio.Task[None] | None = None
 
         # 文件服务
         self._file_service: DingTalkFileService | None = None
@@ -745,6 +746,36 @@ class DingTalkChannel(BaseChannel):
 
         logger.info("钉钉机器人已启动（Stream模式）")
 
+    @staticmethod
+    def _observe_late_stream_exit(task: asyncio.Task) -> None:
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.warning("钉钉 Stream 任务取消超时后异常退出: %s", type(error).__name__)
+
+    async def _run_stream(self) -> None:
+        sdk = asyncio.create_task(self._client.start(), name="dingtalk-sdk-start")
+        try:
+            # Observe completion without forwarding cancellation to the SDK.
+            await asyncio.wait({sdk})
+        except asyncio.CancelledError:
+            # SDK 0.24.3 treats cancellation during receive as a network error.
+            # Allow the socket to close, then interrupt its reconnect backoff.
+            deadline = time.monotonic() + _STOP_CANCEL_TIMEOUT_SECONDS
+            grace = _STREAM_CANCEL_GRACE_SECONDS
+            while not sdk.done():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    logger.warning("等待钉钉 Stream 任务取消超时")
+                    sdk.add_done_callback(self._observe_late_stream_exit)
+                    raise
+                sdk.cancel()
+                try:
+                    await asyncio.wait({sdk}, timeout=min(grace, remaining))
+                except asyncio.CancelledError:
+                    # Repeated shutdown requests share the original deadline.
+                    continue
+                grace *= 2
+        sdk.result()
+
     async def start(self) -> None:
         """启动钉钉机器人（Stream模式）"""
         try:
@@ -770,10 +801,7 @@ class DingTalkChannel(BaseChannel):
 
             self._initialize_stream_client()
 
-            # 将 SDK start() 作为独立任务运行，便于在 stop() 时取消
-            self._stream_task = asyncio.create_task(self._client.start(), name="dingtalk-sdk-start")
-
-            # 等待任务完成（当 _running=False 时，任务会被取消）
+            self._stream_task = asyncio.create_task(self._run_stream(), name="dingtalk-stream")
             try:
                 await self._stream_task
             except asyncio.CancelledError:
@@ -793,17 +821,20 @@ class DingTalkChannel(BaseChannel):
         self._inbound_session.accepting = False
         self._running = False
 
-        # 取消 SDK start() 任务
-        if self._stream_task and not self._stream_task.done():
-            self._stream_task.cancel()
-            try:
-                await asyncio.wait_for(self._stream_task, timeout=_STOP_CANCEL_TIMEOUT_SECONDS)
-            except asyncio.TimeoutError:
-                logger.warning("等待钉钉 Stream 任务取消超时")
-            except asyncio.CancelledError:
-                pass
-            except Exception as e:
-                logger.warning(f"等待钉钉 Stream 任务取消时出错: {e}")
+        # start() may already have passed cancellation to the same supervisor.
+        stream = self._stream_task
+        cancelled = None
+        if stream is not None:
+            if not stream.done() and not stream.cancelling():
+                stream.cancel()
+            while not stream.done():
+                try:
+                    await asyncio.wait({stream})
+                except asyncio.CancelledError as exc:
+                    # The supervisor owns the SDK deadline; finish teardown before propagating.
+                    cancelled = exc
+            if not stream.cancelled() and (error := stream.exception()) is not None:
+                logger.warning("钉钉 Stream 监督任务异常退出: %s", type(error).__name__)
         self._stream_task = None
 
         # Admission is closed, so one snapshot covers all owned callbacks.
@@ -846,6 +877,8 @@ class DingTalkChannel(BaseChannel):
         if self._http:
             await self._http.aclose()
             self._http = None
+        if cancelled is not None:
+            raise cancelled
 
     def _is_token_valid(self) -> bool:
         """检查当前令牌是否有效"""
