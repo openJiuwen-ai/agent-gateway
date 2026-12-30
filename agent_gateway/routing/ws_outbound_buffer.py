@@ -46,14 +46,15 @@ class AdmitResult(str, Enum):
 class OutboundBudget:
     """Count and byte limits of one connection.
 
-    Ordinary stream events and optional notices only use ``normal_*``. Critical
-    frames use the ordinary budget first and may fall back to the reserve.
+    One non-optional message larger than normal_bytes may use a separate
+    slot through write completion. Smaller critical frames can use reserve.
     """
 
     normal_events: int = 512
     normal_bytes: int = 2 * 1024 * 1024
     reserve_events: int = 64
     reserve_bytes: int = 512 * 1024
+    message_bytes: int = 8 * 1024 * 1024
 
 
 class _Item:
@@ -96,6 +97,7 @@ class WsOutboundBuffer:
         self._normal_bytes = 0
         self._reserve_events = 0
         self._reserve_bytes = 0
+        self._large: _Item | None = None
         self._queued_notices = 0
         self._wakeup = asyncio.Event()
         self._close_requested = False
@@ -126,11 +128,11 @@ class WsOutboundBuffer:
 
     @property
     def pending_events(self) -> int:
-        return self._normal_events + self._reserve_events
+        return self._normal_events + self._reserve_events + int(self._large is not None)
 
     @property
     def pending_bytes(self) -> int:
-        return self._normal_bytes + self._reserve_bytes
+        return self._normal_bytes + self._reserve_bytes + (self._large.size if self._large else 0)
 
     @staticmethod
     def encode(data: Any) -> tuple[str, int]:
@@ -159,7 +161,15 @@ class WsOutboundBuffer:
             raise OutboundEncodeError(str(exc)) from exc
         from_reserve = False
         evicted = False
-        if critical:
+        if replaceable and size > min(self.budget.message_bytes, self.budget.normal_bytes):
+            self.dropped_notices += 1
+            return AdmitResult.NOTICE_DROPPED
+        if size > self.budget.message_bytes:
+            return self._overload("event_exceeds_budget")
+        if size > self.budget.normal_bytes:
+            if self._large is not None:
+                return self._overload("large_message_pending")
+        elif critical:
             if self._fits_normal(size):
                 pass
             elif self._fits_reserve(size):
@@ -168,12 +178,12 @@ class WsOutboundBuffer:
                 from_reserve = not self._fits_normal(size)
                 evicted = True
             else:
-                return self._overload("critical_budget_exhausted", size)
+                return self._overload("critical_budget_exhausted")
         elif not self._fits_normal(size):
             if replaceable:
                 self.dropped_notices += 1
                 return AdmitResult.NOTICE_DROPPED
-            return self._overload("normal_budget_exhausted", size)
+            return self._overload("normal_budget_exhausted")
         item = _Item(data, wire, size, replaceable=replaceable, from_reserve=from_reserve)
         self._charge(item)
         self._queued.append(item)
@@ -249,8 +259,16 @@ class WsOutboundBuffer:
         self._inflight.append(item)
         return item.data
 
+    def can_coalesce_next(self) -> bool:
+        """Keep the large slot out of merged stream messages in either order."""
+        if not self._queued:
+            return False
+        return self._large is None or (self._queued[0] is not self._large and self._large not in self._inflight)
+
     def _charge(self, item: _Item) -> None:
-        if item.from_reserve:
+        if item.size > self.budget.normal_bytes:
+            self._large = item
+        elif item.from_reserve:
             self._reserve_events += 1
             self._reserve_bytes += item.size
         else:
@@ -258,7 +276,9 @@ class WsOutboundBuffer:
             self._normal_bytes += item.size
 
     def _release(self, item: _Item) -> None:
-        if item.from_reserve:
+        if item is self._large:
+            self._large = None
+        elif item.from_reserve:
             self._reserve_events -= 1
             self._reserve_bytes -= item.size
         else:
@@ -297,12 +317,7 @@ class WsOutboundBuffer:
                 self._on_evicted(data)
         return True
 
-    def _overload(self, reason: str, size: int) -> AdmitResult:
-        limit = self.budget.normal_bytes
-        if reason == "critical_budget_exhausted":
-            limit += self.budget.reserve_bytes
-        if size > limit:
-            reason = "event_exceeds_budget"
+    def _overload(self, reason: str) -> AdmitResult:
         self.rejected_events += 1
         self.mark_stopped(reason)
         return AdmitResult.OVERLOADED
