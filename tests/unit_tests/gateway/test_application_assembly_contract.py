@@ -1351,6 +1351,8 @@ async def test_service_graph_owns_only_its_redis_runtime(monkeypatch, redis_runt
             try:
                 with pytest.raises(RuntimeError, match="disconnect failed"):
                     await graph.stop()
+                assert all(task.done() for task in tasks)
+                assert events[-2:] == ["storage.teardown", "redis.close"]
             finally:
                 for task in tasks:
                     task.cancel()
@@ -1365,7 +1367,7 @@ async def test_service_graph_owns_only_its_redis_runtime(monkeypatch, redis_runt
         replacement.close.assert_not_awaited()
         return
     assert events[-1] == "redis.close"
-    assert ("storage.teardown" in events) is (phase not in {"storage", "no_storage", "stop_error"})
+    assert ("storage.teardown" in events) is (phase not in {"storage", "no_storage"})
     assert runtime.get_gateway_redis_client_if_open() is None
     assert runtime._health_task is None
     await runtime.shutdown_gateway_redis()

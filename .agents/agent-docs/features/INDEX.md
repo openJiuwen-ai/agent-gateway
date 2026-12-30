@@ -92,6 +92,7 @@ generated: true
 | [F_20261228_2033_startup-tcp-probe](F_20261228_2033_startup-tcp-probe.md) | F | 将启动时的同步 TCP 探测移出事件循环 | mingo007 | 无独立 D：仅调整 application 内部探测的执行位置，保留首连契约。 |
 | [F_20261228_2156_assembly-rollback-cancellation](F_20261228_2156_assembly-rollback-cancellation.md) | F | 服务装配回滚隔离清理项的取消 | mingo007 | 无独立 D：补齐应用装配内部已有的逐项回滚语义，不改变公开接口与正常停机顺序。 |
 | [F_20261229_0957_assembly-edition-isolation](F_20261229_0957_assembly-edition-isolation.md) | F | 统一应用装配测试的版本输入 | mingo007 | 无独立 D：单个参数化测试的输入隔离，沿用真实版本闸门和已有行为断言。 |
+| [F_20261229_1035_application-shutdown](F_20261229_1035_application-shutdown.md) | F | 单进程 Gateway 停机故障隔离 | mingo007 | [D-20261229-1014-application-shutdown](../designs/active/D-20261229-1014-application-shutdown/design.md) |
 | [F_20261229_2254_redis-service-lifetime](F_20261229_2254_redis-service-lifetime.md) | F | 企业服务图接管 Redis 运行时的回滚与停止 | mingo007 | [D-20261229-2247-redis-service-lifetime](../designs/active/D-20261229-2247-redis-service-lifetime/design.md) |
 
 <a id="module-channel_manager"></a>

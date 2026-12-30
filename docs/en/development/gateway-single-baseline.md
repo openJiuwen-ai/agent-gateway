@@ -121,6 +121,20 @@ Assembly tests are in
 `st_test/testcases_gateway/test_gateway_single_lifecycle.py`. Normal shutdown
 does not imply transactional cleanup for every early startup failure.
 
+Once `assemble_services` returns, `run_single` stops the config updater, channel
+configuration, prewarming, A2A, protocol runtime, Web and remaining channels in
+order, then stops the service graph and shuts down telemetry. `GatewayServices.stop`
+owns the order within the graph. Both layers attempt the remaining steps after a
+failure. Cancelling the caller during shutdown does not interrupt cleanup. An
+original startup or runtime error takes precedence over shutdown cancellation,
+then the first non-tolerated cleanup error. Component timeouts still apply;
+there is no new global deadline.
+
+A protocol waiter failure already present at the restart decision does not veto
+that restart again. A new critical cleanup error, shutdown cancellation or an
+exit event set before the restart callback prevents a restart. See
+`test_application_shutdown.py`.
+
 ## P2-D: optional-channel lifecycle
 
 `application/optional_channels.py::OptionalChannels` owns IM, SSH, A2A and Web
