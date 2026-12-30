@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -73,35 +73,71 @@ async def install_gateway_extensions(
             return None
         try:
             await assembly.runtime.start()
-        except Exception:  # noqa: BLE001 - extensions must not block the Gateway
-            logger.exception("[GatewayExtensions] assembly failed; extension features are unavailable")
-            await assembly.runtime.shutdown()
-            return None
-        _hook_disconnect(channel)
-        _ASSEMBLY = assembly
-        try:
-            from agent_gateway.extensions_v2.management.local_cli import start_local_cli
+            _hook_disconnect(channel)
+            _ASSEMBLY = assembly
+            try:
+                from agent_gateway.extensions_v2.management.local_cli import start_local_cli
 
-            _LOCAL_CLI = await start_local_cli(assembly.runtime)
-        except Exception:  # noqa: BLE001 - CLI unavailability must not disable the Gateway
-            logger.exception("[GatewayExtensions] local CLI unavailable")
+                _LOCAL_CLI = await start_local_cli(assembly.runtime)
+            except Exception:  # noqa: BLE001 - CLI unavailability must not disable the Gateway
+                logger.exception("[GatewayExtensions] local CLI unavailable")
+        except (Exception, asyncio.CancelledError) as exc:
+            # The channel takes ownership only after installation returns.
+            _ASSEMBLY = None
+            cancelled = exc if isinstance(exc, asyncio.CancelledError) else None
+            if cancelled is None:
+                logger.exception("[GatewayExtensions] assembly failed; extension features are unavailable")
+            error, cancelled = await _wait_for_close(assembly.runtime.shutdown(), cancelled)
+            if error is not None:
+                logger.warning("[GatewayExtensions] install rollback failed", exc_info=error)
+            if cancelled is not None:
+                raise cancelled
+            return None
         logger.info("[GatewayExtensions] assembly ready")
         return assembly
+
+
+async def _wait_for_close(
+    operation: Awaitable[None], cancelled: asyncio.CancelledError | None = None,
+) -> tuple[BaseException | None, asyncio.CancelledError | None]:
+    """Finish one close, keeping its result separate from the caller's first cancellation."""
+    closing = asyncio.gather(operation, return_exceptions=True)
+    while not closing.done():
+        try:
+            await asyncio.shield(closing)
+        except asyncio.CancelledError as exc:
+            if cancelled is None:
+                cancelled = exc
+    (result,) = closing.result()
+    return result if isinstance(result, BaseException) else None, cancelled
 
 
 async def shutdown_gateway_extensions() -> None:
     """Stop the runtime and drop its handlers; idempotent."""
 
     global _ASSEMBLY, _LOCAL_CLI
+    cli_error = runtime_error = cancelled = None
     async with _LOCK:
         assembly, _ASSEMBLY = _ASSEMBLY, None
         # Take the CLI reference in the same critical section: a concurrent install
         # may publish a new one while the old runtime is still closing.
         local_cli, _LOCAL_CLI = _LOCAL_CLI, None
         if local_cli is not None:
-            await local_cli.close()
+            cli_error, cancelled = await _wait_for_close(local_cli.close())
     if assembly is not None:
-        await assembly.runtime.shutdown()
+        runtime_error, cancelled = await _wait_for_close(assembly.runtime.shutdown(), cancelled)
+
+    # Neither resource can be recovered by a later stop once it has been detached.
+    failure: BaseException | None = cancelled
+    for stage, error in (("CLI", cli_error), ("runtime", runtime_error)):
+        if error is None:
+            continue
+        if failure is None:
+            failure = error
+        else:
+            logger.warning("[GatewayExtensions] %s shutdown also failed: %s", stage, type(error).__name__)
+    if failure is not None:
+        raise failure
 
 
 def get_gateway_assembly() -> GatewayAssembly | None:

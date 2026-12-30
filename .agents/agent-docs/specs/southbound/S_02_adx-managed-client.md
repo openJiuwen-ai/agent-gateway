@@ -4,11 +4,12 @@ title: 一体机 ADX 托管客户端规约
 type: S
 author: zhuyutong
 author_email: zhuyutong8@huawei.com
-modules: [extensions/adx, extensions/agentos, southbound/orchestration/managed, extensions_v2/handler_ops]
+modules: [extensions/adx, extensions/agentos, southbound/orchestration, southbound/orchestration/managed, extensions_v2/handler_ops]
 files:
   - agent_gateway/application/channel_mount.py
   - agent_gateway/extensions/adx/router_client.py
   - agent_gateway/extensions/agentos/agentos_router/router_client.py
+  - agent_gateway/southbound/orchestration/route_policy.py
   - agent_gateway/southbound/orchestration/managed/client.py
   - agent_gateway/southbound/orchestration/managed/router.py
   - agent_gateway/extensions_v2/handler_ops/gateway_ops.py
@@ -17,12 +18,12 @@ files:
 
 # 一体机 ADX 托管客户端规约
 
-修订于 2026-12-28。适用于 `agentos_router` 扩展装配的 ADX 客户端。见[客户端合并](../../features/F_20261221_1037_adx-managed-client.md)、[托管连接解耦](../../features/F_20261223_1552_adx-websocket-connection.md)和[渠道边界设计](../../designs/active/D-20261225-1045-managed-router-channel-boundary/design.md)。
+修订于 2026-12-29。适用于 `agentos_router` 扩展装配的 ADX 客户端。见[客户端合并](../../features/F_20261221_1037_adx-managed-client.md)、[托管连接解耦](../../features/F_20261223_1552_adx-websocket-connection.md)和[渠道边界设计](../../designs/active/D-20261225-1045-managed-router-channel-boundary/design.md)。
 
 ## 装配与职责
 
 - `AgentOSRouter.get_client()` 返回 `AdxRouterClient`，模式标识为 `adx_router`。它继承 `AdxFileMixin` 和 `ManagedAgentClient`。后者在 `orchestration/managed/client.py` 中直接继承 `SouthboundAgentClient`。每个客户端只有一份实例管理器、连接池和生命周期状态。
-- `extensions.agentos.agentos_router.router_client` 与 `southbound.orchestration.managed.client` 指向同一模块，保留包级 `AgentOSRouterClient` 的按需导出及构造适配。`managed.router.ManagedRouter` 只负责选址，不提供旧客户端接口。
+- `extensions.agentos.agentos_router.router_client` 与 `southbound.orchestration.managed.client` 指向同一模块，保留包级 `AgentOSRouterClient` 的按需导出及构造适配。`managed.router.ManagedRouter` 负责选址及普通单次与流式请求的实例引用，不提供旧客户端接口。
 - `ManagedAgentClient` 管理实例、连接与请求编排。`AdxControl` 将托管控制操作适配到 `AdxControlClient`。ADX 客户端负责工作区校验、沙箱命名、内置实例网络更新和入口 TLS，`AdxFileMixin` 提供文件操作。
 - `ManagedWebSocketPool` 按沙箱复用 `WebSocketConnection`。默认连接只承担数据面职责，不继承 `SouthboundAgentClient`。ADX 创建连接时提供入口 TLS 上下文和握手追踪函数。
 - 装配时选择可选的出站预处理函数。`ManagedAgentClient` 在单次、流式、初次渠道配置同步和配置广播时按信封调用。企业版按当前机器人的绑定覆盖专家包，无绑定时写空列表。连接预热和本地健康检查不触发预处理。
@@ -45,11 +46,12 @@ files:
 ## 请求与资源边界
 
 - 普通单次和流式请求各进入一次 `gateway.southbound_dispatch`。ADX 单次健康检查在客户端本地响应，关闭状态返回 `ADX_ROUTER_CLOSED` 错误。健康检查不进入业务分发，不激活用户实例。
-- `ManagedAgentClient` 持有的 `ManagedRouter` 与客户端共享同一 `AgentManager`。普通聊天和 SSH 通过 `resolve_or_create` 获取实例，调用时传入创建回调、会话键、引用要求和追踪标识。信封中的实例类型优先取 `params`，缺省时取 `channel_context`，沿用 `AgentRuntime` 的归一规则。
-- 中断和仅清理请求通过 `resolve_existing` 只查已有实例。只有 READY 实例会被持有。未找到或尚未就绪时，客户端直接返回相应的成功结果。缺必需键时，中断透传 `ValueError`，Web 关闭通知仍成功，定时任务会话删除返回路由错误以便调度器重试。
-- `ManagedAgentClient._resolve_agent` 取得新建或复用的实例后，先恢复 WebSocket 就绪上下文，再调用 `_prepare_runtime`。默认不做额外准备。ADX 仅在内置实例配置了 `network` 时检查网络。中断、仅清理等只查询已有实例的路径不进入准备流程。
-- 取实例阶段，ADX 仅将透出的 `AdxControlError` 转为 `AgentCreateFailed`。网络准备阶段的 `AdxControlError` 由 ADX 映射为 `NETWORK_UPDATE_FAILED`，阶段为 `network_update`。两者均保留原始异常链，其他错误和取消原样传递。
-- 准备失败或被取消时，仅 `acquire=True` 的本次引用由父类按 `runtime.key` 和 `expected_agent_id` 受保护地释放一次。成功后由调用方在请求或会话结束时释放。SSH 中继透传 `trace_id`，中继期间持有引用。关闭未连接过的客户端也要释放 ADX 控制端 HTTP 资源。
+- `ManagedAgentClient` 持有的 `ManagedRouter` 与客户端共享同一 `AgentManager`。允许创建实例的请求保留创建回调、会话键和追踪标识。信封中的实例类型优先取 `params`，缺省时取 `channel_context`，沿用 `AgentRuntime` 的归一规则。
+- `ManagedRouter` 显式继承 `RoutePolicy[ManagedRouteRequest, AgentRuntime]`。普通单次和流式入口直接使用 `async with self._instance_router.resolve(request) as runtime`。Router 以 `acquire=True` 取得实例，准备成功后交给客户端。单次响应返回、流结束、提前关闭、出错或取消时，Router 按实例键和 `expected_agent_id` 归还一次引用，同键新实例不受影响。
+- `ManagedRouter._select_instance` 仅在获取实例时设置 WebSocket 就绪追踪上下文，恢复上下文后再调用客户端提供的 `_prepare_runtime`。默认不做额外准备。ADX 仅在内置实例配置了 `network` 时检查网络。
+- 取实例阶段，ADX 仅将透出的 `AdxControlError` 转为 `AgentCreateFailed`。网络准备阶段的 `AdxControlError` 由 ADX 映射为 `NETWORK_UPDATE_FAILED`，阶段为 `network_update`。两者均保留原始异常链。普通请求仅将进入 `resolve` 时的 `ValueError`、`AgentCreatingTimeout`、`AgentCreateFailed` 包装为内部 `ManagedRouteEntryError`，供客户端返回原路由错误响应或分片。发送和正常退出不经过这层错误转换。
+- 获取失败时不释放。准备失败或被取消时，Router 保护已取得引用的释放操作，先释放再返回准备错误，释放异常不覆盖原准备错误。SSH 中继通过 `_resolve_agent` 调用 `resolve_or_create`，透传 `trace_id`，在中继会话结束时释放引用。关闭未连接过的客户端也要释放 ADX 控制端 HTTP 资源。
+- 中断和仅清理请求通过 `_send_existing` 调用 `resolve_existing`，不创建或准备实例。仅命中 READY 实例时，客户端才在发送结束后按 `expected_agent_id` 释放一次引用。未找到或尚未就绪时，客户端直接返回相应的成功结果。缺必需键时，中断透传 `ValueError`，Web 关闭通知仍成功，定时任务会话删除返回路由错误以便调度器重试。
 - V2 的 `ops.targets()` 按当前已验证用户读取本进程中已有且带实例 ID 的记录，逐条核对归属。仅声明身份或匿名访问被拒绝。每条结果仅暴露 `instance_id`、`agent_type`、`status`，跨用户筛选返回空页。查询不创建实例、不触发连接。
 
 ## 验证入口

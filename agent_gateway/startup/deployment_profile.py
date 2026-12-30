@@ -7,14 +7,16 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import Any
+
+from agent_gateway.southbound.orchestration.mode import RequestedMode
 
 logger = logging.getLogger("gateway")
 
 _DEFAULT_AGENT_CLIENT_TYPE = "websocket"
 _DEFAULT_CLIENT_MODE = "websocket"
 _AGENTOS_RUNTIME_PROFILE = "agentos"
-_RUNTIME_CLIENT_MODE = "runtime"
 
 
 def read_agent_client_type(config: dict[str, Any] | None) -> str:
@@ -39,6 +41,11 @@ class DeploymentProfile:
     requires_initial_connection: bool = False
     agent_client_mode: str | None = None
 
+    @cached_property
+    def requested_mode(self) -> RequestedMode:
+        """只从这份画像的配置派生，保留 client_mode 字符串用于漂移诊断。"""
+        return RequestedMode.parse(self.client_mode)
+
     @property
     def is_enterprise(self) -> bool:
         return self.edition == "enterprise"
@@ -55,7 +62,7 @@ class DeploymentProfile:
 
     @property
     def user_plane_enabled(self) -> bool:
-        return self.is_enterprise and self.client_mode == _RUNTIME_CLIENT_MODE
+        return self.is_enterprise and self.requested_mode is RequestedMode.REQUIRE_RUNTIME
 
 
 def _build_static_profile(config: dict[str, Any]) -> DeploymentProfile:
@@ -81,7 +88,7 @@ def _validate_static_profile(profile: DeploymentProfile, config: dict[str, Any])
 
     etcd_ssl_context(load_cron_store_settings(config).endpoints)
     validate_agent_client_configuration(
-        config, mode=profile.client_mode, enterprise=profile.is_enterprise,
+        config, mode=profile.requested_mode, enterprise=profile.is_enterprise,
     )
     validate_user_plane_configuration(enabled=profile.user_plane_enabled)
 

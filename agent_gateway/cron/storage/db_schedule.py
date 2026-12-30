@@ -91,7 +91,13 @@ def next_run_at_to_datetime(job: CronJob) -> datetime | None:
 def datetime_to_db_value(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=dt_timezone.utc)
-    return dt.astimezone(dt_timezone.utc).replace(tzinfo=None)
+    # cron_job 时间列是秒级 DATETIME，写入和认领都按整秒对齐。
+    return dt.astimezone(dt_timezone.utc).replace(tzinfo=None, microsecond=0)
+
+
+def datetime_to_epoch_seconds(dt: datetime) -> float:
+    stored = datetime_to_db_value(dt).replace(tzinfo=dt_timezone.utc)
+    return stored.timestamp()
 
 
 def fire_at_from_run_id(run_id: str, job: CronJob) -> datetime | None:
@@ -112,7 +118,7 @@ async def ensure_job_next_run_at(job: CronJob) -> datetime | None:
     push_dt = compute_next_push_dt(job.cron_expr, job.timezone)
     ok = await _update_next_run_at_only(job.id, push_dt)
     if ok:
-        job.next_run_at = push_dt.timestamp()
+        job.next_run_at = datetime_to_epoch_seconds(push_dt)
     return push_dt
 
 
@@ -121,7 +127,7 @@ async def refresh_job_next_run_at(job: CronJob) -> datetime | None:
     push_dt = compute_next_push_dt(job.cron_expr, job.timezone)
     ok = await _update_next_run_at_only(job.id, push_dt)
     if ok:
-        job.next_run_at = push_dt.timestamp()
+        job.next_run_at = datetime_to_epoch_seconds(push_dt)
     return push_dt
 
 

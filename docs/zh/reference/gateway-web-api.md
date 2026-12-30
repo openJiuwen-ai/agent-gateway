@@ -1605,7 +1605,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 | 参数 | 类型 | 必填 | 默认/校验 | 说明 |
 |------|------|------|----------|------|
 | `id` | string | 是 | `str()` 强转 | 任务 id |
-- **行为**：停用 → 取消在途执行（并发 CHAT_CANCEL）→ 经 E2A 删除该 job 的执行会话（失败抛带 code 的 RuntimeError，如 `SESSION_BUSY`；**企业版跳过会话级联**只删 store 记录）→ 删 store。`proactive.tick` 内置任务拒绝面板删除（`BAD_REQUEST`）。
+- **行为**：停用 → 取消在途执行（并发 CHAT_CANCEL）→ 经 E2A 删除该 job 的执行会话（失败抛带 code 的 RuntimeError，如 `SESSION_BUSY`；企业版删除时带上任务的 `group_id` / `bot_id` / `user_id`，南向 HTTP 为 `DELETE /cron/{cron_id}/sessions`）→ 删 store。`proactive.tick` 内置任务拒绝面板删除（`BAD_REQUEST`）。
 - **响应**：`{deleted: true}`。**错误**：企业版三元缺一 → `BAD_REQUEST`；找不到/`NOT_FOUND`。
 
 #### 8.1.7 cron.job.toggle
@@ -2144,6 +2144,9 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 > `file.read_upload_chunk` 为**纯内部方法**（仅 `/file-api/raw-file` 读取 uploads 目录使用，非对外 WS 方法）：参数 `path`（绝对、parent 须为 `agent/sessions/<sid>/uploads`）、`offset`、`limit`（≤512KiB）；响应 `{data_base64, offset, chunk_size, size, eof, name, mime_type}`。
 
 ### 10.3 IM 渠道配置
+
+并发保存时，`cm.set_conf` 的回调失败只回滚本次写入的渠道配置，不覆盖其他渠道或同渠道更新成功的值。
+这个回滚只作用于网关内存，不撤销已发生的写盘或实例启停。
 
 **公共契约**：`channel.*` 配置族均为**网关本地 handler**（不经转发）；set_conf 链路 = `cm.set_conf`（内存整体替换 + 热重建 Channel 实例，失败回滚并标记重启待定）→ 合并写 config.yaml → 清 Agent 配置缓存；**写盘失败仅告警、响应仍成功**。企业版写保护：`channel.*.set_conf`/`unbind` 经 invoke 统一 guard 拦截（**WS/HTTP 双入口**，§1.3）；绑定方法另有 **handler 内自检**（WS/HTTP 均拦）：feishu/dingtalk 的 bind/unbind/revoke 与 **welink 全部 7 个方法（含 get_bindings）** → `FORBIDDEN "企业版配置由管理面统一下发"`；`channel.feishu.get_bindings` 企业版放行。
 

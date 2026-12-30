@@ -61,19 +61,10 @@ async def apply_logging_config_table(ctx: TableApplyContext) -> None:
 
 
 async def apply_cluster_identity_table(ctx: TableApplyContext) -> None:
-    from agent_gateway.config.cluster_identity import remember_cluster_identity
+    from agent_gateway.config.cluster_identity import remember_cluster_identity_row
 
     row = _select_singleton_row("cluster_identity", ctx.rows)
-    if not row:
-        remember_cluster_identity(cluster_id="", cluster_name="", namespace="")
-    else:
-        raw_data = row.get("data")
-        remember_cluster_identity(
-            cluster_id=str(row.get("cluster_id") or ""),
-            cluster_name=str(row.get("cluster_name") or ""),
-            namespace=str(row.get("namespace") or ""),
-            data=raw_data if isinstance(raw_data, dict) else None,
-        )
+    remember_cluster_identity_row(row)
     logger.info("[ConfigPoll] cluster_identity applied rows=%d", len(ctx.rows))
 
 

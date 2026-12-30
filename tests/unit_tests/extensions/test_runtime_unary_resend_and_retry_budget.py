@@ -16,6 +16,7 @@ from agent_gateway.extensions.runtime_management_extension import runtime_routed
 from agent_gateway.extensions.runtime_management_extension.runtime_routed_client import (
     RuntimeRoutedAgentClient,
 )
+from agent_gateway.southbound.control.interfaces import TargetRequest
 from agent_gateway.southbound.control.runtime import RetryableRouteError, RouteResult
 
 
@@ -142,9 +143,9 @@ def test_route_does_not_retry_when_wait_exceeds_limit_or_budget(retry_after):
     client = _make_client(route, _FakeHTTP(None))
 
     with pytest.raises(RetryableRouteError) as caught:
-        asyncio.run(client._route_with_retry(
-            session_id="S1", group_id="g", bot_id="b", request_id="RID",
-            user_id="u", budget_seconds=1.0,
+        asyncio.run(client._pod_router.lookup(
+            TargetRequest(session_id="S1", group_id="g", bot_id="b", request_id="RID", user_id="u"),
+            budget_seconds=1.0,
         ))
 
     assert caught.value.retry_after == retry_after
@@ -153,7 +154,6 @@ def test_route_does_not_retry_when_wait_exceeds_limit_or_budget(retry_after):
 
 def test_route_budget_bounds_an_in_flight_request(monkeypatch):
     route = _FakeRoute()
-    client = _make_client(route, _FakeHTTP(None))
     cancelled = False
 
     async def stall(**_kwargs):
@@ -164,10 +164,11 @@ def test_route_budget_bounds_an_in_flight_request(monkeypatch):
             cancelled = True
 
     monkeypatch.setattr(route, "route", stall)
+    client = _make_client(route, _FakeHTTP(None))
     with pytest.raises(RetryableRouteError, match="route deadline exceeded"):
-        asyncio.run(client._route_with_retry(
-            session_id="S1", group_id="g", bot_id="b", request_id="RID",
-            user_id="u", budget_seconds=0.01,
+        asyncio.run(client._pod_router.lookup(
+            TargetRequest(session_id="S1", group_id="g", bot_id="b", request_id="RID", user_id="u"),
+            budget_seconds=0.01,
         ))
     assert cancelled
 
@@ -229,9 +230,8 @@ def test_budget_exhaustion_re_raises_last_retryable_error(monkeypatch):
     async def _no_sleep(_delay):
         return None
 
-    monkeypatch.setattr(runtime_client_module.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
     route = _FakeRoute(retry_after=1.0, always_fail=True)
-    client = _make_client(route, _FakeHTTP(None))
 
     # 单次 route 调用挂住超过预算，让 timeout_at 先于重试逻辑触发
     inner = runtime_client_module.RetryableRouteError(
@@ -248,12 +248,13 @@ def test_budget_exhaustion_re_raises_last_retryable_error(monkeypatch):
         await asyncio.sleep(10)
 
     route.route = fail_then_stall
+    client = _make_client(route, _FakeHTTP(None))
 
     with pytest.raises(RetryableRouteError) as caught:
         asyncio.run(
-            client._route_with_retry(
-                session_id="S1", group_id="g", bot_id="b", request_id="RID",
-                user_id="u", budget_seconds=0.05,
+            client._pod_router.lookup(
+                TargetRequest(session_id="S1", group_id="g", bot_id="b", request_id="RID", user_id="u"),
+                budget_seconds=0.05,
             )
         )
     # 抛出的是服务端原始错误（带 retry_after），而不是通用的 deadline 错误

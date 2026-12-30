@@ -23,6 +23,8 @@ from agent_gateway.channel_manager.web.web_connect import (
     WebChannelConfig,
 )
 
+pytestmark = pytest.mark.usefixtures("native_web_transport")
+
 ALICE = "0b9b8f6e-4c1d-4e7a-8f2b-1c3d5e7f9a0b"
 
 
@@ -141,6 +143,82 @@ async def test_a_live_account_registers_by_the_handshake_uuid() -> None:
     assert gate.unregistered == [(ALICE, ws)]  # Teardown releases the reference.
 
 
+@pytest.mark.parametrize("stage", ["policy", "welcome", "connect_hook"])
+async def test_cancellation_before_the_message_loop_releases_the_connection(
+    monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    from agent_gateway import extensions_v2
+    from agent_gateway.extensions_v2.models import GatewayConnectOutput
+
+    gate = RecordingGate()
+    channel = _make_channel(gate)
+    ws = _QueueWebSocket("/ws?user_id=alice", [])
+    ws.authenticated_user_id = ALICE
+    events = []
+    channel.set_channel_event_reporter(lambda event, *args, **kwargs: events.append(event))
+    disconnected = AsyncMock()
+    channel.on_disconnect(disconnected)
+    entered = asyncio.Event()
+
+    async def block(_ws: Any, **kwargs: Any) -> None:
+        entered.set()
+        await asyncio.Future()
+
+    verdict = GatewayConnectOutput(welcome={"event": "hello"} if stage == "welcome" else None)
+    policy = block if stage == "policy" else AsyncMock(return_value=verdict)
+    monkeypatch.setattr(extensions_v2, "apply_gateway_connect", policy)
+    if stage == "welcome":
+        monkeypatch.setattr(extensions_v2, "intercept_gateway_response", block)
+    elif stage == "connect_hook":
+        channel.on_connect(block)
+
+    connection = asyncio.create_task(channel.handle_connection(ws, path=ws.path))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        ws_id = ws._jiuwen_ws_id
+        writer = channel._writers[ws_id]
+        assert channel.ws_by_id(ws_id) is ws and channel.routing_keys_for(ws)
+        connection.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await connection
+
+        assert channel.ws_by_id(ws_id) is None
+        assert not channel.routing_keys_for(ws)
+        assert writer.done() and ws_id not in channel._writers and ws_id not in channel._send_queues
+        assert gate.registered == gate.unregistered == ([] if stage == "policy" else [(ALICE, ws)])
+        if stage == "connect_hook":
+            assert events == ["connected", "disconnected"]
+            disconnected.assert_awaited_once_with(ws, set())
+        else:
+            assert events == []
+            disconnected.assert_not_awaited()
+    finally:
+        connection.cancel()
+        await asyncio.gather(connection, return_exceptions=True)
+        if channel.routing_keys_for(ws):
+            await channel.unregister_ws(ws)
+
+
+async def test_connect_report_failure_releases_resources_without_reporting_disconnect() -> None:
+    gate = RecordingGate()
+    channel = _make_channel(gate)
+    ws = _QueueWebSocket("/ws?user_id=alice", [])
+    ws.authenticated_user_id = ALICE
+    reporter = MagicMock(side_effect=RuntimeError("report failed"))
+    channel.set_channel_event_reporter(reporter)
+
+    try:
+        with pytest.raises(RuntimeError, match="report failed"):
+            await channel.handle_connection(ws, path=ws.path)
+        reporter.assert_called_once()
+        assert gate.unregistered == [(ALICE, ws)]
+        assert channel.ws_by_id(ws._jiuwen_ws_id) is None
+        assert not channel.routing_keys_for(ws)
+    finally:
+        if channel.routing_keys_for(ws):
+            await channel.unregister_ws(ws)
+
+
 async def test_a_revoked_account_is_refused_with_1008() -> None:
     gate = RecordingGate(revoked={ALICE})
     channel = _make_channel(gate)
@@ -248,15 +326,29 @@ async def test_a_connection_denied_by_gateway_connect_is_not_registered(
     _register_echo(channel)
 
     async def _deny(_ws: Any, **_kwargs: Any) -> GatewayConnectOutput:
-        return GatewayConnectOutput(decision="deny", close_code=1008)
+        return GatewayConnectOutput(decision="deny", close_code=4003)
 
     monkeypatch.setattr(extensions_v2, "apply_gateway_connect", _deny)
     ws = _QueueWebSocket("/ws?user_id=alice", [])
     ws.authenticated_user_id = ALICE
+    reporter = MagicMock()
+    channel.set_channel_event_reporter(reporter)
+    unregister = AsyncMock(wraps=channel.unregister_ws)
+    monkeypatch.setattr(channel, "unregister_ws", unregister)
+    close = ws.close
+
+    async def close_after_unregister(code: int, reason: str) -> None:
+        assert channel.ws_by_id(ws._jiuwen_ws_id) is None
+        assert not channel.routing_keys_for(ws)
+        await close(code, reason)
+
+    monkeypatch.setattr(ws, "close", close_after_unregister)
 
     await channel.handle_connection(ws, path=ws.path)
 
-    assert ws.closed  # gateway.connect denied the connection
+    assert ws.closed and ws.close_code == 4003 and ws.close_reason == "connection rejected"
+    unregister.assert_awaited_once_with(ws)
+    reporter.assert_not_called()
     assert gate.registered == []  # registration happens after the verdict.
     assert gate.unregistered == []
 
@@ -272,10 +364,10 @@ async def test_a_request_denied_before_extension_interception(
     gate = RecordingGate()
     channel = _make_channel(gate)
     _register_echo(channel)
-    intercepted: list[str] = []
+    intercepted: list[tuple[str, str]] = []
 
     async def _fake_intercept(ws, req_id, method, params, **_kwargs: Any):
-        intercepted.append(method)
+        intercepted.append((req_id, method))
         return False, dict(params)
 
     monkeypatch.setattr(extensions_v2, "intercept_gateway_frame", _fake_intercept)
@@ -298,7 +390,7 @@ async def test_a_request_denied_before_extension_interception(
     assert denial["ok"] is False
     assert denial.get("code") == "FORBIDDEN"
     # The revoked request never reaches the extension runtime.
-    assert "test.echo" in intercepted
+    assert intercepted == [("r1", "test.echo")]
 
 
 async def test_the_dispatch_recheck_works_with_a_real_connection_index() -> None:

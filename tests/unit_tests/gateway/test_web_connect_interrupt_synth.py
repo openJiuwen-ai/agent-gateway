@@ -103,7 +103,8 @@ async def test_pause_and_resume_do_not_synthesize_processing_status(intent) -> N
 @pytest.mark.parametrize("busy", [True, False])
 async def test_team_pause_result_does_not_change_web_busy_state(success, busy) -> None:
     channel = _make_channel()
-    channel._session_busy[SESSION_ID] = busy
+    if busy:
+        channel._session_busy[SESSION_ID] = True
     calls = await _capture_broadcast(channel)
     message = _interrupt_result_msg("pause")
     message.metadata = {"mode": "team.work.normal"}
@@ -111,7 +112,7 @@ async def test_team_pause_result_does_not_change_web_busy_state(success, busy) -
 
     await channel.send(message)
 
-    assert channel._session_busy[SESSION_ID] is busy
+    assert channel._session_busy == ({SESSION_ID: True} if busy else {})
     assert [frame["event"] for frame in calls] == ["chat.interrupt_result"]
 
 
@@ -120,7 +121,9 @@ async def test_cancel_still_synthesizes_false() -> None:
     channel = _make_channel()
     calls = await _capture_broadcast(channel)
 
+    channel._session_busy[SESSION_ID] = True
     await channel.send(_interrupt_result_msg("cancel"))
+    assert SESSION_ID not in channel._session_busy
 
     synth = [c for c in calls if c.get("event") == "chat.processing_status"]
     assert len(synth) == 1
@@ -197,5 +200,5 @@ async def test_team_structured_pause_result_updates_web_busy_state(
 
     await channel.send(message)
 
-    assert channel._session_busy[SESSION_ID] is expected_busy
+    assert channel._session_busy == ({SESSION_ID: True} if expected_busy else {})
     assert [frame["event"] for frame in calls] == ["chat.interrupt_result"]

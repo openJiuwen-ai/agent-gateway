@@ -33,3 +33,4 @@ class InstanceAgentResourceUpsertRequest(BaseModel):
     enabled: bool = Field(default=True)
     expires_at: datetime | None = None
     data: dict[str, Any] | None = None
+    ref_version: str | None = Field(default=None, max_length=256)

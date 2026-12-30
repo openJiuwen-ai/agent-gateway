@@ -157,3 +157,67 @@ async def test_projection_source_payload_is_isolated(boundary):
     assert seen[0]["payload"] is not message.payload
     assert set(seen[0]) == {"id", "type", "channel_id", "session_id", "event_type", "payload"}
     assert projected[0]["payload"]["content"] == "mutated"
+
+
+async def test_projection_skips_boundary_without_runtime(monkeypatch):
+    from agent_gateway.extensions_v2 import business_runtime
+
+    async def boom(*args, **kwargs):
+        raise AssertionError("invoke_business must be skipped without a runtime")
+
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: None)
+    monkeypatch.setattr(business_runtime, "invoke_business", boom)
+    channel = make_web_channel()
+    message = _message()
+    frame = _frame()
+
+    projected = await channel._project_web_frames(message, (frame,))
+    assert projected == [frame]
+    assert projected[0] is frame
+    assert message.payload["content"] == "he"
+
+
+async def test_projection_skips_boundary_when_no_project_user_handler(monkeypatch):
+    from agent_gateway.extensions_v2 import business_runtime
+
+    runtime = SimpleNamespace(
+        bus=ExtensionEventBus(),
+        config=SimpleNamespace(enabled=True),
+        _started=True,
+        active=True,
+        has_user_handler=lambda event_type: False,
+    )
+
+    async def boom(*args, **kwargs):
+        raise AssertionError("invoke_business must be skipped without a project USER handler")
+
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+    monkeypatch.setattr(business_runtime, "invoke_business", boom)
+    channel = make_web_channel()
+    frame = _frame()
+
+    projected = await channel._project_web_frames(_message(), (frame,))
+    assert projected == [frame]
+    assert projected[0] is frame
+
+
+async def test_context_usage_persists_when_projection_is_skipped(monkeypatch):
+    from agent_gateway.extensions_v2 import business_runtime
+
+    async def boom(*args, **kwargs):
+        raise AssertionError("invoke_business must be skipped without a runtime")
+
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: None)
+    monkeypatch.setattr(business_runtime, "invoke_business", boom)
+    channel = make_web_channel()
+    persisted = []
+
+    async def persist(frame):
+        persisted.append(frame)
+
+    monkeypatch.setattr(channel, "_persist_frontend_context_usage", persist)
+    usage = {"type": "event", "event": "context.usage", "payload": {"session_id": "s1", "usage": {}}}
+
+    projected = await channel._project_web_frames(_message(), (usage,))
+    assert projected == [usage]
+    assert persisted == [usage]

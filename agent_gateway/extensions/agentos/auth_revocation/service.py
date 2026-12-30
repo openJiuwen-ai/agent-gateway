@@ -365,18 +365,15 @@ class RevocationSubscription:
                 failures = 0 if self._served else failures + 1
                 await asyncio.sleep(self._reconnect_delay(failures))
         finally:
-            stopped_by_caller = self._task is not asyncio.current_task()
+            # Only the owner may clear the slot and publish the final state.
             if self._task is asyncio.current_task():
                 self._task = None
-            if stopped_by_caller:
-                # ``stop`` already closed the gate with its own reason; a
-                # lingering worker ending late must not overwrite it.
-                return
-            self._enter(SubscriptionState.PAUSED, _STOPPED)
+                self._enter(SubscriptionState.PAUSED, _STOPPED)
 
     def _reconnect_delay(self, failures: int) -> float:
-        """Wait before the next round; it lengthens with every round that ended without serving."""
-        return self._reconnect_delays[min(failures, len(self._reconnect_delays)) - 1]
+        """A served round and the first failed round both use the first delay."""
+        step = min(max(1, failures), len(self._reconnect_delays))
+        return self._reconnect_delays[step - 1]
 
     async def _subscribe(self) -> None:
         """One round: snapshot, watch from the next revision, confirm, then serve until something fails."""

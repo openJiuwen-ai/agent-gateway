@@ -187,6 +187,7 @@ class TeamStoreActor:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._handler: Any = None
+        self._reconnecting: tuple[Any, asyncio.Task[None]] | None = None
         self._ready = False
         self._start_lock = threading.Lock()
         self._call_timeout = 35.0
@@ -222,47 +223,74 @@ class TeamStoreActor:
             raise RuntimeError(
                 "TeamStoreActor.call cannot be reentered from the store thread"
             )
-        task_box: dict[str, asyncio.Task[Any]] = {}
+        running: tuple[asyncio.Task[Any] | None, Any] = (None, None)
 
         async def _wrapped() -> Any:
-            task_box["task"] = asyncio.current_task()
+            nonlocal running
+            running = asyncio.current_task(), self._handler
             return await coro_fn()
 
         fut = asyncio.run_coroutine_threadsafe(_wrapped(), self._loop)
         try:
-            return fut.result(timeout=self._call_timeout)
+            # exception() 返回操作自身的异常，只有等待超时才抛 TimeoutError。
+            fut.exception(timeout=self._call_timeout)
         except TimeoutError as exc:
-            self._abandon_timed_out_call(fut, task_box.get("task"))
+            self._abandon_timed_out_call(fut, *running)
             raise TimeoutError(
                 f"TeamStoreActor.call timed out after {self._call_timeout:.0f}s"
             ) from exc
+        return fut.result()
 
-    def _abandon_timed_out_call(self, fut: Any, task: asyncio.Task[Any] | None) -> None:
+    def _abandon_timed_out_call(
+        self, fut: Any, task: asyncio.Task[Any] | None, handler: Any
+    ) -> None:
         """Cancel the in-flight query. Reconnect if it keeps the connection."""
         if task is not None and self._loop is not None:
             self._loop.call_soon_threadsafe(task.cancel)
         else:
             fut.cancel()
         try:
-            fut.result(timeout=_CANCEL_GRACE_SEC)
+            # 取消期间操作以 TimeoutError 结束，不代表宽限期耗尽。
+            fut.exception(timeout=_CANCEL_GRACE_SEC)
         except TimeoutError:
-            logger.warning("[TeamStore] timed out call did not cancel; reconnecting")
-            self._reconnect()
+            logger.warning("[TeamStore] timed out call did not cancel")
         except (asyncio.CancelledError, Exception):
-            if task is not None and not task.done():
-                logger.warning("[TeamStore] timed out call still running; reconnecting")
-                self._reconnect()
-            else:
+            if task is None or task.done():
                 logger.debug("[TeamStore] timed out call cancelled", exc_info=True)
+                return
+            logger.warning("[TeamStore] timed out call still running")
+        else:
+            return
+        if handler is not None:
+            self._reconnect(handler)
 
-    def _reconnect(self) -> None:
+    def _reconnect(self, expected: Any = None) -> None:
         if self._loop is None:
             return
-        reset = asyncio.run_coroutine_threadsafe(self._replace_handler(), self._loop)
+        reset = asyncio.run_coroutine_threadsafe(self._replace_if_current(expected), self._loop)
         try:
             reset.result(timeout=_START_TIMEOUT_SEC)
         except Exception:
             logger.exception("[TeamStore] reconnect after abandoned call failed")
+
+    async def _replace_if_current(self, expected: Any) -> None:
+        # 只在库线程检查和登记。断开旧连接期间 _handler 已清空，仍须识别同一轮替换。
+        if expected is None:
+            expected = self._handler
+        pending = self._reconnecting
+        if pending is not None:
+            if pending[0] is expected:
+                await asyncio.shield(pending[1])
+            return
+        if expected is None or self._handler is not expected:
+            return
+        task = asyncio.current_task()
+        assert task is not None
+        self._reconnecting = expected, task
+        try:
+            await self._replace_handler()
+        finally:
+            self._reconnecting = None
 
     async def _replace_handler(self) -> None:
         """Drop the connection a cancelled query may still hold, then connect again."""

@@ -26,6 +26,8 @@ from agent_gateway.message_handler.message_handler import MessageHandler
 from agent_gateway.southbound.data.websocket import WebSocketConnection
 from tests._support.null_session_login_bindings import NullSessionLoginBindings
 
+pytestmark = pytest.mark.usefixtures("native_web_transport")
+
 
 class _ClientSocket:
     """A browser tab: records every frame the Gateway writes to it."""

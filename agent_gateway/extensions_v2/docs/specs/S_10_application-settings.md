@@ -7,7 +7,7 @@
 | 类型 | spec |
 | 编号 / slug | `S_10 / application-settings` |
 | 所属模块 | Gateway `webui/`（设置槽位、宿主方法、开场偏好、导入与导出）、`management/`（包释放前关闭开场）；`channels/web/app_web.py`（导入与导出的转发）；Web 前端 `features/settings/`（插件设置贡献）与 `features/webui/`（`FileImport`、导入导出服务、开场顺序） |
-| 最近一次修订日期 | 2026-11-23 |
+| 最近一次修订日期 | 2026-12-29 |
 | 契约状态 | 已实现（2026-11-05 修订：导入与导出对远程浏览器同样开放；2026-11-06 修订：插件设置页在设置导航中单独成项；2026-11-07 修订：标题取 `display.name` 并按语言显示；插件设置改用 S_18 共享目录，移除 `application.settings.page` 与 `webui.settings.pages`） |
 | 关联文档 | [F_13](../features/F_13_application-settings-page.md)、[S_09 启动门控与开场](S_09_startup-splash.md)、[S_06 浏览器桥接](S_06_local-browser-bridge.md)、[S_01 运行时](S_01_gateway-extension-runtime.md)、S_17 组件属性（jiuwenswarm 仓 `jiuwenswarm/extensions_v2/docs/specs/S_17_webui-component-props.md`） §4.25 |
 
@@ -187,7 +187,9 @@ S_09 第 3.1 节的返回改为：只含启用的提供者，按生效顺序，�
 ### 6.5 清理
 
 凭据过期、连接关闭、包释放时删除对应的 `.uploads/<upload_id>`；Gateway 启动时删除各活动包的 `.uploads`。
-清理时同步移除凭据记录，目录交给宿主的后台任务删除并按包登记：停机等待全部任务结束，卸载删除包数据之前只等待本包的任务，并发的清理各自只处理一次同一凭据。
+清理时同步移除凭据记录。准备中的记录只占用名额，尚不能接收文件；创建请求负责在文件操作结束后清理已撤销的准备目录，
+避免后台任务与创建请求重复删除（见[准备目录清理记录](../../../../.agents/agent-docs/bugfix/extensions_v2/B_20261229_2208_upload-preparation-owner.md)）。
+已签发的凭据仍由宿主在后台删除目录并按包登记：停机等待全部后台任务结束，卸载删除包数据之前只等待本包的任务，并发清理只处理一次同一凭据。
 
 ## 7. 文件导出
 

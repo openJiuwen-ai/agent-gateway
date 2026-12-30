@@ -461,6 +461,7 @@ class FeishuChannel(BaseChannel):
         # 已经发过 chat.error 的请求：结束时不再补一句"[状态] 已完成"，避免看起来像是成功了
         self._errored_stream_keys: set[str] = set()
         self._cardkit_sessions: dict[str, FeishuStreamingSession] = {}
+        self._cardkit_finalizers: set[asyncio.Task[str]] = set()
         self._cardkit_buffers: dict[str, str] = {}
         self._cardkit_lock = asyncio.Lock()
         self._cardkit_client: FeishuCardKitClient | None = None
@@ -912,6 +913,9 @@ class FeishuChannel(BaseChannel):
                 await session.finalize()
             except CardKitError:
                 logger.warning("停止时关闭飞书流式卡片失败", exc_info=True)
+        # 投递超时可能已从会话表移除卡片，但已受理的收尾仍需完成。
+        if self._cardkit_finalizers:
+            await asyncio.gather(*(asyncio.shield(task) for task in self._cardkit_finalizers), return_exceptions=True)
         self._cardkit_sessions.clear()
         self._cardkit_buffers.clear()
         self._card_contexts.clear()
@@ -2624,7 +2628,8 @@ class FeishuChannel(BaseChannel):
                 if self._status_terminals.contains(terminal_key):
                     return True
                 finalized = await self._finalize_cardkit_session(key, session, "")
-                if finalized:
+                # 同键新卡已打开时，旧等待者不得重新写入被新忙态撤销的标记。
+                if finalized and key not in self._cardkit_sessions:
                     self._status_terminals.remember(terminal_key)
                 return finalized
             # team 模式信使流只产 processing_status 没 delta：lazy 不创建 session，
@@ -2704,7 +2709,7 @@ class FeishuChannel(BaseChannel):
                     )
                 )
 
-            session = FeishuStreamingSession(self._cardkit_client, send_card)
+            session = FeishuStreamingSession(self._cardkit_client, send_card, finalizers=self._cardkit_finalizers)
             try:
                 await session.start()
             except Exception:
@@ -2780,8 +2785,9 @@ class FeishuChannel(BaseChannel):
             )
             return False
         finally:
-            self._cardkit_sessions.pop(key, None)
-            self._cardkit_buffers.pop(key, None)
+            if self._cardkit_sessions.get(key) is session:
+                self._cardkit_sessions.pop(key)
+                self._cardkit_buffers.pop(key, None)
 
     def _detect_workspace_files(self, text: str) -> list[str]:
         """从文本中提取 workspace 下实际存在的文件路径。

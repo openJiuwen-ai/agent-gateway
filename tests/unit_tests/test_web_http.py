@@ -268,6 +268,11 @@ def test_http_sse_outbound_enterprise_keeps_open_on_foreign_processing_false(mon
         }))
         await peer.send(json.dumps({
             "type": "event",
+            "event": "chat.final",
+            "payload": {"content": "hi", "request_id": "chat-new"},
+        }))
+        await peer.send(json.dumps({
+            "type": "event",
             "event": "chat.processing_status",
             "payload": {"is_processing": False, "request_id": "chat-new"},
         }))
@@ -275,6 +280,7 @@ def test_http_sse_outbound_enterprise_keeps_open_on_foreign_processing_false(mon
         async for f in peer.iter_sse_frames("chat-new", timeout=2):
             events.append(f)
         assert any(e.get("event") == "chat.delta" for e in events)
+        assert any(e.get("event") == "chat.final" for e in events)
         assert events[-1].get("event") == "chat.processing_status"
         assert events[-1]["payload"]["request_id"] == "chat-new"
 
@@ -297,6 +303,219 @@ async def test_release_propagates_cancellation():
         await outbound_mod.release_request_outbound(channel, peer, caller_logger=logger)
     channel.unregister_request_outbound.assert_awaited_once_with(peer)
     logger.debug.assert_not_called()
+
+
+def test_http_sse_outbound_enterprise_holds_early_status_until_final(monkeypatch):
+    monkeypatch.setattr(outbound_mod, "is_enterprise", lambda: True)
+
+    async def _run():
+        peer = outbound_mod.HttpSseOutbound()
+        await peer.send(json.dumps({
+            "type": "res", "id": "chat-9263", "ok": True, "payload": {"accepted": True},
+        }))
+        await peer.send(json.dumps({
+            "type": "event",
+            "event": "chat.delta",
+            "payload": {"content": "你好", "request_id": "chat-9263"},
+        }))
+        await peer.send(json.dumps({
+            "type": "event",
+            "event": "chat.processing_status",
+            "payload": {
+                "is_processing": False,
+                "request_id": "chat-9263",
+                "runtime_state_revision": 4,
+            },
+        }))
+        await peer.send(json.dumps({
+            "type": "event",
+            "event": "chat.final",
+            "payload": {"content": "你好", "request_id": "chat-9263"},
+        }))
+        events = []
+        async for frame in peer.iter_sse_frames("chat-9263", timeout=2):
+            events.append(frame)
+        names = [frame.get("event") for frame in events if frame.get("type") == "event"]
+        assert names == ["chat.delta", "chat.final", "chat.processing_status"]
+
+    asyncio.run(_run())
+
+
+def test_http_sse_outbound_enterprise_releases_held_status_when_stream_ends(monkeypatch):
+    monkeypatch.setattr(outbound_mod, "is_enterprise", lambda: True)
+
+    async def _run():
+        peer = outbound_mod.HttpSseOutbound()
+        await peer.send(json.dumps({
+            "type": "res", "id": "chat-pause", "ok": True, "payload": {"accepted": True},
+        }))
+        await peer.send(json.dumps({
+            "type": "event",
+            "event": "chat.delta",
+            "payload": {"content": "partial", "request_id": "chat-pause"},
+        }))
+        await peer.send(json.dumps({
+            "type": "event",
+            "event": "chat.processing_status",
+            "payload": {"is_processing": False, "request_id": "chat-pause"},
+        }))
+        peer.note_request_stream_ended()
+        events = []
+        async for frame in peer.iter_sse_frames("chat-pause", timeout=2):
+            events.append(frame)
+        names = [frame.get("event") for frame in events if frame.get("type") == "event"]
+        assert names == ["chat.delta", "chat.processing_status"]
+
+        # A late chat.final after the stream-end marker must not be required
+        # for pause/cancel, but a success-path final must still be accepted
+        # before the marker is observed.
+        peer2 = outbound_mod.HttpSseOutbound()
+        await peer2.send(json.dumps({
+            "type": "res", "id": "chat-late", "ok": True, "payload": {"accepted": True},
+        }))
+        await peer2.send(json.dumps({
+            "type": "event",
+            "event": "chat.delta",
+            "payload": {"content": "你好", "request_id": "chat-late"},
+        }))
+        await peer2.send(json.dumps({
+            "type": "event",
+            "event": "chat.processing_status",
+            "payload": {"is_processing": False, "request_id": "chat-late"},
+        }))
+        await peer2.send(json.dumps({
+            "type": "event",
+            "event": "chat.final",
+            "payload": {"content": "你好", "request_id": "chat-late"},
+        }))
+        peer2.note_request_stream_ended()
+        events2 = []
+        async for frame in peer2.iter_sse_frames("chat-late", timeout=2):
+            events2.append(frame)
+        names2 = [frame.get("event") for frame in events2 if frame.get("type") == "event"]
+        assert names2 == ["chat.delta", "chat.final", "chat.processing_status"]
+
+    asyncio.run(_run())
+
+
+def test_http_sse_outbound_enterprise_idle_status_is_not_held(monkeypatch):
+    monkeypatch.setattr(outbound_mod, "is_enterprise", lambda: True)
+
+    async def _run():
+        peer = outbound_mod.HttpSseOutbound()
+        await peer.send(json.dumps({
+            "type": "res", "id": "team-1", "ok": True, "payload": {"accepted": True},
+        }))
+        await peer.send(json.dumps({
+            "type": "event",
+            "event": "chat.delta",
+            "payload": {"content": "round", "request_id": "team-1"},
+        }))
+        await peer.send(json.dumps({
+            "type": "event",
+            "event": "chat.processing_status",
+            "payload": {
+                "is_processing": False,
+                "idle": True,
+                "request_id": "team-1",
+            },
+        }))
+        await peer.send(json.dumps({
+            "type": "event",
+            "event": "chat.delta",
+            "payload": {"content": "next", "request_id": "team-1"},
+        }))
+        events = []
+        async for frame in peer.iter_sse_frames("team-1", timeout=2, keepalive=0.05):
+            events.append(frame)
+            if frame.get("event") == "chat.delta" and frame.get("payload", {}).get("content") == "next":
+                break
+        names = [frame.get("event") for frame in events if frame.get("type") == "event"]
+        assert names[:3] == ["chat.delta", "chat.processing_status", "chat.delta"]
+        await peer.close()
+
+    asyncio.run(_run())
+
+
+def test_http_sse_outbound_enterprise_status_without_content_still_ends(monkeypatch):
+    monkeypatch.setattr(outbound_mod, "is_enterprise", lambda: True)
+
+    async def _run():
+        peer = outbound_mod.HttpSseOutbound()
+        await peer.send(json.dumps({
+            "type": "res", "id": "chat-empty", "ok": True, "payload": {"accepted": True},
+        }))
+        await peer.send(json.dumps({
+            "type": "event",
+            "event": "chat.processing_status",
+            "payload": {"is_processing": False, "request_id": "chat-empty"},
+        }))
+        events = []
+        async for frame in peer.iter_sse_frames("chat-empty", timeout=2):
+            events.append(frame)
+        assert events[-1].get("event") == "chat.processing_status"
+
+    asyncio.run(_run())
+
+
+def test_http_sse_outbound_enterprise_awaiting_user_input_is_not_held(monkeypatch):
+    monkeypatch.setattr(outbound_mod, "is_enterprise", lambda: True)
+
+    async def _run():
+        peer = outbound_mod.HttpSseOutbound()
+        await peer.send(json.dumps({
+            "type": "res", "id": "chat-ask", "ok": True, "payload": {"accepted": True},
+        }))
+        await peer.send(json.dumps({
+            "type": "event",
+            "event": "chat.delta",
+            "payload": {"content": "need auth", "request_id": "chat-ask"},
+        }))
+        await peer.send(json.dumps({
+            "type": "event",
+            "event": "chat.processing_status",
+            "payload": {
+                "is_processing": False,
+                "awaiting_user_input": True,
+                "request_id": "chat-ask",
+            },
+        }))
+        events = []
+        async for frame in peer.iter_sse_frames("chat-ask", timeout=2):
+            events.append(frame)
+        names = [frame.get("event") for frame in events if frame.get("type") == "event"]
+        assert names == ["chat.delta", "chat.processing_status"]
+
+    asyncio.run(_run())
+
+
+def test_http_sse_outbound_session_live_does_not_hold_status(monkeypatch):
+    monkeypatch.setattr(outbound_mod, "is_enterprise", lambda: True)
+
+    async def _run():
+        peer = outbound_mod.HttpSseOutbound()
+        peer.session_live = True
+        await peer.send(json.dumps({
+            "type": "event",
+            "event": "chat.delta",
+            "payload": {"content": "live", "request_id": "chat-live"},
+        }))
+        await peer.send(json.dumps({
+            "type": "event",
+            "event": "chat.processing_status",
+            "payload": {"is_processing": False, "request_id": "chat-live"},
+        }))
+        received = []
+        async for frame in peer.iter_open_frames(keepalive=0.05):
+            received.append(frame)
+            if frame.get("event") == "chat.processing_status":
+                break
+        assert [frame.get("event") for frame in received] == [
+            "chat.delta", "chat.processing_status",
+        ]
+        await peer.close()
+
+    asyncio.run(_run())
 
 
 def test_http_json_outbound_wait_response():
@@ -483,6 +702,7 @@ def test_http_outbound_close_signals_queue_once(outbound_type):
     asyncio.run(_run())
 
 
+@pytest.mark.usefixtures("native_web_transport")
 def test_http_dispatch_registers_outbound_not_ws(monkeypatch: pytest.MonkeyPatch):
     """HTTP path must use request Outbound tables, not register_ws."""
     from agent_gateway.channel_manager.base import RobotMessageRouter
@@ -606,6 +826,7 @@ def test_http_dispatch_sse_consume_finishes_the_stream(monkeypatch: pytest.Monke
     assert frames[0]["payload"] == {"pong": True}
 
 
+@pytest.mark.usefixtures("native_web_transport")
 def test_http_dispatch_session_create_emits_resolve_identity(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -1514,6 +1735,37 @@ def test_web_http_catalog_lists_settings_and_workspace(app_with_mock):
     assert "/api/v1/workspace/download" not in paths
 
 
+def test_workspace_tree_http_forwards_deletable_paging_query(app_with_mock):
+    """HTTP query whitelist must keep deletable_only/offset/limit and coerce types."""
+    app, dispatch = app_with_mock
+
+    async def _disp(*args, **kwargs):
+        rid = kwargs.get("request_id") or "r"
+        peer = _FakePeer([
+            {"type": "res", "id": rid, "ok": True, "payload": {"relative_path": "agent/sessions", "entries": []}},
+        ])
+        return peer, rid, "s"
+
+    dispatch.side_effect = _disp
+    client = TestClient(app)
+    response = client.get(
+        "/api/v1/workspace/tree",
+        params={
+            "relative_path": "agent/sessions",
+            "deletable_only": "true",
+            "offset": "5",
+            "limit": "10",
+        },
+    )
+    assert response.status_code == 200
+    assert dispatch.await_args.kwargs["method"] == "workspace.tree"
+    params = dispatch.await_args.kwargs["params"]
+    assert params["relative_path"] == "agent/sessions"
+    assert params["deletable_only"] is True
+    assert params["offset"] == 5
+    assert params["limit"] == 10
+
+
 def test_permissions_tools_get(app_with_mock):
     app, dispatch = app_with_mock
 
@@ -1962,6 +2214,7 @@ def test_user_answer_result_wait_unregisters_after_cancellation(app_with_mock):
     asyncio.run(_run())
 
 
+@pytest.mark.usefixtures("native_web_transport")
 def test_user_answer_result_route_uses_real_dispatch_and_releases_outbound():
     from agent_gateway.channel_manager.base import RobotMessageRouter
     from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig

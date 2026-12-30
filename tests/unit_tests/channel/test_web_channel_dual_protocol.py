@@ -27,6 +27,8 @@ from agent_gateway.channel_manager.web.web_channel_app import (
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
 from agent_gateway.channel_manager.web.ws_connection_adapter import StarletteWsAdapter
 
+pytestmark = pytest.mark.usefixtures("native_web_transport")
+
 
 def _make_channel(**kwargs: Any) -> WebChannel:
     cfg = WebChannelConfig(enabled=True, **kwargs)
@@ -158,6 +160,19 @@ async def _ping_roundtrip(channel: WebChannel, path: str) -> None:
     assert matches, f"no ping response in {ws.sent!r}"
     assert matches[0]["ok"] is True
     assert matches[0]["payload"]["pong"] is True
+
+
+@pytest.mark.asyncio
+async def test_disconnect_drops_socket_ownership_but_keeps_running_session_busy() -> None:
+    channel = _make_channel()
+    ws = _QueueWebSocket("/ws?user_id=alice&session_id=sess-1", [])
+    channel._ws_sessions[id(ws)] = {"sess-1"}
+    channel._session_busy["sess-1"] = True
+
+    await channel.handle_connection(ws, path=ws.path)
+
+    assert id(ws) not in channel._ws_sessions
+    assert channel.is_session_busy("sess-1") is True
 
 
 @pytest.mark.asyncio

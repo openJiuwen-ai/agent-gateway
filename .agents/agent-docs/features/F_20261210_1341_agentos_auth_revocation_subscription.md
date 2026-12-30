@@ -57,7 +57,7 @@ design_note: null
 12. **停止时同步关闸。** `stop` 先把状态置为 `paused` 再等待后台任务。调用方的回调不响应取消时，闸门不会因此保持打开；后台任务尚未结束期间 `start` 不会再启动一轮。
 13. **状态观察者协程在后台运行。** 进入某状态时不等待 `on_state_change` 的协程返回，观察者卡住或抛错只记录日志，不影响状态转移和停止。
 14. **已到达但未被处理的消息同样受超时约束。** 看门狗除流静默外还检查最早已到达未应用消息的等待时长，超过超时即暂停一轮：`on_revoke` 卡住时流本身是活的，但被点名的账户不能一直可用。
-15. **重连间隔从最短值开始。** 第一个未服务的轮即等待 `reconnect_delays` 的第一个值（0.5 秒），逐次取更长。
+15. **重连间隔从最短值开始。** 第一个未服务的轮即等待 `reconnect_delays` 的第一个值（0.5 秒），逐次取更长。已服务轮结束后的重置见下文“2026-12-29 服务后断流的退避档位”。
 16. **`wait_until_ready` 每次唤醒后复核状态。** 先就绪后停止的时序里，唤醒不能代替状态本身。
 17. **UUID 大小写归一。** 记录里的 `user_id` 统一转小写后作为匹配键，`is_revoked` 按小写比较；`user_name` 供日志和停止实例使用，不参与账户匹配。
 18. **`EtcdRevocationStore` 传入 `kv_client` 时校验端点一致。** 两参数指向不同集群时立即抛 `ValueError`，而不是静默忽略 `endpoints`（检视意见）。
@@ -102,6 +102,30 @@ design_note: null
 57. **已经交给下游的请求不召回。** 设计 5.7 里的“取消尚未交给下游的请求”没有单独实现：进程停止处理请求或账户失效之后，尚未交给下游的请求在入口被拒绝，连接随后关闭；在此之前已经交给下游的请求照常执行完毕。这与 12-22 对写出前检查的处理相同（12-24）。
 58. **web_proxy 的新隧道在被接受之前同样回 503，不用 1013。** 被接受之前调用 `websocket.close`，uvicorn 会按 ASGI 规范回 HTTP 403，客户端会把它当成终局（甚至清凭据），与“稍后重试”相反。改用拒绝应答（`send_denial_response`）回 503，与 Web 入口一致（12-25 检视意见；决策 56 里“隧道已接受、以 1013 关闭”的说法只适用于进行中的隧道）。既有的 1008 拒绝路径同样在 accept 之前 close，客户端拿到的同样是 403；语义上 1008 本来就是终局（客户端清凭据），403 造成的差别只有状态码，不在本 MR 里改动。
 59. **计时只在进程开始服务之后武装，关停时最先解除。** 启动阶段的第一轮不算暂停：启动超时与暂停时限同为 30 秒，第一轮失败时两条错误会同时出现且含义冲突，现在只有 `revocation.start_timeout`。`stop()` 先清 `_serving` 再取消计时、最后才停订阅：订阅停止时同步通知的最后一次暂停不会武装新计时，已在走的计时也不会在等待订阅停止的期间到期（12-25 检视意见）。
+
+### 2026-12-29 等待后台任务的完成回调
+
+补充决定 40 和[订阅规约](../specs/agentos/S_02_auth_revocation_subscription.md) 4.2f：
+`BackgroundJobs.drain` 发现登记中的任务都已结束时让出事件循环，再检查同键补跑。
+移除登记和决定补跑仍只由 `_finished` 执行。保留在途任务的等待、取消、并发上限和关闭后拒绝登记行为。
+连接关闭与 Cron 清理共用此路径；不影响记录订阅和正常请求。原因和超时栈见[故障记录](../bugfix/agentos/B_20261229_1057_revocation-job-drain.md)。
+
+Windows、Python 3.14.0、pytest 9.1.1，`c958d3aaa` 加本次变更。隔离字节码时基线和候选
+均因未修改的 `service.py:374` 在严格模式下收集失败。仅对诊断命令加
+`-W "ignore:'return' in a 'finally' block:SyntaxWarning"`，未改仓库设置：
+
+- `python -m pytest --no-cov` 运行 `tests/unit_tests/extensions/test_agentos_auth_revocation_*.py`、
+  `tests/unit_tests/channel/` 的 `test_web_revocation_gate.py`、`test_web_proxy_revocation_gate.py` 和
+  `tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py`，289 项通过，含两条新增用例。
+  其中后台任务文件和重复关闭用例独立复跑 14 项通过。回环 HTTP 不是实际 etcd。
+- 用 `runpy.run_path` 单独加载只依赖标准库的 `jobs.py`，Python 3.11.18 和 3.14.0 各在 `-Werror` 下运行 100 轮。
+  每轮 8 个键各连续提交 3 次，两名等待者同时等待，核对按序执行两遍、关闭后不再接收任务及登记表清空。
+  这不是 Python 3.11 的整包回归。反向导入守卫含测试两侧均为既有 6 处。
+
+变基到 `cbbb61efe` 后，主仓已修正上述 `service.py` 告警。同一平台和 Python 版本下隔离字节码，
+按仓库严格告警配置重跑上述 pytest 范围，290 项全部通过，无排除、无告警豁免。含测试的反向导入守卫
+与新基线相同，仍报 6 处。复用环境中的 agent-core `4b98e7482`、security-mask `ea2aea1b2`
+不同于当前锁定的 `386ec4188`、`40cc6de26`；未做全仓或真实 etcd、AgentServer 联调。
 
 ## 与设计的偏差
 
@@ -178,6 +202,41 @@ PR1–PR7 没有改变 Gateway 的对外行为（订阅组件与连接索引没�
 - 已检视：本批新增的四个源文件和四个测试文件；12-15 复核了检视意见两条（session 泄漏与端点一致性）并修复。
 - 已更新：spec `S_02_auth_revocation_subscription` 随 12-15 与 12-21 两次契约修订同步；设计文档 5.2、6.1 与验证表同步到定稿契约和两层键方案；PR5 增加 4.2e（web_proxy 入口接线）；PR6 增加 4.2f（关闭执行器与后台任务）；PR7 增加 4.2g（定时任务清理）；PR9 增加 4.2h（装配），并在 1.3 和 4.3 补上 gRPC 优先的传输选择（12-22 起这样实现，此前规格只写了 JSON 网关）；订阅暂停期间的入口行为增加 4.2i，并在 4.2a、4.2b、4.2e 补上不可用期间的接口与行为。
 - 明确排除：按记录停止实例已随 !951 合入。写出屏障与 TUI 入口的检查（原 PR4）已关闭，不再实施；“取消尚未交给下游的请求”由关闭连接代替。
+
+### 2026-12-29 订阅主任务的停止与再启动
+
+沿用[订阅规约](../specs/agentos/S_02_auth_revocation_subscription.md) I-7 和 4.2。`_run` 结束时用同一条
+任务身份判断清空槽位并发布停止状态，避免在 `finally` 中提前返回。`stop` 仍负责同步关闸，
+未开始执行就被取消的任务仍由 `stop` 回收。未改超时、重连、记录处理或装配条件。
+Python 3.14 的冷导入复现及原因见[故障记录](../bugfix/agentos/B_20261229_1050_revocation-task-finalization.md)。
+
+Windows、Python 3.14.0、pytest 9.1.1，`c958d3aaa` 与本次候选，隔离字节码缓存。
+`python -m pytest --no-cov` 选择 `tests/unit_tests/extensions/test_agentos_auth_revocation_*.py`、
+渠道的 `test_web_revocation_gate.py`、`test_web_proxy_revocation_gate.py` 和集成的
+`test_agentos_auth_revocation_watch_wire.py`。基线仅放宽上述 `SyntaxWarning` 后 275 项通过，
+候选按仓库严格策略 276 项通过；另跑 `test_application_assembly_contract.py -k revocation`，候选 2 项通过。
+新增测试用事件控制旧任务延迟结束，核对停止、取消结果和新一轮就绪。回环 HTTP 不等于真实 etcd。
+
+两侧均从上述计数中排除 `test_agentos_auth_revocation_jobs.py` 及
+`test_a_record_that_arrives_again_closes_the_account_once_more`，合计 12 项。
+后者两侧单独运行 8 秒后栈均停在 `BackgroundJobs.drain`；后台任务的完成回调调度不由本次订阅收尾修改。
+反向导入守卫含测试两侧同报 6 处，新增 0 处。
+
+### 2026-12-29 服务后断流的退避档位
+
+按 [S_02 第 5 章](../specs/agentos/S_02_auth_revocation_subscription.md) 和决策 15 校正选档。
+已服务轮结束时失败数归零，下一次尝试使用首档。失败数仍由 `_run` 管理，
+`_reconnect_delay` 只把它换算到首档至末档之间；不把已服务轮计为一次失败，否则下一次快照失败会提前加长等待。
+不改配置、暂停容忍期或入口行为。见[故障与对照](../bugfix/agentos/B_20261229_1442_revocation-reconnect-step.md)。
+
+Windows、Python 3.14.0、pytest 9.1.1，基线 `cbbb61efe` 与本分支，使用相同的 Gateway 虚拟环境。
+`python -m pytest --no-cov -q -o log_cli=false` 选择 `tests/unit_tests/extensions/` 下的
+`test_agentos_auth_revocation_` 系列 `service`、`assembly`、`connections`、`watch` 四个文件和
+`tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py`，127 项通过。
+另选 `tests/unit_tests/channel/` 的 `test_web_revocation_gate.py`、`test_web_proxy_revocation_gate.py`
+及 `tests/unit_tests/gateway/test_application_assembly_contract.py`，`-k revocation`，36 项通过。
+含测试的反向导入守卫与基线相同，仍报 6 处。本地 agent-core `4b98e7482`、security-mask `ea2aea1b2`
+与锁定版本不同。未验证真实 etcd 或全仓；更改退避策略或装配参数后需重验。
 
 ## 已知遗留
 

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from e2a.gateway_normalize import e2a_from_agent_fields
 from agent_gateway.common.protocol_methods import ReqMethod
+from agent_gateway.application._shutdown import run_shutdown
 from agent_gateway.application.channel_mount import ChannelMountPlan
 from agent_gateway.application.connection import (
     _stop_web_runtime,
@@ -63,6 +64,7 @@ async def _wait_for_gateway_tasks_or_restart(
     service_tasks = set(tasks_to_wait)
     wait_tasks = set(service_tasks)
     wait_tasks.update((restart_task, shutdown_task))
+    primary: BaseException | None = None
     try:
         while wait_tasks:
             done, _ = await asyncio.wait(wait_tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -78,25 +80,39 @@ async def _wait_for_gateway_tasks_or_restart(
                 exc = task.exception()
                 if exc is not None:
                     if restart_request.requested:
-                        logger.warning("[App] service task failed while Gateway restart is pending: %s", exc)
+                        logger.warning(
+                            "[App] service task failed while Gateway restart is pending: %s", type(exc).__name__,
+                        )
                         return True
                     raise exc
             if not service_tasks:
                 return restart_request.requested or restart_request.ready_event.is_set()
         return restart_request.requested or restart_request.ready_event.is_set()
+    except BaseException as exc:
+        primary = exc
+        raise
     finally:
-        if not restart_task.done():
-            restart_task.cancel()
-            try:
-                await restart_task
-            except asyncio.CancelledError:
-                pass
-        if not shutdown_task.done():
-            shutdown_task.cancel()
-            try:
-                await shutdown_task
-            except asyncio.CancelledError:
-                pass
+        for waiter in (restart_task, shutdown_task):
+            if not waiter.done():
+                waiter.cancel()
+        try:
+            await asyncio.gather(restart_task, shutdown_task, return_exceptions=True)
+        except asyncio.CancelledError:
+            # Cancellation of this caller must not erase a service failure already in flight.
+            if primary is None:
+                raise
+
+
+async def _stop_protocol_waiter(task: asyncio.Task[None] | None, observed: BaseException | None) -> None:
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    if not task.cancelled():
+        error = task.exception()
+        if error is not None and error is not observed:
+            raise error
 
 
 async def start_web_core(
@@ -238,20 +254,21 @@ async def run_single(ctx: StartupContext) -> None:
     from agent_gateway.startup.deployment_profile import resolve_deployment_profile
 
     deployment_profile = resolve_deployment_profile()
-    services = await assemble_services(deployment_profile, ctx)
-    finalized_profile = services.deployment_profile
-    if finalized_profile is None:
-        raise RuntimeError("deployment profile was not finalized during service assembly")
-    deployment_profile = finalized_profile
     web_channel = tui_assembly = optional_channels = mount_plan = prewarm = None
     protocol_runtime_task = config_updater = None
     restart_requested = False
+    primary: BaseException | None = None
+    restart_error: BaseException | None = None
+    services = await assemble_services(deployment_profile, ctx)
     try:
+        config_updater = services.config_updater
+        deployment_profile = services.deployment_profile
+        if deployment_profile is None:
+            raise RuntimeError("deployment profile was not finalized during service assembly")
         ctx.preprocessor = ctx.preprocessor.with_credential_access(services.credential_access)
         client = services.client
         cron_controller = services.cron_controller
         channel_manager = services.channel_manager
-        config_updater = services.config_updater
         prewarm = AgentPrewarmSync(client, channel_manager)
         _on_config_saved = ctx.config_saved_factory(
             client=client, cron_controller=cron_controller,
@@ -320,33 +337,29 @@ async def run_single(ctx: StartupContext) -> None:
             restart_requested = await _wait_for_gateway_tasks_or_restart(
                 tasks_to_wait, restart_request, shutdown_event,
             )
+            # A failure accepted by the restart decision is not a new stop failure.
+            if restart_requested and protocol_runtime_task.done() and not protocol_runtime_task.cancelled():
+                restart_error = protocol_runtime_task.exception()
     except asyncio.CancelledError:
         pass
+    except BaseException as exc:
+        primary = exc
+        raise
     finally:
-        if config_updater is not None:
-            await config_updater.stop()
-        if optional_channels is not None:
-            await optional_channels.stop_configuration()
-        if prewarm is not None:
-            await prewarm.stop()
-        if optional_channels is not None:
-            await optional_channels.stop_a2a()
-        if protocol_runtime_task is not None:
-            protocol_runtime_task.cancel()
-            try:
-                await protocol_runtime_task
-            except asyncio.CancelledError:
-                pass
-        if tui_assembly is not None:
-            await tui_assembly.stop()
-        if mount_plan is not None:
-            await mount_plan.stop_web()
-        if optional_channels is not None:
-            await optional_channels.stop_channels()
+        observed = primary if primary is not None else restart_error
+        await run_shutdown((
+            ("config updater", lambda: config_updater.stop() if config_updater is not None else None),
+            ("configuration", lambda: optional_channels.stop_configuration() if optional_channels is not None else None),
+            ("prewarm", lambda: prewarm.stop() if prewarm is not None else None),
+            ("a2a", lambda: optional_channels.stop_a2a() if optional_channels is not None else None),
+            ("protocol waiter", lambda: _stop_protocol_waiter(protocol_runtime_task, observed)),
+            ("protocol", lambda: tui_assembly.stop() if tui_assembly is not None else None),
+            ("web", lambda: mount_plan.stop_web() if mount_plan is not None else None),
+            ("channels", lambda: optional_channels.stop_channels() if optional_channels is not None else None),
+            ("services", lambda: services.stop()),
+            ("telemetry", shutdown_gateway_telemetry),
+        ), primary=primary)
 
-        await services.stop()
-        await shutdown_gateway_telemetry()
-        logger.info("[App] Gateway stopped")
-
-    if restart_requested:
+    logger.info("[App] Gateway stopped")
+    if restart_requested and not shutdown_event.is_set():
         ctx.restart_gateway()

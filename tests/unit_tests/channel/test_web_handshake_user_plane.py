@@ -61,6 +61,7 @@ def _denial(websocket: MagicMock) -> tuple[int, str]:
     return response.status_code, response.body.decode()
 
 
+@pytest.mark.usefixtures("native_web_transport")
 class TestHandshake:
     @pytest.mark.asyncio
     async def test_an_allowed_handshake_is_accepted_with_the_bound_identity(self, gate: _FakeGate) -> None:
@@ -163,6 +164,7 @@ class TestHandshake:
         assert channel.handle_connection.await_args.args[0].user_plane_identity is None
 
 
+@pytest.mark.usefixtures("native_web_transport")
 class TestMessageMetadata:
     """认证得出的组织列表随每条消息带给 Agent 准入，客户端给出的同名键不生效。"""
 

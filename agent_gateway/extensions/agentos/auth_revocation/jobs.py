@@ -84,7 +84,12 @@ class BackgroundJobs(Generic[Key]):
     async def drain(self) -> None:
         """Wait until every job scheduled so far has finished."""
         while self._running:
-            await asyncio.gather(*list(self._running.values()), return_exceptions=True)
+            if all(task.done() for task in self._running.values()):
+                # Gathering finished tasks may not yield. Let _finished remove
+                # each key or schedule its requested rerun before checking again.
+                await asyncio.sleep(0)
+            else:
+                await asyncio.gather(*self._running.values(), return_exceptions=True)
 
     async def aclose(self) -> None:
         """Give up on the jobs still running, and wait until they have ended."""

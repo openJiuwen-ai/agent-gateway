@@ -7,7 +7,9 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from e2a.agent_models import AgentResponseChunk
 from e2a.models import E2AEnvelope
+from e2a.wire_codec import encode_agent_chunk_for_wire
 
 from agent_gateway.extensions.runtime_management_extension import runtime_routed_client as routed
 from agent_gateway.southbound.contracts import TransportKind
@@ -17,24 +19,28 @@ from agent_gateway.southbound.control.runtime import (
     RetryableRouteError,
     RouteResult,
     RuntimeSessionRouteClient,
-    RuntimeTargetControl,
     _error_from_response,
+    connection_target_from_route,
 )
+from agent_gateway.southbound.data.http_sse import HttpSseConnection
 
 
-async def test_runtime_target_resolver_preserves_route_identity():
-    client = AsyncMock()
-    client.route.return_value = RouteResult("https://pod1:8080/sse", "pod-1", "r", "dep", "bind", 2)
+async def test_runtime_lookup_preserves_route_identity():
+    runtime = AsyncMock()
+    result = RouteResult("https://pod1:8080/sse", "pod-1", "r", "dep", "bind", 2)
+    runtime.route.return_value = result
+    client = routed.RuntimeRoutedAgentClient(route_client=runtime, http_client=AsyncMock())
 
-    result = await RuntimeTargetControl(client).resolve_target(TargetRequest("s", "r", "g", "b", "u"))
+    endpoint, route_id = await client._pod_router.lookup(TargetRequest("s", "r", "g", "b", "u"))
 
-    client.route.assert_awaited_once_with(session_id="s", request_id="r", group_id="g", bot_id="b", user_id="u")
-    assert result.route_request_id == "r"
-    assert result.target.transport is TransportKind.HTTP_SSE
-    assert result.target.endpoint == "https://pod1:8080"
-    assert result.target.instance_id == "pod-1"
-    assert result.target.binding is not None
-    assert result.target.binding.mtls_binding_epoch == 2
+    runtime.route.assert_awaited_once_with(session_id="s", request_id="r", group_id="g", bot_id="b", user_id="u")
+    assert route_id == "r"
+    target = connection_target_from_route(result)
+    assert target.transport is TransportKind.HTTP_SSE
+    assert endpoint == target.endpoint == "https://pod1:8080"
+    assert target.instance_id == "pod-1"
+    assert target.binding is not None
+    assert target.binding.mtls_binding_epoch == 2
 
 
 @pytest.mark.parametrize(
@@ -73,9 +79,9 @@ async def test_http_429_without_business_code_retries_route(body):
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         route = RuntimeSessionRouteClient(http_client=http)
         client = routed.RuntimeRoutedAgentClient(route_client=route, http_client=AsyncMock())
-        base_url, _ = await client._route_with_retry(
+        base_url, _ = await client._pod_router.lookup(TargetRequest(
             session_id="s1", group_id="g", bot_id="b", request_id="r", user_id="u",
-        )
+        ))
     assert base_url == "http://pod1"
     assert len(requests) == 2
     assert [json.loads(request.content) for request in requests] == [
@@ -84,6 +90,92 @@ async def test_http_429_without_business_code_retries_route(body):
             "request_id": "r", "user_id": "u", "extra": {"group_id": "g"},
         }, "rawdata": {}}
     ] * 2
+
+
+@pytest.fixture
+async def stream_client(monkeypatch):
+    monkeypatch.setattr(routed, "authorize_agent", AsyncMock(return_value=("g", "b", "u")))
+    monkeypatch.setattr(routed, "apply_invoke_ids_to_envelope", lambda envelope: None)
+    route, pod = AsyncMock(), AsyncMock()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(pod)) as http:
+        connection = HttpSseConnection(http_client=http)
+        client = routed.RuntimeRoutedAgentClient(
+            route_client=route, http_client=connection, touch_interval_seconds=0,
+        )
+        await client.connect("unused")
+        try:
+            yield client, route, pod
+        finally:
+            await client.disconnect()
+            await connection.disconnect()
+
+
+def _chat_stream(client, method="chat.send"):
+    return client.send_request_stream(E2AEnvelope(
+        method=method, request_id="r", session_id="s", channel="web", agent_ref={"bot_id": "b"},
+    ))
+
+
+async def test_stream_retry_keeps_business_id_and_touches_only_new_route(stream_client):
+    client, route, pod = stream_client
+    route.route.side_effect = [
+        RouteResult("http://pod-a/sse", "a", "route-a"),
+        RouteResult("http://pod-b/sse", "b", "route-b"),
+    ]
+    pod.side_effect = [
+        httpx.ConnectError("unsent"),
+        httpx.Response(200, text='data: {"ok": true, "request_id": "r", "payload": {"pod": "b"}}\n\n'),
+    ]
+
+    # The transport drops B's frame if the failed stream's cancellation marker survives.
+    assert [chunk.payload async for chunk in _chat_stream(client)] == [{"pod": "b"}]
+    first, retry = route.route.await_args_list
+    assert first.kwargs["request_id"] == "r"
+    assert retry.kwargs["request_id"] and retry.kwargs["request_id"] != "r"
+    requests = [call.args[0] for call in pod.await_args_list]
+    assert [(req.url.host, req.headers["X-Request-Id"]) for req in requests] == [("pod-a", "r"), ("pod-b", "r")]
+    route.touch.assert_awaited_once_with(session_id="s", request_id="route-b")
+
+
+async def test_stream_does_not_replay_after_first_chunk(stream_client):
+    client, route, pod = stream_client
+    route.route.return_value = RouteResult("http://pod-a/sse", "a", "route-a")
+
+    class InterruptedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            chunk = AgentResponseChunk("r", "web", payload={"part": 1}, is_complete=False)
+            frame = encode_agent_chunk_for_wire(chunk, response_id="one", sequence=0)
+            yield f"data: {json.dumps(frame)}\n\n".encode()
+            raise httpx.ReadError("lost stream")
+
+    # A read error on chat.resume would be retryable before the first chunk.
+    pod.side_effect = lambda request: httpx.Response(200, stream=InterruptedStream())
+    stream = _chat_stream(client, "chat.resume")
+    assert (await anext(stream)).payload == {"part": 1}
+    with pytest.raises(httpx.ReadError, match="lost stream"):
+        await anext(stream)
+    route.route.assert_awaited_once()
+    pod.assert_awaited_once()
+    route.touch.assert_awaited_once_with(session_id="s", request_id="route-a")
+
+
+async def test_stream_failed_reroute_still_touches_first_route(stream_client, monkeypatch):
+    client, route, pod = stream_client
+    clear = AsyncMock(wraps=client._http.clear_stream_cancelled)
+    monkeypatch.setattr(client._http, "clear_stream_cancelled", clear)
+
+    async def select(**kwargs):
+        if route.route.await_count == 1:
+            return RouteResult("http://pod-a/sse", "a", "route-a")
+        clear.assert_awaited_once_with("r")
+        raise FatalRouteError("reroute failed", code="CONFIG_NOT_FOUND")
+
+    route.route.side_effect = select
+    pod.side_effect = httpx.ConnectError("unsent")
+    with pytest.raises(FatalRouteError, match="reroute failed"):
+        await anext(_chat_stream(client))
+    pod.assert_awaited_once()
+    route.touch.assert_awaited_once_with(session_id="s", request_id="route-a")
 
 
 def _reply(session_id, rpc_id=1):

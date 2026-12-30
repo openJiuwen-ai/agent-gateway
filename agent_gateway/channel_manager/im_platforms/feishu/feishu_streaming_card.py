@@ -2,12 +2,15 @@
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 import requests
+
+logger = logging.getLogger(__name__)
 
 
 FEISHU_API_BASE = "https://open.feishu.cn/open-apis"
@@ -170,6 +173,7 @@ class FeishuStreamingSession:
         send_card: Callable[[str], Awaitable[None]],
         *,
         debounce_ms: int = 150,
+        finalizers: set[asyncio.Task[str]] | None = None,
     ) -> None:
         self._cardkit = cardkit
         self._send_card = send_card
@@ -177,8 +181,8 @@ class FeishuStreamingSession:
         self._card_id = ""
         self._text = ""
         self._sequence = 0
-        self._closed = False
-        self._closing = False
+        self._finalizers = finalizers
+        self._finalize_task: asyncio.Task[str] | None = None
         self._flush_task: asyncio.Task[None] | None = None
         self._write_lock = asyncio.Lock()
 
@@ -188,7 +192,7 @@ class FeishuStreamingSession:
 
     @property
     def is_active(self) -> bool:
-        return bool(self._card_id) and not self._closed and not self._closing
+        return bool(self._card_id) and self._finalize_task is None
 
     async def start(self) -> None:
         self._card_id = await self._cardkit.create_card()
@@ -209,31 +213,47 @@ class FeishuStreamingSession:
             self._schedule_flush()
 
     async def finalize(self, final_text: str = "") -> str:
-        if self._closed:
-            return self._text
-        self._closing = True
-        if final_text:
-            self._text = _merge_streamed_and_final(self._text, final_text)
-        if self._flush_task is not None:
-            await asyncio.shield(self._flush_task)
+        """Join one card's final write and close, even when delivery and stop overlap."""
+        snapshot = _merge_streamed_and_final(self._text, final_text) if final_text else self._text
+        if self._finalize_task is None:
+            self._text = snapshot
+            self._finalize_task = asyncio.create_task(self._finish(), name="feishu-card-finalize")
+            if self._finalizers is not None:
+                self._finalizers.add(self._finalize_task)
+            self._finalize_task.add_done_callback(self._finalized)
+        result = await asyncio.shield(self._finalize_task)
+        if snapshot != result:
+            raise CardKitError("CardKit finalization already started with different content")
+        return result
+
+    def _finalized(self, task: asyncio.Task[str]) -> None:
+        if self._finalizers is not None:
+            self._finalizers.discard(task)
+        # The delivery waiter may have timed out before the platform replied.
+        if not task.cancelled():
+            task.exception()
+
+    async def _finish(self) -> str:
         try:
-            if self._text.strip():
-                await self._write_snapshot(self._text)
-            # 无文字产出的回合（如仅工具调用 / ask_user 提问轮）：update_content
-            # 收到空 content 会被飞书以 400 field validation failed 拒绝，卡片
-            # 永远停在"正在生成回复…"。空摘要的 close_card 是允许的，直接关闭
-            # 流式状态即可（空快照无意义，跳过 update）。
-            await self._cardkit.close_card(
-                self._card_id,
-                self._text,
-                self._next_sequence(),
-            )
-            return self._text
-        finally:
-            self._closed = True
+            if self._flush_task is not None:
+                await self._flush_task
+            await self._write_snapshot(self._text)
+        except Exception:
+            # Do not present unconfirmed text as the summary or mask the write error.
+            try:
+                await self._cardkit.close_card(self._card_id, "", self._next_sequence())
+            except Exception as exc:
+                logger.warning("CardKit could not close after an update error (%s)", type(exc).__name__)
+            raise
+        await self._cardkit.close_card(self._card_id, self._text, self._next_sequence())
+        return self._text
 
     def _schedule_flush(self) -> None:
         if self._flush_task is None or self._flush_task.done():
+            if self._flush_task is not None and not self._flush_task.cancelled():
+                error = self._flush_task.exception()
+                if error is not None:
+                    logger.warning("CardKit previous update failed (%s)", type(error).__name__)
             self._flush_task = asyncio.create_task(self._flush_after_delay())
 
     async def _flush_after_delay(self) -> None:

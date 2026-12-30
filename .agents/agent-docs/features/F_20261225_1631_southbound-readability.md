@@ -4,7 +4,10 @@ title: 南向请求链路与客户端选择的可读性重构
 type: F
 author: zhuyutong
 author_email: zhuyutong8@huawei.com
-modules: [southbound, southbound/data, southbound/orchestration, southbound/orchestration/managed, southbound/orchestration/static, extensions/adx, extensions/agentos, extensions_v2/handler_ops, runtime, message_handler]
+modules: [southbound, southbound/control, southbound/data, southbound/orchestration, southbound/orchestration/managed,
+  southbound/orchestration/static, southbound/orchestration/delegated, extensions/adx, extensions/agentos,
+  extensions_v2/handler_ops, runtime, message_handler, startup, extensions, extensions/runtime_management_extension,
+  enterprise/user_plane_auth]
 files:
   - agent_gateway/runtime/events.py
   - agent_gateway/southbound/client.py
@@ -13,8 +16,19 @@ files:
   - tests/unit_tests/gateway/test_gateway_lazy_exports.py
   - agent_gateway/southbound/orchestration/mode.py
   - agent_gateway/southbound/orchestration/assembly.py
+  - agent_gateway/startup/deployment_profile.py
+  - agent_gateway/extensions/manager.py
+  - agent_gateway/extensions/runtime_management_extension/extension.py
+  - agent_gateway/enterprise/user_plane_auth/enabled.py
+  - tests/unit_tests/gateway/test_cron_phase1_architecture.py
+  - agent_gateway/southbound/orchestration/route_policy.py
   - agent_gateway/southbound/orchestration/static/client.py
+  - agent_gateway/southbound/orchestration/static/router.py
   - agent_gateway/southbound/orchestration/static/recovery.py
+  - agent_gateway/southbound/control/local.py
+  - agent_gateway/southbound/control/interfaces.py
+  - tests/unit_tests/gateway/test_southbound_contracts.py
+  - tests/unit_tests/gateway/test_southbound_control.py
   - tests/unit_tests/gateway/test_agent_client_mode.py
   - tests/unit_tests/gateway/test_runtime_client_assembly.py
   - agent_gateway/southbound/orchestration/managed/client.py
@@ -28,10 +42,15 @@ files:
   - tests/integration/gateway/test_link_tls_clients.py
   - tests/unit_tests/gateway/test_application_assembly_contract.py
   - tests/unit_tests/gateway/test_static_southbound_client.py
+  - agent_gateway/southbound/control/runtime.py
+  - tests/unit_tests/gateway/test_enterprise_link_mtls.py
+  - agent_gateway/southbound/orchestration/delegated/router.py
   - agent_gateway/southbound/orchestration/delegated/rpc_origins.py
   - tests/unit_tests/extensions/test_runtime_route_errors.py
+  - tests/unit_tests/extensions/test_runtime_unary_resend_and_retry_budget.py
   - agent_gateway/southbound/orchestration/managed/channel_sync.py
   - tests/unit_tests/gateway/test_channel_sync.py
+  - tests/unit_tests/extensions/test_agentos_router.py
   - agent_gateway/southbound/orchestration/delegated/client.py
   - agent_gateway/extensions/runtime_management_extension/runtime_routed_client.py
   - tests/unit_tests/extensions/test_runtime_extension_packaging.py
@@ -85,6 +104,33 @@ design_note: 沿用 GitCode 议题 489 的分阶段方案，未另建独立设�
 - 仓外用本地 WebSocket 对比正常替换、重启回调抛错和恢复中关闭。重复故障只触发一次重启，恢复期的单次和流式请求都未发出。前两种场景仅在新连接上收到恢复后主动发送的两条请求，关闭后无残留恢复任务。
 - 独立安装 wheel 后复验上述三种场景，并核对个人版有无回调和企业直连的装配结果。未运行全仓测试或真实 AgentServer 进程重启。
 
+## P14a　固定直连共用装配时的目标
+
+2026-12-29。个人版和企业直连都在装配时确定地址。此前连接和恢复调用 `get_target()`，
+每次发送又通过 `resolve_target()` 取回同一个目标。`build_static_client` 现在直接把同一份
+`ConnectionTarget` 交给 `StaticRouter` 和 `StaticWebSocketTransport`。客户端不再单独保存目标。
+首连和个人版恢复没有业务信封，客户端从 `StaticRouter.target` 读取固定目标。发送仍走 `resolve`，
+保留来源校验和会话 ID。传输层继续校验连接目标并标记推送来源。详见[直连规约](../specs/southbound/S_03_static-client.md)。
+
+- 删除 `StaticControl` 和 `FixedTargetControl`。内部构造改用 `StaticAgentClient(StaticRouter(target), transport, ...)`。
+  基线的 Delegated 仍使用 `TargetControl` 和 `ResolvedTarget`，本步保留这两个类型，独立于 P14 合入。
+- 将固定目标的对象身份断言从控制面迁到路由器，保留来源不匹配时的拒绝用例。直连与控制面定向测试通过 34 项。
+- macOS、Python 3.11.18。基线 `develop@69a7830fe`、本分支和与 [!1444](https://gitcode.com/openJiuwen/agent-gateway/pull/1444)
+  的 `282e7ed58` 试合并版各通过同一组 78 个文件、2391 项测试。两个合入顺序得到相同文件树。
+- 仓外对照上述三版和独立安装的本分支 wheel，URL 与来源校验、预处理、流式关闭和取消顺序一致。
+  本地 WebSocket 回环验证个人版正常恢复、重启回调失败和恢复中关闭。未运行全仓测试或部署真实服务。
+
+## R1　从固定直连提取选址协议
+
+2026-12-29。原 `RoutePolicy` 依赖固定直连的请求和结果类型。将协议提到 `orchestration/route_policy.py`，
+用两个类型参数约定一次发送尝试的输入和选址结果。`StaticAgentClient` 使用 `RoutePolicy[RouteRequest, RouteSelection]`。
+请求和结果留在 `static/router.py`。`StaticRouter` 显式继承该协议，便于从类定义直接查看选址约定和类型参数。装配时仍只创建原有的路由器。
+固定目标和来源校验见[直连规约](../specs/southbound/S_03_static-client.md)。本步不修改控制面或另外两个场景。
+
+- macOS、Python 3.11.18，`develop@7c541de9b`、R1 和与 [!1393](https://gitcode.com/openJiuwen/agent-gateway/pull/1393) 的 `5a5e96e04` 试合并版各通过相同的 27 个文件、996 项测试，覆盖装配、来源校验、业务分发、企业直连预处理、TLS 和消息追踪。
+- 仓外对比单次、完整流、提前关流、预处理失败、传输异常、取消时的预处理次数与退出顺序，并用本地 WebSocket 验证个人版恢复。独立安装 wheel 后复验一致，加载直连未引入 ADX 或 Runtime 扩展。未跑全仓或部署真实服务。
+- 协议文件按类型名命名为 `route_policy.py`，各场景的 `router.py` 放具体实现。模块改名和显式继承两次调整后，本分支与 `develop@f9384dd1a` 试合并版均各通过上述 996 项测试。独立安装 wheel 后复验导入和 WebSocket 回环，Python 3.11 和 3.14 均确认直接父类及两个类型参数符合声明。
+
 ## P02　让数据面独立判断流式分片是否失败
 
 [议题 #489](https://gitcode.com/openJiuwen/agent-gateway/issues/489) 的 P02 解决一个导入依赖。
@@ -115,6 +161,21 @@ P03 将两个模块保留在 `southbound/orchestration/`，当时计划后续一
 - 18 个文件共 670 项定向单测通过，覆盖配置、注册、启动、延迟导入、固定直连、ADX 和 Runtime。
 - `test_enterprise_static_network.py` 和 `test_link_tls_clients.py` 共 15 项本地集成测试通过。
 - 独立目录安装 wheel，从四个入口分别导入，验证函数与异常身份、装配补丁及扩展路径不加载直连实现。未运行全仓测试或部署真实服务。
+
+## P11 + P12　启动校验、装配和独立入口共用客户端选择规则
+
+2026-12-29。[!1440](https://gitcode.com/openJiuwen/agent-gateway/pull/1440) 将 P11 和 P12 一起交付，避免扩展注册和装配分别解释环境变量。
+`read_agent_client_mode()` 保留归一化字符串及未知值，供旧接口和漂移诊断使用。
+
+- 启动校验、画像中的用户面判定和客户端装配读取 `profile.requested_mode`。首次访问时从该画像的 `client_mode` 派生，
+  画像更新产生的新对象自行派生。构造参数不变，校验和选择函数的 `mode` 兼容枚举及原字符串。
+- Runtime 注册、扩展加载失败处理、企业用户面鉴权使用 `read_requested_mode()`，仍在调用时读环境。
+  企业版条件和可选扩展失败规则不变。SSH 仍按配置的扩展 ID 准入。装配后的业务能力判断留给 P13。
+- macOS、Python 3.11.18。基线 `develop@13aec9980` 与本次改动各通过 43 个文件的 1600 项测试，
+  叠加 !1439 的 `943782a98` 后同一组文件通过 1603 项。仅将 TLS 预检用例的画像替身换为真实画像，保留原断言。
+- 仓外对照三版源码与独立安装的 wheel，覆盖 12 组环境输入、160 次配置校验、96 次客户端选择、4 组装配、
+  24 组环境变化与 18 组扩展加载异常。比较错误信息、工厂和扩展调用次数、读取时机及旧入口兼容性。
+  未运行全仓测试或部署真实服务。
 
 ## P05a　统一取实例和引用交接，分离 ADX 准备
 
@@ -165,6 +226,39 @@ WebSocket 就绪，因此普通路径先解析再调用 `resolve_or_create`。�
 - 仓外对照 34 个场景，实例选择、响应或异常、准备、发包和按代次释放行为一致。对照 96 组字段顺序、会话和实例类型，所得实例键或参数错误一致。
 - 本地 WSS 和 OTel SDK 验证单次、流式、实例复用、首次同步和广播的追踪上下文。独立安装 wheel，验证四种导入顺序、扩展入口和选址类边界。未跑全仓或部署真实一体机。
 
+## R2　流式请求由 ManagedRouter 持有实例引用
+
+2026-12-29。以往准备失败时由 `_resolve_agent` 释放实例，准备成功后改由流式发送端释放。
+现在 `ManagedRouter` 显式继承 `RoutePolicy[ManagedRouteRequest, AgentRuntime]`。一次 `resolve` 取得一次引用，
+退出时按实例键和 `expected_agent_id` 归还。创建回调仍在请求时传入，取实例与准备工作仍在请求任务内执行。
+
+客户端用 `AsyncExitStack.enter_async_context` 进入选址上下文。取到实例即恢复就绪追踪上下文，
+实例引用持续到响应流关闭。准备失败时提前关闭选址上下文，避免在错误分片交给调用方后继续占用实例。
+单次请求与 SSH 复用取实例时的追踪、异常映射和准备失败保护，仍由原调用方在成功后释放。
+见[托管客户端规约](../specs/southbound/S_02_adx-managed-client.md)。
+
+- macOS、Python 3.11.18。基线 `develop@f9384dd1a`、R2 及与 [!1425](https://gitcode.com/openJiuwen/agent-gateway/pull/1425) 的 `f4f90cf52` 试合并版分别运行相同的 54 个测试文件，各 1836 项通过。
+- 仓外对照上述三版和独立安装的 wheel。34 组已有场景与 19 组流式场景结果一致，覆盖并发复用、按代次释放、提前关闭、准备时二次取消、释放失败与业务异常透传。
+- 本地 WSS 回环首次创建、再次复用，共一次握手、两次业务发包，每次三个分片。OpenTelemetry 记录的父子关系和报文追踪上下文一致。未跑全仓或部署真实一体机。
+
+## R3　普通单次请求复用流式选址和引用释放
+
+2026-12-29。普通单次请求原来与中断、清理共用一个 `finally`。接入 R2 后，如果继续无条件释放，
+一个普通请求就会归还两次引用，可能误减同一实例上另一个请求的计数。
+
+R2 在客户端用 `AsyncExitStack` 分开就绪追踪和实例引用的有效期。R3 将取实例时的追踪和错误转换移入
+`ManagedRouter._select_instance`。普通单次和流式入口都直接使用 `async with self._instance_router.resolve(request) as runtime`。
+Router 先恢复追踪上下文，再调用客户端提供的准备钩子。准备失败时，Router 在交出实例前保护引用释放。
+仅进入时的已知错误转成 `ManagedRouteEntryError`，避免把发送或退出时的同类异常误报为选址失败。
+
+`_send_existing` 单独处理只查就绪实例的中断与清理，命中后与普通单次请求共用 `_send_to_runtime`。
+SSH 中继复用选址和准备，成功后的引用仍由会话持有。每个普通请求绑定一次平台钩子，无新增远端调用或逐片选址。
+见[托管客户端规约](../specs/southbound/S_02_adx-managed-client.md)。
+
+- macOS、Python 3.11.18，基线 `develop@cbbb61efe` 与候选运行同一组 54 个测试文件，各 1847 项通过。测试文件只更新一处过时的入口说明，断言不变。
+- 基线、候选和独立安装的 wheel 在仓外对照 47 组单次、34 组既有及 19 组流式场景。结果一致，覆盖并发复用、实例替换、准备失败、二次取消、只查就绪实例及缺参分支。另验证准备时抛出含取消的异常组，引用释放一次，原异常组透传。
+- 本地 WSS 回环分别验证单次、流式和项目列表的首次创建与再次复用。每组一次握手、两次业务发包，结束后活动计数归零。OpenTelemetry 父子关系和报文采样标记与基线一致。未跑全仓或部署本次候选到真实一体机。
+
 ## P10　提取委托客户端的反向 RPC 来源表
 
 2026-12-28。反向 RPC 的工具应答要回到发起调用的 Pod，即使会话路由已经改变。
@@ -176,3 +270,82 @@ WebSocket 就绪，因此普通路径先解析再调用 `resolve_or_create`。�
   发送前消费来源，失败不改投。保留 30 分钟有效期和 8192 条上限。广播只读有效来源，断连清空。
 - 在 macOS、Python 3.11.18 上，`develop@bedd325e4`、P10 和与 [!1386](https://gitcode.com/openJiuwen/agent-gateway/pull/1386) 的 `2e7a7f36f` 合并版各运行 32 个测试文件，均为 1095 项通过。双向试合并结果相同，改动随改名落在 `delegated/client.py`。
 - 仓外用两个回环 HTTP 服务模拟不同 Pod。三版对照同键覆盖后取消、跨会话同 ID、过期、鉴权和 HTTP 失败等场景，收到的 12 次请求一致，均未重新查询路由。分别独立安装 P10 和合并版的 wheel 复验通过。未跑全仓或连接真实企业 Runtime。
+
+## P10a　拆出委托场景的 Pod 选址
+
+2026-12-28。P09a 迁走原客户端后，`delegated/router.py` 中的 `DelegatedRouter` 只负责选址。
+每个 `DelegatedAgentClient` 创建一个路由器，复用现有 Runtime 连接和 P10 的 `RpcOriginTable`。
+扩展仍装配 `RuntimeRoutedAgentClient`，客户端保留鉴权、业务重发判断、保活、改绑和清理。
+
+- `resolve` 只重试 Runtime 查询，同一轮共用请求 ID 和截止时间。免路由管理请求仍直接取配置地址。
+- `resolve_reply` 在客户端鉴权后消费一次来源，工具应答不改投。中断前客户端先记录本会话的推流地址，
+  再等待连接池返回端点。`interrupt_targets` 按最近推流、当前路由、其他已连接端点的顺序去重。
+  客户端依次尝试，确认停止即结束。拆分没有增加网络请求或逐分片选址。
+- macOS、Python 3.11.18，`develop@81ebaeed6` 与拆分版运行相同的 42 个测试文件，各 1311 项通过。
+  独立安装 wheel 验证延迟加载、扩展注册、共享来源表和独立导入。
+- 仓外对照基线、源码和 wheel。HTTP/SSE 回环中三版各有 10 次查询、11 次业务请求、8 次保活和 1 次改绑，
+  顺序一致。11 组反向 RPC 场景各版均收到 12 次 HTTP 请求，未查路由。另对照 20 组超时、取消、
+  推流中断和资源清理等场景，结果一致。未跑全仓、压力测试或连接真实企业 Runtime。
+
+2026-12-29 检视后，路由模块通过 `default_http_base()` 读取可选地址。单次和流式免路由请求
+在发送前直接检查地址，广播仍可跳过缺失的默认地址。原先直接调用校验函数的用例改从
+`send_request` 进入，保留原有错误码和配置提示断言。重跑上述 1311 项均通过。
+源码和独立安装的 wheel 复验中，5 种免路由方法在缺地址时均未发出单次或流式请求，
+广播仍能列出已有连接。两种异常经扩展入口导入时仍指向原来的类。
+
+## R4　企业版普通单次请求按发送尝试选址
+
+2026-12-29。P10a 的 Runtime 查询移到 `DelegatedRouter.lookup`，同一轮查询重试共用不可变的
+`TargetRequest` 和截止时间。`DelegatedRouter` 显式继承 `RoutePolicy`，`resolve` 在查询结束后
+交出 Pod 地址和路由 ID。Runtime 管理 Pod，退出时无需释放本地实例，也不自动续租。
+
+- `DelegatedAgentClient._send_routed_unary` 每次发送单独进入 `resolve`。只有首次 HTTP 发送失败才判断
+  能否重发。重发沿用业务信封，只更换路由请求 ID。收到响应后仅续租最后一条路由，再按需改绑。
+  两次尝试各自退出，第二次失败仍抛出该次异常，首次错误保留在警告日志中，不再隐式串入第二次异常链。
+- 中断、保活恢复和流式请求直接调用 `lookup`。工具应答只回来源 Pod。流式发送接入 `resolve` 留给 R5。
+- macOS、Python 3.11.18。基线 `cbbb61efe`、R4 和叠加 [!1435](https://gitcode.com/openJiuwen/agent-gateway/pull/1435)
+  的 `65e78935f` 各运行相同的 78 个测试文件，均为 2387 项通过。跟进 `develop@aed8d7f72` 后复跑 427 项通过。
+  原有测试只适配调用与替身，断言不变。
+- 仓外 HTTP/SSE 回环对照以上版本和独立安装的 wheel。各有 12 次路由查询、13 次业务请求、9 次续租和
+  2 次改绑，顺序一致。11 组反向 RPC 场景均未查询 Runtime。另对照 11 组单次发送与 20 组异常及清理场景。
+  未跑全仓或连接真实企业 Runtime。
+
+## R5　企业版流式请求按发送尝试选址
+
+2026-12-29。延续 R4，`DelegatedAgentClient._send_request_stream_native` 将首次发送和一次可选重发
+合到同一个循环。每轮进入 `DelegatedRouter.resolve` 一次，选出的 Pod 和路由 ID 用于本轮完整的流迭代。
+中断和亲和恢复继续直接调用 `lookup`。Runtime 的查询预算不覆盖业务流。
+
+- 只有首次选址失败或取消才在选址阶段标记 AG-UI 请求尚未派发。鉴权取消沿用原路径。
+  首次尝试尚未交付分片且允许安全重发时，先清除旧流的取消标记，再换路由请求 ID。业务 ID 保持不变。
+  若重试也失败，首次错误仍有警告日志，不再隐式串入第二次异常链。
+- 只在成功进入 `resolve` 后更新路由 ID。重选失败仍给首条路由做收尾续租，重选成功只给新路由做收尾续租。
+  同会话共享的周期保活和团队后台任务的额外引用沿用 `_stream_with_touch` 的管理方式。
+- macOS、Python 3.11.18。[!1438](https://gitcode.com/openJiuwen/agent-gateway/pull/1438) 基线 `651120bc7`、
+  R5、`develop@dfc4d6d76` 叠加 [!1435](https://gitcode.com/openJiuwen/agent-gateway/pull/1435) 与 R4、R5 的版本
+  各跑相同的 78 个测试文件，均为 2387 项通过，覆盖固定直连、托管和委托场景。R5 首次提交未改测试。
+- 仓外对照三版和独立安装的 wheel。19 组流式场景核对分片、派发标记、取消、重发、续租、共享保活和
+  OpenTelemetry 上下文。HTTP/SSE 回环每版 12 次查询、13 次业务请求、9 次续租和 2 次改绑，时序一致。
+  另对照 !1435 和合并版的托管 WSS 创建与复用，实例引用均归零，追踪关系一致。未跑全仓或连接真实企业 Runtime。
+- [!1439](https://gitcode.com/openJiuwen/agent-gateway/pull/1439) 检视后补充 3 个流式用例。保留真实 Router 和
+  HTTP/SSE 处理，模拟 Runtime 与 Pod，验证重选前清理取消标记、重选成功只续租新路由、失败仍续租原路由，
+  以及交付分片后断流不重发。单次和流式均检查重发更换路由请求 ID、保留业务请求 ID。
+- 同一组 6 个相关测试文件在 R4 和 R5 各通过 177 项。临时副本中分别引入 11 种错误，均触发对应测试失败，
+  其中反转未派发判断触发 7 项既有 AG-UI 用例失败。补测后在 R5 复跑上述 78 个文件，2390 项通过。
+
+## P14　委托路由器直接调用 Runtime 的 route 方法
+
+2026-12-29。R4、R5 已将 Pod 查询策略集中在 `DelegatedRouter.lookup`。按
+[#489](https://gitcode.com/openJiuwen/agent-gateway/issues/489) 的方案，装配时只给 Router 传入
+`RuntimeSessionRouteClient.route` 绑定方法。普通请求走 `resolve → lookup → route`，中断和亲和恢复
+仍可直接调用 `lookup`。客户端用 `_control` 保存控制面对象，传给 Router 的是 `_control.route`。
+客户端继续负责续租、改绑，断开时只关闭自己创建的控制面客户端。构造参数 `route_client` 保持不变。
+
+- 移除内部适配器 `RuntimeTargetControl`，固定直连仍使用 `TargetControl`。Runtime 仍返回 `RouteResult`。
+  `lookup` 对每个成功结果调用 `control/runtime.py` 中的 `connection_target_from_route`，
+  让注入的查询结果也经过 URL 校验和基址转换，保留 Pod ID 与 mTLS 绑定。查询预算、重试和路由 ID 回退不变。
+- 构造后重新赋值 `route_client.route` 不会更换已绑定的回调。两个预算测试在创建客户端前设置替身。
+  原适配器用例改从实际 Router 检查传参和选址结果，并核对转换后的连接身份。
+- macOS、Python 3.11.18。基线 `develop@69a7830fe` 和本次改动各运行 78 个文件，均通过 2391 项。
+  仓外对照两版源码及独立安装的 wheel，19 组流式场景和 HTTP/SSE 回环事件顺序一致，
+  每版 12 次查询、13 次业务请求、9 次续租、2 次改绑。未跑全仓测试或连接真实企业 Runtime。

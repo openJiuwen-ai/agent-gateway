@@ -8,7 +8,7 @@
 | 编号 / slug | `S_01 / gateway-extension-runtime` |
 | 所属模块 | `jiuwenswarm/gateway/extensions_v2/` |
 | 设计依据 | [详细架构](../designs/extensions-v2-architecture.md) |
-| 最近一次修订日期 | 2026-12-28 |
+| 最近一次修订日期 | 2026-12-29 |
 | 契约状态 | 已实现；本文是 Gateway 扩展对外契约的唯一维护位置 |
 
 本文维护 Gateway 扩展运行时的对外契约：入口函数、事件数据类、路由语义、错误码、配置键与不变量。具体实现方案与决策历史见对应 feature 文档。
@@ -65,6 +65,9 @@
 启动冲突未解决时，两个宿主仍要区分加载和停止操作。Gateway 自己尚未完成启动时，延后容器同步。Gateway 已启动、仅另一端还在等待时，可以卸载台账标为正在卸载的副本，或停止已明确关闭且安装目录、ID、版本都匹配的运行实例。此时不加载新成员，不把备用副本切为生效版本。停止遇到占用时，按现有同步策略重试。
 
 冲突查询和处理失败时，客户端只收到对应语言的提示。查询失败不能当成没有冲突，操作目标已变化时提示重新选择。后台扫描或恢复失败会记录日志并重试，连续异常时逐步延长等待，最长间隔 30 秒。正常的开启和关闭请求无需等待后台重试。
+
+包管理器开始停机时停止安排冲突重试，取消并等待已有后台恢复任务结束后，运行时才释放处理器。
+直接关闭包管理器也要回收该任务。停机本身不清除仍待处理的暂存候选或开启请求。
 
 同一 ID 下，未被选中的备用副本不影响已明确选中的目标。新安装包仍须与已安装的插件核对归属，不能用一次升级把另一宿主的同名插件替换掉。
 
@@ -290,10 +293,16 @@ USER handler 返回 `deny` 或 `consume` 时，内层 UI 分派器及 CORE 均�
 ## 9. 不变量
 
 1. 每个进程只有一个 `GatewayAssembly`；`shutdown_gateway_extensions` 之后可重新装配。
+   初始化未返回时，由装配层负责回滚。运行时启动或渠道钩子注册失败、装配被取消时，撤下本次实例并等待其关闭操作结束后才允许重新装配。
+   普通装配失败返回 `None`，取消仍向调用方传播；可选 CLI 启动的普通异常不影响运行时。
+   见[装配中断记录](../../../../.agents/agent-docs/bugfix/extensions_v2/B_20261228_2133_extension-install-rollback.md)。
 2. `ops.build` 只在 `runtime.start()` 内执行一次，先于任何包发布。
 3. `runtime.active` 只统计 USER handler。
 4. 帧拦截超时 5 秒；超时或异常按 `forward` 继续。
 5. 停机会注销全部 USER 与 BUILTIN handler 并清空进程内状态存储（`UiStateStore`）；包存储与数据目录保留。
+   装配层在锁内摘除本轮引用并等待本机 CLI 关闭，在锁外关闭本轮运行时；前一步失败不跳过后一步。
+   摘除后调用方取消不打断这两步，结束后优先传播首次取消，否则传播首个关闭错误。
+   等锁期间取消不摘除资源。见[停机中断记录](../../../../.agents/agent-docs/bugfix/extensions_v2/B_20261229_2145_extension-shutdown-drain.md)。
 6. `extensions_v2` 不 import `jiuwenswarm.extensions_v2`，也不 import AgentServer 业务模块。
 7. connection 作用域状态在 socket 关闭时清除；session 与 global 由写入方或停机清理。
 8. 包只能通过 Handler 的包身份访问自己的存储与数据目录，不能指定其他包。
@@ -333,7 +342,7 @@ USER handler 返回 `deny` 或 `consume` 时，内层 UI 分派器及 CORE 均�
 
 | 契约 | 用例 |
 | --- | --- |
-| 入口幂等与降级 | `test_gateway_request.py` |
+| 入口幂等、降级与装配中断后的清理和重试 | `test_gateway_request.py`、`test_gateway_extension_runtime_lifecycle.py` |
 | 握手挂点、V1/V2 合并与连接身份绑定 | `test_gateway_auth_points.py` |
 | `entry`/`routing`、HTTP 业务分发合成帧与 verified 身份覆盖、演示包端到端 | `test_gateway_auth_points.py`、`test_auth_demo_packages.py` |
 | 渠道断线钩子（WebChannel 与 GatewayServer 的调用方式）释放连接状态 | `test_gateway_request.py` |

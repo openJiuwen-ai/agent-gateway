@@ -19,6 +19,7 @@ from agent_gateway.extensions.runtime_management_extension import runtime_routed
 from agent_gateway.extensions.runtime_management_extension.runtime_routed_client import (
     RuntimeRoutedAgentClient,
 )
+from agent_gateway.southbound.control.runtime import RouteResult
 from agent_gateway.southbound.orchestration.delegated import client as routed_impl
 from agent_gateway.southbound.orchestration.delegated.client import _RpcOrigin
 
@@ -42,10 +43,15 @@ async def test_startup_is_not_pod_connection_and_shutdown_preserves_borrowed_cli
 
 
 @pytest.fixture()
-def client(monkeypatch):
+def route_client():
+    return AsyncMock()
+
+
+@pytest.fixture()
+def client(monkeypatch, route_client):
     monkeypatch.setattr(routed, "authorize_agent", AsyncMock(return_value=None))
     http = AsyncMock()
-    instance = RuntimeRoutedAgentClient(route_client=AsyncMock(), http_client=http)
+    instance = RuntimeRoutedAgentClient(route_client=route_client, http_client=http)
     instance._connected = True
     return instance, http
 
@@ -199,6 +205,72 @@ async def test_deferred_team_stream_keeps_busy_affinity_after_short_stream(clien
     assert instance._busy_holds == {}
     assert instance._stream_keepalives == {}
     await instance.release_busy_session_affinity("s1")  # idempotent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reconnect", [False, True])
+async def test_late_deferred_cannot_claim_affinity_after_disconnect(client, route_client, monkeypatch, reconnect):
+    instance, http = client
+    route_client.route.return_value = RouteResult("http://pod/sse", "pod", "route")
+    delta = SimpleNamespace(payload={"event_type": "chat.delta"})
+    deferred = SimpleNamespace(payload={"event_type": "chat.processing_status_deferred"})
+
+    async def buffered_stream(*_args, **_kwargs):
+        yield delta
+        yield deferred
+
+    def open_stream(rid):
+        return instance.send_request_stream(routed_impl.E2AEnvelope(
+            method="chat.send", request_id=rid, session_id="s1", user_id="u",
+            channel_context={"routing": {"group_id": "g", "bot_id": "b"}},
+        ))
+
+    monkeypatch.setattr(http, "send_request_stream", buffered_stream)
+    old = open_stream("old")
+    assert await anext(old) is delta
+    await instance.disconnect()
+    try:
+        if reconnect:
+            await instance.connect("unused")
+            current = open_stream("new")
+            assert await anext(current) is delta
+
+        assert [chunk async for chunk in old] == [deferred]
+        assert instance._busy_holds == {}
+        if reconnect:
+            assert [chunk async for chunk in current] == [deferred]
+            assert instance._stream_keepalives[instance._busy_holds["s1"].key].users == 1
+            await instance.release_busy_session_affinity("s1")
+        assert instance._stream_keepalives == {}
+    finally:
+        await instance.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_during_route_prevents_new_stream_keepalive(client, route_client, monkeypatch):
+    instance, http = client
+
+    async def late_route(**_kwargs):
+        await instance.disconnect()
+        return RouteResult("http://pod/sse", "pod", "route")
+
+    async def buffered_stream(*_args, **_kwargs):
+        yield SimpleNamespace(payload={"event_type": "chat.processing_status_deferred"})
+
+    route_client.route.side_effect = late_route
+    monkeypatch.setattr(http, "send_request_stream", buffered_stream)
+    envelope = routed_impl.E2AEnvelope(
+        method="chat.send", request_id="r", session_id="s1", user_id="u",
+        channel_context={"routing": {"group_id": "g", "bot_id": "b"}},
+    )
+    try:
+        async for chunk in instance.send_request_stream(envelope):
+            assert chunk.payload["event_type"] == "chat.processing_status_deferred"
+            assert instance._stream_keepalives == {}
+        route_client.touch.assert_awaited_once_with(session_id="s1", request_id="route")
+        assert instance._busy_holds == {}
+    finally:
+        await instance.disconnect()
 
 
 @pytest.mark.asyncio

@@ -43,8 +43,9 @@ def _yaml() -> YAML:
 
 
 def _load(path: Path) -> dict[str, Any]:
-    with path.open("r", encoding="utf-8") as stream:
-        data = _yaml().load(stream)
+    from agent_gateway.common.logging_yaml import normalize_logging_paths_yaml
+
+    data = _yaml().load(normalize_logging_paths_yaml(path.read_text(encoding="utf-8")))
     if not isinstance(data, dict):
         raise TypeError(f"config root must be an object: {path}")
     return data

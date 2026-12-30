@@ -38,6 +38,8 @@ async def test_poll_reads_tables_in_order_then_refreshes_only_cached_preferences
 
     store = SimpleNamespace(ensure_ready=AsyncMock(), list=list_rows)
     monkeypatch.setattr(access, "get_persistent_store", lambda: store)
+    appliers = {table: AsyncMock() for table in syncer_module.POLL_TABLES}
+    monkeypatch.setattr(syncer_module, "TABLE_APPLIERS", appliers)
     monkeypatch.setattr(
         user_preference, "get_user_preference_service",
         lambda: SimpleNamespace(poll_refresh_cached=refresh),
@@ -48,6 +50,7 @@ async def test_poll_reads_tables_in_order_then_refreshes_only_cached_preferences
         "channel_config", "logging_config", "log_masking_rule", "audit_log_config",
         "cluster_identity", "content_masking_config", "refresh_cached",
     ]
+    assert [name for name, apply in appliers.items() if apply.await_count] == ["cluster_identity"]
     with pytest.raises(db.ConfigPollReadError, match="unsupported poll table: user_preference"):
         await db.list_table_records("user_preference")
     assert store.ensure_ready.await_count == 6

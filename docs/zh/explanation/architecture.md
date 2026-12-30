@@ -106,10 +106,22 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 由它注入鉴权、信封准备、HTTP 客户端工厂和链路配置。
 要跟踪单次或流式发送，请看它的父类
 [`DelegatedAgentClient`](../../../agent_gateway/southbound/orchestration/delegated/client.py)。
-Gateway 向 Runtime 查询目标 Pod，通过 HTTP/SSE 转发请求并维护租约。Pod 的创建和回收由 Runtime 负责。
 
-直接引用内部类 `delegated.router.DelegatedRouter` 的代码请改用 `delegated.client.DelegatedAgentClient`。
-旧入口不保留别名。按模块名筛选日志时，请将末尾的 `delegated.router` 改为 `delegated.client`。
+普通单次请求（如 `session.list`）走 `_send_routed_unary`，流式聊天走 `_send_request_stream_native`。两者都进入
+[`DelegatedRouter.resolve`](../../../agent_gateway/southbound/orchestration/delegated/router.py)。
+它按 [RoutePolicy](../../../agent_gateway/southbound/orchestration/route_policy.py) 的约定为一次发送选出 Pod 地址和路由 ID。
+内部的 `lookup` 只负责向 Runtime 查址和重试查询。查址超时不包括后续推送准备和 HTTP 发送。
+
+客户端判断业务请求能否安全重发。允许重发时只重新选址一次，沿用原业务请求 ID。
+单次请求收到响应后续租，创建会话时按需改绑。流式请求从选址到本次迭代结束都在同一个 `resolve` 中。
+一旦交付过分片就不再重发。流结束时，客户端给最后一次成功选中的路由续租。
+例如，从 Pod A 重选时如果查询失败，仍给 A 续租。流式期间的周期保活由 `_stream_with_touch` 管理。
+
+Runtime 负责创建和回收 Pod。中断和保活恢复直接调用 `lookup`。
+中断优先尝试当前会话仍在推流的 Pod，工具应答只发回调用来源。
+
+原先用 `delegated.router.DelegatedRouter` 发送请求的代码请改用 `delegated.client.DelegatedAgentClient`。
+同名的 `DelegatedRouter` 现在只负责选址，不提供发送接口。按模块名筛选日志时仍使用 `delegated.client`。
 
 ### 固定地址 WebSocket 直连
 
@@ -120,7 +132,10 @@ Gateway 向 Runtime 查询目标 Pod，通过 HTTP/SSE 转发请求并维护租�
 企业版在实际发送前按当前机器人绑定覆盖专家包，无绑定时写入空列表。接管或拒绝的请求不会触发默认查询和发送。
 企业直连支持断线重连，不共享本地目录，也不触发个人版的进程重启。
 
-排查直连请求，从 [static/client.py](../../../agent_gateway/southbound/orchestration/static/client.py) 查看地址选择和发送流程。
+排查直连请求，从 [static/client.py](../../../agent_gateway/southbound/orchestration/static/client.py) 的 `_resolved_target` 跟到
+[static/router.py](../../../agent_gateway/southbound/orchestration/static/router.py) 的 `StaticRouter.resolve`，查看固定地址和来源校验。
+`StaticRouter` 显式继承 [RoutePolicy](../../../agent_gateway/southbound/orchestration/route_policy.py)，以 `RouteRequest` 为输入，选址结果为 `RouteSelection`。
+客户端在 `async with` 内完成单次发送或读取响应流。
 个人版配置了 `restart_agentserver` 回调时，由 [static/recovery.py](../../../agent_gateway/southbound/orchestration/static/recovery.py) 处理实例故障。
 每轮恢复最多请求重启一次。等待替换实例就绪期间，客户端拒绝新请求，恢复后不会自动重放这些请求。
 
@@ -165,16 +180,28 @@ client = build_static_client(uri, prepare_envelope=resolve_envelope_preparer())
 
 ### 一体机的 ADX 南向客户端
 
-[`managed.router.ManagedRouter`](../../../agent_gateway/southbound/orchestration/managed/router.py) 现在只负责选实例。
+[`managed.router.ManagedRouter`](../../../agent_gateway/southbound/orchestration/managed/router.py) 为普通单次请求和流式请求选取实例并持有本次引用。
 扩展或测试若需要原来的托管客户端，请从
 `agent_gateway.southbound.orchestration.managed.client` 导入 `ManagedAgentClient`。
 `AdxRouterClient` 和 `AgentOSRouterClient` 的扩展导入路径保持不变。
 
 在 ADX 部署中，`agentos_router` 扩展返回的 `AdxRouterClient` 直接复用 `ManagedAgentClient` 的实例管理和请求编排。
-客户端与它持有的 `ManagedRouter` 共用同一个 `AgentManager`。停止对话和清理会话走 `resolve_existing`，只查就绪实例，避免为清理请求新建沙箱。
-普通聊天走 [`ManagedAgentClient._resolve_agent`](../../../agent_gateway/southbound/orchestration/managed/client.py)，通过 `resolve_or_create` 复用或新建实例后，
-调用 [`AdxRouterClient._prepare_runtime`](../../../agent_gateway/extensions/adx/router_client.py) 按需更新内置实例的网络配置。
-准备失败或被取消时，`ManagedAgentClient` 释放本次已取得的活动引用。准备成功后，调用方在请求或会话结束时释放引用。
+客户端与它持有的 `ManagedRouter` 共用同一个 `AgentManager`。排查一次请求时，先看
+[`ManagedAgentClient`](../../../agent_gateway/southbound/orchestration/managed/client.py) 的发送入口。
+
+| 请求 | 选址路径 | 何时归还引用 |
+| --- | --- | --- |
+| 普通单次请求，如项目列表 | `_send_request_native` → `ManagedRouter.resolve` | 收到响应、出错或取消时 |
+| 流式聊天 | `_send_request_stream_native` → `ManagedRouter.resolve` | 流结束、提前关闭、出错或取消时 |
+| 中断与清理 | `_send_request_native` → `_send_existing` → `ManagedRouter.resolve_existing` | 仅命中就绪实例时持有，退出请求时归还 |
+
+前两种请求按 [RoutePolicy](../../../agent_gateway/southbound/orchestration/route_policy.py) 约定直接使用
+`async with self._instance_router.resolve(request) as runtime`。进入时，Router 复用或创建实例，调用
+[`AdxRouterClient._prepare_runtime`](../../../agent_gateway/extensions/adx/router_client.py) 按需更新网络配置。
+准备成功后，客户端在 `async with` 内取得连接、同步渠道配置并发送消息。退出时，Router 归还本次引用。
+
+准备失败时，Router 先释放引用，客户端再返回错误，不发送业务消息。中断和清理跳过准备，不会启动沙箱。
+SSH 仍通过 `_resolve_agent` 取得实例，引用由中继会话持有。
 
 业务请求、文件操作和 SSH 中继共用同一份实例记录。V2 业务扩展通过 `ops.targets()` 可以只读查询当前已验证用户的已有实例，
 每条记录只含实例 ID、Agent 类型和状态。查询不会创建或唤醒实例。

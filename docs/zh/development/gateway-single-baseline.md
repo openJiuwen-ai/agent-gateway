@@ -90,12 +90,25 @@ GatewayServer、GatewayServerConfig 兼容导出仍是同一类对象的别名�
 `st_test/testcases_gateway/test_gateway_single_lifecycle.py`。
 正常退出可清理不意味着任意早期启动失败都具备事务式清理。
 
+`assemble_services` 返回后，`run_single` 负责依次停止配置更新、渠道配置、预热、A2A、
+协议、Web 和其他渠道，最后停止服务图并关闭遥测。`GatewayServices.stop` 维护图内顺序。
+两层都会在某一步报错后继续尝试其余步骤。停机期间取消调用者不会中断本轮清理；
+清理结束后优先保留启动或运行原错，其次传播停机取消，最后才是首个未容忍的清理错误。
+各组件仍使用自己的超时，没有新增全局停机时限。
+
+协议等待任务在重启决定时已有的失败不会重复否决重启。新的关键清理错误、停机取消或
+执行重启前已设置的退出事件会阻止重启。见 `test_application_shutdown.py`。
+
 ## P2-D：可选渠道生命周期
 
 `application/optional_channels.py::OptionalChannels` 拥有 IM、SSH、A2A、Web Proxy 配置、
 实例和任务。host 显式传入依赖，保留 SDK 延迟导入、单渠道失败隔离及 revision 感知重试。
 退出分三段：配置/重试任务、A2A、TUI/Web 后的其他渠道；等待后台取消任务结束。
 `WebChannel.stop` 仍负责 Web Proxy 清理。
+
+`ChannelManager` 在通知渠道回调前发布配置。回调报错时只撤销该次写入，保留其他渠道和同渠道
+后续成功写入的配置。启动或重试提交的局部快照同样受保护。版本号记录写入尝试，不随回滚递减。
+该保证只适用于内存配置，不补偿已执行的渠道启停或持久化操作。
 
 单进程宿主为每次运行创建一个 `application/single.py::AgentPrewarmSync`。启动配置、渠道变更和本地配置
 重载共用一个防抖任务，60 秒周期同步独立运行。发送前重新检查预热开关，读取当前已注册的渠道，

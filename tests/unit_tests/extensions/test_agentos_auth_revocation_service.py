@@ -917,6 +917,47 @@ async def test_stop_while_a_round_is_syncing_leaves_nothing_behind(make_subscrip
     assert subscription.epoch == 1
 
 
+async def test_restart_waits_for_the_stopping_subscription_to_exit(
+    make_subscription: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(service_module, "_STOP_TIMEOUT_SECONDS", 0.02)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class SlowExitStore(FakeStore):
+        async def snapshot(self, prefix: bytes) -> EtcdRangeResult:
+            if not entered.is_set():
+                entered.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    await release.wait()
+                    raise
+            return await super().snapshot(prefix)
+
+    store = SlowExitStore()
+    subscription = make_subscription(store)
+    await subscription.start()
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        owner = subscription._task
+        assert owner is not None
+        await subscription.stop()
+        assert subscription.state is SubscriptionState.PAUSED
+        assert subscription.reason == "stopped"
+        await subscription.start()
+        assert subscription._task is owner and not owner.done()
+    finally:
+        release.set()
+
+    await asyncio.wait({owner}, timeout=1)
+    assert owner.cancelled()
+    assert subscription._task is None
+    assert subscription.reason == "stopped"
+    await subscription.start()
+    await _bring_ready(subscription, store)
+    assert subscription.epoch == 2
+
+
 async def test_wait_until_ready_times_out_while_the_gate_is_closed(make_subscription: Any) -> None:
     subscription = make_subscription(FakeStore())
     await subscription.start()
@@ -1103,20 +1144,25 @@ async def test_a_snapshot_of_many_records_does_not_look_stalled_once_it_is_appli
 async def test_reconnects_start_from_the_shortest_delay(
     make_subscription: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    store = FakeStore(snapshot_error=EtcdError("etcd unreachable"))  # Every round fails at once.
-    failures: list[int] = []
+    store = FakeStore(snapshot_error=EtcdError("etcd unreachable"))
+    subscription = make_subscription(store, reconnect_delays=(0.25, 1.0, 4.0))
+    select_delay = subscription._reconnect_delay
+    requested: list[tuple[int, float]] = []
 
-    def spy(self: RevocationSubscription, count: int) -> float:
-        failures.append(count)
-        return 0.0
+    def record_delay(failures: int) -> float:
+        requested.append((failures, select_delay(failures)))
+        if len(requested) == 4:  # Recover after reaching the last step twice.
+            store.snapshot_error = None
+        return 0.0  # Skip the wait, not the delay selection.
 
-    monkeypatch.setattr(RevocationSubscription, "_reconnect_delay", spy)
-    subscription = make_subscription(store)
+    monkeypatch.setattr(subscription, "_reconnect_delay", record_delay)
     await subscription.start()
+    stream = await _bring_ready(subscription, store)
+    assert requested == [(1, 0.25), (2, 1.0), (3, 4.0), (4, 4.0)]
 
-    await _until(lambda: len(failures) >= 2)
-
-    assert failures[:2] == [1, 2]  # The first failure already waits the shortest delay.
+    stream.fail(EtcdWatchClosed("watch ended after serving"))
+    await _bring_ready(subscription, store, 2)
+    assert requested[4:] == [(0, 0.25)]
 
 
 async def test_an_async_state_observer_is_notified_and_a_failing_one_is_tolerated(

@@ -10,7 +10,7 @@ import os
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -20,12 +20,11 @@ from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 
 from agent_gateway.common.request_identity import web_routing_identity
-from agent_gateway.southbound.control.interfaces import TargetControl, TargetRequest
+from agent_gateway.southbound.control.interfaces import TargetRequest
 from agent_gateway.southbound.control.runtime import (
     FatalRouteError,
     RetryableRouteError,
     RuntimeSessionRouteClient,
-    RuntimeTargetControl,
 )
 from agent_gateway.southbound.data.http_sse import HttpSseConnection
 from agent_gateway.southbound.client import (
@@ -34,6 +33,11 @@ from agent_gateway.southbound.client import (
     clone_envelope,
 )
 from agent_gateway.southbound.data.push_hub import EndpointPushPool
+from agent_gateway.southbound.orchestration.delegated.router import (
+    DelegatedRouter,
+    RoutelessTargetMissing,
+    default_http_base,
+)
 from agent_gateway.southbound.orchestration.delegated.rpc_origins import RpcOriginTable, _RpcOrigin
 
 if TYPE_CHECKING:
@@ -48,12 +52,6 @@ _KEEPALIVE_MAX_BACKOFF_SHIFT = 3
 # leaked hold (interrupt/error/AS crash with no terminal frame) from touching
 # forever. Follow-up deferred frames refresh the deadline.
 _BUSY_HOLD_MAX_SECONDS = 6 * 60 * 60
-# 路由阶段总预算（含每次 route 请求本身的耗时）：覆盖 Runtime Manager 默认
-# 30s 分配队列后仍有重试余量。
-_ROUTE_BUDGET_SECONDS = 60.0
-# 单次重试前允许的最长等待。超过这个值的 Retry-After 不做等待，直接放弃重试并
-# 把原始可重试错误抛回 —— 提前重试会加重上游拥塞，照睡会挂住用户请求。
-_MAX_RETRY_DELAY_SECONDS = 5.0
 # 只有 chat.interrupt：协议枚举 ReqMethod.CHAT_CANCEL 的值本身就是
 # "chat.interrupt"，全仓没有真实发送 "chat.cancel" 字面量的调用方，
 # 留着会让人误以为存在第二条取消路径。
@@ -139,58 +137,6 @@ def _rebind_timeout() -> float:
     except (TypeError, ValueError):
         return 2.0
     return value if value > 0 else 2.0
-
-
-class RoutelessTargetMissing(FatalRouteError):
-    """routeless 管理请求没有可用的目标地址。
-
-    独立 Pod 部署下 Gateway 与 AgentServer 不在同一主机，回环地址必然连不上；
-    与其等到 HTTP 连接失败，不如在发请求前明确报错。
-    """
-
-    def __init__(self, method: str) -> None:
-        super().__init__(
-            f"routeless method {method!r} has no target: set "
-            "GATEWAY_RUNTIME_DEFAULT_HTTP_BASE (or AGENT_SERVER_HOST/AGENT_HTTP_PORT) "
-            "to the AgentServer HTTP endpoint; for a colocated AgentServer, "
-            "set GATEWAY_RUNTIME_COLOCATED_AGENT=1",
-            code="SERVICE_UNAVAILABLE",
-        )
-
-
-def _default_http_base() -> str | None:
-    """管理类请求（reload_config 等）的 Agent HTTP Base；无法确定时返回 ``None``。
-
-    解析顺序：
-    1. ``GATEWAY_RUNTIME_DEFAULT_HTTP_BASE`` —— 显式目标，最可靠；
-    2. ``AGENT_SERVER_HOST`` / ``AGENT_HTTP_PORT`` —— 显式主机端口；
-    3. 两者都没配时**不再默认回环地址**：只有 Gateway 与 AgentServer 同机
-       （``GATEWAY_RUNTIME_COLOCATED_AGENT=1``）才回落到 ``127.0.0.1:8766``。
-
-    须指向 Agent ``http_server``（默认 ``AGENT_HTTP_PORT=8766``），**不要**打 WS 口
-    ``AGENT_SERVER_PORT=18092``（对该口发 HTTP 会 426/400 且无 JSON）。
-    """
-    explicit = os.getenv("GATEWAY_RUNTIME_DEFAULT_HTTP_BASE", "").strip()
-    if explicit:
-        return explicit.rstrip("/")
-    host = os.getenv("AGENT_SERVER_HOST", "").strip()
-    port = os.getenv("AGENT_HTTP_PORT", "").strip()
-    if host or port:
-        return f"http://{host or '127.0.0.1'}:{port or '8766'}"
-    if os.getenv("GATEWAY_RUNTIME_COLOCATED_AGENT", "").strip().lower() in {
-        "1", "true", "yes", "on",
-    }:
-        # Gateway 与 AgentServer 同机的显式确认。
-        return "http://127.0.0.1:8766"
-    return None
-
-
-def _routeless_base_or_raise(method: str) -> str:
-    """解析 routeless 目标；缺失时抛 ``RoutelessTargetMissing``（fail-fast）。"""
-    base = _default_http_base()
-    if base is None:
-        raise RoutelessTargetMissing(method)
-    return base
 
 
 def _origin_http_base(raw: Any) -> str | None:
@@ -337,6 +283,24 @@ def _may_resend(exc: BaseException, method: str) -> bool:
     return str(method or "") in _IDEMPOTENT_RESEND_METHODS
 
 
+def _can_resend_stream(exc: Exception, envelope: E2AEnvelope, session_id: str) -> bool:
+    """首帧前断流也可能已执行 chat.send，沿用单次请求的安全重发条件。"""
+    if not _is_http_retryable(exc):
+        return False
+    if not _may_resend(exc, str(envelope.method or "")):
+        logger.warning(
+            "[RuntimeRouted] stream http failed but NOT resent "
+            "(may have executed): method=%s session=%s err=%s",
+            envelope.method, session_id, exc,
+        )
+        return False
+    logger.warning(
+        "[RuntimeRouted] stream http failed before first chunk, re-route: session=%s err=%s",
+        session_id, exc,
+    )
+    return True
+
+
 @dataclass
 class _StreamKeepalive:
     task: asyncio.Task[None]
@@ -367,20 +331,21 @@ class DelegatedAgentClient(SouthboundAgentClient):
         touch_interval_seconds: float = _TOUCH_INTERVAL_SECONDS,
         route_attempts: int = _ROUTE_ATTEMPTS,
     ) -> None:
-        self._route = route_client or RuntimeSessionRouteClient(link_profile=link_profile)
-        self._target_control: TargetControl = RuntimeTargetControl(self._route)
-        self._owns_route = route_client is None
+        self._control = route_client or RuntimeSessionRouteClient(link_profile=link_profile)
+        self._owns_control = route_client is None
         self._authorize = authorize
         self._prepare_envelope = prepare_envelope
         self._http = http_client if http_client is not None else http_factory()
         self._owns_http = http_client is None
         self._touch_interval_seconds = max(0.0, float(touch_interval_seconds))
-        self._route_attempts = max(1, int(route_attempts))
         self._connected = False
         self._on_server_push: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         self._push_pool = EndpointPushPool(lambda: http_factory(retry_push_connect=False))
         self._pod_clients = self._push_pool.clients  # compatibility with readiness observers
         self._rpc_origins = RpcOriginTable(logger)
+        self._pod_router = DelegatedRouter(
+            route=self._control.route, rpc_origins=self._rpc_origins, route_attempts=route_attempts,
+        )
         self._last_rebind_warn = 0.0   # rebind 降级告警节流（滚动期旧 runtime 404 防刷屏）
         # session_id → active stream tokens and their AgentServer URLs.
         # 长工具无 chunk 时
@@ -483,9 +448,9 @@ class DelegatedAgentClient(SouthboundAgentClient):
                 await self._http.disconnect()
             except Exception as exc:
                 logger.warning("Failed to disconnect HTTP client: %s", exc)
-        if self._owns_route:
+        if self._owns_control:
             try:
-                await self._route.aclose()
+                await self._control.aclose()
             except Exception as exc:
                 logger.warning("Failed to close route client: %s", exc)
 
@@ -508,20 +473,19 @@ class DelegatedAgentClient(SouthboundAgentClient):
         authorized_identity = await self._authorize(envelope)
         if envelope.method == "acp.tool_response":
             params = envelope.params or {}
-            key = (
-                _first_text(envelope.session_id, params.get("session_id")),
-                str(params["jsonrpc_id"]) if params.get("jsonrpc_id") is not None else "",
+            base_url = self._pod_router.resolve_reply(
+                session_id=_first_text(envelope.session_id, params.get("session_id")),
+                jsonrpc_id=params.get("jsonrpc_id"),
             )
-            origin = self._rpc_origins.consume(key)
-            return await self._http.send_request(
-                envelope, base_url=origin.base_url, timeout=timeout,
-            )
+            return await self._http.send_request(envelope, base_url=base_url, timeout=timeout)
         if _is_heartbeat_envelope(envelope):
             return self._heartbeat_response(envelope)
         # 对齐旧 RuntimeManagement：发 Agent 前补齐并 MD5 service/agent/workspace。
         self._prepare_envelope(envelope)
         if _is_routeless_envelope(envelope):
-            base_url = _routeless_base_or_raise(envelope.method)
+            base_url = default_http_base()
+            if base_url is None:
+                raise RoutelessTargetMissing(envelope.method)
             try:
                 return await self._http.send_request(
                     envelope, base_url=base_url, timeout=timeout,
@@ -544,61 +508,42 @@ class DelegatedAgentClient(SouthboundAgentClient):
         session_id, group_id, bot_id, request_id, user_id = identity_from_envelope(
             envelope, authorized_identity=authorized_identity,
         )
-        if _is_interrupt_envelope(envelope):
-            return await self._send_interrupt_fanout(
-                envelope,
-                session_id=session_id,
-                group_id=group_id,
-                bot_id=bot_id,
-                request_id=request_id,
-                user_id=user_id,
-                timeout=timeout,
-            )
-        base_url, route_id = await self._route_with_retry(
-            session_id=session_id,
-            group_id=group_id,
-            bot_id=bot_id,
-            request_id=request_id,
-            user_id=user_id,
+        request = TargetRequest(
+            session_id=session_id, group_id=group_id, bot_id=bot_id, request_id=request_id, user_id=user_id,
         )
-        # 建推送通道是「发送前」动作：它失败时业务请求还没发出，可以安全重试，
-        # 因此放在同一个 except 之外，避免被下面的「可能已执行」门禁误拦。
-        await self._ensure_pod_push(base_url)
-        try:
-            result = await self._http.send_request(
-                envelope, base_url=base_url, timeout=timeout,
-            )
-        except Exception as exc:
-            if not _is_http_retryable(exc):
-                raise
-            if not _may_resend(exc, str(envelope.method or "")):
-                # 请求可能已被 Pod 执行，只是响应丢了（ReadError/ReadTimeout/5xx）。
-                # 对 session.create、session.rename、command.* 这类方法重发会造成
-                # 重复创建/重复执行，宁可把错误交给调用方重试（由人决定）。
-                logger.warning(
-                    "[RuntimeRouted] unary http failed but NOT resent "
-                    "(may have executed): method=%s session=%s err=%s",
-                    envelope.method,
-                    session_id,
-                    exc,
-                )
-                raise
-            logger.warning(
-                "[RuntimeRouted] unary http failed, re-route: session=%s err=%s",
-                session_id,
-                exc,
-            )
-            base_url, route_id = await self._route_with_retry(
-                session_id=session_id,
-                group_id=group_id,
-                bot_id=bot_id,
-                request_id=uuid.uuid4().hex,
-                user_id=user_id,
-            )
-            await self._ensure_pod_push(base_url)
-            result = await self._http.send_request(
-                envelope, base_url=base_url, timeout=timeout,
-            )
+        if _is_interrupt_envelope(envelope):
+            return await self._send_interrupt_fanout(envelope, request, timeout=timeout)
+        return await self._send_routed_unary(envelope, request, timeout=timeout)
+
+    async def _send_routed_unary(
+        self, envelope: E2AEnvelope, request: TargetRequest, *, timeout: float | None,
+    ) -> AgentResponse:
+        """每次发送单独选址。只有首次 HTTP 发送失败时才判断能否重发。"""
+        session_id = request.session_id
+        for attempt in range(2):
+            async with self._pod_router.resolve(request) as (base_url, route_id):
+                await self._ensure_pod_push(base_url)
+                try:
+                    result = await self._http.send_request(envelope, base_url=base_url, timeout=timeout)
+                    break
+                except Exception as exc:
+                    if attempt == 1 or not _is_http_retryable(exc):
+                        raise
+                    if not _may_resend(exc, str(envelope.method or "")):
+                        # 响应丢失时 Pod 可能已经执行了 session.create 等非幂等操作。
+                        logger.warning(
+                            "[RuntimeRouted] unary http failed but NOT resent "
+                            "(may have executed): method=%s session=%s err=%s",
+                            envelope.method, session_id, exc,
+                        )
+                        raise
+                    logger.warning(
+                        "[RuntimeRouted] unary http failed, re-route: session=%s err=%s",
+                        session_id, exc,
+                    )
+            # 重发只换路由请求 ID，业务信封沿用原 request_id。
+            request = replace(request, request_id=uuid.uuid4().hex)
+
         await self._touch_quiet(session_id, route_id)
         await self._rebind_after_create(envelope, result, session_id)
         return result
@@ -643,7 +588,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
             return
         try:
             action = await asyncio.wait_for(
-                self._route.rebind(
+                self._control.rebind(
                     from_session_id=session_id,
                     to_session_id=real or None,
                     request_id=uuid.uuid4().hex,
@@ -690,7 +635,9 @@ class DelegatedAgentClient(SouthboundAgentClient):
         # 对齐旧 RuntimeManagement：发 Agent 前补齐并 MD5 service/agent/workspace。
         self._prepare_envelope(envelope)
         if _is_routeless_envelope(envelope):
-            base_url = _routeless_base_or_raise(str(envelope.method or ""))
+            base_url = default_http_base()
+            if base_url is None:
+                raise RoutelessTargetMissing(str(envelope.method or ""))
             async for chunk in self._http.send_request_stream(
                 envelope, base_url=base_url
             ):
@@ -699,73 +646,42 @@ class DelegatedAgentClient(SouthboundAgentClient):
         session_id, group_id, bot_id, request_id, user_id = identity_from_envelope(
             envelope, authorized_identity=authorized_identity,
         )
+        # 只有选址成功才更新 route_id。重选失败时仍需续租上次已选中的路由。
+        route_id = None
         try:
-            base_url, route_id = await self._route_with_retry(
-                session_id=session_id,
-                group_id=group_id,
-                bot_id=bot_id,
-                request_id=request_id,
-                user_id=user_id,
+            request = TargetRequest(
+                session_id=session_id, group_id=group_id, bot_id=bot_id, request_id=request_id, user_id=user_id,
             )
+            for attempt in range(2):
+                async with self._pod_router.resolve(request) as (base_url, route_id):
+                    yielded = False
+                    try:
+                        async for chunk in self._stream_with_touch(
+                            envelope,
+                            base_url=base_url,
+                            session_id=session_id,
+                            route_id=route_id,
+                            group_id=group_id,
+                            bot_id=bot_id,
+                            user_id=user_id,
+                        ):
+                            yielded = True
+                            yield chunk
+                        return
+                    except Exception as exc:
+                        if attempt == 1 or yielded or not _can_resend_stream(exc, envelope, session_id):
+                            raise
+
+                # 重发沿用业务 ID，先清除旧流的取消标记，防止丢弃新分片。
+                await self._http.clear_stream_cancelled(str(envelope.request_id or ""))
+                request = replace(request, request_id=uuid.uuid4().hex)
         except (Exception, asyncio.CancelledError) as exc:
-            _mark_undispatched(envelope, exc)
+            if route_id is None:
+                _mark_undispatched(envelope, exc)
             raise
-        yielded = 0
-        try:
-            async for chunk in self._stream_with_touch(
-                envelope,
-                base_url=base_url,
-                session_id=session_id,
-                route_id=route_id,
-                group_id=group_id,
-                bot_id=bot_id,
-                user_id=user_id,
-            ):
-                yielded += 1
-                yield chunk
-        except Exception as exc:
-            if yielded or not _is_http_retryable(exc):
-                raise
-            if not _may_resend(exc, str(envelope.method or "")):
-                # 与 unary 同口径：首帧前失败也不证明业务没执行。ReadError/
-                # ReadTimeout 可能意味着 Pod 已在跑 chat.send，重发会让同一会话
-                # 执行两次（模型调用成本翻倍、产生重复副作用）。
-                logger.warning(
-                    "[RuntimeRouted] stream http failed but NOT resent "
-                    "(may have executed): method=%s session=%s err=%s",
-                    envelope.method,
-                    session_id,
-                    exc,
-                )
-                raise
-            logger.warning(
-                "[RuntimeRouted] stream http failed before first chunk, re-route: session=%s err=%s",
-                session_id,
-                exc,
-            )
-            # 重试复用同一 envelope/request_id：上一次尝试的生成器 finally 已把
-            # 该 rid 标记「已取消」（TTL 2s），不清掉的话重试流的全部 chunk 会
-            # 被 _should_drop_stream_chunk 当残余帧丢弃——前端只看到空完成。
-            await self._http.clear_stream_cancelled(str(envelope.request_id or ""))
-            base_url, route_id = await self._route_with_retry(
-                session_id=session_id,
-                group_id=group_id,
-                bot_id=bot_id,
-                request_id=uuid.uuid4().hex,
-                user_id=user_id,
-            )
-            async for chunk in self._stream_with_touch(
-                envelope,
-                base_url=base_url,
-                session_id=session_id,
-                route_id=route_id,
-                group_id=group_id,
-                bot_id=bot_id,
-                user_id=user_id,
-            ):
-                yield chunk
         finally:
-            await self._touch_quiet(session_id, route_id)
+            if route_id is not None:
+                await self._touch_quiet(session_id, route_id)
 
     async def _stream_with_touch(
         self,
@@ -789,17 +705,18 @@ class DelegatedAgentClient(SouthboundAgentClient):
         streams = self._session_stream_bases.setdefault(session_id, {})
         streams[stream_token] = base_url
         key = (session_id, group_id, bot_id, user_id)
-        keepalive = None
-        if self._touch_interval_seconds > 0:
-            keepalive = self._acquire_stream_keepalive(
-                key, route_id=route_id, base_url=base_url, task_name="runtime-stream-keepalive",
-            )
+        keepalive = self._acquire_stream_keepalive(
+            key, route_id=route_id, base_url=base_url, task_name="runtime-stream-keepalive",
+        )
         try:
             async for chunk in self._http.send_request_stream(envelope, base_url=base_url):
                 payload = getattr(chunk, "payload", None)
                 if (
                     isinstance(payload, dict)
                     and payload.get("event_type") == "chat.processing_status_deferred"
+                    # A buffered frame can outlive disconnect and a new stream with the same key.
+                    and keepalive is not None
+                    and self._stream_keepalives.get(key) is keepalive
                 ):
                     # Team short stream: keep the same session slot occupied while
                     # the background team producer continues (leader or members).
@@ -821,7 +738,9 @@ class DelegatedAgentClient(SouthboundAgentClient):
 
     def _acquire_stream_keepalive(
         self, key: tuple[str, str, str, str | None], route_id: str, base_url: str, task_name: str,
-    ) -> _StreamKeepalive:
+    ) -> _StreamKeepalive | None:
+        if not self._connected or self._touch_interval_seconds <= 0:
+            return None
         keepalive = self._stream_keepalives.get(key)
         if keepalive is None:
             task = asyncio.create_task(self._keep_stream_affinity(key, route_id, base_url), name=task_name)
@@ -861,11 +780,9 @@ class DelegatedAgentClient(SouthboundAgentClient):
         Per ``session_id``: leader/member work share one chat session, so this
         adds at most one extra keepalive user (still one SM session slot).
         A later deferred on the same session only refreshes the hold deadline.
-        No-op when touch is disabled. Ordinary enterprise chat never emits
+        No-op when disconnected or touch is disabled. Ordinary enterprise chat never emits
         ``processing_status_deferred``, so it never enters this path.
         """
-        if self._touch_interval_seconds <= 0:
-            return
         sid = str(session_id or "").strip()
         if not sid:
             return
@@ -884,6 +801,8 @@ class DelegatedAgentClient(SouthboundAgentClient):
         keepalive = self._acquire_stream_keepalive(
             key, route_id=route_id, base_url=base_url, task_name="runtime-team-busy-keepalive",
         )
+        if keepalive is None:
+            return
         self._busy_holds[sid] = _BusyHoldState(key=key, expires_at=expires_at)
         logger.info(
             "[RuntimeRouted] team busy affinity hold: session=%s users=%s ttl=%.0fs",
@@ -961,13 +880,13 @@ class DelegatedAgentClient(SouthboundAgentClient):
         返回可用于后续 touch 的 ``route_id``；失败返回 ``None``。
         """
         try:
-            new_base, new_route_id = await self._route_with_retry(
+            new_base, new_route_id = await self._pod_router.lookup(TargetRequest(
                 session_id=session_id,
                 group_id=group_id,
                 bot_id=bot_id,
                 request_id=uuid.uuid4().hex,
                 user_id=user_id,
-            )
+            ))
         except Exception as exc:  # noqa: BLE001 - 亲和恢复失败不打断推流
             logger.warning(
                 "[RuntimeRouted] affinity restore failed: session=%s stream_base=%s err=%s",
@@ -993,38 +912,21 @@ class DelegatedAgentClient(SouthboundAgentClient):
         return new_route_id
 
     async def _interrupt_target_bases(self, session_id: str, routed_base: str) -> list[str]:
-        """interrupt 目标顺序：推流中的 Pod → route 结果 → 本 GW 已连接的其它 Pod。"""
-        ordered: list[str] = []
-        streams = self._session_stream_bases.get(session_id, {})
-        for candidate in (*reversed(streams.values()), routed_base):
-            text = (candidate or "").strip()
-            if text and text not in ordered:
-                ordered.append(text)
-        pooled = await self._push_pool.endpoints()
-        for base in pooled:
-            if base and base not in ordered:
-                ordered.append(base)
-        return ordered
+        # Snapshot this session before waiting for the pool lock. Streams can finish while we wait.
+        streaming = tuple(self._session_stream_bases.get(session_id, {}).values())
+        connected = await self._push_pool.endpoints()
+        return self._pod_router.interrupt_targets(streaming, routed_base, connected)
 
     async def _send_interrupt_fanout(
         self,
         envelope: E2AEnvelope,
+        request: TargetRequest,
         *,
-        session_id: str,
-        group_id: str,
-        bot_id: str,
-        request_id: str,
-        user_id: str | None,
         timeout: float | None = None,
     ) -> AgentResponse:
-        """先按 session route 打一枪，再对其它已连接 AgentServer 多播（幂等 no-op）。"""
-        base_url, route_id = await self._route_with_retry(
-            session_id=session_id,
-            group_id=group_id,
-            bot_id=bot_id,
-            request_id=request_id,
-            user_id=user_id,
-        )
+        """查询路由后优先中断活跃流，确认停止后不再尝试后续目标。"""
+        session_id = request.session_id
+        base_url, route_id = await self._pod_router.lookup(request)
         targets = await self._interrupt_target_bases(session_id, base_url)
         logger.info(
             "[RuntimeRouted] interrupt fanout: session=%s targets=%s",
@@ -1073,77 +975,15 @@ class DelegatedAgentClient(SouthboundAgentClient):
         if last_error is not None:
             raise last_error
         return AgentResponse(
-            request_id=str(envelope.request_id or request_id),
+            request_id=str(envelope.request_id or request.request_id),
             channel_id=str(envelope.channel or "web"),
             ok=True,
             payload={"event_type": "chat.interrupt_result", "success": True},
         )
 
-    async def _route_with_retry(
-        self,
-        *,
-        session_id: str,
-        group_id: str,
-        bot_id: str,
-        request_id: str,
-        user_id: str | None,
-        budget_seconds: float = _ROUTE_BUDGET_SECONDS,
-    ) -> tuple[str, str]:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + budget_seconds
-        budget = asyncio.timeout_at(deadline)
-        last_error: RetryableRouteError | None = None
-        try:
-            async with budget:
-                for attempt in range(1, self._route_attempts + 1):
-                    try:
-                        result = await self._target_control.resolve_target(TargetRequest(
-                            session_id=session_id,
-                            group_id=group_id,
-                            bot_id=bot_id,
-                            request_id=request_id,
-                            user_id=user_id,
-                        ))
-                    except RetryableRouteError as exc:
-                        last_error = exc
-                        delay = exc.retry_after
-                        if delay is None or delay <= 0:
-                            delay = 1.0
-                        # Do not retry earlier than the server requested. Return the
-                        # original retryable error when we cannot afford the wait.
-                        if (
-                            attempt >= self._route_attempts
-                            or delay > _MAX_RETRY_DELAY_SECONDS
-                            or delay >= deadline - loop.time()
-                        ):
-                            raise
-                        logger.warning(
-                            "[RuntimeRouted] route retry: code=%s attempt=%s/%s sleep=%.1fs",
-                            exc.code, attempt, self._route_attempts, delay,
-                        )
-                        await asyncio.sleep(delay)
-                    else:
-                        return result.target.endpoint, result.route_request_id or request_id
-        except TimeoutError as exc:
-            if not budget.expired():
-                raise
-            if last_error is not None:
-                # 预算到点前服务端已经给过退避提示（retry_after），直接重抛原错误，
-                # 让调用方能按服务端建议的时长退避；换成通用错误会丢掉这个信息。
-                logger.warning(
-                    "[RuntimeRouted] route budget exhausted (%.1fs), "
-                    "re-raising last retryable error: code=%s retry_after=%s",
-                    budget_seconds,
-                    last_error.code,
-                    last_error.retry_after,
-                )
-                raise last_error from exc
-            raise RetryableRouteError("route deadline exceeded", code="TRANSPORT") from exc
-        raise RetryableRouteError("route failed", code="TRANSPORT")
-
     async def _touch_quiet(self, session_id: str, request_id: str) -> bool | None:
         try:
-            return await self._route.touch(session_id=session_id, request_id=request_id)
+            return await self._control.touch(session_id=session_id, request_id=request_id)
         except Exception:
             logger.warning(
                 "[RuntimeRouted] touch failed: session=%s request_id=%s",
@@ -1163,7 +1003,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
                 bases.add(origin)
 
         try:
-            _add(_default_http_base())
+            _add(default_http_base())
         except Exception:  # noqa: BLE001
             logger.debug("[RuntimeRouted] default http base unavailable", exc_info=True)
         for endpoint in await self._push_pool.endpoints():

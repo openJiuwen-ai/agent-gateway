@@ -19,7 +19,7 @@ from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannel
 
 
 @pytest.fixture
-def setup_trace(monkeypatch):
+def setup_trace(monkeypatch, native_web_transport):
     exporter = InMemorySpanExporter()
     provider = TracerProvider(id_generator=telemetry.create_request_id_generator())
     provider.add_span_processor(SimpleSpanProcessor(exporter))

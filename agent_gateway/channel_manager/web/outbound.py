@@ -121,6 +121,40 @@ def _is_sse_end_frame(frame: dict[str, Any], req_id: str = "") -> bool:
     return ev == "history.message" and payload.get("status") == "done"
 
 
+# Internal marker: request stream finished publishing. Not forwarded to clients.
+HTTP_SSE_STREAM_ENDED_KEY = "_http_sse_stream_ended"
+
+_CONTENT_OPEN_EVENTS = frozenset({
+    "chat.delta",
+    "chat.tool_call",
+    "chat.tool_result",
+    "chat.reasoning",
+})
+
+
+def _frame_payload(frame: dict[str, Any]) -> dict[str, Any]:
+    payload = frame.get("payload")
+    return payload if isinstance(payload, dict) else {}
+
+
+def _frame_request_id(frame: dict[str, Any]) -> str:
+    payload = _frame_payload(frame)
+    return str(payload.get("request_id") or frame.get("id") or "").strip()
+
+
+def _is_own_processing_false(frame: dict[str, Any], req_id: str = "") -> bool:
+    if str(frame.get("event") or "") != "chat.processing_status":
+        return False
+    payload = _frame_payload(frame)
+    if payload.get("is_processing") is not False:
+        return False
+    frame_rid = str(payload.get("request_id") or "").strip()
+    sse_rid = str(req_id or "").strip()
+    if sse_rid and frame_rid and frame_rid != sse_rid:
+        return False
+    return True
+
+
 def _normalize_frame(data: Any) -> dict[str, Any] | None:
     if isinstance(data, dict):
         return data
@@ -238,7 +272,10 @@ class _HttpOutboundBase:
     async def close(self) -> None:
         if self.closed:
             return
+        from agent_gateway.channel_manager.web.sensitive_mask import drop_connection_streams
+
         self.closed = True
+        drop_connection_streams(self.outbound_id)
         try:
             self._frames.put_nowait(None)
         except asyncio.QueueFull:
@@ -363,6 +400,76 @@ class HttpSseOutbound(_HttpOutboundBase):
         # 过载只在 put_nowait 真正 QueueFull 时判定；终止信号不占数据队列容量。
         self._frames: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=self._maxsize + 1)
         self._overloaded = False
+        self._sse_req_id = ""
+        self._content_open = False
+        self._saw_final = False
+        self._request_stream_ended = False
+        self._held_processing_status: dict[str, Any] | None = None
+
+    def bind_sse_request_id(self, req_id: str) -> None:
+        rid = str(req_id or "").strip()
+        if rid:
+            self._sse_req_id = rid
+
+    def _enqueue_frame(self, frame: dict[str, Any]) -> bool:
+        try:
+            self._frames.put_nowait(frame)
+        except asyncio.QueueFull:
+            self._mark_overloaded()
+            return False
+        return True
+
+    def _should_hold_processing_status(self, frame: dict[str, Any]) -> bool:
+        if self.session_live or not is_enterprise():
+            return False
+        if not _is_own_processing_false(frame, self._sse_req_id):
+            return False
+        payload = _frame_payload(frame)
+        if payload.get("idle") is True:
+            return False
+        if payload.get("awaiting_user_input") is True:
+            return False
+        if payload.get("goal_stream_terminal") is True:
+            return False
+        if self._request_stream_ended:
+            return False
+        # Hold only after this round has started emitting body/tool frames and
+        # the content terminal has not been queued yet.
+        return self._content_open and not self._saw_final
+
+    def note_request_stream_ended(self) -> None:
+        self._request_stream_ended = True
+        self.release_held_processing_status()
+
+    def _note_accepted_event(self, frame: dict[str, Any]) -> None:
+        if frame.get("type") != "event":
+            return
+        event = str(frame.get("event") or "")
+        if event in _CONTENT_OPEN_EVENTS:
+            self._content_open = True
+            self._saw_final = False
+            return
+        if event == "chat.final":
+            self._saw_final = True
+
+    def release_held_processing_status(self) -> bool:
+        held = self._held_processing_status
+        if held is None or self.closed or self._overloaded:
+            self._held_processing_status = None
+            return False
+        self._held_processing_status = None
+        logger.debug(
+            "[WebHTTP] release held processing_status request_id=%s session_id=%s",
+            self._sse_req_id or _frame_request_id(held),
+            self.session_id,
+        )
+        return self._enqueue_frame(held)
+
+    async def close(self) -> None:
+        if self.closed:
+            return
+        self.note_request_stream_ended()
+        await super().close()
 
     def _overflow_error_frame(self) -> dict[str, Any]:
         return {
@@ -432,11 +539,24 @@ class HttpSseOutbound(_HttpOutboundBase):
     def accept_frame(self, frame: dict[str, Any]) -> bool:
         if self.closed or self._overloaded:
             return False
-        try:
-            self._frames.put_nowait(frame)
-        except asyncio.QueueFull:
-            self._mark_overloaded()
+        if frame.get("type") == "res" and frame.get("id"):
+            self.bind_sse_request_id(str(frame.get("id") or ""))
+        if self._should_hold_processing_status(frame):
+            self._held_processing_status = frame
+            logger.debug(
+                "[WebHTTP] hold processing_status until chat.final request_id=%s session_id=%s",
+                self._sse_req_id or _frame_request_id(frame),
+                self.session_id,
+            )
+            return True
+        queued = self._enqueue_frame(frame)
+        if not queued:
             return False
+        self._note_accepted_event(frame)
+        if str(frame.get("event") or "") == "chat.final":
+            self.release_held_processing_status()
+        elif str(frame.get("event") or "") == "chat.error":
+            self._held_processing_status = None
         return True
 
     async def iter_sse_frames(
@@ -454,6 +574,7 @@ class HttpSseOutbound(_HttpOutboundBase):
         When ``idle_timeout>0``, end with ``chat.error`` if no real frame arrives
         within that idle window.
         """
+        self.bind_sse_request_id(req_id)
         loop = asyncio.get_running_loop()
         total_limit = float(timeout) if timeout and timeout > 0 else 0.0
         deadline = (loop.time() + total_limit) if total_limit > 0 else None

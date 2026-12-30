@@ -109,12 +109,26 @@ With `GATEWAY_AGENT_CLIENT_MODE=runtime`, the Runtime extension still constructs
 It supplies authorization, envelope preparation, the HTTP client factory and link settings.
 Follow unary and streaming requests in its parent class,
 [`DelegatedAgentClient`](../../../agent_gateway/southbound/orchestration/delegated/client.py).
-Gateway asks Runtime for a target Pod, forwards requests over HTTP/SSE and maintains the lease.
-Runtime creates and reclaims Pods.
 
-Update internal imports from `delegated.router.DelegatedRouter` to `delegated.client.DelegatedAgentClient`.
-There is no alias for the old class. For module-based log filters, change the suffix from
-`delegated.router` to `delegated.client`.
+Follow `_send_routed_unary` for unary requests such as `session.list` or `_send_request_stream_native`
+for streaming chat. Both enter
+[`DelegatedRouter.resolve`](../../../agent_gateway/southbound/orchestration/delegated/router.py).
+It implements [RoutePolicy](../../../agent_gateway/southbound/orchestration/route_policy.py) by returning a
+Pod URL and route ID for one send attempt. The deadline in `lookup` covers only the Runtime query and its
+retries. It ends before push setup and HTTP delivery.
+
+The client decides whether it can safely resend the request. It can select a target again once, keeping
+the original business request ID. For unary calls, it renews the route after receiving the response and
+rebinds the session after creation if needed. Each streaming attempt stays inside `resolve` throughout
+iteration. Once the client delivers a chunk, it never resends that request. At stream end it renews the
+last route it successfully selected. If a new lookup fails after selecting Pod A, it still renews A's route.
+`_stream_with_touch` manages periodic renewal while the stream is active.
+
+Runtime creates and reclaims Pods. Interrupts and affinity recovery call `lookup` directly. Interrupts
+try Pods still streaming for the session first. Tool replies go only to the Pod that initiated the call.
+
+If you used `delegated.router.DelegatedRouter` to send requests, switch to `delegated.client.DelegatedAgentClient`.
+The new `DelegatedRouter` only selects targets and has no send methods. Keep using `delegated.client` for log filters.
 
 ### Fixed WebSocket connections
 
@@ -128,7 +142,11 @@ bot's bindings or an empty list. Handling or rejecting a request skips the defau
 Enterprise direct connections support reconnection without sharing local directories or restarting
 the AgentServer process.
 
-Trace target selection and request delivery in [static/client.py](../../../agent_gateway/southbound/orchestration/static/client.py).
+To check the fixed target and its origin, follow `_resolved_target` in [static/client.py](../../../agent_gateway/southbound/orchestration/static/client.py)
+to `StaticRouter.resolve` in [static/router.py](../../../agent_gateway/southbound/orchestration/static/router.py).
+`StaticRouter` explicitly inherits [RoutePolicy](../../../agent_gateway/southbound/orchestration/route_policy.py)
+with `RouteRequest` as input and `RouteSelection` as the result.
+The client keeps the `async with` block open until the unary request finishes or the response stream closes.
 In the personal edition, [static/recovery.py](../../../agent_gateway/southbound/orchestration/static/recovery.py) handles terminal instance failures when a `restart_agentserver` callback is configured.
 Each recovery attempt requests at most one restart. The client rejects new requests until the replacement is ready and does not replay them afterward.
 
@@ -177,21 +195,31 @@ The streaming method returns an asynchronous iterator. Incomplete subclasses can
 
 ### ADX southbound client on appliances
 
-[`managed.router.ManagedRouter`](../../../agent_gateway/southbound/orchestration/managed/router.py) now only selects instances.
+[`managed.router.ManagedRouter`](../../../agent_gateway/southbound/orchestration/managed/router.py) selects and holds an instance for ordinary unary and streaming requests.
 Extensions and tests that need the former client should import `ManagedAgentClient` from
 `agent_gateway.southbound.orchestration.managed.client`.
 The extension import paths for `AdxRouterClient` and `AgentOSRouterClient` are unchanged.
 
 In ADX deployments, the `agentos_router` extension returns an `AdxRouterClient` that inherits
 instance management and request orchestration from `ManagedAgentClient`.
-The client and its `ManagedRouter` share one `AgentManager`. Interrupts and session cleanup use
-`resolve_existing` to find a ready instance without starting a sandbox.
-For ordinary chat, [`ManagedAgentClient._resolve_agent`](../../../agent_gateway/southbound/orchestration/managed/client.py)
-uses `resolve_or_create` to reuse or create an instance, then calls
-[`AdxRouterClient._prepare_runtime`](../../../agent_gateway/extensions/adx/router_client.py)
-to update the built-in instance's network configuration when needed. If preparation fails or is cancelled,
-`ManagedAgentClient` releases any activity hold acquired by this call. On success, the caller releases the hold
-when the request or session ends.
+The client and its `ManagedRouter` share one `AgentManager`. To trace a request, start with the send method in
+[`ManagedAgentClient`](../../../agent_gateway/southbound/orchestration/managed/client.py).
+
+| Request | Selection path | When the hold ends |
+| --- | --- | --- |
+| Ordinary unary request, such as listing projects | `_send_request_native` → `ManagedRouter.resolve` | Response, error or cancellation |
+| Streaming chat | `_send_request_stream_native` → `ManagedRouter.resolve` | End of stream, early close, error or cancellation |
+| Interrupt or cleanup | `_send_request_native` → `_send_existing` → `ManagedRouter.resolve_existing` | Only a ready instance is held, until the request exits |
+
+The first two paths use `async with self._instance_router.resolve(request) as runtime` under the
+[RoutePolicy](../../../agent_gateway/southbound/orchestration/route_policy.py) contract. On entry, the router reuses or
+creates an instance and calls [`AdxRouterClient._prepare_runtime`](../../../agent_gateway/extensions/adx/router_client.py)
+to update the network configuration if needed. The client then obtains the connection, synchronizes channel configuration
+as needed and sends the request inside the block. The router releases the hold on exit.
+
+If preparation fails, the router releases the hold before the client reports the error. The client sends no business request.
+Interrupts and cleanup skip preparation and never start a sandbox. SSH still uses `_resolve_agent` and holds the instance
+for the relay session.
 
 Business requests, file operations and SSH relays share the same instance records. V2 business extensions can call
 `ops.targets()` to list the verified caller's existing instances. Each entry contains only the

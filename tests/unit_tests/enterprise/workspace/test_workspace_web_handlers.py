@@ -22,6 +22,9 @@ from agent_gateway.channel_manager.web.web_method_register.workspace import (
     _PREVIEW_HARD_MAX_BYTES,
     _bind_trusted_identity,
     _identity_for_forward,
+    _local_list_tree,
+    normalize_workspace_tree_params,
+    parse_deletable_only,
     parse_preview_max_bytes,
     register_workspace_web_methods,
 )
@@ -109,6 +112,70 @@ def test_personal_may_fallback_to_params(personal):
         ws, {"user_id": "local", "group_id": "g", "bot_id": "b"}
     )
     assert (uid, gid, bid) == ("local", "g", "b")
+
+
+_FILE_METHODS = (
+    ReqMethod.WORKSPACE_TREE.value,
+    ReqMethod.WORKSPACE_PREVIEW.value,
+    ReqMethod.WORKSPACE_DOWNLOAD.value,
+    ReqMethod.WORKSPACE_ENTRIES_DELETE.value,
+)
+
+
+@pytest.mark.parametrize("enterprise_mode, probes", [(True, 0), (False, 1)])
+async def test_forward_failure_does_not_load_local_error_type(monkeypatch, enterprise_mode, probes):
+    monkeypatch.setattr(ws_mod, "is_enterprise", lambda: enterprise_mode)
+    monkeypatch.setattr(ws_mod, "_local_workspace_errors", None)
+    load = MagicMock(side_effect=RuntimeError("no local workspace"))
+    monkeypatch.setattr(ws_mod, "_import_local_workspace", load)
+    methods = {}
+    channel = SimpleNamespace(register_method=methods.__setitem__, send_response=AsyncMock())
+    client = MagicMock(side_effect=RuntimeError("client unavailable"))
+    register_workspace_web_methods(channel, agent_client=client)
+    ws = SimpleNamespace(_web_routing={"user_id": "u", "group_id": "g", "bot_id": "b"})
+
+    for method in _FILE_METHODS:
+        await methods[method](ws, "req", {"relative_path": "a", "relative_paths": ["a"]}, "s")
+        channel.send_response.assert_awaited_once_with(
+            ws, "req", ok=False, error="client unavailable", code="INTERNAL_ERROR"
+        )
+        channel.send_response.reset_mock()
+    assert client.call_count == len(_FILE_METHODS)
+    assert load.call_count == probes
+
+
+@pytest.mark.parametrize("method", _FILE_METHODS)
+async def test_local_error_mapping_is_confined_to_personal_mode(monkeypatch, personal, method):
+    class LocalError(Exception):
+        code = "NOT_FOUND"
+        message = "missing"
+        details = {"relative_path": "a"}
+
+    load = MagicMock(return_value=(None, None, None, None, LocalError, None))
+    monkeypatch.setattr(ws_mod, "_local_workspace_errors", None)
+    monkeypatch.setattr(ws_mod, "_import_local_workspace", load)
+    monkeypatch.setattr(ws_mod, "_local_service", MagicMock(side_effect=LocalError("missing")))
+    methods = {}
+    channel = SimpleNamespace(register_method=methods.__setitem__, send_response=AsyncMock())
+    client = MagicMock(side_effect=LocalError("client unavailable"))
+    register_workspace_web_methods(channel, agent_client=client)
+    ws = SimpleNamespace(_web_routing={"user_id": "u", "group_id": "g", "bot_id": "b"})
+    params = {"relative_path": "a", "relative_paths": ["a"]}
+
+    await methods[method](ws, "local", params, "s")
+    details = {} if method == ReqMethod.WORKSPACE_ENTRIES_DELETE.value else {"payload": LocalError.details}
+    channel.send_response.assert_awaited_once_with(
+        ws, "local", ok=False, error="missing", code="NOT_FOUND", **details
+    )
+    client.assert_not_called()
+
+    monkeypatch.setattr(ws_mod, "is_enterprise", lambda: True)
+    channel.send_response.reset_mock()
+    await methods[method](ws, "remote", params, "s")
+    channel.send_response.assert_awaited_once_with(
+        ws, "remote", ok=False, error="client unavailable", code="INTERNAL_ERROR"
+    )
+    load.assert_called_once_with()
 
 
 @pytest.mark.asyncio
@@ -474,5 +541,119 @@ def test_local_download_payload_uses_token_near_e2a_limit(monkeypatch, tmp_path)
     edge = ws_mod._local_download_payload({}, "edge.bin")
     assert "content_b64" in edge
     assert len(base64.b64decode(edge["content_b64"])) == E2A_PAYLOAD_MAX_BYTES
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (True, True),
+        (1, True),
+        ("true", True),
+        ("YES", True),
+        ("on", True),
+        (False, False),
+        (0, False),
+        ("false", False),
+        ("off", False),
+        ("0", False),
+    ],
+)
+def test_parse_deletable_only_ok(raw, expected):
+    assert parse_deletable_only(raw) is expected
+
+
+@pytest.mark.parametrize("raw", ["abc", "maybe", 2, [], {}])
+def test_parse_deletable_only_rejects_illegal(raw):
+    with pytest.raises(ValueError):
+        parse_deletable_only(raw)
+
+
+def test_normalize_workspace_tree_params_omits_missing_and_empty():
+    assert normalize_workspace_tree_params({"relative_path": "agent"}) == {
+        "relative_path": "agent"
+    }
+    assert normalize_workspace_tree_params(
+        {"relative_path": "agent", "deletable_only": None, "offset": "", "limit": None}
+    ) == {"relative_path": "agent"}
+
+
+def test_normalize_workspace_tree_params_coerces_values():
+    assert normalize_workspace_tree_params(
+        {
+            "relative_path": "agent/sessions",
+            "deletable_only": "true",
+            "offset": "20",
+            "limit": "10",
+        }
+    ) == {
+        "relative_path": "agent/sessions",
+        "deletable_only": True,
+        "offset": 20,
+        "limit": 10,
+    }
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"deletable_only": "maybe"},
+        {"offset": "abc"},
+        {"offset": -1},
+        {"limit": 0},
+        {"limit": 101},
+        {"limit": True},
+    ],
+)
+def test_normalize_workspace_tree_params_rejects_illegal(params):
+    with pytest.raises(ValueError):
+        normalize_workspace_tree_params(params)
+
+
+def test_local_list_tree_omits_unset_filter_kwargs(monkeypatch):
+    seen: dict[str, Any] = {}
+
+    class _Svc:
+        def list_tree(self, relative_path, **kwargs):
+            seen["relative_path"] = relative_path
+            seen["kwargs"] = kwargs
+            return {"relative_path": relative_path or "", "entries": []}
+
+    monkeypatch.setattr(ws_mod, "_local_service", lambda _p: _Svc())
+    _local_list_tree({"relative_path": "agent"}, "agent")
+    assert seen["kwargs"] == {}
+    _local_list_tree(
+        {"relative_path": "agent/sessions", "deletable_only": True, "offset": 0, "limit": 20},
+        "agent/sessions",
+    )
+    assert seen["kwargs"] == {"deletable_only": True, "offset": 0, "limit": 20}
+
+
+@pytest.mark.asyncio
+async def test_tree_rejects_illegal_limit(monkeypatch):
+    monkeypatch.setattr(ws_mod, "is_enterprise", lambda: False)
+    monkeypatch.setattr(ws_mod, "_use_local_workspace", lambda: True)
+
+    channel = MagicMock()
+    channel.send_response = AsyncMock()
+    registered: dict[str, object] = {}
+    channel.register_method.side_effect = lambda name, handler: registered.update(
+        {name: handler}
+    )
+    register_workspace_web_methods(channel, agent_client=lambda: None)
+
+    handler = registered[ReqMethod.WORKSPACE_TREE.value]
+    await handler(
+        SimpleNamespace(_web_routing={}),
+        "req-tree",
+        {"relative_path": "agent/sessions", "deletable_only": True, "limit": "abc"},
+        "sess-1",
+        user_id="u1",
+    )
+
+    channel.send_response.assert_awaited_once()
+    kwargs = channel.send_response.await_args.kwargs
+    assert kwargs["ok"] is False
+    assert kwargs["code"] == "BAD_REQUEST"
+    assert "limit" in kwargs["error"]
 
 
