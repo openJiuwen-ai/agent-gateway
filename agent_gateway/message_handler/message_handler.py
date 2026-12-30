@@ -4826,6 +4826,13 @@ class MessageHandler(ABC):
         if await self.publish_robot_messages(out) is False:
             return
         if isinstance(chunk.payload, dict):
+            if chunk.payload.get("event_type") in {"chat.final", "chat.processing_status", "chat.error"}:
+                logger.debug(
+                    "[MessageHandler] server_push frame: request_id=%s event_type=%s is_processing=%s",
+                    rid,
+                    chunk.payload.get("event_type"),
+                    chunk.payload.get("is_processing"),
+                )
             if chunk.channel_id == "web" and chunk.payload.get("event_type") == "chat.processing_status":
                 self._web_status.observe(rid, session_id, chunk.payload, wmd)
             self._note_push_processing_terminal(rid, chunk.payload)
@@ -5574,6 +5581,15 @@ class MessageHandler(ABC):
                 return False
         if not await self._handle_evolution_chunk(chunk, session_id, request_metadata):
             return False
+        if isinstance(payload, dict) and payload.get("event_type") in {
+            "chat.final", "chat.processing_status", "chat.error",
+        }:
+            logger.debug(
+                "[MessageHandler] request stream frame: request_id=%s event_type=%s is_processing=%s",
+                chunk.request_id,
+                payload.get("event_type"),
+                payload.get("is_processing"),
+            )
         out = self._chunk_to_message(
             chunk,
             session_id=session_id,
@@ -7647,6 +7663,55 @@ class MessageHandler(ABC):
                     cancelled,
                     session_id,
                 )
+            await self._notify_http_sse_request_stream_ended(
+                rid, session_id, channel_id, request_metadata,
+            )
+
+    async def _notify_http_sse_request_stream_ended(
+        self,
+        request_id: str,
+        session_id: str | None,
+        channel_id: str,
+        request_metadata: dict[str, Any] | None,
+    ) -> None:
+        """Tell the matching HTTP SSE that this request stream has finished publishing.
+
+        The marker stays on robot_messages so it is ordered after any chat.final
+        already queued for the same request. WebChannel releases a held
+        processing_status and does not forward the marker to the client.
+        """
+        from agent_gateway.enterprise.edition import is_enterprise
+        from agent_gateway.channel_manager.web.outbound import HTTP_SSE_STREAM_ENDED_KEY
+
+        if not is_enterprise() or channel_id != "web":
+            return
+        metadata = request_metadata if isinstance(request_metadata, dict) else {}
+        if metadata.get("transport") != "web-http":
+            return
+        ws_id = str(metadata.get("ws_id") or "").strip()
+        rid = str(request_id or "").strip()
+        if not ws_id or not rid:
+            return
+        from e2a.message import EventType, Message
+
+        marker = Message(
+            id=rid,
+            type="event",
+            channel_id="web",
+            app_id=str(metadata.get("app_id") or ""),
+            session_id=session_id,
+            params={},
+            timestamp=time.time(),
+            ok=True,
+            payload={
+                "event_type": "gateway.http_sse_stream_ended",
+                "request_id": rid,
+                "session_id": session_id,
+            },
+            event_type=EventType.CHAT_PROCESSING_STATUS,
+            metadata={**metadata, HTTP_SSE_STREAM_ENDED_KEY: True, "ws_id": ws_id},
+        )
+        await self.publish_robot_messages(marker)
 
     def _register_stream_consumer(
         self, env: "E2AEnvelope", session_id: str | None, task: asyncio.Task,
