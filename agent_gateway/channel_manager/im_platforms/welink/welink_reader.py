@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 from .facts import welink_connection_key
 from .welink_cli import WelinkCli
 from .welink_messages import WelinkHistoryMessage, WelinkMedia, parse_auth_status, select_new_messages
-from .welink_poller import CursorStore, WelinkPoller
+from .welink_poller import CursorStore, PollSession, WelinkPoller
 from .welink_subscriptions import MentionSubscriptions
 
 if TYPE_CHECKING:
@@ -80,6 +80,7 @@ class WelinkReader:
         self.directory = Path(directory)
         self.interval = interval
         self.channels = channels
+        self._session = PollSession()
         self._subscriptions = MentionSubscriptions(self.directory / 'mention-subscriptions.sqlite3', account)
         self._poller = WelinkPoller(
             cli, account, CursorStore(self.directory / 'cursors.json'),
@@ -130,7 +131,7 @@ class WelinkReader:
 
     async def scan(self) -> None:
         if not self._pending:
-            messages = await asyncio.to_thread(self._poller.poll)
+            messages = await self._session.poll(self._poller)
             jobs = []
             page = self._poller.last_page
             if page is not None:

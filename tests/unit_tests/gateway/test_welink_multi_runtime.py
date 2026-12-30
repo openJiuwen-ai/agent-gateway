@@ -135,7 +135,7 @@ async def test_shared_reader_retries_each_colleague_and_catches_up_new_binding(t
     reader._subscriptions.register('ak-a', a.config.agent_id, 'g')
     members = MembershipStore(tmp_path/'membership.json')
     members.set('g', shared=True, assistants={'dig_1_a','dig_1_b'})
-    reader._poller = SimpleNamespace(poll=Mock(return_value=[message]), _snapshot=('g',), last_page=('g', [message]), _membership=members,
+    reader._poller = SimpleNamespace(read_registered=Mock(return_value=[message]), _snapshot=('g',), last_page=('g', [message]), _membership=members,
                                     _is_shared=lambda group: True, commit=Mock())
     await reader.scan()
     assert a._deliver.call_args_list[0].kwargs['first_observation']
@@ -144,7 +144,7 @@ async def test_shared_reader_retries_each_colleague_and_catches_up_new_binding(t
     b._deliver.side_effect = [False, True]
     channels['ak-b'] = b
     reader._subscriptions.register('ak-b', b.config.agent_id, 'g')
-    reader._poller.poll.return_value = []
+    reader._poller.read_registered.return_value = []
     await reader.scan()
     assert reader._pending
     await reader.scan()
@@ -175,7 +175,7 @@ async def test_retry_after_restart_preserves_invoke_alias_and_completed_targets(
     members.set('g', shared=True, assistants={'member-a', 'member-b'})
 
     def poller():
-        return SimpleNamespace(poll=Mock(return_value=[]), _snapshot=('g',), last_page=('g', [message]), _membership=members,
+        return SimpleNamespace(read_registered=Mock(return_value=[]), _snapshot=('g',), last_page=('g', [message]), _membership=members,
             _is_shared=lambda group: True, commit=Mock())
 
     reader = WelinkReader(object(), 'reader', str(tmp_path), 4, channels)
@@ -221,7 +221,7 @@ async def test_reassigned_credential_drops_old_jobs_and_catches_up_new_colleague
     reader = WelinkReader(object(), 'reader', str(tmp_path), 4, channels)
     members = MembershipStore(tmp_path / 'membership.json')
     members.set('g', shared=True, assistants={'member'})
-    reader._poller = SimpleNamespace(poll=Mock(return_value=[]), _snapshot=('g',), last_page=('g', [message]), _membership=members,
+    reader._poller = SimpleNamespace(read_registered=Mock(return_value=[]), _snapshot=('g',), last_page=('g', [message]), _membership=members,
         _is_shared=lambda group: True, commit=Mock())
     old_key = reader._key('ak', 'g')
     reader._seen.add(old_key)
@@ -258,7 +258,7 @@ async def test_canonical_alias_survives_completed_job_and_restart(tmp_path):
     members = MembershipStore(tmp_path / 'membership.json')
     members.set('g', shared=True, assistants={'member'})
     def poller():
-        return SimpleNamespace(poll=Mock(return_value=[]), _snapshot=('g',), last_page=('g', [message]), _membership=members,
+        return SimpleNamespace(read_registered=Mock(return_value=[]), _snapshot=('g',), last_page=('g', [message]), _membership=members,
             _is_shared=lambda group: True, commit=Mock())
     def job():
         return {'message': asdict(message), 'targets': ['ak'], 'target_agents': {'ak': 'a'}, 'commit': True}

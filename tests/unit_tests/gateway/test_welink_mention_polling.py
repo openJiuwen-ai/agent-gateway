@@ -260,7 +260,7 @@ def test_standalone_never_replays_legacy_or_other_owner_pending(tmp_path, monkey
         write_checkpoint(tmp_path / name, [asdict(message)])
     channel._running, channel._auth_ok_at = True, 10**15
     channel._deliver = AsyncMock(return_value=True)
-    poller = SimpleNamespace(poll=lambda: [], _registered_groups=lambda: ['g'])
+    poller = SimpleNamespace(read_registered=lambda: [], _registered_groups=lambda: ['g'])
     async def stop(*args):
         channel._running = False
     monkeypatch.setattr(asyncio, 'sleep', stop)
@@ -278,7 +278,7 @@ def test_standalone_drops_revoked_pending_without_delivery(tmp_path, monkeypatch
         WelinkHistoryMessage(message_id='10', group_id='revoked', sender_id='human', sender_name='Human', text='old'))])
     channel._running, channel._auth_ok_at = True, 10**15
     channel._deliver = AsyncMock(return_value=True)
-    poller = SimpleNamespace(poll=lambda: [], _registered_groups=lambda: [])
+    poller = SimpleNamespace(read_registered=lambda: [], _registered_groups=lambda: [])
     async def stop(*args):
         channel._running = False
     monkeypatch.setattr(asyncio, 'sleep', stop)

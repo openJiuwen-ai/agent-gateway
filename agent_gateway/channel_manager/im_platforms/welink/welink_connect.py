@@ -33,7 +33,7 @@ from agent_gateway.channel_manager.im_platforms.welink.welink_messages import (
     reader_assistant_accounts,
 )
 from agent_gateway.channel_manager.im_platforms.welink.welink_poller import (
-    MEMBERSHIP_TTL_SECONDS, CursorStore, MembershipStore, WelinkPoller,
+    MEMBERSHIP_TTL_SECONDS, CursorStore, MembershipStore, PollSession, WelinkPoller,
 )
 from agent_gateway.channel_manager.im_platforms.welink.welink_reader import (
     auth_recheck_due as auth_recheck_due,
@@ -85,6 +85,7 @@ class WelinkChannel(BaseChannel):
         self._delivery_lock = asyncio.Lock()
         self._journal = None
         self._preflight_retry_at = 0.0
+        self._poll_session: PollSession | None = None
         self._inbound_handler: WelinkInboundHandler | None = None
         self._cli = WelinkCli(config.cli_path, Path(config.reader_credential_dir or config.credential_dir), env_name=config.env_name)
         self._link: AssistantLink | None = None
@@ -149,6 +150,7 @@ class WelinkChannel(BaseChannel):
                 await asyncio.to_thread(link.stop)
 
     async def _poll_loop(self, poller: WelinkPoller) -> None:
+        session = self._poll_session = PollSession()
         # Do not replay discovery-era or differently owned pending messages.
         owner = json.dumps([self.config.account, self.config.agent_id, self.config.assistant_credential_id])
         pending_path = Path(self.config.credential_dir) / (
@@ -159,43 +161,49 @@ class WelinkChannel(BaseChannel):
             for raw in read_checkpoint(pending_path):
                 raw["media"] = tuple(WelinkMedia(**item) for item in raw.get("media", ()))
                 pending.append(WelinkHistoryMessage(**raw))
-        while self._running:
+        while self._running and not session.stopped:
             try:
                 self._auth_ok_at = await refresh_reader_auth(self._cli, self.config.account, self._auth_ok_at)
+                if session.stopped:
+                    return
                 if self._auth_ok_at > 0:
                     if not pending:
-                        pending = await asyncio.to_thread(poller.poll)
-                        await asyncio.to_thread(
+                        pending = await session.poll(poller)
+                        if session.stopped:
+                            return
+                        await session.write(
                             write_checkpoint, pending_path, [asdict(message) for message in pending]
                         )
                     while pending:
                         message = pending[0]
-                        if not self._running:
+                        if not self._running or session.stopped:
                             break
                         registered = getattr(poller, "_registered_groups", None)
                         if registered is not None and message.group_id not in registered():
                             pending.pop(0)
-                            await asyncio.to_thread(
+                            await session.write(
                                 write_checkpoint, pending_path, [asdict(message) for message in pending]
                             )
                             continue
-                        accepted = await self._deliver(message)
-                        if accepted:
+                        with session.delivery():
+                            if not await self._deliver(message):
+                                break
                             poller.commit(message.group_id, message.message_id)
                             pending.pop(0)
-                            await asyncio.to_thread(
+                            await session.write(
                                 write_checkpoint, pending_path, [asdict(message) for message in pending]
                             )
-                        else:
-                            break
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.warning("[Welink] poll failed", exc_info=True)
-            await asyncio.sleep(max(self.config.poll_interval_seconds, 1))
+            if not session.stopped:
+                await asyncio.sleep(max(self.config.poll_interval_seconds, 1))
 
     async def stop(self) -> None:
         self._running = False
+        if self._poll_session is not None:
+            await self._poll_session.stop()
         link = self._link
         if link is not None:
             await asyncio.to_thread(link.stop)
