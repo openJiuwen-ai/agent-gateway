@@ -310,6 +310,11 @@ def _get_mask_state() -> _MaskState:
     return state
 
 
+def content_masking_state() -> tuple[int, bool]:
+    """本机配置版本及是否有管理端覆盖；显式关闭脱敏也属于覆盖。"""
+    return _STATE_GENERATION, _ENTERPRISE_AUTHORITATIVE
+
+
 def apply_content_masking_row(row: dict[str, Any] | None) -> None:
     """企业版：应用管理端下发的内容脱敏配置；``None`` 表示回退 config.yaml。"""
     global _ENTERPRISE_CONFIG, _ENTERPRISE_AUTHORITATIVE, _STATE_GENERATION
@@ -687,6 +692,7 @@ __all__ = [
     "active_web_mask_options",
     "apply_content_masking_row",
     "apply_web_event_mask",
+    "content_masking_state",
     "drop_connection_streams",
     "get_sensitive_mask_config",
     "is_web_mask_event",

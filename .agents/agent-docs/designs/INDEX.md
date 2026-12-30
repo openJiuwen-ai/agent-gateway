@@ -27,6 +27,7 @@ generated: true
 | [config_poll](#module-config_poll) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
+| [enterprise/capabilities/audit](#module-enterprise-capabilities-audit) |
 | [enterprise/db](#module-enterprise-db) |
 | [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
 | [extensions](#module-extensions) |
@@ -130,6 +131,7 @@ generated: true
 |---|---|---|---|---|---|
 | [D-20261218-1209-ag-ui-shared-thread-store](active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | in-development | Yukuan Jia | storage | 2026-12-22 |
 | [D-20261229-2304-web-cron-live-response](active/D-20261229-2304-web-cron-live-response/design.md) | Web Cron 直播响应持有订阅设计方案 | in-development | mingo007 | channel | 2026-12-29 |
+| [D-20261230-0919-poll-overlay-generation](active/D-20261230-0919-poll-overlay-generation/design.md) | 审计与网页脱敏轮询核对本机配置版本设计方案 | in-development | mingo007 | enterprise | 2026-12-30 |
 | [D-20261230-0956-web-registration-lifetime](active/D-20261230-0956-web-registration-lifetime/design.md) | Web 主连接注册与退出配对设计方案 | in-development | mingo007 | channel | 2026-12-30 |
 
 <a id="module-common"></a>
@@ -171,6 +173,7 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261230-0907-cluster-identity-publication](active/D-20261230-0907-cluster-identity-publication/design.md) | 集群身份异步读取与缓存发布设计方案 | in-development | mingo007 | enterprise | 2026-12-30 |
+| [D-20261230-0919-poll-overlay-generation](active/D-20261230-0919-poll-overlay-generation/design.md) | 审计与网页脱敏轮询核对本机配置版本设计方案 | in-development | mingo007 | enterprise | 2026-12-30 |
 
 <a id="module-cron"></a>
 
@@ -191,6 +194,16 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261205-1646-enterprise-user-plane-auth](active/D-20261205-1646-enterprise-user-plane-auth/design.md) | 企业版用户面认证与准入收进 Gateway 设计方案 | in-development | yechenzhen | security | 2026-12-09 |
+
+<a id="module-enterprise-capabilities-audit"></a>
+
+## enterprise/capabilities/audit
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261230-0919-poll-overlay-generation](active/D-20261230-0919-poll-overlay-generation/design.md) | 审计与网页脱敏轮询核对本机配置版本设计方案 | in-development | mingo007 | enterprise | 2026-12-30 |
 
 <a id="module-enterprise-db"></a>
 

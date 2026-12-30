@@ -38,6 +38,7 @@ generated: true
 | [config_poll](#module-config_poll) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
+| [enterprise/capabilities/audit](#module-enterprise-capabilities-audit) |
 | [enterprise/capabilities/experts](#module-enterprise-capabilities-experts) |
 | [enterprise/config/effective](#module-enterprise-config-effective) |
 | [enterprise/config/manager_config](#module-enterprise-config-manager_config) |
@@ -287,6 +288,7 @@ generated: true
 |---|---|---|---|---|
 | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | D | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | Yukuan Jia | — |
 | [D-20261229-2304-web-cron-live-response](designs/active/D-20261229-2304-web-cron-live-response/design.md) | D | Web Cron 直播响应持有订阅设计方案 | mingo007 | — |
+| [D-20261230-0919-poll-overlay-generation](designs/active/D-20261230-0919-poll-overlay-generation/design.md) | D | 审计与网页脱敏轮询核对本机配置版本设计方案 | mingo007 | — |
 | [D-20261230-0956-web-registration-lifetime](designs/active/D-20261230-0956-web-registration-lifetime/design.md) | D | Web 主连接注册与退出配对设计方案 | mingo007 | — |
 | [F_20261204_0931_agentos_workspace_affinity](features/F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
 | [F_20261205_1754_enterprise_user_plane_auth](features/F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
@@ -320,6 +322,7 @@ generated: true
 | [F_20261228_2302_git-watch-snapshot-order](features/F_20261228_2302_git-watch-snapshot-order.md) | F | Git 订阅按首响完成顺序接收轮询结果 | mingo007 | 无独立 D：在注册表内维护既有先响应后推送的顺序，不改变 Web 事件、指纹格式或 E2A 契约。 |
 | [F_20261228_2321_web-config-finite-numbers](features/F_20261228_2321_web-config-finite-numbers.md) | F | Web 探活与微信配置共用有限数解析 | mingo007 | 无独立 D：Web 模块内落实既有数值输入和 BAD_REQUEST 约定，不改各字段范围和配置格式。 |
 | [F_20261229_2309_web-cron-live-response](features/F_20261229_2309_web-cron-live-response.md) | F | Web Cron 通知与会话直播共用响应级订阅 | mingo007 | [D-20261229-2304-web-cron-live-response](designs/active/D-20261229-2304-web-cron-live-response/design.md) |
+| [F_20261230_0929_poll-overlay-generation](features/F_20261230_0929_poll-overlay-generation.md) | F | 审计和网页脱敏按本机生效版本核对轮询结果 | mingo007 | [D-20261230-0919-poll-overlay-generation](designs/active/D-20261230-0919-poll-overlay-generation/design.md) |
 | [F_20261230_0946_web-outbound-send-sync](features/F_20261230_0946_web-outbound-send-sync.md) | F | 快慢连接隔离测试按首帧写入完成同步 | mingo007 | 无独立 D：只修正测试替身的同步点，不变更出站流控实现或对外约定。 |
 | [F_20261230_1002_web-registration-lifetime](features/F_20261230_1002_web-registration-lifetime.md) | F | Web 主连接从注册成功起统一收尾 | mingo007 | [D-20261230-0956-web-registration-lifetime](designs/active/D-20261230-0956-web-registration-lifetime/design.md) |
 | [F_20261230_1110_workspace-error-isolation](features/F_20261230_1110_workspace-error-isolation.md) | F | Web 工作区异常匹配复用本地能力探测 | mingo007 | 无独立 D：限定既有个人版宿主探测的使用范围，不改变本地或转发路径选择、请求格式与错误契约。 |
@@ -339,6 +342,7 @@ generated: true
 | [B_20261228_2321_web-config-finite-numbers](bugfix/channel_manager/web/B_20261228_2321_web-config-finite-numbers.md) | B | Web 配置转换接受非有限间隔或抛出溢出异常 | mingo007 | 无独立 D：修复现有 Web 配置入口的数值转换，不改变渠道业务规则。 |
 | [B_20261229_2115_enterprise-sse-final-before-status](bugfix/channel_manager/web/B_20261229_2115_enterprise-sse-final-before-status.md) | B | 企业版聊天 SSE 在停止状态早到时丢失 chat.final | hanjiahui | 无独立 D：按问题日志中已确认的 9263 修改方案修复企业版 HTTP SSE 收束顺序，不新增独立设计编号。 |
 | [B_20261229_2309_web-cron-live-response](bugfix/channel_manager/web/B_20261229_2309_web-cron-live-response.md) | B | Web Cron 直播发送中断后残留订阅和 Redis 桥接 | mingo007 | [D-20261229-2304-web-cron-live-response](designs/active/D-20261229-2304-web-cron-live-response/design.md) |
+| [B_20261230_0929_poll-overlay-generation](bugfix/config_poll/B_20261230_0929_poll-overlay-generation.md) | B | 空轮询漏掉冷加载后的删除且旧结果覆盖本机审计和脱敏配置 | mingo007 | [D-20261230-0919-poll-overlay-generation](designs/active/D-20261230-0919-poll-overlay-generation/design.md) |
 | [B_20261230_0946_web-outbound-send-sync](bugfix/channel_manager/web/B_20261230_0946_web-outbound-send-sync.md) | B | 出站隔离用例在快连接记录最终帧前误报丢帧 | mingo007 | 无独立 D：测试等待开始信号却断言完成状态，不涉及生产契约。 |
 | [B_20261230_1002_web-registration-lifetime](bugfix/channel_manager/web/B_20261230_1002_web-registration-lifetime.md) | B | Web 消息循环前中断遗留路由和写任务 | mingo007 | [D-20261230-0956-web-registration-lifetime](designs/active/D-20261230-0956-web-registration-lifetime/design.md) |
 | [B_20261230_1110_workspace-error-isolation](bugfix/channel_manager/web/B_20261230_1110_workspace-error-isolation.md) | B | 工作区转发异常和取消会触发个人版宿主导入 | mingo007 | 无独立 D：修复单模块异常分支绕过现有版本和宿主能力判断的问题，不改变公开接口。 |
@@ -424,9 +428,12 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [D-20261230-0907-cluster-identity-publication](designs/active/D-20261230-0907-cluster-identity-publication/design.md) | D | 集群身份异步读取与缓存发布设计方案 | mingo007 | — |
+| [D-20261230-0919-poll-overlay-generation](designs/active/D-20261230-0919-poll-overlay-generation/design.md) | D | 审计与网页脱敏轮询核对本机配置版本设计方案 | mingo007 | — |
 | [F_20261224_1947_config-poll-table-order](features/F_20261224_1947_config-poll-table-order.md) | F | 企业配置按处理器注册顺序轮询 | mingo007 | 无独立 D：轮询模块内部复用现有处理器顺序，保留版本表约束、读取顺序和快照语义。 |
 | [F_20261230_0912_cluster-identity-publication](features/F_20261230_0912_cluster-identity-publication.md) | F | 集群身份按读库前的缓存对象确认发布资格 | mingo007 | [D-20261230-0907-cluster-identity-publication](designs/active/D-20261230-0907-cluster-identity-publication/design.md) |
+| [F_20261230_0929_poll-overlay-generation](features/F_20261230_0929_poll-overlay-generation.md) | F | 审计和网页脱敏按本机生效版本核对轮询结果 | mingo007 | [D-20261230-0919-poll-overlay-generation](designs/active/D-20261230-0919-poll-overlay-generation/design.md) |
 | [B_20261230_0912_cluster-identity-publication](bugfix/config/B_20261230_0912_cluster-identity-publication.md) | B | 迟到的集群身份读取覆盖本机已完成的变更 | mingo007 | [D-20261230-0907-cluster-identity-publication](designs/active/D-20261230-0907-cluster-identity-publication/design.md) |
+| [B_20261230_0929_poll-overlay-generation](bugfix/config_poll/B_20261230_0929_poll-overlay-generation.md) | B | 空轮询漏掉冷加载后的删除且旧结果覆盖本机审计和脱敏配置 | mingo007 | [D-20261230-0919-poll-overlay-generation](designs/active/D-20261230-0919-poll-overlay-generation/design.md) |
 
 <a id="module-cron"></a>
 
@@ -477,6 +484,16 @@ generated: true
 | [B_20261225_1743_team-quota-int32max](bugfix/enterprise/B_20261225_1743_team-quota-int32max.md) | B | 团队配额三参数上限 1000 且 X/Y 无不限制表达 | zmingh | 无独立 D：范围/归一/兼容方案与用户逐项确认后直接实施；manager 侧与用户面配套改动分别在 agent-runtime、jiuwenswarm 仓，见各仓 INDEX 备注。 |
 | [S_01_user_plane_auth](specs/enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
 | [S_02_user_plane_expert_http](specs/enterprise/S_02_user_plane_expert_http.md) | S | 企业版用户面专家包 HTTP 路径规约 | whds5279 | — |
+
+<a id="module-enterprise-capabilities-audit"></a>
+
+## enterprise/capabilities/audit
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [D-20261230-0919-poll-overlay-generation](designs/active/D-20261230-0919-poll-overlay-generation/design.md) | D | 审计与网页脱敏轮询核对本机配置版本设计方案 | mingo007 | — |
+| [F_20261230_0929_poll-overlay-generation](features/F_20261230_0929_poll-overlay-generation.md) | F | 审计和网页脱敏按本机生效版本核对轮询结果 | mingo007 | [D-20261230-0919-poll-overlay-generation](designs/active/D-20261230-0919-poll-overlay-generation/design.md) |
+| [B_20261230_0929_poll-overlay-generation](bugfix/config_poll/B_20261230_0929_poll-overlay-generation.md) | B | 空轮询漏掉冷加载后的删除且旧结果覆盖本机审计和脱敏配置 | mingo007 | [D-20261230-0919-poll-overlay-generation](designs/active/D-20261230-0919-poll-overlay-generation/design.md) |
 
 <a id="module-enterprise-capabilities-experts"></a>
 

@@ -19,6 +19,21 @@ class TableApplyContext:
 ApplyTableFn = Callable[[TableApplyContext], Awaitable[None]]
 
 
+def local_overlay_state(table: str) -> tuple[int, bool] | None:
+    """返回审计和脱敏的本机发布版本及覆盖状态；集群身份另行核对。"""
+    if table == "content_masking_config":
+        from agent_gateway.channel_manager.web.sensitive_mask import content_masking_state
+
+        return content_masking_state()
+    if table == "audit_log_config":
+        try:
+            from agent_gateway.enterprise.capabilities.audit.audit_gate import audit_config_state
+        except ImportError:
+            return None
+        return audit_config_state()
+    return None
+
+
 def _select_singleton_row(
     table: str,
     rows: list[dict[str, Any]],
