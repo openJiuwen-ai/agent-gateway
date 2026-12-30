@@ -104,6 +104,23 @@ health_check:
   target: web         # 结果回传频道
 ```
 
+### WebSocket 消息和积压限制
+
+在 `config.yaml` 中配置，重启 Gateway 生效。各项均为可选正整数，以下为默认值：
+
+```yaml
+gateway:
+  websocket:
+    web_max_message_bytes: 157286400
+    agent_max_message_bytes: 8388608
+    outbound_queue_max_bytes: 2097152
+    outbound_queue_max_events: 512
+```
+
+`web_max_message_bytes` 限制 Web 入口的单条消息（150 MiB）。`agent_max_message_bytes` 同时限制南向 WS 接收和默认流控下的 Web 单条出站消息（8 MiB），不改变对端的收发限制。
+
+`outbound_queue_max_bytes`（2 MiB）和 `outbound_queue_max_events`（512 条）限制每条 Web 连接排队及发送中的普通消息，先达到的限制生效。超过普通字节预算的非可替换消息可占用一个独立大消息位置，仍受单条上限约束。关键帧预留仍为 512 KiB / 64 条。调高预算前请考虑并发连接的内存开销。
+
 ## 运行时目录
 
 | 路径 | 内容 |

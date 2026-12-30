@@ -31,7 +31,8 @@ from agent_gateway.common.ws_diagnostics import (
     describe_ws_peer,
     format_ws_diagnostics,
 )
-from agent_gateway.common.ws_limits import AGENT_WS_MAX_MESSAGE_BYTES
+from agent_gateway.common.ws_limits import AGENT_WS_MAX_MESSAGE_BYTES as AGENT_WS_MAX_MESSAGE_BYTES
+from agent_gateway.config.websocket import websocket_limits
 from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES, is_failed_agent_chunk
 from agent_gateway.southbound.data.constants import AGENT_REQUEST_TIMEOUT_SECONDS, CANCELLED_RID_TTL_SECONDS
 from agent_gateway.telemetry import (
@@ -314,7 +315,7 @@ class WebSocketConnection:
                 "ping_interval": self._ping_interval,
                 "ping_timeout": self._ping_timeout,
                 "close_timeout": 5.0,
-                "max_size": AGENT_WS_MAX_MESSAGE_BYTES,
+                "max_size": websocket_limits().agent_max_message_bytes,
             }
             if self._ssl_context is not None:
                 if urlsplit(uri).scheme != "wss":

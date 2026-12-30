@@ -22,6 +22,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable
 
+from agent_gateway.config.websocket import WebSocketLimits
+
 logger = logging.getLogger(__name__)
 
 # "Try Again Later": the client reconnects and resumes from its cursor.
@@ -50,11 +52,11 @@ class OutboundBudget:
     slot through write completion. Smaller critical frames can use reserve.
     """
 
-    normal_events: int = 512
-    normal_bytes: int = 2 * 1024 * 1024
+    normal_events: int = WebSocketLimits.outbound_queue_max_events
+    normal_bytes: int = WebSocketLimits.outbound_queue_max_bytes
     reserve_events: int = 64
     reserve_bytes: int = 512 * 1024
-    message_bytes: int = 8 * 1024 * 1024
+    message_bytes: int = WebSocketLimits.agent_max_message_bytes
 
 
 class _Item:
@@ -263,7 +265,12 @@ class WsOutboundBuffer:
         """Keep the large slot out of merged stream messages in either order."""
         if not self._queued:
             return False
-        return self._large is None or (self._queued[0] is not self._large and self._large not in self._inflight)
+        if self._large is not None and (self._queued[0] is self._large or self._large in self._inflight):
+            return False
+        # A configurable backlog may now exceed the single-message limit.
+        if self.budget.normal_bytes > self.budget.message_bytes:
+            return sum(item.size for item in self._inflight) + self._queued[0].size <= self.budget.message_bytes
+        return True
 
     def _charge(self, item: _Item) -> None:
         if item.size > self.budget.normal_bytes:

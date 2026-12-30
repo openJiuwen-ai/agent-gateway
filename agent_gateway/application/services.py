@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 from agent_gateway.application._shutdown import run_shutdown
 from agent_gateway.application.configuration import _load_gateway_runtime_config
 from agent_gateway.common.log_sanitize import mask_sensitive
+from agent_gateway.config.websocket import configure_websocket_limits
 from agent_gateway.telemetry import configure_gateway_telemetry
 
 logger = logging.getLogger("gateway")
@@ -333,6 +334,7 @@ async def _assemble_services(
                 type(agent_server_ext).__name__,
             )
     full_cfg = get_config()
+    configure_websocket_limits(full_cfg or {})
     profile = finalize_deployment_profile(
         profile,
         extension=agent_server_ext,
