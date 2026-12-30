@@ -32,6 +32,7 @@ generated: true
 | [enterprise/config/manager_config](#module-enterprise-config-manager_config) |
 | [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
 | [extensions/agentos](#module-extensions-agentos) |
+| [extensions/redis](#module-extensions-redis) |
 | [extensions_v2](#module-extensions_v2) |
 | [hooks](#module-hooks) |
 | [message_handler](#module-message_handler) |
@@ -55,6 +56,7 @@ generated: true
 | [B_20261228_1651_agentos_web_tls](channel_manager/B_20261228_1651_agentos_web_tls.md) | B | AgentOS Web TLS 仍对外提供明文入口 | gcw_3GcDk5mt | [D-20261228-1631-agentos-northbound-tls](../designs/active/D-20261228-1631-agentos-northbound-tls/design.md) |
 | [B_20261228_2033_startup-tcp-probe](application/B_20261228_2033_startup-tcp-probe.md) | B | 首连探测占用事件循环使启动取消晚于握手 | mingo007 | 无独立 D：落实已有异步 I/O 规则，不改变首连策略。 |
 | [B_20261229_0957_assembly-edition-isolation](application/B_20261229_0957_assembly-edition-isolation.md) | B | 应用装配测试把版本替身留在惰性导入的 Cron 工厂 | mingo007 | 无独立 D：只隔离一个测试的进程级输入，不改变版本判定、选库或对外行为。 |
+| [B_20261229_2254_redis-service-lifetime](application/B_20261229_2254_redis-service-lifetime.md) | B | 企业服务图退出后仍保留 Redis 客户端和健康任务 | mingo007 | [D-20261229-2247-redis-service-lifetime](../designs/active/D-20261229-2247-redis-service-lifetime/design.md) |
 | [B_20261230_0929_agentos-ssh-default-off](application/B_20261230_0929_agentos-ssh-default-off.md) | B | AgentOS 模板开启 SSH，省略开关时端口配置也会触发监听 | gcw_3GcDk5mt | 无独立 D：修正现有 SSH 布尔开关的模板和缺省行为，沿用原有渠道生命周期。 |
 
 <a id="module-auth"></a>
@@ -222,6 +224,14 @@ generated: true
 | [B_20261218_1027_agent-image-not-found](southbound/B_20261218_1027_agent-image-not-found.md) | B | 第三方 Agent 镜像缺失被标记为可重试 | zhuyutong | 无独立 D：修正创建前的错误分类，沿用现有运行时清理机制。 |
 | [B_20261229_1050_revocation-task-finalization](agentos/B_20261229_1050_revocation-task-finalization.md) | B | 吊销订阅任务收尾阻断 Python 3.14 严格导入 | mingo007 | [D-20261210-1341-agentos-auth-revocation](../designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
 | [B_20261229_1057_revocation-job-drain](agentos/B_20261229_1057_revocation-job-drain.md) | B | 吊销清理等待已完成任务时占住事件循环 | mingo007 | [D-20261210-1341-agentos-auth-revocation](../designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
+
+<a id="module-extensions-redis"></a>
+
+## extensions/redis
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261229_2254_redis-service-lifetime](application/B_20261229_2254_redis-service-lifetime.md) | B | 企业服务图退出后仍保留 Redis 客户端和健康任务 | mingo007 | [D-20261229-2247-redis-service-lifetime](../designs/active/D-20261229-2247-redis-service-lifetime/design.md) |
 
 <a id="module-extensions_v2"></a>
 

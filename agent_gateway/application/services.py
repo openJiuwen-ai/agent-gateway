@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 import inspect
 import logging
@@ -39,6 +39,7 @@ _ASSEMBLY_ROLLBACK_ORDER = (
     "registry.reset",
     "client",
     "storage",
+    "redis",
 )
 
 
@@ -98,6 +99,7 @@ class GatewayServices:
     #: The account-revocation subscription and its executors; ``None`` where
     #: accounts are not deleted through etcd, or in the enterprise edition.
     revocation: RevocationRuntime | None = None
+    _stop_redis: Callable[[], Awaitable[None]] | None = None
 
     def start_preparation(self) -> None:
         self.cron_startup.start()
@@ -113,6 +115,16 @@ class GatewayServices:
             self._callback_task = asyncio.create_task(prepare(), name="gateway-callback-preparation")
 
     async def stop(self) -> None:
+        try:
+            await self._stop_dependents()
+        finally:
+            if self._stop_redis is not None:
+                try:
+                    await self._stop_redis()
+                except Exception:
+                    logger.exception("[App] Redis shutdown failed")
+
+    async def _stop_dependents(self) -> None:
         # 先停订阅：之后不会再登记新的清理；手头的清理在吊销自己的收尾里等待，有上限。
         # 订阅要在定时任务和 AgentServer 客户端之前停，清理会用到它们。
         if self.revocation is not None:
@@ -247,7 +259,11 @@ async def _assemble_services(
     storage_ctx = None
 
     if profile.is_enterprise:
-        from agent_gateway.extensions.redis import init_gateway_redis_from_config
+        from agent_gateway.extensions.redis import (
+            get_gateway_redis_client_if_open,
+            init_gateway_redis_from_config,
+            shutdown_gateway_redis,
+        )
         from agent_gateway.storage_assembly.setup import (
             start_gateway_storage,
             teardown_gateway_storage_repositories,
@@ -256,6 +272,14 @@ async def _assemble_services(
         try:
             full_cfg = get_config()
             await init_gateway_redis_from_config(dict(full_cfg or {}))
+            redis_client = get_gateway_redis_client_if_open()
+            if redis_client is not None:
+                async def stop_redis() -> None:
+                    # A late stop must not shut down a replacement instance.
+                    if get_gateway_redis_client_if_open() is redis_client:
+                        await shutdown_gateway_redis()
+
+                cleanups["redis"] = stop_redis
             storage_ctx = await start_gateway_storage(full_cfg)
             cleanups["storage"] = lambda: teardown_gateway_storage_repositories(storage_ctx)
         except Exception:
@@ -523,4 +547,5 @@ async def _assemble_services(
         credential_update_sink=credential_update_sink,
         deployment_profile=profile,
         revocation=revocation,
+        _stop_redis=cleanups.get("redis"),
     )

@@ -1197,6 +1197,181 @@ def _stub_service_assembly(
     return services, profile, ctx, background_tasks
 
 
+@pytest.fixture
+async def redis_runtime(monkeypatch):
+    from agent_gateway.extensions.redis import redis_runtime as runtime
+
+    for name in ("_redis_client", "_health_task", "_gateway_instance_id"):
+        monkeypatch.setattr(runtime, name, None)
+    monkeypatch.setattr(runtime, "_declared_deployment_mode", "standalone")
+    monkeypatch.setattr(runtime, "_redis_degraded", False)
+    monkeypatch.setattr(runtime, "_consecutive_ping_failures", 0)
+    monkeypatch.setattr(runtime, "is_enterprise", lambda: True)
+    client = SimpleNamespace(open=AsyncMock(), ping=AsyncMock(return_value=True), close=AsyncMock())
+    monkeypatch.setattr(runtime, "_load_gateway_redis_client_class", lambda: lambda cfg: client)
+    try:
+        yield runtime, client
+    finally:
+        client.close.side_effect = None
+        await runtime.shutdown_gateway_redis()
+
+
+@pytest.mark.parametrize("phase", ["open", "ping", "missing", "unreachable", "standalone", "personal"])
+async def test_redis_startup_releases_unpublished_client(redis_runtime, monkeypatch, phase):
+    runtime, client = redis_runtime
+    cfg = {"gateway": {"deployment_mode": "distributed"}}
+    if phase == "open":
+        client.open.side_effect = OSError("open failed")
+        client.close.side_effect = RuntimeError("cleanup failed")
+        with pytest.raises(OSError, match="open failed"):
+            await runtime.init_gateway_redis_from_config(cfg)
+    elif phase == "ping":
+        entered = asyncio.Event()
+
+        async def ping():
+            entered.set()
+            await asyncio.Event().wait()
+
+        client.ping.side_effect = ping
+        task = asyncio.create_task(runtime.init_gateway_redis_from_config(cfg))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            assert runtime.get_gateway_redis_client_if_open() is None
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()
+    else:
+        if phase == "missing":
+            client.open.side_effect = ImportError
+        elif phase == "unreachable":
+            monkeypatch.setattr(runtime, "_MAX_START_PINGS", 1)
+            client.ping.return_value = False
+        elif phase == "personal":
+            monkeypatch.setattr(runtime, "is_enterprise", lambda: False)
+        else:
+            cfg = {}
+        await runtime.init_gateway_redis_from_config(cfg)
+    if phase in {"standalone", "personal"}:
+        client.open.assert_not_awaited()
+        client.close.assert_not_awaited()
+    else:
+        client.close.assert_awaited_once_with()
+    assert runtime.get_gateway_redis_client_if_open() is None
+    assert runtime._health_task is None
+
+
+async def test_redis_health_cannot_publish_a_late_ping_after_shutdown(redis_runtime, monkeypatch):
+    runtime, client = redis_runtime
+    ticks = asyncio.Queue()
+    waiting = asyncio.Event()
+    probing = asyncio.Event()
+
+    async def sleep(_delay):
+        waiting.set()
+        await ticks.get()
+
+    async def late_ping():
+        probing.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return False
+
+    monkeypatch.setattr(runtime, "asyncio", SimpleNamespace(
+        sleep=sleep, create_task=asyncio.create_task, CancelledError=asyncio.CancelledError, Event=asyncio.Event,
+    ))
+    await runtime.init_gateway_redis_from_config({"gateway": {"deployment_mode": "active-standby"}})
+    await asyncio.wait_for(waiting.wait(), 2)
+    for ok, degraded in [(False, False), (False, False), (False, True), (True, False)]:
+        client.ping.return_value = ok
+        waiting.clear()
+        ticks.put_nowait(None)
+        await asyncio.wait_for(waiting.wait(), 2)
+        assert runtime.is_redis_degraded() is degraded
+        assert runtime.get_gateway_redis_client() is (None if degraded else client)
+        assert runtime.get_gateway_redis_client_if_open() is client
+
+    client.ping.side_effect = late_ping
+    ticks.put_nowait(None)
+    await asyncio.wait_for(probing.wait(), 2)
+    await asyncio.wait_for(runtime.shutdown_gateway_redis(), 2)
+    assert runtime._consecutive_ping_failures == 0
+    assert runtime.get_gateway_redis_client_if_open() is None
+    client.close.assert_awaited_once_with()
+
+
+@pytest.mark.parametrize("phase", ["storage", "health", "stop", "no_storage", "replaced", "close_error", "stop_error"])
+async def test_service_graph_owns_only_its_redis_runtime(monkeypatch, redis_runtime, phase):
+    from agent_gateway.channel_manager import channel_manager
+    from agent_gateway.common import config
+    from agent_gateway.extensions import redis
+    from agent_gateway.storage_assembly import setup
+
+    runtime, client = redis_runtime
+    events = []
+    services, profile, ctx, tasks = _stub_service_assembly(monkeypatch, events, fail_health_start=phase == "health")
+    monkeypatch.setattr(redis, "init_gateway_redis_from_config", runtime.init_gateway_redis_from_config)
+    cfg = {"gateway": {"deployment_mode": "distributed"}}
+    monkeypatch.setattr(config, "get_config", lambda: cfg)
+    monkeypatch.setattr(channel_manager, "ChannelManager", Mock(return_value=Mock(stop_dispatch=AsyncMock())))
+    observed = []
+
+    async def start_storage(_cfg):
+        observed.append(runtime._health_task)
+        if phase == "storage":
+            raise OSError("storage failed")
+        return None if phase == "no_storage" else object()
+
+    async def close():
+        events.append("redis.close" if observed[0].done() else "redis.still_running")
+        if phase in {"health", "close_error", "stop_error"}:
+            raise OSError("close failed")
+
+    async def teardown(_storage):
+        events.append("storage.teardown" if runtime.get_gateway_redis_client_if_open() is client else "storage.detached")
+
+    monkeypatch.setattr(setup, "start_gateway_storage", start_storage)
+    monkeypatch.setattr(setup, "teardown_gateway_storage_repositories", teardown)
+    client.close.side_effect = close
+    if phase in {"storage", "health"}:
+        with pytest.raises(OSError if phase == "storage" else RuntimeError, match=f"{phase} failed"):
+            await services.assemble_services(profile, ctx)
+    else:
+        graph = await services.assemble_services(profile, ctx)
+        assert runtime.get_gateway_redis_client() is client
+        if phase == "replaced":
+            replacement = SimpleNamespace(open=AsyncMock(), ping=AsyncMock(return_value=True), close=AsyncMock())
+            monkeypatch.setattr(runtime, "_load_gateway_redis_client_class", lambda: lambda cfg: replacement)
+            await runtime.init_gateway_redis_from_config(cfg)
+        else:
+            monkeypatch.setattr(runtime, "_redis_degraded", True)
+        if phase == "stop_error":
+            graph.client.disconnect.side_effect = RuntimeError("disconnect failed")
+            try:
+                with pytest.raises(RuntimeError, match="disconnect failed"):
+                    await graph.stop()
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        else:
+            await graph.stop()
+        assert all(task.done() for task in tasks)
+    client.close.assert_awaited_once_with()
+    assert observed[0].done()
+    if phase == "replaced":
+        assert runtime.get_gateway_redis_client() is replacement
+        replacement.close.assert_not_awaited()
+        return
+    assert events[-1] == "redis.close"
+    assert ("storage.teardown" in events) is (phase not in {"storage", "no_storage", "stop_error"})
+    assert runtime.get_gateway_redis_client_if_open() is None
+    assert runtime._health_task is None
+    await runtime.shutdown_gateway_redis()
+    client.close.assert_awaited_once_with()
+
+
 async def test_service_assembly_rolls_back_resources_when_health_start_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
