@@ -140,6 +140,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [B_20261230_1727_peer-commit-dependencies](peer/B_20261230_1727_peer-commit-dependencies.md) | B | Peer 拆分提交缺失延迟导入依赖的修复与回归 | simonkorl28 | 无独立 D：修正现有特性的提交依赖边界并补充回归，完整版本的公开契约和生产实现保持不变。 |
 | [B_20261230_1806_pr1511-peer-foundation](peer/B_20261230_1806_pr1511-peer-foundation.md) | B | PR 1511 Peer 基础连接生命周期与信任回归修复 | simonkorl28 | 无独立 D：按现有 Peer SDK 契约修复检视确认的边界问题并补充回归，无独立新设计。 |
 
 <a id="module-extensions-agentos"></a>
@@ -184,6 +185,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [B_20261230_1727_peer-commit-dependencies](peer/B_20261230_1727_peer-commit-dependencies.md) | B | Peer 拆分提交缺失延迟导入依赖的修复与回归 | simonkorl28 | 无独立 D：修正现有特性的提交依赖边界并补充回归，完整版本的公开契约和生产实现保持不变。 |
 | [B_20261230_1806_pr1511-peer-foundation](peer/B_20261230_1806_pr1511-peer-foundation.md) | B | PR 1511 Peer 基础连接生命周期与信任回归修复 | simonkorl28 | 无独立 D：按现有 Peer SDK 契约修复检视确认的边界问题并补充回归，无独立新设计。 |
 
 <a id="module-routing"></a>
