@@ -230,6 +230,7 @@ generated: true
 | [F_20261228_2321_web-config-finite-numbers](F_20261228_2321_web-config-finite-numbers.md) | F | Web 探活与微信配置共用有限数解析 | mingo007 | 无独立 D：Web 模块内落实既有数值输入和 BAD_REQUEST 约定，不改各字段范围和配置格式。 |
 | [F_20261229_2309_web-cron-live-response](F_20261229_2309_web-cron-live-response.md) | F | Web Cron 通知与会话直播共用响应级订阅 | mingo007 | [D-20261229-2304-web-cron-live-response](../designs/active/D-20261229-2304-web-cron-live-response/design.md) |
 | [F_20261230_0946_web-outbound-send-sync](F_20261230_0946_web-outbound-send-sync.md) | F | 快慢连接隔离测试按首帧写入完成同步 | mingo007 | 无独立 D：只修正测试替身的同步点，不变更出站流控实现或对外约定。 |
+| [F_20261230_1002_web-registration-lifetime](F_20261230_1002_web-registration-lifetime.md) | F | Web 主连接从注册成功起统一收尾 | mingo007 | [D-20261230-0956-web-registration-lifetime](../designs/active/D-20261230-0956-web-registration-lifetime/design.md) |
 | [F_20261230_1110_workspace-error-isolation](F_20261230_1110_workspace-error-isolation.md) | F | Web 工作区异常匹配复用本地能力探测 | mingo007 | 无独立 D：限定既有个人版宿主探测的使用范围，不改变本地或转发路径选择、请求格式与错误契约。 |
 
 <a id="module-common"></a>

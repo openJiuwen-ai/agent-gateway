@@ -113,6 +113,7 @@ generated: true
 |---|---|---|---|---|---|
 | [D-20261218-1209-ag-ui-shared-thread-store](active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | in-development | Yukuan Jia | storage | 2026-12-22 |
 | [D-20261229-2304-web-cron-live-response](active/D-20261229-2304-web-cron-live-response/design.md) | Web Cron 直播响应持有订阅设计方案 | in-development | mingo007 | channel | 2026-12-29 |
+| [D-20261230-0956-web-registration-lifetime](active/D-20261230-0956-web-registration-lifetime/design.md) | Web 主连接注册与退出配对设计方案 | in-development | mingo007 | channel | 2026-12-30 |
 
 <a id="module-common"></a>
 
