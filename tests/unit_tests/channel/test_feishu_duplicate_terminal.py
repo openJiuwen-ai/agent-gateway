@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -176,3 +177,70 @@ async def test_late_busy_of_previous_round_does_not_reopen_current_terminal(monk
 
     # 当前轮的重复终态仍然被吞。
     assert await _dispatch(channel, _terminal(rid="round-2")) is True
+
+
+async def test_write_failure_exits_streaming_without_claiming_terminal_success():
+    channel = _channel()
+    client = channel._cardkit_client = AsyncMock()
+    client.create_card.return_value = "card"
+    channel._create_and_send_message = AsyncMock()
+    key = "req-1\0oc_chat\0chat_id"
+    assert await _dispatch(channel, _busy())
+    client.update_content.side_effect = CardKitError("write")
+    channel._cardkit_sessions[key].replace("partial")
+    assert not await _dispatch(channel, _terminal())
+    client.close_card.assert_awaited_once_with("card", "", 2)
+    assert not channel._status_terminals.contains(key)
+    assert key not in channel._cardkit_sessions
+    assert key not in channel._cardkit_buffers
+
+
+async def test_stop_joins_the_card_after_its_delivery_waiter_was_cancelled():
+    channel = _channel()
+    client = channel._cardkit_client = AsyncMock()
+    client.create_card.return_value = "card"
+    channel._create_and_send_message = AsyncMock()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def close(*args):
+        entered.set()
+        await release.wait()
+
+    client.close_card.side_effect = close
+    key = "req-1\0oc_chat\0chat_id"
+    assert await _dispatch(channel, _busy())
+    sender = asyncio.create_task(_dispatch(channel, _terminal()))
+    await asyncio.wait_for(entered.wait(), 2)
+    sender.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(sender, 2)
+    assert key not in channel._cardkit_sessions
+    assert not channel._status_terminals.contains(key)
+    stopping = asyncio.create_task(channel.stop())
+    try:
+        await asyncio.sleep(0)
+        assert not stopping.done()
+    finally:
+        release.set()
+        await asyncio.wait_for(stopping, 2)
+    client.close_card.assert_awaited_once_with("card", "", 1)
+    assert not channel._cardkit_finalizers
+
+
+async def test_old_finalizer_cannot_retire_a_replacement_session():
+    channel = _channel()
+    key = "req-1\0oc_chat\0chat_id"
+    previous, replacement = AsyncMock(), AsyncMock()
+    channel._cardkit_sessions[key] = previous
+
+    async def replace(_text):
+        channel._cardkit_sessions[key] = replacement
+        channel._cardkit_buffers[key] = "new"
+
+    previous.finalize.side_effect = replace
+    assert await _dispatch(channel, _terminal())
+    assert channel._cardkit_sessions[key] is replacement
+    assert channel._cardkit_buffers[key] == "new"
+    assert not channel._status_terminals.contains(key)
+    assert await _dispatch(channel, _terminal())
+    replacement.finalize.assert_awaited_once()
