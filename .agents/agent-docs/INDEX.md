@@ -185,11 +185,15 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [D-20261230-1357-dingtalk-upload-io](designs/active/D-20261230-1357-dingtalk-upload-io/design.md) | D | 钉钉上传的本地文件准备与请求调度设计方案 | mingo007 | — |
+| [D-20261230-1406-dingtalk-callback-retirement](designs/active/D-20261230-1406-dingtalk-callback-retirement/design.md) | D | 钉钉 SDK 回调停机准入设计方案 | mingo007 | — |
 | [F_20261225_1328_dingtalk-stop-task-drain](features/F_20261225_1328_dingtalk-stop-task-drain.md) | F | 钉钉停机等待后台任务结束 | mingo007 | 无独立 D：单个 channel 调整既有后台任务集合的停机等待顺序，不改变任务契约或跨模块设计，因此无需独立设计。 |
 | [F_20261230_1400_dingtalk-upload-io](features/F_20261230_1400_dingtalk-upload-io.md) | F | 钉钉上传的本地文件准备移出事件循环 | mingo007 | [D-20261230-1357-dingtalk-upload-io](designs/active/D-20261230-1357-dingtalk-upload-io/design.md) |
+| [F_20261230_1409_dingtalk-callback-retirement](features/F_20261230_1409_dingtalk-callback-retirement.md) | F | 钉钉注册停用后拒绝迟到的 SDK 回调 | mingo007 | [D-20261230-1406-dingtalk-callback-retirement](designs/active/D-20261230-1406-dingtalk-callback-retirement/design.md) |
 | [B_20261219_1541_dingtalk-file-delivery](bugfix/channel_manager/B_20261219_1541_dingtalk-file-delivery.md) | B | 钉钉兜底文件复用原消息的投递上下文 | mingo007 | 无独立 D：在钉钉渠道内部恢复已有的兜底发送流程，沿用原有文件消息协议和上传开关。 |
 | [B_20261230_1400_dingtalk-upload-io](bugfix/channel_manager/B_20261230_1400_dingtalk-upload-io.md) | B | 钉钉文件上传阻塞事件循环并在等待 HTTP 时持有媒体文件 | mingo007 | [D-20261230-1357-dingtalk-upload-io](designs/active/D-20261230-1357-dingtalk-upload-io/design.md) |
+| [B_20261230_1409_dingtalk-callback-retirement](bugfix/channel_manager/B_20261230_1409_dingtalk-callback-retirement.md) | B | 钉钉任务排空后旧 SDK 处理器仍能发起宿主投递 | mingo007 | [D-20261230-1406-dingtalk-callback-retirement](designs/active/D-20261230-1406-dingtalk-callback-retirement/design.md) |
 | [S_04_dingtalk-upload-io](specs/channel_manager/S_04_dingtalk-upload-io.md) | S | 钉钉上传文件准备规约 | mingo007 | — |
+| [S_05_dingtalk-callback-retirement](specs/channel_manager/S_05_dingtalk-callback-retirement.md) | S | 钉钉 SDK 回调准入与停机规约 | mingo007 | — |
 
 <a id="module-channel_manager-im_platforms-feishu"></a>
 

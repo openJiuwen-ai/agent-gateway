@@ -8,7 +8,7 @@ import re
 import time
 import uuid
 from collections.abc import Coroutine
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -171,6 +171,14 @@ except ImportError:
     ChatbotMessage = None
 
 
+@dataclass
+class _InboundSession:
+    """One SDK registration, shared by its handlers across transport reconnects."""
+
+    accepting: bool = True
+    messages: MessageDeduplicator = field(default_factory=MessageDeduplicator)
+
+
 class DingTalkHandler(CallbackHandler):
     """
     钉钉Stream SDK标准回调处理器。
@@ -180,6 +188,7 @@ class DingTalkHandler(CallbackHandler):
     def __init__(self, channel: "DingTalkChannel"):
         super().__init__()
         self.channel = channel
+        self._session = channel._inbound_session
 
     def _extract_text_content(self, chatbot_msg: ChatbotMessage, raw_data: dict) -> str:
         """从消息对象中提取文本内容"""
@@ -204,6 +213,8 @@ class DingTalkHandler(CallbackHandler):
 
     async def process(self, message: CallbackMessage):
         """处理传入的流消息"""
+        if not self._session.accepting:
+            return AckMessage.STATUS_SYSTEM_EXCEPTION, "channel stopped"
         try:
             if self.channel.config.agent_id:
                 # Claim JM before ordinary downloads, config writes or personal routing.
@@ -224,7 +235,7 @@ class DingTalkHandler(CallbackHandler):
             message_id = str(
                 getattr(chatbot_msg, "message_id", "") or raw_data.get("msgId", "")
             )
-            if message_id and self.channel._message_deduplicator.is_duplicate(message_id):
+            if message_id and self._session.messages.is_duplicate(message_id):
                 logger.info("[DingTalk] duplicate message ignored msg_id=%s", message_id)
                 return AckMessage.STATUS_OK, "OK"
 
@@ -259,6 +270,9 @@ class DingTalkHandler(CallbackHandler):
                 content = f"[不支持的消息类型: {msg_type}]"
                 logger.warning(f"收到不支持的消息类型: {msg_type}")
 
+            # The SDK owns this callback and may finish a download after stop().
+            if not self._session.accepting:
+                return AckMessage.STATUS_SYSTEM_EXCEPTION, "channel stopped"
             if not content and not files:
                 logger.warning(f"收到空消息: {msg_type}")
                 return AckMessage.STATUS_OK, "OK"
@@ -282,6 +296,8 @@ class DingTalkHandler(CallbackHandler):
             return AckMessage.STATUS_OK, "OK"
 
         except AttachmentPersistError:
+            if not self._session.accepting:
+                return AckMessage.STATUS_SYSTEM_EXCEPTION, "channel stopped"
             # 决策 D6：目标 AgentServer 不可达，附件落盘失败。不做「附件暂缺」
             # 降级，整条消息按可重试错误失败，回发提示。
             logger.warning(
@@ -293,6 +309,8 @@ class DingTalkHandler(CallbackHandler):
             return AckMessage.STATUS_OK, "OK"
 
         except Exception as e:
+            if not self._session.accepting:
+                return AckMessage.STATUS_SYSTEM_EXCEPTION, "channel stopped"
             logger.error(f"处理钉钉消息时出错: {e}")
             # 返回OK以避免钉钉服务器重试循环
             return AckMessage.STATUS_OK, "Error"
@@ -304,6 +322,7 @@ class DingTalkGroupEventHandler(EventHandler):
     def __init__(self, channel):
         super().__init__()
         self.channel = channel
+        self._session = channel._inbound_session
 
     async def process(self, message):
         from agent_gateway.channel_manager.im_platforms.dingtalk.group_events import GROUP_EVENT_TYPES, DingTalkGroupEvent
@@ -318,6 +337,8 @@ class DingTalkGroupEventHandler(EventHandler):
         if kind not in GROUP_EVENT_TYPES or not self.channel.config.agent_id:
             logger.debug("[DingTalk] ignore stream event: kind=%s event_id=%s app_id=%s", kind, event_id, app_id)
             return AckMessage.STATUS_OK, "ignored"
+        if not self._session.accepting:
+            return AckMessage.STATUS_SYSTEM_EXCEPTION, "channel stopped"
         try:
             event = DingTalkGroupEvent.from_stream(
                 raw, app_id=self.channel.persistent_app_id, agent_id=self.channel.config.agent_id, headers=headers,
@@ -364,7 +385,7 @@ class DingTalkChannel(BaseChannel):
         self._background_tasks: set[asyncio.Task] = set()
 
         self._message_callback: Callable[[Message], None] | None = None
-        self._message_deduplicator = MessageDeduplicator()
+        self._inbound_session = _InboundSession()
         self._persistent_inbound_callback = None
         self._token_retry_at = 0.0
         self._stream_task: asyncio.Task | None = None  # 用于跟踪 SDK start() 任务
@@ -405,6 +426,8 @@ class DingTalkChannel(BaseChannel):
         """Schedule the claimed JM path; failures can never enter personal mode."""
         from agent_gateway.channel_manager.persistent_events import DingTalkInboundEvent
 
+        if not self._inbound_session.accepting:
+            return
         try:
             event = DingTalkInboundEvent.from_callback(
                 raw_data, app_id=self.persistent_app_id, agent_id=self.config.agent_id,
@@ -713,6 +736,8 @@ class DingTalkChannel(BaseChannel):
         self._client = DingTalkStreamClient(credential)
 
         # 注册标准处理器
+        self._inbound_session.accepting = False
+        self._inbound_session = _InboundSession()
         handler = DingTalkHandler(self)
         self._client.register_callback_handler(ChatbotMessage.TOPIC, handler)
         if self.config.agent_id:
@@ -765,6 +790,7 @@ class DingTalkChannel(BaseChannel):
 
     async def stop(self) -> None:
         """停止钉钉机器人"""
+        self._inbound_session.accepting = False
         self._running = False
 
         # 取消 SDK start() 任务
@@ -780,31 +806,16 @@ class DingTalkChannel(BaseChannel):
                 logger.warning(f"等待钉钉 Stream 任务取消时出错: {e}")
         self._stream_task = None
 
-        # Drain owned callbacks before their HTTP and SDK dependencies disappear.
-        # Callbacks can still be scheduled while earlier ones unwind, so keep
-        # cancelling until nothing is left or the shared cancel budget is spent.
-        deadline = time.monotonic() + _STOP_CANCEL_TIMEOUT_SECONDS
-        while True:
-            pending_tasks = tuple(self._background_tasks)
-            if not pending_tasks:
-                break
+        # Admission is closed, so one snapshot covers all owned callbacks.
+        pending_tasks = tuple(self._background_tasks)
+        if pending_tasks:
             for task in pending_tasks:
                 task.cancel()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            _done, still_pending = await asyncio.wait(pending_tasks, timeout=remaining)
+            _, still_pending = await asyncio.wait(pending_tasks, timeout=_STOP_CANCEL_TIMEOUT_SECONDS)
             if still_pending:
-                break
-
-        # Late arrivals and callbacks that ignore cancellation must not keep
-        # running against the dependencies closed below.
-        leftover_tasks = tuple(self._background_tasks)
-        for task in leftover_tasks:
-            task.cancel()
-        unfinished = sum(1 for task in leftover_tasks if not task.done())
-        if unfinished:
-            logger.warning("等待钉钉后台任务取消超时，残留 %d 个任务", unfinished)
+                for task in still_pending:
+                    task.cancel()
+                logger.warning("等待钉钉后台任务取消超时，残留 %d 个任务", len(still_pending))
         self._background_tasks.clear()
 
         # 关闭 WebSocket 连接

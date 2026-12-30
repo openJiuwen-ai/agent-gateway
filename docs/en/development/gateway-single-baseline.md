@@ -150,6 +150,13 @@ to the same channel, including snapshots committed during startup or retry.
 Revisions count write attempts and never decrease. Rollback covers in-memory
 configuration only; it cannot undo channel starts, stops or persistent writes.
 
+DingTalk closes callback admission for the current SDK registration before
+cancelling owned message tasks and closing dependencies. Retired handlers return
+a system error for messages, late attachment results and subscribed group events
+without starting new host work. Group events already sent to the host retain
+their original acknowledgement rules. Ordinary message deduplication survives
+transport reconnects but does not span SDK registrations.
+
 The single-process host creates one `application/single.py::AgentPrewarmSync` per run.
 Initial configuration, channel changes and local configuration reloads share a debounce
 task. A separate task syncs every 60 seconds. Before sending, the synchronizer checks

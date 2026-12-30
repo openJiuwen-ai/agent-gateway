@@ -99,6 +99,7 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261230-1357-dingtalk-upload-io](active/D-20261230-1357-dingtalk-upload-io/design.md) | 钉钉上传的本地文件准备与请求调度设计方案 | in-development | mingo007 | channel | 2026-12-30 |
+| [D-20261230-1406-dingtalk-callback-retirement](active/D-20261230-1406-dingtalk-callback-retirement/design.md) | 钉钉 SDK 回调停机准入设计方案 | in-development | mingo007 | channel | 2026-12-30 |
 
 <a id="module-channel_manager-im_platforms-feishu"></a>
 
