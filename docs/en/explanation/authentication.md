@@ -125,7 +125,9 @@ The WebChannel WebSocket upgrade passes two optional gates (`channel_manager/web
 
 ### SSH channel (ephemeral keys)
 
-After connecting via Web / TUI, a user can switch to the SSH channel (`channel_manager/protocol/ssh/`). On switch, Gateway issues a **short-lived ephemeral key** (`extensions/auth/ssh_key_issuer.py`; ssh-ed25519 by default, TTL 300 seconds) and registers the public-key fingerprint together with the user identity in an in-memory registry (`ssh_key_registry.py`, lazily expired). The SSH server disables password auth and accepts public keys only: the fingerprint must be registered and the username must match; the connection identity **comes only from the registry hit**, never from the client-declared username. Configured under `channels.ssh.auth` (`enabled` defaults to `false`).
+The AgentOS Gateway template (`config.agentos.yaml`) disables SSH by default. Setting `listen_host` or `listen_port` alone does not start a listener. To use SSH, set `channels.ssh.enabled` to the boolean `true` and keep `channels.ssh.auth.enabled` set to `true` for public-key authentication. If an upgrade retains an existing configuration, check the active file. Use the YAML boolean `false` to disable the listener. Gateway treats the quoted string `"false"` as enabled.
+
+With SSH and public-key authentication enabled, users can switch from Web or TUI to SSH (`channel_manager/protocol/ssh/`). Gateway issues a short-lived key (`extensions/auth/ssh_key_issuer.py`, ssh-ed25519 with a 300-second TTL by default) and stores its fingerprint and the user identity in the in-memory registry (`ssh_key_registry.py`, with lazy expiration). The SSH server disables password authentication and accepts only registered public keys with a matching username. The registry alone determines the connection identity.
 
 ### Web proxy channel
 
@@ -202,7 +204,8 @@ To diagnose binding failures, search the Gateway logs for `mTLS link rejected`. 
 | `JIUWENSWARM_GATEWAY_INTERNAL_TOKEN` | Gateway → AgentServer internal shared-secret header | unset |
 | `JIUWEN_SECRET_MASTER_KEY` | Enterprise SecretStore AES master key | `~/.jiuwenswarm/config/.master_key` |
 | `channels.<platform>.allow_from` | IM sender allowlist (`config.yaml`) | empty = allow everyone |
-| `channels.ssh.auth.*` | SSH channel auth switch and ephemeral-key parameters (TTL defaults to 300 seconds) | `enabled: false` |
+| `channels.ssh.enabled` | Start the SSH listener | `false` |
+| `channels.ssh.auth.*` | Public-key authentication and ephemeral keys (default TTL of 300 seconds) | `enabled: true` in the templates, `false` if omitted |
 
 See [CLI and environment](../reference/cli-and-environment.md) for the full command-line and runtime-directory reference.
 

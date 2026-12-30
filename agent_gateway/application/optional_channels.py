@@ -397,7 +397,7 @@ async def _create_ssh(section):
     from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
     from agent_gateway.channel_manager.protocol.ssh.ssh_connect import SshChannel, SshChannelConfig
     from agent_gateway.extensions.auth.ssh_key_registry import KeyRegistry
-    config = SshChannelConfig.from_dict({**section, "enabled": True})
+    config = SshChannelConfig.from_dict(section)
     logger.info(
         "[App] SshChannel registered from config.yaml.channels.ssh "
         "(listen %s:%s -> MessageHandler; southbound via agent client; auth=%s)",
@@ -1055,9 +1055,9 @@ class OptionalChannels:
         if not isinstance(section, dict):
             logger.info("[App] channels.ssh missing or invalid, SshChannel disabled")
             return {}
-        enabled, reason = _is_channel_enabled(section, ["listen_port"])
-        if not enabled:
-            logger.info("[App] channels.ssh.%s, SshChannel disabled", reason)
+        # A deployment-provided listen port does not opt in to SSH.
+        if not section.get("enabled", False):
+            logger.info("[App] channels.ssh.enabled is off or missing, SshChannel disabled")
             return {}
         client_type = self._deployment_profile.agent_client_type
         if not self._deployment_profile.is_router_client:
