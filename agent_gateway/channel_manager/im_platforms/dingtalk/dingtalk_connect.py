@@ -1197,6 +1197,7 @@ class DingTalkChannel(BaseChannel):
 
         request_id = msg.id or ""
         token = None
+        first_notification_error: Exception | None = None
         for file_path in paths:
             if not file_path or not os.path.isfile(file_path):
                 logger.warning("钉钉文件发送: 文件不存在，跳过: %s", file_path)
@@ -1267,24 +1268,32 @@ class DingTalkChannel(BaseChannel):
 
             except Exception as e:
                 logger.error(f"钉钉文件发送失败: {file_name} - {e}")
-                # 发送失败时通知用户
-                await self._send_file_notification(
-                    DingTalkFileNotificationRequest(
-                        token=token,
-                        chat_id=chat_id,
-                        conversation_type=conversation_type,
-                        open_conversation_id=open_conversation_id,
-                        file_path=file_path,
-                        file_name=file_name,
-                        error_msg=str(e),
-                    )
+                notification = DingTalkFileNotificationRequest(
+                    token=token,
+                    chat_id=chat_id,
+                    conversation_type=conversation_type,
+                    open_conversation_id=open_conversation_id,
+                    file_path=file_path,
+                    file_name=file_name,
+                    error_msg=str(e),
                 )
+                try:
+                    await self._send_file_notification(notification)
+                except Exception as error:
+                    # 通知失败不应阻断后续文件，但调用方仍需知道本批投递失败。
+                    if first_notification_error is None:
+                        first_notification_error = error
+                    else:
+                        logger.warning("钉钉文件失败通知再次发送失败: %s", type(error).__name__)
 
         # 清理过期的发送记录
         if len(self._sent_file_paths_by_req) > 100:
             keys_to_remove = list(self._sent_file_paths_by_req.keys())[:50]
             for key in keys_to_remove:
                 del self._sent_file_paths_by_req[key]
+
+        if first_notification_error is not None:
+            raise first_notification_error
 
     async def _send_image(self, request: DingTalkImageSendRequest) -> None:
         """发送图片消息"""

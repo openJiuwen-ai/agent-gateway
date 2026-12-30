@@ -65,6 +65,8 @@ channels:
 | `wechat` | `base_url`, `bot_token`, `ilink_bot_id`, `ilink_user_id`, `allow_from`, `auto_login` |
 | `whatsapp` | `bridge_ws_url`, `allow_from`, `default_jid`, `enable_streaming`, `auto_start_bridge` |
 
+When a DingTalk bot sends multiple attachments directly, a failed file and a failed error notification do not stop the remaining attempts. Gateway reports the notification error at the end of the batch. Check which files arrived in the chat before retrying to avoid duplicates.
+
 ## Platform credentials
 
 App creation, permission requests, and credential acquisition differ per platform and are maintained in the external platform documentation:
