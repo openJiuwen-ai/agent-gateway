@@ -41,3 +41,22 @@ Windows 上的文件测试原先用宿主路径模拟 POSIX 路径，基线上�
 启动测试还在基线和改动后复现了虚拟环境启动器 PID 与实际持锁进程 PID 不同的问题。使用同一 Python 3.11.9 解释器直接启动并加载工作树虚拟环境的依赖后，这组测试全部通过。未修改进程锁代码或断言。
 
 验证覆盖本地装配、模拟 ADX 控制端和本地网络交互。未接入真实一体机，未运行全仓测试。
+
+## 2026-12-30：Windows 非递归建目录测试的 shell 定位
+
+Refs #121。沿用上面的 POSIX 文件系统测试，只修订 `test_adx_control_files.py` 的测试工具定位。
+基线 `2616fd3d5` 在本机 Windows 的 `PATH` 只有 Git 的 `cmd`、没有 `bin` 时，Python 3.11.18 和 3.14.0
+都在 `sh -c pwd` 报 `WinError 2`，尚未执行 `mkdir_container_dir`。此前[渠道绑定回归](F_20261225_1045_managed-router-channel-boundary.md)
+临时补过 `PATH`，不要求开发机为单条用例修改全局配置。
+
+Windows 优先使用 `PATH` 中的 `sh.exe`，否则从已定位的 `cmd/git.exe` 查找同一安装的 `bin/sh.exe`。
+取临时目录和执行 ADX 命令复用同一可执行文件。缺少工具时明确失败，不跳过或模拟命令结果。
+POSIX 仍使用 `sh`。生产实现、目录契约和依赖不变。
+
+基线加本次测试差异，执行 `python -m pytest --no-cov -q -o log_cli=false`：
+
+- 默认 Windows 环境，3.11 的 ADX 文件、渠道运行时绑定及同步用例 55 通过；3.14 的 ADX 文件用例 36 通过。
+  真实执行缺父目录、含引号路径、重复建目录和普通文件冲突场景，检查实际文件结果。
+- 3.14 将 Git 的 `bin` 加入测试进程 `PATH`，临时根目录含空格，原失败用例通过。
+  3.11 独立验证两种寻址路径和空 `PATH` 的显式失败。
+- 本地未验证 POSIX 或真实 ADX 集群。若 Git 安装布局或 POSIX 命令变化，重跑该文件。
