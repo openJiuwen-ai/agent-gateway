@@ -21,8 +21,8 @@ files:
 | 类型 | spec |
 | 编号 / slug | S_01 / processing-status-dedup |
 | 关联模块 | `message_handler`（主责）、`common`（原语）、`channel_manager`（消费方） |
-| 最近一次修订日期 | 2026-12-22 |
-| 关联 feature | — |
+| 最近一次修订日期 | 2026-12-30 |
+| 关联 feature | [飞书卡片收尾](../../features/F_20261230_1148_feishu-card-finalization.md)（§4.4） |
 | 设计依据 | [D-20261217-0115-processing-status-dedup](../../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 
 本规约定义网关出站口对版本化状态帧的去重契约：哪些帧参与、按什么主键比较、什么时候推进水位、以及重复帧的处置。适用于全部下行路径（流式 chunk、server_push、cron nowait、自产状态帧）。
@@ -49,7 +49,7 @@ files:
 | 状态帧 revision 水位 | `(事件类型, session_id, 投递作用域)` → 已发布的最高 revision；进程内存 | `MessageHandler._status_frame_watermark`（`RevisionWatermark`，容量 1024，LRU 淘汰） | 放行带合法 revision 的状态帧时推进；`stop_forwarding()` 清空 |
 | 权威终态登记 | `(session_id, request_id, 投递作用域)` → 已入队；进程内存 | `MessageHandler._status_terminal_requests`（`MessageDeduplicator`，容量 1000，FIFO 淘汰） | 放行权威终态时写入；同 key 的有效忙态放行时 `forget()`；`stop_forwarding()` 清空；不按 request 结束清理 |
 | push 终态标记 | `request_id` 集合，该流的权威终态已由 server_push 路径发布 | `MessageHandler._push_terminal_streams`（`set[str]`） | `_note_push_processing_terminal()` 写入（仅 `is_complete is True` 且非 `awaiting_user_input`）；`_pop_stream_tracking()` 与 `stop_forwarding()` 清除 |
-| 飞书终态标记 | `(msg.id, receive_id, id_type[, rid])` → 该投递目标该轮的终态已成功渲染 | `FeishuChannel._status_terminals`（`MessageDeduplicator`） | finalize 成功返回 True 时 `remember()`；该轮重新变忙并**成功打开新卡片会话**时 `forget()`；`stop()` 清空 |
+| 飞书终态标记 | `(msg.id, receive_id, id_type[, rid])` → 该投递目标该轮的终态已成功渲染 | `FeishuChannel._status_terminals`（`MessageDeduplicator`） | 按 §4.4 确认成功后 `remember()`；该轮重新变忙并**成功打开新卡片会话**时 `forget()`；`stop()` 清空 |
 
 四者都是进程内投影，**不是** 上游 `projection.revision` 的权威来源，重启后同时失效。
 
@@ -109,7 +109,7 @@ files:
 - **入口与形态：** `FeishuChannel._handle_cardkit_streaming_event()` 的 `chat.processing_status` 分支。
 - **主键：** 基础为 `f"{msg.id}\0{receive_id}\0{id_type}"`（与 CardKit 会话 key 同构）；payload 带轮次 `rid` 时追加 `\0<rid>`。
 - **重复终态：** 已登记则直接返回 `True`，不回落 `"[状态] 已完成"`、不发送消息。
-- **登记时机：** 只在 `_finalize_cardkit_session()` 返回 True（卡片确实已 finalize）后 `remember()`；`session is None` 或 `CardKitError` 返回 False 时不写标记，后续重试仍可 finalize。
+- **登记时机：** 只在 `_finalize_cardkit_session()` 返回 True 且同键没有新卡片会话时 `remember()`。旧卡片的迟到收尾不得删除新会话或替它登记成功。无会话、写入或关闭失败、投递等待被取消时不登记；失败后即使退出了流式状态，也不代表正文渲染成功。
 - **撤销：** 仅当 `is_processing is True` 且 `_start_cardkit_session()` 成功（同一 request 确实重新变忙并打开了新卡片会话）时 `forget()` 该轮标记。同轮迟到的 true、或上一轮不同 `rid` 的 true 都不会撤销当前轮的已渲染标记。
 - 不建第二套 revision 水位：网关与渠道同进程、同时失效，不构成故障域隔离；真正的第三道防线是上游 `after_revision` 回放游标。
 
@@ -120,7 +120,7 @@ files:
 | revision 水位 | 首个带合法 revision 的状态帧 | 每次放行且 revision 合法 | 容量 LRU 淘汰；`stop_forwarding()` 清空 |
 | 权威终态登记 | 首个放行的权威终态 | 同上；同 key 的有效忙态放行时撤销 | 容量 FIFO 淘汰；`stop_forwarding()` 清空；不按 request 结束清理（迟到的重复终态仍应被挡） |
 | push 终态标记 | server_push 发布流权威终态 | 同一 rid 重复写入无变化 | `_pop_stream_tracking(rid)`；`stop_forwarding()` |
-| 飞书终态标记 | 终态 finalize 成功 | 该轮重新变忙并成功打开新会话时撤销 | 容量 FIFO 淘汰；`stop()` 清空 |
+| 飞书终态标记 | 满足 §4.4 登记条件 | 该轮重新变忙并成功打开新会话时撤销 | 容量 FIFO 淘汰；`stop()` 清空 |
 
 两张表都在 `MessageHandler.__init__` 里创建。判定路径不做事先的存在性兜底——用 `object.__new__` 绕过 `__init__` 的测试必须自行建表，缺表即失败。
 
