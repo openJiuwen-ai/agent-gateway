@@ -52,10 +52,10 @@ See the [E2A protocol reference](../reference/e2a-protocol.md) for field definit
 
 ## Startup sequence
 
-1. Parse `--dotenv` / environment variables and prepare the workspace (the first start initializes default skills, config, and so on).
-2. Read `config.yaml` and parse `channels` and `health_check`.
-3. Connect to the AgentServer over WebSocket (retry according to `AGENT_CONNECT_RETRY`).
-4. Acquire the workspace singleton lock `.gateway.lock` to prevent multiple gateways on one workspace.
+1. Parse `--dotenv` and environment variables and prepare the workspace and default config as needed.
+2. Read `config-gateway.yaml` and parse `channels` and `health_check`.
+3. Acquire the workspace lock. In managed HarmonyOS deployments the launcher enforces single-instance execution and Gateway only records process metadata.
+4. Connect to the AgentServer over WebSocket (retry according to `AGENT_CONNECT_RETRY`).
 5. Start the cron scheduler, heartbeat and health checks, WebChannel, and the TUI route.
 6. Lazily load IM channels and their dependencies for entries present under `channels`.
 
@@ -115,7 +115,7 @@ instance ID, agent type and status. The query never creates or wakes an instance
 - **One downstream connection + request-id multiplexing**: all clients share one AgentServer WebSocket instead of opening a downstream connection per client; responses and stream chunks are demultiplexed by request id.
 - **Lazy channel loading**: only channels present under `channels` are initialized; unconfigured channels pull in no dependencies and hold no connections.
 - **Routing state lives in the gateway**: on reconnect or channel switch, the gateway preserves session, project, work mode, and channel bindings.
-- **Workspace singleton lock**: held by an OS file lock and released automatically if the process crashes; only one gateway may serve a workspace, which prevents duplicate cron scheduling.
+- **One Gateway per workspace** prevents duplicate cron scheduling. By default the OS releases the file lock when the process exits. A HarmonyOS launcher that sets `JIUWEN_HARMONY_RUNTIME=1` must wait for the old process to exit before starting its replacement.
 - **Security boundary**: WebSocket Origin checks, `user_id` allow-list, explicit stripping of client-forged auth keys, and credentials forwarded only from authenticated channels.
 - **System task protection**: system-owned jobs such as `proactive.tick` cannot be created or edited manually.
 - **Execution neutrality**: the gateway never writes into the user's project directory; IM files are persisted by the AgentServer.

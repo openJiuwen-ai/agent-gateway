@@ -13,18 +13,26 @@ import asyncio
 import base64
 from collections.abc import AsyncIterator
 import json
+from pathlib import Path
+import ssl
+import subprocess
+import sys
 from typing import Any
 
+import grpc
+import grpc.aio
 import httpx
 import pytest
 
 from agent_gateway.common.etcd.client import EtcdError, EtcdJsonClient, prefix_range_end
+from agent_gateway.extensions.agentos.auth_revocation import watch as watch_module
 from agent_gateway.extensions.agentos.auth_revocation.event import DELETION_PREFIX
 from agent_gateway.extensions.agentos.auth_revocation.watch import (
     EtcdRevocationStore,
     EtcdWatchCanceled,
     EtcdWatchClosed,
     EtcdWatchStream,
+    WatchBodyFactory,
     WatchCreated,
     WatchDeleted,
     WatchMessage,
@@ -88,9 +96,9 @@ class FakeGateway:
         if status != 200:  # The gateway explains a refused request in its response body.
             self._outgoing.put_nowait(b'{"error":"etcdserver: permission denied"}')
 
-    async def open(self, url: str, body: AsyncIterator[bytes]) -> "FakeGateway":
+    async def open(self, url: str, body_factory: WatchBodyFactory) -> "FakeGateway":
         self.urls.append(url)
-        self._writer = asyncio.create_task(self._pull_requests(body))
+        self._writer = asyncio.create_task(self._pull_requests(body_factory()))
         return self
 
     async def _pull_requests(self, body: AsyncIterator[bytes]) -> None:
@@ -134,8 +142,8 @@ def _stream(
     start_revision: int = 8,
     endpoints: tuple[str, ...] = ("http://etcd.test:2379",),
 ) -> EtcdWatchStream:
-    async def opener(url: str, body: AsyncIterator[bytes]) -> FakeGateway:
-        return await gateway.open(url, body)
+    async def opener(url: str, body_factory: WatchBodyFactory) -> FakeGateway:
+        return await gateway.open(url, body_factory)
 
     return EtcdWatchStream(endpoints, PREFIX, start_revision=start_revision, opener=opener)
 
@@ -349,10 +357,10 @@ async def test_non_200_status_moves_on_to_the_next_endpoint() -> None:
     gateways = [FakeGateway(status=403), FakeGateway()]
     attempted: list[FakeGateway] = []
 
-    async def opener(url: str, body: AsyncIterator[bytes]) -> FakeGateway:
+    async def opener(url: str, body_factory: WatchBodyFactory) -> FakeGateway:
         gateway = gateways[len(attempted)]
         attempted.append(gateway)
-        return await gateway.open(url, body)
+        return await gateway.open(url, body_factory)
 
     stream = EtcdWatchStream(
         ("http://etcd-1.test:2379", "http://etcd-2.test:2379"), PREFIX, start_revision=1, opener=opener
@@ -374,10 +382,10 @@ async def test_a_non_200_whose_body_cannot_be_read_still_closes_and_moves_on() -
     gateways[0].read_error = RuntimeError("connection reset while reading the error body")
     attempted: list[FakeGateway] = []
 
-    async def opener(url: str, body: AsyncIterator[bytes]) -> FakeGateway:
+    async def opener(url: str, body_factory: WatchBodyFactory) -> FakeGateway:
         gateway = gateways[len(attempted)]
         attempted.append(gateway)
-        return await gateway.open(url, body)
+        return await gateway.open(url, body_factory)
 
     stream = EtcdWatchStream(
         ("http://etcd-1.test:2379", "http://etcd-2.test:2379"), PREFIX, start_revision=1, opener=opener
@@ -394,7 +402,7 @@ async def test_every_endpoint_failing_raises_the_last_failure() -> None:
     failures = [EtcdError("etcd-1 unreachable"), EtcdError("etcd-2 unreachable")]
     attempted: list[str] = []
 
-    async def opener(url: str, body: AsyncIterator[bytes]) -> FakeGateway:
+    async def opener(url: str, body_factory: WatchBodyFactory) -> FakeGateway:
         attempted.append(url)
         raise failures[len(attempted) - 1]
 
@@ -486,3 +494,132 @@ async def test_store_reads_a_snapshot_over_the_prefix_and_opens_a_watch_after_it
     assert snapshot.revision == 7
     assert [kv.key for kv in snapshot.kvs] == [KEY]
     assert request["start_revision"] == "8"
+
+
+async def test_path_prefixed_endpoint_stays_on_http_without_trying_grpc(monkeypatch) -> None:
+    gateway = FakeGateway()
+    grpc_called = False
+
+    async def fail_grpc(*args: Any, **kwargs: Any) -> Any:
+        nonlocal grpc_called
+        grpc_called = True
+        raise AssertionError("path-prefixed endpoint must not try gRPC")
+
+    async def fake_http(url: str, body: AsyncIterator[bytes], **_kwargs: Any) -> FakeGateway:
+        return await gateway.open(url, lambda: body)
+
+    monkeypatch.setattr(watch_module, "open_grpc_watch", fail_grpc)
+    monkeypatch.setattr(watch_module, "open_aiohttp_watch", fake_http)
+
+    async def opener(url: str, body_factory: WatchBodyFactory) -> Any:
+        return await watch_module.open_etcd_watch(
+            url, body_factory, ssl_context=ssl.create_default_context()
+        )
+
+    stream = EtcdWatchStream(
+        ("https://proxy.test/tenant-a",), PREFIX, start_revision=8, opener=opener
+    )
+    async with stream as opened:
+        request = (await gateway.wait_requests(1))[0]["create_request"]
+        assert opened is stream
+
+    assert grpc_called is False
+    assert base64.b64decode(request["key"]) == PREFIX
+    assert gateway.urls == ["https://proxy.test/tenant-a/v3/watch"]
+
+
+async def test_custom_ssl_context_without_grpc_credentials_stays_on_http(monkeypatch) -> None:
+    gateway = FakeGateway()
+    grpc_called = False
+
+    async def fail_grpc(*args: Any, **kwargs: Any) -> Any:
+        nonlocal grpc_called
+        grpc_called = True
+        raise AssertionError("custom SSLContext must not silently use gRPC credentials")
+
+    async def fake_http(url: str, body: AsyncIterator[bytes], **_kwargs: Any) -> FakeGateway:
+        return await gateway.open(url, lambda: body)
+
+    monkeypatch.setattr(watch_module, "open_grpc_watch", fail_grpc)
+    monkeypatch.setattr(watch_module, "open_aiohttp_watch", fake_http)
+
+    async def opener(url: str, body_factory: WatchBodyFactory) -> Any:
+        return await watch_module.open_etcd_watch(
+            url, body_factory, ssl_context=ssl.create_default_context()
+        )
+
+    stream = EtcdWatchStream(
+        ("https://etcd.test:2379",), PREFIX, start_revision=8, opener=opener
+    )
+    async with stream:
+        await gateway.wait_requests(1)
+
+    assert grpc_called is False
+    assert gateway.urls == ["https://etcd.test:2379/v3/watch"]
+
+
+async def test_grpc_failure_after_reading_create_falls_back_with_fresh_http_body(monkeypatch) -> None:
+    seen_create = asyncio.Event()
+
+    async def watch_handler(request_iterator: AsyncIterator[bytes], context: Any) -> AsyncIterator[bytes]:
+        await request_iterator.__anext__()
+        seen_create.set()
+        await context.abort(grpc.StatusCode.UNIMPLEMENTED, "watch disabled")
+        if False:  # pragma: no cover - makes this an async generator
+            yield b""
+
+    server = grpc.aio.server()
+    server.add_generic_rpc_handlers((
+        grpc.method_handlers_generic_handler(
+            "etcdserverpb.Watch",
+            {
+                "Watch": grpc.stream_stream_rpc_method_handler(
+                    watch_handler,
+                    request_deserializer=lambda value: value,
+                    response_serializer=lambda value: value,
+                )
+            },
+        ),
+    ))
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    gateway = FakeGateway()
+
+    async def fake_http(url: str, body: AsyncIterator[bytes], **_kwargs: Any) -> FakeGateway:
+        return await gateway.open(url, lambda: body)
+
+    monkeypatch.setattr(watch_module, "open_aiohttp_watch", fake_http)
+
+    async def opener(url: str, body_factory: WatchBodyFactory) -> Any:
+        return await watch_module.open_etcd_watch(url, body_factory, open_timeout=2.0)
+
+    try:
+        stream = EtcdWatchStream(
+            (f"http://127.0.0.1:{port}",), PREFIX, start_revision=8, opener=opener
+        )
+        async with stream:
+            await asyncio.wait_for(seen_create.wait(), timeout=2.0)
+            stream.request_progress()
+            await gateway.wait_requests(2)
+            assert gateway.requests[0]["create_request"]["start_revision"] == "8"
+            assert gateway.requests[1] == {"progress_request": {}}
+    finally:
+        await server.stop(0)
+
+
+def test_importing_revocation_package_does_not_load_grpc() -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    code = (
+        "import sys; "
+        "import agent_gateway.extensions.agentos.auth_revocation.event; "
+        "assert 'grpc' not in sys.modules; "
+        "assert 'grpc.aio' not in sys.modules"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert completed.returncode == 0, completed.stderr

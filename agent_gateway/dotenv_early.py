@@ -28,6 +28,7 @@ import sys
 from pathlib import Path
 
 from agent_gateway.common import env_names
+from agent_gateway.common.runtime_platform import HARMONY_RUNTIME_ENV
 
 # gRPC C-core hygiene — must be set BEFORE grpc initializes (it is imported
 # lazily by the OTLP/otel exporter and chromadb). Gateway entry points import
@@ -140,7 +141,16 @@ def load_dotenv_runtime(dotenv_path: str | Path | None, *, override: bool = True
     if "AGENT_GATEWAY_WEB_PLAINTEXT_HOST" in os.environ and is_agentos_runtime():
         deploy_keys += ("WEB_HOST", "AGENT_GATEWAY_WEB_PLAINTEXT_HOST")
     deploy_saved = {k: os.environ[k] for k in deploy_keys if k in os.environ}
-    loaded = load_dotenv(dotenv_path=dotenv_path, override=override)
+    # Only the launcher can delegate singleton enforcement. A workspace .env
+    # must neither opt a desktop into this mode nor undo the launcher's choice.
+    harmony = os.getenv(HARMONY_RUNTIME_ENV)
+    try:
+        loaded = load_dotenv(dotenv_path=dotenv_path, override=override)
+    finally:
+        if harmony is None:
+            os.environ.pop(HARMONY_RUNTIME_ENV, None)
+        else:
+            os.environ[HARMONY_RUNTIME_ENV] = harmony
     if saved:
         os.environ.update(saved)
     if deploy_saved:

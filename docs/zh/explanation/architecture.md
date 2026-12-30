@@ -52,10 +52,10 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 
 ## 启动顺序
 
-1. 解析 `--dotenv` / 环境变量，准备工作区（首次启动会初始化默认技能、配置等）。
-2. 读取 `config.yaml`，解析 `channels` 与 `health_check`。
-3. 建立到 AgentServer 的 WebSocket 连接（失败时按 `AGENT_CONNECT_RETRY` 重试）。
-4. 获取工作区单例锁 `.gateway.lock`，防止同一工作区启动多个 Gateway。
+1. 解析 `--dotenv` 和环境变量，按需准备工作区和默认配置。
+2. 读取 `config-gateway.yaml`，解析 `channels` 与 `health_check`。
+3. 获取工作区单实例锁。鸿蒙托管模式由外壳保证单实例，Gateway 只写入进程信息。
+4. 建立到 AgentServer 的 WebSocket 连接（失败时按 `AGENT_CONNECT_RETRY` 重试）。
 5. 启动 cron 调度器、心跳与健康检查、WebChannel 与 TUI 路由。
 6. 按 `channels` 中的条目惰性加载 IM 频道及其依赖。
 
@@ -109,7 +109,7 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 - **单条下游连接 + request id 多路复用**：所有客户端共享一条到 AgentServer 的 WebSocket，避免每个客户端建立独立下游连接；响应与流式分片按 request id 解复用。
 - **频道惰性加载**：只有 `channels` 中出现的频道才会初始化，未配置的频道不引入依赖、不占用连接。
 - **会话与项目路由状态在 Gateway**：客户端重连或切换频道时，Gateway 保留会话、项目、工作模式与频道绑定。
-- **工作区单例锁**：锁由操作系统文件锁持有，进程崩溃会自动释放；同一工作区只允许一个 Gateway，避免 cron 重复调度。
+- **工作区单实例**。每个工作区只允许一个 Gateway，避免 cron 重复调度。默认使用随进程退出自动释放的系统文件锁。鸿蒙应用外壳注入 `JIUWEN_HARMONY_RUNTIME=1` 时，必须先等旧进程退出再启动新进程。
 - **安全边界**：WebSocket Origin 校验、`user_id` 白名单、显式剔除客户端伪造的认证键；凭据只从已认证频道转发。
 - **系统任务保护**：`proactive.tick` 等系统自有任务禁止手动创建或修改。
 - **执行无关性**：Gateway 不直接写用户工程目录，IM 文件经 AgentServer 落盘。

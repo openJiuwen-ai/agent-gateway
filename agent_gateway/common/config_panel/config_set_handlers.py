@@ -40,6 +40,7 @@ from agent_gateway.common.config_panel.external_cli_read import (
 )
 from agent_gateway.common.moa_config import flatten_moa_for_config_panel
 from agent_gateway.common.paths import get_env_file
+from agent_gateway.common.runtime_platform import get_runtime_platform
 from agent_gateway.common.security.link_tls import server_tls_enabled
 from agent_gateway.common.version import get_runtime_version
 
@@ -375,7 +376,7 @@ async def config_get_handler(channel: Any, ws: Any, req_id: str) -> None:
     panel.update(flatten_moa_for_config_panel(raw))
     panel["team_scheduled_dispatch_enabled"] = "true" if scheduled_dispatch else "false"
     panel["app_version"] = get_runtime_version()
-    panel["runtime_platform"] = (os.getenv("JIUWENSWARM_RUNTIME_PLATFORM") or "").strip().lower() or "default"
+    panel["runtime_platform"] = get_runtime_platform()
     panel["setup_guide_enabled"] = "false"
     # Authoritative swarmflow gate for the web landing page: the welcome
     # session has no metadata snapshot, so the web client derives toggle

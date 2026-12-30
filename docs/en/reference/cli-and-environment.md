@@ -61,16 +61,17 @@ With origin checks off and no authentication configured, any webpage that can re
 | `AGENT_GATEWAY_HOME` | user home | User home; the instance root is `.jiuwenswarm` under it. |
 | `AGENT_GATEWAY_DATA_DIR` | unset | Directly sets the instance root; takes priority over `AGENT_GATEWAY_HOME`. |
 | `AGENT_GATEWAY_RUNTIME_WORKSPACE_READY` | unset | Internal marker; set by parent processes such as the desktop app to skip duplicate workspace initialization |
-| `AGENT_GATEWAY_CONFIG_DIR` | unset | Gateway-only config directory; the file name is always `config.yaml`, defaulting to `<config_dir>/config.yaml`; relative paths resolve against the config directory; must be set before the Gateway process starts. |
+| `JIUWEN_HARMONY_RUNTIME` | unset | The HarmonyOS launcher sets this to `1` before starting the process. It must enforce one instance per workspace and serialize config initialization. Keep this flag out of `.env`. |
+| `AGENT_GATEWAY_CONFIG_DIR` | unset | Gateway config directory for `config-gateway.yaml`. Relative paths resolve against the default config directory. Set before starting Gateway. |
 | `BROWSER_PROFILE_NAME` | `jiuwenclaw` | Profile name for browser-related features |
 
 ### Health check / heartbeat
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `HEALTH_CHECK_INTERVAL` / `HEARTBEAT_INTERVAL` | `health_check.every` from `config.yaml`, else `60` | Check interval in seconds |
+| `HEALTH_CHECK_INTERVAL` / `HEARTBEAT_INTERVAL` | `health_check.every` from `config-gateway.yaml`, else `60` | Check interval in seconds |
 | `HEALTH_CHECK_TIMEOUT` | unset | Timeout per check in seconds |
-| `HEALTH_CHECK_RELAY_CHANNEL_ID` / `HEARTBEAT_RELAY_CHANNEL_ID` | `health_check.target` from `config.yaml`, else `web` | Channel that receives the result |
+| `HEALTH_CHECK_RELAY_CHANNEL_ID` / `HEARTBEAT_RELAY_CHANNEL_ID` | `health_check.target` from `config-gateway.yaml`, else `web` | Channel that receives the result |
 
 ### Compatibility
 
@@ -85,13 +86,15 @@ For existing deployments, Gateway still reads the legacy variable names; new dep
 
 ## Configuration file
 
-Default path: `$AGENT_GATEWAY_DATA_DIR/config/config.yaml`; when `AGENT_GATEWAY_DATA_DIR` is unset, `$AGENT_GATEWAY_HOME/.jiuwenswarm/config/config.yaml`.
+Gateway reads `<root>/config/config-gateway.yaml` by default. AgentServer uses a separate `config.yaml` file.
 
-Gateway can point at a dedicated config directory with `AGENT_GATEWAY_CONFIG_DIR`; the file name is always `config.yaml`. A missing file is initialized from the bundled `config.yaml` template, and an existing file is never overwritten. `logging.yaml` is still read from the config directory and does not follow this variable.
+Use `AGENT_GATEWAY_CONFIG_DIR` to select a dedicated config directory. Gateway still reads `logging.yaml` from the default config directory.
 
 Set this variable before the Gateway process starts (a systemd drop-in, the launch command, or an early `--dotenv`). `agent_gateway.common.config` binds the config path at import time, so changing the variable while the process runs is not supported and can make reads and writes disagree.
 
-If the file is missing, configuration reads fall back to Gateway’s bundled template. A standalone start installs that template without overwriting existing configuration. Common settings:
+When the config file is missing, Gateway reads the bundled `config.yaml` template. A standalone start installs this template only if the file is missing. If the managed HarmonyOS sandbox rejects hard links, Gateway checks the destination again before moving the completed temporary file into place. The launcher must allow only one process to initialize this file at a time.
+
+The following example shows common settings.
 
 ```yaml
 channels: {}          # Only IM channels present here are initialized
@@ -104,10 +107,10 @@ health_check:
 
 | Path | Content |
 | --- | --- |
-| `<root>/config/config.yaml` | Gateway / channel configuration |
+| `<root>/config/config-gateway.yaml` | Gateway / channel configuration |
 | `<root>/profile/agent/sessions/` | Session data (written by the AgentServer) |
 | `<root>/logs/gateway/` | Logs of the gateway process; the gateway package's own log handlers write under `logs/gateway/agent_gateway/` |
-| `<root>/.gateway.lock` | Workspace singleton lock |
+| `<root>/.gateway.lock` | Gateway process metadata. Desktop deployments hold an OS lock on `.gateway.lock.lock`. The HarmonyOS launcher enforces single-instance execution in managed mode. |
 | `<root>/profile/gateway/cron/cron_jobs.json` | Cron job store (maintained by the gateway) |
 
 `<root>` is `AGENT_GATEWAY_DATA_DIR` when set, otherwise `AGENT_GATEWAY_HOME/.jiuwenswarm`.

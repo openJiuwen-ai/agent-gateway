@@ -852,7 +852,8 @@ class GatewayRuntime:
 
         platform = self._started and self.browser.is_platform_frame(method, params)
         # Host methods are answered by the Gateway even without USER handlers (S_10 section 3).
-        host = self._started and (method in HOST_METHODS or method == RESULT_METHOD)
+        host_method = method in HOST_METHODS or method == RESULT_METHOD
+        host = self._started and (host_method or self.browser.is_presentation_mount(method, params))
         if not self.active and not platform and not host:
             return False, dict(params)
         connection_id = await self._connection_id(ws)

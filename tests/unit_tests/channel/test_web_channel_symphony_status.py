@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 
 import pytest
 
@@ -55,6 +56,25 @@ def test_web_channel_rotates_frontend_context_usage_log(tmp_path, monkeypatch, e
     assert (logs / "context_usage.jsonl").read_text(encoding="utf-8") == "second\n"
     assert (logs / "context_usage.jsonl.1").read_text(encoding="utf-8") == "first\n"
     assert not (logs / "context_usage.jsonl.2").exists()
+
+
+def test_context_usage_rotation_counts_utf8_bytes_and_platform_newline(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "get_user_workspace_dir", lambda: tmp_path)
+    active = tmp_path / "logs" / "gateway" / "context_usage.jsonl"
+    first = json.dumps({"event": "context.usage", "payload": {"title": "日志"}}, ensure_ascii=False)
+    second = json.dumps({"event": "context.usage", "payload": {"title": "用量"}}, ensure_ascii=False)
+    first_bytes = (first + os.linesep).encode("utf-8")
+    second_bytes = (second + os.linesep).encode("utf-8")
+    monkeypatch.setattr(
+        "agent_gateway.channel_manager.web.web_connect._CONTEXT_USAGE_MAX_BYTES",
+        len(first_bytes) + len(second_bytes) - 1,
+    )
+
+    WebChannel._write_frontend_context_usage(first)
+    WebChannel._write_frontend_context_usage(second)
+
+    assert active.with_name("context_usage.jsonl.1").read_bytes() == first_bytes
+    assert active.read_bytes() == second_bytes
 
 
 class _FakeClient:

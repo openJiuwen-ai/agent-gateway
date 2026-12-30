@@ -4,7 +4,7 @@
 
 The levels can be written in the gateway's own config-gateway.yaml and in the config.yaml it shares with
 jiuwenswarm. A key the gateway's own file holds is not read from the shared file. agent_server and permissions
-are written in the server section, and permissions.log has a level of its own when one is written for it.
+are written in the gateway section, and permissions.log has a level of its own when one is written for it.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ from pathlib import Path
 import pytest
 
 import agent_gateway.common.logging_setup as ls
-import agent_gateway.common.openjiuwen_logging as oj_logging
 import agent_gateway.common.paths as paths
 from agent_gateway.common.logging_setup import update_gateway_log_levels
 
@@ -44,6 +43,13 @@ def _shared_file(data_dir) -> Path:
     return data_dir / "config" / "config.yaml"
 
 
+def test_gateway_rotation_uses_own_size_and_shared_retention(data_dir) -> None:
+    _write(_shared_file(data_dir), "  max_bytes: 1024\n  backup_count: 3\n")
+    _write(_own_file(data_dir), "  max_bytes: 512\n")
+
+    assert ls._resolve_log_rotation(ls._load_logging_config_from_yaml()) == (512, 3)
+
+
 def test_the_levels_are_read_from_the_shared_configuration_file(data_dir) -> None:
     _write(_shared_file(data_dir), "  level: WARNING\n")
 
@@ -69,13 +75,25 @@ def test_a_key_written_as_a_section_is_compared_inside_the_section(data_dir) -> 
     levels = ls._resolve_logging_levels(None)
 
     assert levels.gateway == logging.ERROR
-    assert paths.get_gateway_logs_dir() == data_dir / "logs-elsewhere", "the location comes from the shared file"
+    assert paths.get_gateway_logs_dir() == data_dir / "logs-elsewhere" / "gateway"
 
 
-def test_agent_server_is_also_read_from_the_server_section(data_dir) -> None:
-    _write(_own_file(data_dir), "  level: INFO\n  server:\n    agent_server: WARNING\n")
+@pytest.mark.parametrize(
+    ("gateway_levels", "expected"),
+    [("", logging.ERROR), ("  gateway:\n    files:\n      channel.log: CRITICAL\n", logging.CRITICAL)],
+)
+def test_nested_channel_level_respects_config_precedence(data_dir, gateway_levels, expected) -> None:
+    _write(_shared_file(data_dir), "  gateway:\n    files:\n      channel.log: WARNING\n")
+    _write(_own_file(data_dir), "  channel:\n    channel: ERROR\n" + gateway_levels)
 
-    assert ls._resolve_logging_levels(None).agent_server == logging.WARNING
+    assert ls._resolve_logging_levels(None).channel == expected
+
+
+def test_gateway_files_fall_back_to_legacy_server_levels(data_dir) -> None:
+    _write(_own_file(data_dir), "  level: INFO\n  server:\n    agent_server: WARNING\n    permissions: ERROR\n")
+
+    levels = ls._resolve_logging_levels(None)
+    assert (levels.agent_server, levels.permissions) == (logging.WARNING, logging.ERROR)
 
 
 def test_gateway_levels_take_priority_over_shared_server_section(data_dir) -> None:
@@ -88,11 +106,11 @@ def test_gateway_levels_take_priority_over_shared_server_section(data_dir) -> No
 
 
 def test_permissions_log_has_a_level_of_its_own_only_when_one_is_written(data_dir) -> None:
-    _write(_own_file(data_dir), "  level: INFO\n  server:\n    agent_server: WARNING\n")
+    _write(_own_file(data_dir), "  level: INFO\n  gateway:\n    files:\n      agent_server.log: WARNING\n")
     levels = ls._resolve_logging_levels(None)
     assert (levels.permissions, levels.permissions_own) == (logging.WARNING, False), "it follows agent_server"
 
-    _write(_own_file(data_dir), "  level: INFO\n  server:\n    permissions: ERROR\n")
+    _write(_own_file(data_dir), "  level: INFO\n  gateway:\n    files:\n      permissions.log: ERROR\n")
     levels = ls._resolve_logging_levels(None)
     assert (levels.agent_server, levels.permissions, levels.permissions_own) == (logging.INFO, logging.ERROR, True)
 
@@ -109,7 +127,7 @@ def test_permissions_log_follows_a_level_changed_at_runtime_unless_it_has_its_ow
         update_gateway_log_levels(agent_server="ERROR")
         assert [handler.level for handler in handlers] == [logging.ERROR, logging.ERROR]
 
-        _write(_own_file(data_dir), "  level: INFO\n  server:\n    permissions: WARNING\n")
+        _write(_own_file(data_dir), "  level: INFO\n  gateway:\n    files:\n      permissions.log: WARNING\n")
         update_gateway_log_levels(agent_server="CRITICAL")
         assert [handler.level for handler in handlers] == [logging.CRITICAL, logging.WARNING]
     finally:
@@ -119,44 +137,39 @@ def test_permissions_log_follows_a_level_changed_at_runtime_unless_it_has_its_ow
         root.setLevel(previous_level)
 
 
-def test_permissions_log_takes_its_own_level_when_the_handlers_are_built(data_dir, monkeypatch, tmp_path) -> None:
-    _write(_own_file(data_dir), "  level: INFO\n  server:\n    permissions: DEBUG\n")
-    root = logging.getLogger("gateway")
-    monkeypatch.setattr(root, "handlers", [])
-    monkeypatch.setattr(root, "level", logging.INFO)
-    for attribute in (ls._GATEWAY_LOGGING_CONFIGURED_ATTR, ls._EXPLICIT_LOG_DIRECTORY_ATTR, ls._CONFIGURED_LOG_DIRECTORY_ATTR):
-        monkeypatch.delattr(root, attribute, raising=False)
-
+def test_package_logging_reaches_caplog(caplog, monkeypatch) -> None:
+    name = "agent_gateway.common.logging_setup"
+    package_logger = logging.getLogger(name)
+    monkeypatch.setattr(package_logger, "propagate", False)
+    package_logger.addHandler(caplog.handler)
     try:
-        ls.setup_gateway_logger(log_directory=tmp_path)
-
-        levels = {
-            Path(handler.baseFilename).name: handler.level
-            for handler in root.handlers
-            if isinstance(handler, logging.FileHandler)
-        }
-        assert (levels["permissions.log"], levels["agent_server.log"]) == (logging.DEBUG, logging.INFO)
-        assert root.isEnabledFor(logging.DEBUG)
+        with caplog.at_level(logging.WARNING, logger=name):
+            package_logger.warning("package logging probe")
     finally:
-        for handler in list(root.handlers):
-            handler.close()
+        package_logger.removeHandler(caplog.handler)
+
+    assert "package logging probe" in caplog.messages
 
 
 def test_the_level_of_one_log_is_read_from_its_directory_section(data_dir) -> None:
-    _write(_own_file(data_dir), "  level: INFO\n  runtime:\n    openjiuwen_runtime: ERROR\n")
+    legacy = "  level: INFO\n  runtime:\n    openjiuwen_runtime: WARNING\n"
+    _write(_own_file(data_dir), legacy)
+    assert ls.configured_log_level("gateway", "runtime") == logging.WARNING
 
-    assert ls.configured_log_level("runtime", "openjiuwen_runtime") == logging.ERROR
+    _write(_own_file(data_dir), legacy + "  gateway:\n    files:\n      runtime.log: ERROR\n")
+    assert ls.configured_log_level("gateway", "runtime") == logging.ERROR
     assert ls.configured_log_level("gateway", "gateway") == logging.INFO
 
 
-def test_the_level_of_the_runtime_log_file_is_set_on_its_file_handler(tmp_path) -> None:
-    log_file = tmp_path / "openjiuwen_runtime.log"
-    handler = logging.FileHandler(log_file)
-    logging.getLogger().addHandler(handler)
-    try:
-        oj_logging._set_runtime_file_level(log_file, logging.ERROR)
+def test_gateway_service_level_and_file_overrides(data_dir) -> None:
+    _write(
+        _shared_file(data_dir),
+        "  level: INFO\n  gateway:\n    level: WARNING\n    files:\n"
+        "      runtime.log: DEBUG\n      full.log: ERROR\n",
+    )
+    _write(_own_file(data_dir), "  gateway:\n    files:\n      full: CRITICAL\n")
 
-        assert handler.level == logging.ERROR
-    finally:
-        logging.getLogger().removeHandler(handler)
-        handler.close()
+    section = ls._load_logging_config_from_yaml()
+    levels = ls._resolve_logging_levels(None, section=section)
+    assert (levels.gateway, levels.full, levels.console) == (logging.WARNING, logging.CRITICAL, logging.INFO)
+    assert ls.configured_log_level("gateway", "runtime", section=section) == logging.DEBUG

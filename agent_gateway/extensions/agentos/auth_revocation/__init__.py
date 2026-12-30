@@ -6,12 +6,15 @@ The management plane is the authority on account validity. Every deletion it
 commits is published as a short-lived record under a key of its own in etcd;
 every Gateway process reads the records, marks a deleted account revoked and
 closes what belongs to it. Nothing in this package writes to etcd, decides that
-an account is valid again, or cleans up user resources.
+an account is valid again, or cleans up user resources other than closing connections.
 
 - :mod:`.event` parses and checks one deletion record.
 - :mod:`.watch` reads a linearizable snapshot and follows one duplex watch stream.
 - :mod:`.service` keeps the subscription and the set of revoked accounts current.
 - :mod:`.connections` indexes this process's connections by account.
+- :mod:`.close` closes the connections of an account once it is revoked.
+- :mod:`.jobs` runs such cleanup in the background, so the subscription's
+  callbacks can return at once.
 
 The etcd endpoint must be restricted to trusted networks; deployments grant
 the management plane write access and each Gateway read-only access to the
@@ -20,6 +23,10 @@ deletion records.
 
 from __future__ import annotations
 
+from agent_gateway.extensions.agentos.auth_revocation.close import (
+    ConnectionCloser,
+    close_account_connections,
+)
 from agent_gateway.extensions.agentos.auth_revocation.event import (
     DELETION_PREFIX,
     MARK_LEASE_SECONDS,
@@ -30,6 +37,10 @@ from agent_gateway.extensions.agentos.auth_revocation.event import (
     is_deletion_key,
     parse_deletion_mark,
     user_deletion_key,
+)
+from agent_gateway.extensions.agentos.auth_revocation.jobs import (
+    DEFAULT_CONCURRENCY,
+    BackgroundJobs,
 )
 from agent_gateway.extensions.agentos.auth_revocation.service import (
     RevocationSubscription,
@@ -44,6 +55,9 @@ from agent_gateway.extensions.agentos.auth_revocation.watch import (
 )
 
 __all__ = [
+    "BackgroundJobs",
+    "ConnectionCloser",
+    "DEFAULT_CONCURRENCY",
     "DELETION_PREFIX",
     "DeletionMark",
     "DeletionMarkError",
@@ -56,6 +70,7 @@ __all__ = [
     "MARK_LEASE_SECONDS",
     "RevocationSubscription",
     "SubscriptionState",
+    "close_account_connections",
     "instance_deletion_key",
     "is_deletion_key",
     "parse_deletion_mark",

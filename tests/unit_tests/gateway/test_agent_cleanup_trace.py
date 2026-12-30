@@ -416,7 +416,10 @@ async def test_registry_cas_skip_survives_none_return(cleanup_setup, monkeypatch
     await s.seed()
     s.registry_response.update(status=409, body={'detail': 'mismatch'})
 
-    async def unregister_agent(agent_id, *, user_id, agent_type):
+    async def unregister_agent(
+        agent_id, *, user_id, agent_type, expected_instance_id=""
+    ):
+        assert expected_instance_id == "instance-1"
         result = await s.registry.unregister_instance('service-1', expected_instance_id='instance-1')
         assert result['deleted'] is False
         return None

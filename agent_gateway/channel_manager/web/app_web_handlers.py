@@ -91,6 +91,7 @@ from agent_gateway.common.work_mode import (
 )
 from agent_gateway.dotenv_early import load_dotenv_runtime
 from agent_gateway.lifecycle_errors import LifecycleError
+from agent_gateway.routing.route_binding import resolve_handler_ref as _resolve
 
 _OPENAI_ACCOUNT_SDK_NAMES = frozenset({
     "OpenAIAccountAuthError", "OpenAIAccountAuthManager", "OpenAIAccountDeviceCode",
@@ -2243,12 +2244,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     heartbeat_controller = bind.heartbeat_controller
 
     from e2a.message import EventType, Message
-
-    def _resolve(ref, key="value"):
-        """若为 ref 字典则取 key（无则返回 None），否则返回自身。"""
-        if isinstance(ref, dict):
-            return ref.get(key)
-        return ref
 
     from agent_gateway.application.client_policies import select_web_handler_policies
 
@@ -5777,56 +5772,10 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     channel.register_method("path.select_files", _path_select_files)
     channel.register_method("path.select_file", _path_select_file)
 
-    async def _hooks_list(ws, req_id, params, session_id, user_id=None):
-        """Return Gateway session hooks plus AgentServer tool hooks."""
-        from e2a.message import ReqMethod
-
-        from agent_gateway.common.hooks_config import (
-            load_hooks_config,
-            merge_hook_summaries,
-        )
-        from agent_gateway.routing.e2a_proxy import fetch_agent_unary
-
-        try:
-            gateway_hooks = load_hooks_config(get_config())
-            gateway_summary = gateway_hooks.get_event_summary()
-        except Exception as e:  # noqa: BLE001
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-            return
-
-        resolved_client = _resolve(agent_client)
-        ok, agent_payload = await fetch_agent_unary(
-            agent_client=resolved_client,
-            req_method=ReqMethod.HOOKS_LIST,
-            params={},
-            session_id=session_id,
-            user_id=user_id,
-            channel_id=channel.channel_id,
-            label="hooks.list",
-        )
-        if not isinstance(agent_payload, dict):
-            agent_payload = {}
-            ok = False
-        agent_summary = (
-            agent_payload.get("events")
-            if ok and isinstance(agent_payload.get("events"), list)
-            else []
-        )
-        agent_disable_all_hooks = (
-            bool(agent_payload.get("disable_all_hooks", False)) if ok else False
-        )
-        payload = merge_hook_summaries(
-            gateway_summary=gateway_summary,
-            agent_summary=agent_summary,
-            gateway_disable_all_hooks=gateway_hooks.disable_all_hooks,
-            agent_disable_all_hooks=agent_disable_all_hooks,
-            degraded=not ok,
-        )
-        payload["source"] = "merged" if ok else "gateway"
-        await channel.send_response(ws, req_id, ok=True, payload=payload)
+    from agent_gateway.hooks.handler import make_hooks_list_handler
 
     channel.register_method("memory.compute", _memory_compute)
-    channel.register_method("hooks.list", _hooks_list)
+    channel.register_method("hooks.list", make_hooks_list_handler(channel, agent_client))
     # 注意：commands.list 是本地 handler，刻意不加入 _FORWARD_REQ_METHODS（否则会被
     # 转发到 AgentServer 与本地 handler 冲突）。静态元数据本地返回最快、依赖最少。
     channel.register_method("commands.list", _commands_list)

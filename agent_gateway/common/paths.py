@@ -15,6 +15,7 @@ Gateway 与母仓共用同一份用户工作区与 ``config`` 目录（配置文
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import shutil
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from agent_gateway.common import env_names
+from agent_gateway.common.runtime_platform import is_harmony_managed
 
 logger = logging.getLogger(__name__)
 
@@ -464,7 +466,7 @@ _LOG_DIR_SETTING = re.compile(
 _logging_section_lock = threading.RLock()
 # (数据目录, logging 段给各个目录写的位置)；None 表示还没有读。换了数据目录就重新读。
 _configured_dirs: tuple[Path, dict[str, Path | None]] | None = None
-# 目录名 -> (数据目录, 这个目录最后用的位置)。
+# 目录名 -> (数据目录, 最终日志目录)。
 _log_dirs: dict[str, tuple[Path, Path]] = {}
 
 
@@ -537,7 +539,7 @@ def _logging_config_files() -> list[Path]:
 
 def _read_configured_log_dirs() -> dict[str, Path | None]:
     """从配置文件的 logging 段读出各个目录的位置。前面的文件里写了的，不再看后面的文件。"""
-    dirs: dict[str, Path | None] = {"logs": None, "gateway": None, "runtime": None}
+    dirs: dict[str, Path | None] = {"logs": None, "gateway": None}
     for config in _logging_config_files():
         try:
             content = config.read_text(encoding="utf-8") if config.is_file() else ""
@@ -558,10 +560,9 @@ def _read_configured_log_dirs() -> dict[str, Path | None]:
             continue
         if dirs["logs"] is None:
             dirs["logs"] = _log_dir_path(settings.get("unified_dir"), "unified_dir")
-        for name in ("gateway", "runtime"):
-            entry = settings.get(name)
-            if dirs[name] is None and isinstance(entry, dict):
-                dirs[name] = _log_dir_path(entry.get("dir"), f"{name}.dir")
+        gateway = settings.get("gateway")
+        if dirs["gateway"] is None and isinstance(gateway, dict):
+            dirs["gateway"] = _log_dir_path(gateway.get("dir"), "gateway.dir")
     return dirs
 
 
@@ -599,6 +600,9 @@ def _log_dir(name: str, default: Path) -> Path:
             location = default
             configured = _configured_log_dirs().get(name)
             if configured is not None:
+                configured = Path(os.path.abspath(configured))
+                if name == "gateway" and os.path.normcase(configured.name) != name:
+                    configured /= name
                 if _directory_usable(configured):
                     location = configured
                 else:
@@ -630,9 +634,9 @@ def get_agent_gateway_logs_dir() -> Path:
     return get_gateway_logs_dir() / "agent_gateway"
 
 
-def get_runtime_logs_dir() -> Path:
-    """openjiuwen_runtime foundation 日志目录（``logs/runtime/``），与母仓同名目录一致。logging 段里 ``runtime`` 一段的 ``dir`` 可以改它。"""
-    return _log_dir("runtime", get_logs_dir() / "runtime")
+def get_runtime_log_file() -> Path:
+    """Return the Runtime SDK log file owned by the Gateway process."""
+    return get_gateway_logs_dir() / "runtime.log"
 
 
 def get_async_dump_dir() -> Path:
@@ -789,13 +793,22 @@ def prepare_runtime_workspace(*, cleanup_stale_descs: bool = True) -> None:
         config_file.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=config_file.parent) as temp_dir:
             staged = Path(temp_dir) / config_file.name
-            # 模板资源名固定为 config.yaml（未随落盘名 config-gateway.yaml
-            # 改名）；staged 用落盘名，硬链接落位后即 config-gateway.yaml
             shutil.copyfile(get_bundled_resources_dir() / "config.yaml", staged)
             try:
                 os.link(staged, config_file)
             except FileExistsError:
-                pass
+                return
+            except OSError as exc:
+                if not is_harmony_managed() or exc.errno not in (
+                    errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP,
+                ):
+                    raise
+                # 沙箱可能在检查目标前就拒绝硬链接。保留期间出现的文件或链接。
+                # replace 本身允许覆盖，启动器必须串行化首次配置初始化。
+                try:
+                    config_file.lstat()
+                except FileNotFoundError:
+                    os.replace(staged, config_file)
 
 
 __all__ = [
@@ -825,7 +838,6 @@ __all__ = [
     "get_logs_dir",
     "get_profile_data_dir",
     "get_root_dir",
-    "get_runtime_logs_dir",
     "get_user_home",
     "get_user_workspace_dir",
     "get_workspace_dir",

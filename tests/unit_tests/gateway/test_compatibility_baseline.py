@@ -396,9 +396,11 @@ def test_logging_paths_logger_landing_and_sensitive_sentinel(tmp_path: Path) -> 
 
     data_dir = home / ".jiuwenswarm"
     log_root = data_dir / "logs" / "gateway" / "agent_gateway"
-    log_paths = sorted(path for path in log_root.iterdir() if path.is_file())
+    log_paths = sorted(path for path in log_root.glob("*.log") if path.is_file())
     relative_paths = [path.relative_to(data_dir).as_posix() for path in log_paths]
     assert set(relative_paths) == _EXPECTED_LOG_FILES
+    assert not list((data_dir / "log-locks").glob("*.lock"))
+    assert not list(log_root.glob("*.lock"))
 
     contents = {
         path.relative_to(data_dir).as_posix(): path.read_text(encoding="utf-8")
@@ -417,7 +419,9 @@ def test_logging_paths_logger_landing_and_sensitive_sentinel(tmp_path: Path) -> 
     }
     assert logger_routes == {
         "gateway": {"files": ["logs/gateway/agent_gateway/gateway.log"], "console": True},
-        "agent_gateway.channel_manager.web": {"files": [], "console": True},
+        "agent_gateway.channel_manager.web": {
+            "files": ["logs/gateway/agent_gateway/gateway.log"], "console": True,
+        },
     }
 
     masked_token = json.loads(result.stdout)["masked_token"]

@@ -59,16 +59,17 @@ AG-UI 随 WebChannel 默认启用，`/api/ag-ui/run` 默认接受任意 Origin�
 | `AGENT_GATEWAY_HOME` | 用户主目录 | 用户主目录；实例根目录为其下的 `.jiuwenswarm` |
 | `AGENT_GATEWAY_DATA_DIR` | 未设置 | 直接指定实例根目录，优先级高于 `AGENT_GATEWAY_HOME` |
 | `AGENT_GATEWAY_RUNTIME_WORKSPACE_READY` | 未设置 | 内部标记；由桌面端等父进程设置，避免重复初始化工作区 |
-| `AGENT_GATEWAY_CONFIG_DIR` | 未设置 | Gateway 专用配置目录；文件名固定为 `config.yaml`，未设置时使用 `<config_dir>/config.yaml`，相对路径按配置目录解析；必须在 Gateway 进程启动前设置 |
+| `JIUWEN_HARMONY_RUNTIME` | 未设置 | 鸿蒙应用外壳在进程启动前注入 `1`，由外壳保证单实例和配置初始化顺序。请勿写入 `.env` |
+| `AGENT_GATEWAY_CONFIG_DIR` | 未设置 | Gateway 专用配置目录，文件名固定为 `config-gateway.yaml`。相对路径按配置目录解析，必须在 Gateway 进程启动前设置 |
 | `BROWSER_PROFILE_NAME` | `jiuwenclaw` | 浏览器相关功能的 profile 名称 |
 
 ### 健康检查 / 心跳
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `HEALTH_CHECK_INTERVAL` / `HEARTBEAT_INTERVAL` | `config.yaml` 的 `health_check.every`，否则 `60` | 检查间隔（秒） |
+| `HEALTH_CHECK_INTERVAL` / `HEARTBEAT_INTERVAL` | `config-gateway.yaml` 的 `health_check.every`，否则 `60` | 检查间隔（秒） |
 | `HEALTH_CHECK_TIMEOUT` | 未设置 | 单次检查超时（秒） |
-| `HEALTH_CHECK_RELAY_CHANNEL_ID` / `HEARTBEAT_RELAY_CHANNEL_ID` | `config.yaml` 的 `health_check.target`，否则 `web` | 结果回传频道 |
+| `HEALTH_CHECK_RELAY_CHANNEL_ID` / `HEARTBEAT_RELAY_CHANNEL_ID` | `config-gateway.yaml` 的 `health_check.target`，否则 `web` | 结果回传频道 |
 
 ### 兼容说明
 
@@ -83,13 +84,15 @@ AG-UI 随 WebChannel 默认启用，`/api/ag-ui/run` 默认接受任意 Origin�
 
 ## 配置文件
 
-默认路径：`$AGENT_GATEWAY_DATA_DIR/config/config.yaml`；未设置 `AGENT_GATEWAY_DATA_DIR` 时为 `$AGENT_GATEWAY_HOME/.jiuwenswarm/config/config.yaml`。
+Gateway 默认读取 `<root>/config/config-gateway.yaml`，与 AgentServer 的 `config.yaml` 分开存放。
 
-Gateway 可用 `AGENT_GATEWAY_CONFIG_DIR` 指定独立配置目录；文件名固定为 `config.yaml`，首次缺失时从内置 `config.yaml` 模板初始化，已存在文件不会被覆盖。`logging.yaml` 仍按配置目录读取，不跟随该变量。
+可以用 `AGENT_GATEWAY_CONFIG_DIR` 指定独立配置目录。`logging.yaml` 仍按默认配置目录读取。
 
 该变量必须在 Gateway 进程启动前注入（systemd/drop-in、启动命令或早期 `--dotenv`）。`agent_gateway.common.config` 会在导入时绑定配置路径，不支持在进程运行中动态修改该变量来切换配置文件；请勿在 import 之后再修改，否则可能出现读写路径不一致。
 
-文件缺失时，配置读取回退到 Gateway 自带模板；独立启动会安装该模板，已有配置不会被覆盖。常用配置项：
+配置文件缺失时，Gateway 回退读取内置的 `config.yaml` 模板。独立启动时仅在缺少配置的情况下安装该模板。鸿蒙托管模式下，若沙箱拒绝硬链接，Gateway 会重新检查目标，再将已写完的临时文件移到目标路径。外壳须确保同一时间只有一个进程初始化该文件。
+
+以下示例展示常用配置项。
 
 ```yaml
 channels: {}          # 仅初始化此处出现的 IM 频道
@@ -102,10 +105,10 @@ health_check:
 
 | 路径 | 内容 |
 | --- | --- |
-| `<root>/config/config.yaml` | Gateway / 频道配置 |
+| `<root>/config/config-gateway.yaml` | Gateway / 频道配置 |
 | `<root>/profile/agent/sessions/` | 会话数据（由 AgentServer 写入） |
 | `<root>/logs/gateway/` | 网关进程的日志（`gateway.log`、`context_usage.jsonl` 等）；网关包自带的日志 handler 写在 `logs/gateway/agent_gateway/` |
-| `<root>/.gateway.lock` | 工作区单例锁 |
+| `<root>/.gateway.lock` | Gateway 进程诊断信息。桌面端另在 `.gateway.lock.lock` 上持有系统锁，鸿蒙托管模式由应用外壳负责互斥 |
 | `<root>/profile/gateway/cron/cron_jobs.json` | 定时任务存储（Gateway 维护） |
 
 其中 `<root>` = `AGENT_GATEWAY_DATA_DIR`（若设置），否则为 `AGENT_GATEWAY_HOME/.jiuwenswarm`。

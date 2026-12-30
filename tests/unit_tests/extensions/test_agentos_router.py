@@ -284,6 +284,7 @@ class FakeRegistryClient:
     def __init__(self) -> None:
         self.registered: list[AgentInfo] = []
         self.unregistered: list[dict[str, str]] = []
+        self.unregistered_expected: list[str] = []
         self.updated_instances: list[dict] = []
         self.image_lookups = 0
         self.list_user_images_calls: list[str] = []
@@ -341,7 +342,9 @@ class FakeRegistryClient:
         *,
         user_id: str | None = None,
         agent_type: str | None = None,
+        expected_instance_id: str = "",
     ) -> None:
+        self.unregistered_expected.append(str(expected_instance_id or ""))
         self.unregistered.append(
             {
                 "agent_id": str(agent_id or ""),
@@ -961,6 +964,36 @@ def test_resolve_agent_workspace_requires_existing_writable_dir(tmp_path) -> Non
     assert resolve_agent_workspace(
         "alice/../bob", workspace_root=str(workspace_root)
     ) == str(sanitized)
+
+
+@pytest.mark.parametrize("user", [".", ".."])
+def test_resolve_agent_workspace_requires_a_user_directory(tmp_path, user) -> None:
+    with pytest.raises(ValueError, match="workspace name"):
+        resolve_agent_workspace(user, workspace_root=str(tmp_path))
+
+
+def test_resolve_agent_workspace_preserves_root_after_parent_traversal(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "home" / "child").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "home" / "child", target_is_directory=True)
+    (tmp_path / "imports" / "alice").mkdir(parents=True)
+    users = tmp_path / "home" / "users"
+    users.symlink_to(tmp_path / "imports", target_is_directory=True)
+
+    assert resolve_agent_workspace("alice", workspace_root="link/../users") == str(users / "alice")
+
+
+def test_resolve_agent_workspace_checks_symlink_target(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    users = tmp_path / "users"
+    users.mkdir()
+    target = tmp_path / "target"
+    (users / "alice").symlink_to(target, target_is_directory=True)
+    with pytest.raises(ValueError, match="does not exist"):
+        resolve_agent_workspace("alice", workspace_root="users")
+    target.touch()
+    with pytest.raises(ValueError, match="not a directory"):
+        resolve_agent_workspace("alice", workspace_root="users")
 
 
 def test_resolve_agent_workspace_rejects_missing_dir(tmp_path) -> None:

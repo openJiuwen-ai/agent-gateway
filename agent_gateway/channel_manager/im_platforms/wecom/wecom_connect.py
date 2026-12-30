@@ -32,6 +32,7 @@ from agent_gateway.channel_manager.im_platforms.group_ack import (
     generate_group_ack_text,
     normalize_group_ack_text,
 )
+from agent_gateway.channel_manager.im_platforms.group_progress import GroupProgressTracker
 from agent_gateway.channel_manager.im_platforms.inbound_pipeline import (
     InboundAdmission,
     build_inbound_message,
@@ -109,8 +110,16 @@ class WecomChannel(BaseChannel):
         self._main_loop: asyncio.AbstractEventLoop | None = None
         self._pending_message_batches: dict[tuple[str, str], dict[str, Any]] = {}
         self._pending_message_lock = asyncio.Lock()
-        self._pending_group_progress_tasks: dict[str, asyncio.Task[None]] = {}
-        self._sent_group_progress_requests: set[str] = set()
+        self._group_progress = GroupProgressTracker(
+            chat_id_key="wecom_chat_id",
+            task_name_prefix="wecom-progress",
+            log_tag="[WecomChannel]",
+            logger=logger,
+            delay_seconds=self._GROUP_PROGRESS_HINT_DELAY_SECONDS,
+            should_send=self._should_send_group_progress_hint,
+            build_hint_text=self._build_group_progress_hint_text,
+            send_hint=self._send_group_progress_hint,
+        )
         self._stopping = False
         self._stream_text_buffers: dict[str, str] = {}
         self._stream_completed_requests: set[str] = set()
@@ -355,81 +364,20 @@ class WecomChannel(BaseChannel):
             return self._GROUP_PROGRESS_HINT_TEXTS[1]
         return self._GROUP_PROGRESS_HINT_TEXTS[0]
 
-    def _clear_group_progress_state(self, request_id: str) -> None:
-        """清理指定请求的延迟提示任务和已发送标记。"""
-        pending_task = self._pending_group_progress_tasks.pop(request_id, None)
-        if pending_task and not pending_task.done():
-            pending_task.cancel()
-        self._sent_group_progress_requests.discard(request_id)
-
-    def _should_schedule_group_progress_hint(
-        self, request_id: str, metadata: dict[str, Any]
+    async def _send_group_progress_hint(
+        self, group_chat_id: str, hint_text: str, request_id: str
     ) -> bool:
-        """判断是否需要安排群内处理提示。
+        """把进度提示发到群里；未连接时返回 False，不算已发送。
 
-        Args:
-            request_id: 请求ID
-            metadata: 请求元数据
-
-        Returns:
-            bool: 是否需要安排提示
+        ``request_id`` 只为对齐共享契约，企微发送本身不需要它。
         """
-        if not request_id:
+        if not self._ws_client or not getattr(self._ws_client, "is_connected", False):
             return False
-        if request_id in self._pending_group_progress_tasks:
-            return False
-        if request_id in self._sent_group_progress_requests:
-            return False
-        if not self._should_send_group_progress_hint(metadata):
-            return False
-        return True
-
-    def _schedule_group_progress_hint(self, request_id: str, metadata: dict[str, Any]) -> None:
-        """为慢请求安排一条延迟发送的群内处理提示。"""
-        if not self._should_schedule_group_progress_hint(request_id, metadata):
-            return
-
-        task = asyncio.create_task(
-            self._send_group_progress_hint_after_delay(request_id, dict(metadata)),
-            name=f"wecom-progress-{request_id}",
+        await self._ws_client.send_message(
+            group_chat_id,
+            {"msgtype": "markdown", "markdown": {"content": hint_text}},
         )
-        self._pending_group_progress_tasks[request_id] = task
-
-    async def _send_group_progress_hint_after_delay(
-        self, request_id: str, metadata: dict[str, Any]
-    ) -> None:
-        """仅在请求持续较久时，补发一条极短群内处理提示。"""
-        try:
-            await asyncio.sleep(self._GROUP_PROGRESS_HINT_DELAY_SECONDS)
-            if self._pending_group_progress_tasks.get(request_id) is not asyncio.current_task():
-                return
-            if request_id in self._sent_group_progress_requests:
-                return
-            if not self._should_send_group_progress_hint(metadata):
-                return
-
-            group_chat_id = str(metadata.get("wecom_chat_id") or "").strip()
-            hint_text = self._build_group_progress_hint_text(metadata)
-            if not group_chat_id or not hint_text:
-                return
-
-            if self._ws_client and getattr(self._ws_client, "is_connected", False):
-                await self._ws_client.send_message(
-                    group_chat_id,
-                    {"msgtype": "markdown", "markdown": {"content": hint_text}},
-                )
-                self._sent_group_progress_requests.add(request_id)
-                logger.info(
-                    "[WecomChannel] 群进度提示已发送: request_id=%s chat_id=%s text=%s",
-                    request_id,
-                    group_chat_id,
-                    hint_text,
-                )
-        except Exception as e:
-            logger.warning("[WecomChannel] 群进度提示发送失败: %s", e)
-        finally:
-            if self._pending_group_progress_tasks.get(request_id) is asyncio.current_task():
-                self._pending_group_progress_tasks.pop(request_id, None)
+        return True
 
     @staticmethod
     def _should_send_private_reply(
@@ -460,15 +408,9 @@ class WecomChannel(BaseChannel):
         self, msg: Message, metadata: dict[str, Any], payload: dict[str, Any]
     ) -> None:
         """处理网关发出的 processing_status 事件。"""
-        request_id = str(msg.id or "").strip()
-        if not request_id or not self._should_send_group_progress_hint(metadata):
-            return
-
-        if bool(payload.get("is_processing")):
-            self._schedule_group_progress_hint(request_id, metadata)
-            return
-
-        self._clear_group_progress_state(request_id)
+        await self._group_progress.handle_processing_status(
+            str(msg.id or "").strip(), metadata, payload
+        )
 
     def _build_reply_metadata(
         self, *, frame: dict, sender_user_id: str, base_metadata: dict[str, Any]
@@ -1241,7 +1183,7 @@ class WecomChannel(BaseChannel):
 
         request_id = str(msg.id or "").strip()
         if request_id:
-            self._clear_group_progress_state(request_id)
+            self._group_progress.clear(request_id)
 
         try:
             is_dm = str(meta.get("reply_scope") or "").strip().lower() == "dm"
@@ -1401,11 +1343,7 @@ class WecomChannel(BaseChannel):
         self._stream_text_buffers.clear()
         self._stream_completed_requests.clear()
 
-        for task in list(self._pending_group_progress_tasks.values()):
-            if not task.done():
-                task.cancel()
-        self._pending_group_progress_tasks.clear()
-        self._sent_group_progress_requests.clear()
+        self._group_progress.cancel_all()
 
         if self._connect_task:
             self._connect_task.cancel()

@@ -5,12 +5,20 @@ config_version: ""
 # 日志级别不写在这里：网关自己的日志和母仓共用 config.yaml 里 logging 段的级别。
 # 只在运行时修改过级别时，修改的结果才会写进本文件；写在本文件里的级别比 config.yaml 里的优先。
 logging:
+  # 独立部署时可按需覆盖共享 config.yaml 的轮转设置。
+  # max_bytes: 20971520  # 单文件的轮转阈值，单位字节
+  # backup_count: 20    # 每个组件日志保留的时间戳归档份数，0 表示关闭轮转
   # 日志的存放位置，改了要重启才生效。unified_dir：所有日志放在哪，空 = 数据目录下的 logs\。
-  # runtime 一段的 dir 只改这个目录的位置，空 = 跟着 unified_dir。
-  # gateway、channel 既是目录的名字，也是级别的名字；要改 gateway 目录的位置，把 gateway 写成一段，级别写进段里。
+  # Gateway 的 SDK 和组件日志都在 gateway 目录下。gateway.dir 末尾没有 gateway 时会补上。
+  # gateway.files 配置该目录里的文件，包括 agent_gateway/ 下的 agent_server.log 与 permissions.log。
+  # gateway:
+  #   dir: ""
+  #   level: INFO
+  #   max_bytes: 20971520
+  #   backup_count: 20
+  #   files:
+  #     runtime.log: WARNING
   unified_dir: ""
-  runtime:
-    dir: ""
 
 endpoint_profile_overrides:
 
