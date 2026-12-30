@@ -142,6 +142,50 @@ def _frame_request_id(frame: dict[str, Any]) -> str:
     return str(payload.get("request_id") or frame.get("id") or "").strip()
 
 
+# 与 WebSocket writer 同一套合并口径：连续同类文字片拼进已排队的尾帧，
+# 避免 SSE 出站队列被逐 token 小片提前塞满。
+_SSE_COALESCE_EVENT_TYPES = frozenset({"chat.delta", "chat.reasoning"})
+_SSE_COALESCE_MAX_FRAMES = 32
+
+
+def _coalescible_sse_frame(frame: Any) -> tuple[dict[str, Any], str] | None:
+    if not isinstance(frame, dict) or frame.get("type") != "event":
+        return None
+    if frame.get("event") not in _SSE_COALESCE_EVENT_TYPES:
+        return None
+    payload = frame.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    content = payload.get("content")
+    if not isinstance(content, str):
+        return None
+    return frame, content
+
+
+def _same_sse_stream_identity(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    if left.get("event") != right.get("event") or left.get("type") != right.get("type"):
+        return False
+    left_payload = left["payload"]
+    right_payload = right["payload"]
+    for key in set(left_payload) | set(right_payload):
+        if key == "content":
+            continue
+        if left_payload.get(key) != right_payload.get(key):
+            return False
+    return True
+
+
+class _SseFrameQueue(asyncio.Queue):
+    """asyncio.Queue with a tail peek so SSE can merge into the newest queued frame."""
+
+    def peek_tail(self) -> dict[str, Any] | None:
+        queued = self._queue
+        if not queued:
+            return None
+        tail = queued[-1]
+        return tail if isinstance(tail, dict) else None
+
+
 def _is_own_processing_false(frame: dict[str, Any], req_id: str = "") -> bool:
     if str(frame.get("event") or "") != "chat.processing_status":
         return False
@@ -398,25 +442,52 @@ class HttpSseOutbound(_HttpOutboundBase):
         self._maxsize = max(1, int(maxsize))
         # 多留一格，让同一事件循环回合内的突发写入先入队，等消费者下一拍取走。
         # 过载只在 put_nowait 真正 QueueFull 时判定；终止信号不占数据队列容量。
-        self._frames: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=self._maxsize + 1)
+        self._frames: asyncio.Queue[dict[str, Any] | None] = _SseFrameQueue(maxsize=self._maxsize + 1)
         self._overloaded = False
         self._sse_req_id = ""
         self._content_open = False
         self._saw_final = False
         self._request_stream_ended = False
         self._held_processing_status: dict[str, Any] | None = None
+        self._tail_coalesce_count = 0
 
     def bind_sse_request_id(self, req_id: str) -> None:
         rid = str(req_id or "").strip()
         if rid:
             self._sse_req_id = rid
 
+    def _queued_tail(self) -> dict[str, Any] | None:
+        peek = getattr(self._frames, "peek_tail", None)
+        if not callable(peek):
+            return None
+        tail = peek()
+        return tail if isinstance(tail, dict) else None
+
+    def _try_merge_queued_tail(self, frame: dict[str, Any]) -> bool:
+        if self._tail_coalesce_count >= _SSE_COALESCE_MAX_FRAMES:
+            return False
+        incoming = _coalescible_sse_frame(frame)
+        tail = self._queued_tail()
+        queued = _coalescible_sse_frame(tail) if tail is not None else None
+        if incoming is None or queued is None:
+            return False
+        if not _same_sse_stream_identity(queued[0], incoming[0]):
+            return False
+        payload = dict(queued[0]["payload"])
+        payload["content"] = queued[1] + incoming[1]
+        queued[0]["payload"] = payload
+        self._tail_coalesce_count += 1
+        return True
+
     def _enqueue_frame(self, frame: dict[str, Any]) -> bool:
+        if self._try_merge_queued_tail(frame):
+            return True
         try:
             self._frames.put_nowait(frame)
         except asyncio.QueueFull:
             self._mark_overloaded()
             return False
+        self._tail_coalesce_count = 1 if _coalescible_sse_frame(frame) is not None else 0
         return True
 
     def _should_hold_processing_status(self, frame: dict[str, Any]) -> bool:
@@ -479,18 +550,6 @@ class HttpSseOutbound(_HttpOutboundBase):
                 "error": "SSE outbound queue overflow",
                 "code": SSE_OUTBOUND_OVERFLOW,
                 "session_id": self.session_id,
-            },
-        }
-
-    def _overflow_processing_frame(self, req_id: str) -> dict[str, Any]:
-        return {
-            "type": "event",
-            "event": "chat.processing_status",
-            "payload": {
-                "is_processing": False,
-                "session_id": self.session_id,
-                "request_id": req_id,
-                "source": "sse_outbound_overflow",
             },
         }
 
@@ -584,8 +643,6 @@ class HttpSseOutbound(_HttpOutboundBase):
         while True:
             if self._overflow_ready():
                 yield self._overflow_error_frame()
-                # 企业版 SSE 要等到 processing_status(false) 才结束泵流。
-                yield self._overflow_processing_frame(req_id)
                 return
             if self.closed and self._frames.empty():
                 return
@@ -624,7 +681,6 @@ class HttpSseOutbound(_HttpOutboundBase):
             if frame is None:
                 if self._overloaded:
                     yield self._overflow_error_frame()
-                    yield self._overflow_processing_frame(req_id)
                 return
             last_frame_at = loop.time()
             ftype = frame.get("type")
@@ -634,14 +690,12 @@ class HttpSseOutbound(_HttpOutboundBase):
                     return
                 if self._overflow_ready():
                     yield self._overflow_error_frame()
-                    yield self._overflow_processing_frame(req_id)
                     return
                 continue
             if ftype == "event":
                 yield frame
                 if self._overflow_ready():
                     yield self._overflow_error_frame()
-                    yield self._overflow_processing_frame(req_id)
                     return
                 if _is_sse_end_frame(frame, req_id):
                     return
