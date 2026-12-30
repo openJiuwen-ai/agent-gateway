@@ -160,6 +160,7 @@ generated: true
 | [D-20261228-1631-agentos-northbound-tls](designs/active/D-20261228-1631-agentos-northbound-tls/design.md) | D | AgentOS 证书模式下 Gateway 北向明文监听退场方案 | gcw_3GcDk5mt | — |
 | [D-20261229-1840-channel-config-rollback](designs/active/D-20261229-1840-channel-config-rollback/design.md) | D | 渠道配置回调失败时按写入范围回滚设计方案 | mingo007 | — |
 | [D-20261230-1346-persistent-output-io](designs/active/D-20261230-1346-persistent-output-io/design.md) | D | 持久投递本地附件异步校验设计方案 | mingo007 | — |
+| [D-20261231-0200-welink-subscription-revocation](designs/active/D-20261231-0200-welink-subscription-revocation/design.md) | D | WeLink 群历史拒绝只撤销本轮查询前的登记 | mingo007 | — |
 | [F_20261217_1211_gateway_web_outbound_flow_control](features/F_20261217_1211_gateway_web_outbound_flow_control.md) | F | Gateway WebSocket 出站流控第一阶段实施记录 | yechenzhen | D-20261217-0919-gateway-web-outbound-flow-control（非本仓或待定位） |
 | [F_20261221_1052_channel-mount-declarations](features/F_20261221_1052_channel-mount-declarations.md) | F | 统一启动期通道挂载模型 | d-0771 | 无独立 D：方案二（统一启动期通道挂载模型）实施记录；前置方案一（部署 profile 与 StartupContext）已随 MR !1191 合入 upstream/develop。无独立设计文档入库。 |
 | [F_20261222_2005_heartbeat-job-rpc-share](features/F_20261222_2005_heartbeat-job-rpc-share.md) | F | TUI 与 Web 共用 heartbeat.job.* RPC 适配 | mingo007 | 无独立 D：两侧同构处理器去重，不改公开契约、错误码、payload 与异常语义；渠道差异按参数显式保留。 |
@@ -253,7 +254,10 @@ generated: true
 | [F_20261219_1411_welink-mention-lookup](features/F_20261219_1411_welink-mention-lookup.md) | F | WeLink 历史消息按群、发送者和正文匹配待回复任务 | mingo007 | 无独立 D：单渠道内部查询优化，保持既有消息关联规则及投递协议。 |
 | [F_20261219_2017_welink-inbound-media](features/F_20261219_2017_welink-inbound-media.md) | F | 将 WeLink 入站附件下载与文件校验移出事件循环 | mingo007 | 无独立 D：只调整 WeLink 入站附件的内部 I/O 调度和文件选择，不改 CLI、消息协议或游标提交规则。 |
 | [F_20261231_0010_welink-reader-identity](features/F_20261231_0010_welink-reader-identity.md) | F | WeLink 共享与独立轮询统一检查读账号 | mingo007 | 无独立 D：WeLink 内部轮询检查归位，不新增用户接口或变更协议、凭据及检查点格式。 |
+| [F_20261231_0207_welink-subscription-revocation](features/F_20261231_0207_welink-subscription-revocation.md) | F | WeLink 提及订阅按历史请求快照撤销 | mingo007 | [D-20261231-0200-welink-subscription-revocation](designs/active/D-20261231-0200-welink-subscription-revocation/design.md) |
 | [B_20261231_0010_welink-reader-identity](bugfix/channel_manager/B_20261231_0010_welink-reader-identity.md) | B | WeLink 轮询在 CLI 明确返回其他账号时仍读取历史和重放待办 | mingo007 | 无独立 D：轮询复用既有读账号约束，保留扫码流程、状态解析、缓存间隔和存档格式。 |
+| [B_20261231_0207_welink-subscription-revocation](bugfix/channel_manager/B_20261231_0207_welink-subscription-revocation.md) | B | WeLink 旧群历史拒绝会删除查询期间的新提及 | mingo007 | [D-20261231-0200-welink-subscription-revocation](designs/active/D-20261231-0200-welink-subscription-revocation/design.md) |
+| [S_05_welink-subscription-revocation](specs/channel_manager/S_05_welink-subscription-revocation.md) | S | WeLink 群提及订阅与撤销规约 | mingo007 | — |
 
 <a id="module-channel_manager-im_platforms-xiaoyi"></a>
 

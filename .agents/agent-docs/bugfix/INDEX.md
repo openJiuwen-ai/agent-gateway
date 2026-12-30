@@ -133,6 +133,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261231_0010_welink-reader-identity](channel_manager/B_20261231_0010_welink-reader-identity.md) | B | WeLink 轮询在 CLI 明确返回其他账号时仍读取历史和重放待办 | mingo007 | 无独立 D：轮询复用既有读账号约束，保留扫码流程、状态解析、缓存间隔和存档格式。 |
+| [B_20261231_0207_welink-subscription-revocation](channel_manager/B_20261231_0207_welink-subscription-revocation.md) | B | WeLink 旧群历史拒绝会删除查询期间的新提及 | mingo007 | [D-20261231-0200-welink-subscription-revocation](../designs/active/D-20261231-0200-welink-subscription-revocation/design.md) |
 
 <a id="module-channel_manager-im_platforms-xiaoyi"></a>
 

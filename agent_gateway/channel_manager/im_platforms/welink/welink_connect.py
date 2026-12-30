@@ -41,6 +41,7 @@ from agent_gateway.channel_manager.im_platforms.welink.welink_reader import (
     refresh_reader_auth,
     write_checkpoint,
 )
+from agent_gateway.channel_manager.im_platforms.welink.welink_subscriptions import MentionSubscriptions
 
 logger = logging.getLogger(__name__)
 
@@ -132,15 +133,15 @@ class WelinkChannel(BaseChannel):
                 await asyncio.Event().wait()
             else:
                 cursors = CursorStore(Path(self.config.credential_dir) / "cursors.json")
-                from .welink_subscriptions import MentionSubscriptions
                 subscriptions = MentionSubscriptions(
                     Path(self.config.reader_credential_dir or self.config.credential_dir) / "mention-subscriptions.sqlite3",
                     self.config.account,
                 )
                 await self._poll_loop(WelinkPoller(
                     self._cli, self.config.account, cursors,
-                    registered_groups=lambda: subscriptions.groups({self.config.assistant_credential_id: self.config.agent_id}),
-                    revoke_group=subscriptions.revoke,
+                    registered_groups=lambda: subscriptions.snapshot({
+                        self.config.assistant_credential_id: self.config.agent_id,
+                    }),
                 ))
         finally:
             link = self._link
@@ -416,10 +417,15 @@ class WelinkChannel(BaseChannel):
 
     async def _on_mention(self, mention: Mention) -> bool:
         if not mention.direct:
-            from .welink_subscriptions import MentionSubscriptions
             directory = Path(self.config.reader_credential_dir or self.config.credential_dir)
-            subscriptions = MentionSubscriptions(directory / "mention-subscriptions.sqlite3", self.config.account)
-            subscriptions.register(self.config.assistant_credential_id, self.config.agent_id, mention.group_id)
+            account = self.config.account
+            credential, agent = self.config.assistant_credential_id, self.config.agent_id
+
+            def register() -> None:
+                subscriptions = MentionSubscriptions(directory / "mention-subscriptions.sqlite3", account)
+                subscriptions.register(credential, agent, mention.group_id)
+
+            await asyncio.to_thread(register)
         message = WelinkHistoryMessage(
             message_id=mention.message_id,
             sender_id=mention.sender_id,
