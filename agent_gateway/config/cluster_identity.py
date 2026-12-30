@@ -63,11 +63,25 @@ def _cache_fresh(max_age: float) -> bool:
     return (time.monotonic() - _cached_at) < max_age
 
 
+def remember_cluster_identity_row(row: dict | None) -> ClusterIdentity:
+    """点查和轮询共用同一份行转换；成功读到空表才清空身份。"""
+    if not isinstance(row, dict) or not row:
+        return remember_cluster_identity(cluster_id="", cluster_name="", namespace="")
+    raw_data = row.get("data")
+    return remember_cluster_identity(
+        cluster_id=str(row.get("cluster_id") or ""),
+        cluster_name=str(row.get("cluster_name") or ""),
+        namespace=str(row.get("namespace") or ""),
+        data=raw_data if isinstance(raw_data, dict) else None,
+    )
+
+
 async def reload_cluster_identity_from_db() -> ClusterIdentity:
     """从 Gateway 库重读唯一一行。读失败时保留上一次成功结果。"""
     from agent_gateway.config.enterprise.access import get_enterprise_record_repository
     from agent_gateway.storage.errors import StorageUnavailableError
 
+    before = _current
     try:
         repo = get_enterprise_record_repository("cluster_identity")
         if repo is None:
@@ -76,22 +90,14 @@ async def reload_cluster_identity_from_db() -> ClusterIdentity:
     except Exception:
         # 读失败也刷新时间戳，按 TTL 节流重试，避免库挂期间每次取身份都打库告警。
         global _cached_at
-        _cached_at = time.monotonic()
+        if _current is before:
+            _cached_at = time.monotonic()
         logger.warning("[cluster_identity] read failed; keeping previous", exc_info=True)
         return _current
-    if not isinstance(row, dict) or not row:
-        return remember_cluster_identity(
-            cluster_id="",
-            cluster_name="",
-            namespace="",
-        )
-    raw_data = row.get("data")
-    return remember_cluster_identity(
-        cluster_id=str(row.get("cluster_id") or ""),
-        cluster_name=str(row.get("cluster_name") or ""),
-        namespace=str(row.get("namespace") or ""),
-        data=raw_data if isinstance(raw_data, dict) else None,
-    )
+    # 写入、删除和轮询每次都会替换对象，即使发布的值相同。
+    if _current is not before:
+        return _current
+    return remember_cluster_identity_row(row)
 
 
 async def current_cluster_identity(*, max_age: float = _CACHE_TTL_SECONDS) -> ClusterIdentity:

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -27,12 +28,15 @@ from agent_gateway.config_poll.appliers import (
     TableApplyContext,
     apply_cluster_identity_table,
 )
+from agent_gateway.config_poll.syncer import ConfigPollSyncer
 from agent_gateway.enterprise.config.manager_config.core.application_config import (
     cluster_identity as cluster_identity_mod,
 )
 from agent_gateway.enterprise.config.manager_config.core.application_config.cluster_identity import (
     ClusterIdentityService,
 )
+from agent_gateway.enterprise.user_plane_auth.grants import GrantsUnavailable, ManagerDbGrantSource
+from agent_gateway.enterprise.user_plane_auth.settings import UserPlaneSettings
 from agent_gateway.storage import PersistentStore
 
 
@@ -250,6 +254,94 @@ async def test_current_identity_reads_once_until_expiry_then_clears_on_empty_row
     assert await current_cluster_identity(max_age=0) == cache_mod.ClusterIdentity(loaded=True)
     assert peek_cluster_identity().cluster_id == ""
     assert identity_store.get.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_grant_lookup_does_not_restore_identity_deleted_during_read(identity_store):
+    async def read_before_delete(table, filters):
+        await ClusterIdentityService().delete()
+        return {"cluster_id": "old"}
+
+    identity_store.get.side_effect = read_before_delete
+    handler = SimpleNamespace(engine=None, connect=AsyncMock())
+    source = ManagerDbGrantSource(UserPlaneSettings(), handler=handler)
+
+    with pytest.raises(GrantsUnavailable, match="instance identity is not loaded"):
+        await source.active_grants("user", [])
+
+    handler.connect.assert_not_awaited()
+    identity_store.delete.assert_awaited_once_with("cluster_identity", {})
+    assert peek_cluster_identity() == cache_mod.ClusterIdentity(loaded=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True], ids=["empty", "failed"])
+async def test_late_read_cannot_clear_or_extend_newer_identity(identity_store, monkeypatch, failed):
+    now = 100.0
+    monkeypatch.setattr(cache_mod, "time", SimpleNamespace(monotonic=lambda: now))
+
+    async def read_across_poll(table, filters):
+        nonlocal now
+        await apply_cluster_identity_table(TableApplyContext(rows=[{"cluster_id": "new"}]))
+        now += 60
+        if failed:
+            raise OSError("old read failed")
+        return None
+
+    identity_store.get.side_effect = read_across_poll
+    assert (await current_cluster_identity()).cluster_id == "new"
+    identity_store.get.side_effect = None
+    identity_store.get.return_value = {"cluster_id": "next"}
+    assert (await current_cluster_identity()).cluster_id == "next"
+
+
+@pytest.fixture
+def poll_identity(identity_store, monkeypatch):
+    monkeypatch.setattr("agent_gateway.config_poll.syncer.POLL_TABLES", ("cluster_identity",))
+    monkeypatch.setattr("agent_gateway.storage.access.get_persistent_store", lambda: identity_store)
+    monkeypatch.setattr("agent_gateway.config.user_preference.get_user_preference_service", AsyncMock)
+    return ConfigPollSyncer().run_once
+
+
+@pytest.mark.asyncio
+async def test_poll_discards_late_row_and_retries_same_stamp(identity_store, poll_identity):
+    rows = [{"id": 5, "revision": 1, "cluster_id": "old"}]
+
+    async def read_before_delete(table):
+        await ClusterIdentityService().delete()
+        return rows
+
+    identity_store.list.side_effect = read_before_delete
+    await poll_identity()
+    assert peek_cluster_identity() == cache_mod.ClusterIdentity(loaded=True)
+    identity_store.delete.assert_awaited_once()
+
+    identity_store.list.side_effect = None
+    identity_store.list.return_value = rows
+    await poll_identity()
+    restored = peek_cluster_identity()
+    assert restored.cluster_id == "old"
+    await poll_identity()
+    assert peek_cluster_identity() is restored
+
+
+@pytest.mark.asyncio
+async def test_empty_poll_reconciles_cold_load_and_later_local_publication(identity_store, poll_identity):
+    identity_store.get.return_value = {"cluster_id": "cold"}
+    cold = await reload_cluster_identity_from_db()
+    identity_store.list.side_effect = [OSError("unavailable"), [], [], []]
+
+    await poll_identity()
+    assert peek_cluster_identity() is cold
+    await poll_identity()
+    cleared = peek_cluster_identity()
+    assert cleared == cache_mod.ClusterIdentity(loaded=True)
+    await poll_identity()
+    assert peek_cluster_identity() is cleared
+
+    remember_cluster_identity(cluster_id="local", cluster_name="", namespace="")
+    await poll_identity()
+    assert peek_cluster_identity() == cleared
 
 
 @pytest.mark.asyncio

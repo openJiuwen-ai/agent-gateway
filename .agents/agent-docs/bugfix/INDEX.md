@@ -24,8 +24,10 @@ generated: true
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
+| [config](#module-config) |
 | [config/enterprise/tables](#module-config-enterprise-tables) |
 | [config/user_preference](#module-config-user_preference) |
+| [config_poll](#module-config_poll) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
 | [enterprise/config/effective](#module-enterprise-config-effective) |
@@ -167,6 +169,14 @@ generated: true
 | [B_20261222_1718_harmonyos-startup](startup/B_20261222_1718_harmonyos-startup.md) | B | 鸿蒙沙箱中 Gateway 配置初始化失败和单实例锁超时 | zhuyutong | 无独立 D：修复 #471 的启动故障，沿用原有配置和锁标记格式。 |
 | [B_20261228_2205_cli-control-drain](common/B_20261228_2205_cli-control-drain.md) | B | 本机管理关停等待连接导致排空超时失效 | mingo007 | 无独立 D：修复内部监听与连接清理顺序，保留现有宽限期和授权边界。 |
 
+<a id="module-config"></a>
+
+## config
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261230_0912_cluster-identity-publication](config/B_20261230_0912_cluster-identity-publication.md) | B | 迟到的集群身份读取覆盖本机已完成的变更 | mingo007 | [D-20261230-0907-cluster-identity-publication](../designs/active/D-20261230-0907-cluster-identity-publication/design.md) |
+
 <a id="module-config-enterprise-tables"></a>
 
 ## config/enterprise/tables
@@ -182,6 +192,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261228_2109_preference-cache-fill](config/B_20261228_2109_preference-cache-fill.md) | B | 较早的语言查询在保存完成后把本机缓存改回旧值 | mingo007 | 无独立 D：复用现有缓存锁保护已保存的条目，不改变持久化和公开契约。 |
+
+<a id="module-config_poll"></a>
+
+## config_poll
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261230_0912_cluster-identity-publication](config/B_20261230_0912_cluster-identity-publication.md) | B | 迟到的集群身份读取覆盖本机已完成的变更 | mingo007 | [D-20261230-0907-cluster-identity-publication](../designs/active/D-20261230-0907-cluster-identity-publication/design.md) |
 
 <a id="module-cron"></a>
 
