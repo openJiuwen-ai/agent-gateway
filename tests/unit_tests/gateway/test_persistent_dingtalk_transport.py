@@ -2,7 +2,10 @@
 
 import asyncio
 import json
+import os
+import threading
 import time
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -10,7 +13,7 @@ import httpx
 import pytest
 
 from agent_gateway.channel_manager.base import RobotMessageRouter
-from agent_gateway.channel_manager.im_platforms.dingtalk import dingtalk_connect
+from agent_gateway.channel_manager.im_platforms.dingtalk import dingtalk_connect, dingtalk_file_service
 from agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect import (
     DingTalkChannel,
     DingTalkConfig,
@@ -506,9 +509,159 @@ def test_routing_keys_keep_the_default_app_on_the_legacy_key():
     assert ordinary.app_id == converted.app_id == "default" and other.app_id == "other"
     assert converted.persistent_app_id == "converted"
 
+
+def _upload_service(channel, **options):
+    return DingTalkFileService(
+        client_id="robot-test", get_token_func=channel._get_access_token, http_client=channel._http,
+        api_base="https://api.example.invalid", oapi_base="https://oapi.example.invalid", **options,
+    )
+
+
+@pytest.mark.asyncio
+async def test_attachment_closes_local_file_before_posting_media_and_receipt(tmp_path, monkeypatch):
+    channel = _channel()
+    channel._file_service = _upload_service(channel)
+    source = tmp_path / "report.pdf"
+    content = b"report\x00data"
+    source.write_bytes(content)
+    streams = []
+    owner = threading.get_ident()
+
+    def track_open(*args):
+        stream = open(*args)
+        streams.append(stream)
+        return stream
+
+    async def post(url, **kwargs):
+        assert threading.get_ident() == owner
+        if "files" in kwargs:
+            assert len(streams) == 1 and streams[0].closed
+            assert url == "https://oapi.example.invalid/media/upload?access_token=fake-token"
+            assert kwargs["files"] == {"media": ("report.pdf", content, "application/pdf")}
+            assert kwargs["data"] == {"type": "file"}
+            return httpx.Response(200, json={"media_id": "media-test"})
+        assert kwargs["json"]["openConversationId"] == "conversation-test"
+        assert json.loads(kwargs["json"]["msgParam"])["mediaId"] == "media-test"
+        return httpx.Response(200, json={"processQueryKey": "message-test"})
+
+    monkeypatch.setattr(dingtalk_file_service, "open", track_open, raising=False)
+    channel._http.post.side_effect = post
+    result = await channel.send_persistent_result(
+        chat_id="conversation-test", text=None, source_message_id=None, idempotency_key="delivery-test",
+        file_path=str(source), share_mode="attachment", is_direct_message=False,
+    )
+    assert result == {"outcome": "delivered", "external_message_id": "message-test", "file_key": "media-test"}
+    assert channel._http.post.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["attachment", "upload"])
+async def test_cancel_during_local_read_closes_source_without_posting(tmp_path, monkeypatch, mode):
+    channel = _channel()
+    channel._file_service = _upload_service(channel)
+    source = tmp_path / "report.pdf"
+    source.write_bytes(b"file")
+    loop = asyncio.get_running_loop()
+    owner = threading.get_ident()
+    entered, closed = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    readers = []
+
+    def pause():
+        readers.append(threading.get_ident())
+        loop.call_soon_threadsafe(entered.set)
+        if readers[-1] != owner:
+            assert release.wait(3)
+
+    @contextmanager
+    def media_stream(*args):
+        try:
+            with open(*args) as stream:
+                pause()
+                yield stream
+        finally:
+            loop.call_soon_threadsafe(closed.set)
+
+    def read(fd, size):
+        if not readers:
+            pause()
+        return os.read(fd, size)
+
+    def close(fd):
+        os.close(fd)
+        loop.call_soon_threadsafe(closed.set)
+
+    local_os = SimpleNamespace(**vars(os))
+    local_os.read, local_os.close = read, close
+    monkeypatch.setattr(dingtalk_file_service, "os", local_os)
+    monkeypatch.setattr(dingtalk_file_service, "open", media_stream, raising=False)
+    task = asyncio.create_task(channel.send_persistent_result(
+        chat_id="conversation-test", text=None, source_message_id=None, idempotency_key="delivery-test",
+        file_path=str(source), share_mode=mode, is_direct_message=False, sender_staff_id="staff-test",
+    ))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert readers[0] != owner
+        assert not task.done()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    await asyncio.wait_for(closed.wait(), 2)
+    channel._http.post.assert_not_awaited()
+    channel._http.put.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_media_source_and_token_checks_precede_read(tmp_path, monkeypatch):
+    channel = _channel()
+    channel._get_access_token = AsyncMock(return_value=None)
+    service = _upload_service(channel)
+    reader = MagicMock(side_effect=OSError("unreadable"))
+    monkeypatch.setattr(dingtalk_file_service, "open", reader, raising=False)
+    source = tmp_path / "missing.png"
+    assert await service.upload_media(str(source), "image") is None
+    channel._get_access_token.assert_not_awaited()
+    source.touch()
+    assert await service.upload_media(str(source), "image") is None
+    reader.assert_not_called()
+    channel._get_access_token.return_value = "token"
+    assert await service.upload_media(str(source), "image") is None
+    reader.assert_called_once_with(str(source), "rb")
+    channel._http.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["oversize", "truncated", "grew", "missing"])
+async def test_invalid_group_source_does_not_start_upload(tmp_path, monkeypatch, case):
+    channel = _channel()
+    service = _upload_service(channel, max_download_size=4)
+    source = tmp_path / "report.txt"
+    if case != "missing":
+        source.write_bytes(b"large" if case == "oversize" else b"ok")
+    if case in {"truncated", "grew"}:
+        local_os = SimpleNamespace(**vars(os))
+        local_os.read = MagicMock(side_effect=[b"o" if case == "truncated" else b"ok!", b""])
+        monkeypatch.setattr(dingtalk_file_service, "os", local_os)
+    with pytest.raises(dingtalk_file_service.DingTalkFileUploadError) as error:
+        await service.upload_group_file(conversation_id="group", sender_staff_id="staff", file_path=source)
+    assert error.value.code == ("DINGTALK_UPLOAD_FAILED" if case == "oversize" else "OUTPUT_FILE_INVALID")
+    channel._http.post.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("custom_signed_upload", [False, True])
-async def test_group_space_upload_runs_precheck_signed_put_and_commit(tmp_path, custom_signed_upload):
+async def test_group_space_upload_runs_precheck_signed_put_and_commit(tmp_path, custom_signed_upload, monkeypatch):
+    owner = threading.get_ident()
+    md5 = dingtalk_file_service.hashlib.md5
+
+    def digest(data):
+        assert threading.get_ident() != owner
+        return md5(data)
+
+    monkeypatch.setattr(dingtalk_file_service, "hashlib", SimpleNamespace(md5=digest))
     source = tmp_path / "slides.pptx"
     content = b"pptx bytes"
     source.write_bytes(content)
@@ -567,7 +720,9 @@ async def test_group_space_upload_runs_precheck_signed_put_and_commit(tmp_path, 
 
 
 @pytest.mark.asyncio
-async def test_group_space_upload_uses_the_group_root_dentry_protocol(tmp_path):
+async def test_group_space_upload_uses_the_group_root_dentry_protocol(tmp_path, monkeypatch):
+    digest = MagicMock(side_effect=AssertionError("root dentry uploads do not need a digest"))
+    monkeypatch.setattr(dingtalk_file_service, "hashlib", SimpleNamespace(md5=digest))
     source = tmp_path / "deck.pptx"
     content = b"pptx bytes"
     source.write_bytes(content)
@@ -604,4 +759,5 @@ async def test_group_space_upload_uses_the_group_root_dentry_protocol(tmp_path):
     }
     commit_call = http.post.await_args_list[3]
     assert commit_call.args[0] == "https://api.dingtalk.com/v2.0/storage/spaces/files/root-test/commit"
+    digest.assert_not_called()
     assert result["dentryId"] == "dentry-test"

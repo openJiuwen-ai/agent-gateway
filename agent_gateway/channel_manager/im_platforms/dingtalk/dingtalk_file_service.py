@@ -143,23 +143,14 @@ class DingTalkFileService(AttachmentFileService):
             )
         return body
 
-    async def upload_group_file(
-        self,
-        *,
-        conversation_id: str,
-        sender_staff_id: str,
-        file_path: Path,
-        access_token: str | None = None,
-    ) -> dict[str, str]:
-        """Upload an existing output file into the trusted current group's file space."""
-        if not all(isinstance(value, str) and value.strip() for value in (conversation_id, sender_staff_id)):
-            raise DingTalkFileUploadError("DingTalk group file route is incomplete", code="INVALID_DELIVERY_PAYLOAD")
-        path = Path(file_path)
+    @staticmethod
+    def _read_group_file(path: Path, max_size: int) -> bytes:
+        """Keep the checked descriptor in the worker, even if the caller is cancelled."""
         try:
             before = path.lstat()
             if not stat.S_ISREG(before.st_mode) or stat.S_ISLNK(before.st_mode):
                 raise DingTalkFileUploadError("DingTalk upload source is not a regular file", code="OUTPUT_FILE_INVALID")
-            if before.st_size > self._max_download_size:
+            if before.st_size > max_size:
                 raise DingTalkFileUploadError("DingTalk upload exceeds the configured file size limit")
             descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
             try:
@@ -181,8 +172,23 @@ class DingTalkFileService(AttachmentFileService):
             raise
         except OSError as exc:
             raise DingTalkFileUploadError("DingTalk upload source is unavailable", code="OUTPUT_FILE_INVALID") from exc
-        if len(content) != before.st_size or len(content) > self._max_download_size:
+        if len(content) != before.st_size or len(content) > max_size:
             raise DingTalkFileUploadError("DingTalk upload source changed while reading", code="OUTPUT_FILE_INVALID")
+        return content
+
+    async def upload_group_file(
+        self,
+        *,
+        conversation_id: str,
+        sender_staff_id: str,
+        file_path: Path,
+        access_token: str | None = None,
+    ) -> dict[str, str]:
+        """Upload an existing output file into the trusted current group's file space."""
+        if not all(isinstance(value, str) and value.strip() for value in (conversation_id, sender_staff_id)):
+            raise DingTalkFileUploadError("DingTalk group file route is incomplete", code="INVALID_DELIVERY_PAYLOAD")
+        path = Path(file_path)
+        content = await asyncio.to_thread(self._read_group_file, path, self._max_download_size)
 
         token = access_token or await self._get_token()
         if not token:
@@ -241,10 +247,11 @@ class DingTalkFileService(AttachmentFileService):
             commit_body = {"name": name, "option": {"size": len(content), "conflictStrategy": "AUTO_RENAME"}}
         else:
             upload_url = f"{self._api_base}/v1.0/storage/spaces/{space_id}/files/uploadInfos/query"
+            digest = await asyncio.to_thread(hashlib.md5, content)
             query = {"protocol": "HEADER_SIGNATURE", "multipart": False, "option": {
                 "storageDriver": "DINGTALK",
                 "preCheckParam": {
-                    "md5": hashlib.md5(content).hexdigest(),
+                    "md5": digest.hexdigest(),
                     "size": len(content),
                     "parentId": "0",
                     "name": name,
@@ -519,6 +526,11 @@ class DingTalkFileService(AttachmentFileService):
             label="视频",
         )
 
+    @staticmethod
+    def _read_media_file(file_path: str) -> bytes:
+        with open(file_path, "rb") as stream:
+            return stream.read()
+
     async def upload_media(self, file_path: str, file_type: str) -> str | None:
         """上传媒体文件到钉钉。
 
@@ -529,7 +541,7 @@ class DingTalkFileService(AttachmentFileService):
         Returns:
             mediaId，失败返回 None
         """
-        if not os.path.isfile(file_path):
+        if not await asyncio.to_thread(os.path.isfile, file_path):
             logger.warning(f"[DingTalkFileService] 文件不存在: {file_path}")
             return None
 
@@ -545,14 +557,9 @@ class DingTalkFileService(AttachmentFileService):
         try:
             filename = os.path.basename(file_path)
             mime_type = get_mime_type(os.path.splitext(file_path)[1])
-            with open(file_path, 'rb') as f:
-                files = {
-                    "media": (filename, f.read(), mime_type),
-                }
-                data = {
-                    "type": file_type,
-                }
-                response = await self._http.post(url, data=data, files=files)
+            content = await asyncio.to_thread(self._read_media_file, file_path)
+            files = {"media": (filename, content, mime_type)}
+            response = await self._http.post(url, data={"type": file_type}, files=files)
 
             if response.status_code != 200:
                 logger.error(f"[DingTalkFileService] 上传失败: {response.text}")

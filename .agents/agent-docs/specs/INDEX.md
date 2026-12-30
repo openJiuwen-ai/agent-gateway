@@ -17,6 +17,7 @@ generated: true
 | [agentos](#module-agentos) |
 | [application](#module-application) |
 | [channel_manager](#module-channel_manager) |
+| [channel_manager/im_platforms/dingtalk](#module-channel_manager-im_platforms-dingtalk) |
 | [channel_manager/im_platforms/wecom](#module-channel_manager-im_platforms-wecom) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
@@ -63,6 +64,14 @@ generated: true
 |---|---|---|---|---|
 | [S_01_processing-status-dedup](message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
 | [S_03_web_tls_listeners](agentos/S_03_web_tls_listeners.md) | S | AgentOS Web TLS 监听规约 | gcw_3GcDk5mt | — |
+
+<a id="module-channel_manager-im_platforms-dingtalk"></a>
+
+## channel_manager/im_platforms/dingtalk
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_04_dingtalk-upload-io](channel_manager/S_04_dingtalk-upload-io.md) | S | 钉钉上传文件准备规约 | mingo007 | — |
 
 <a id="module-channel_manager-im_platforms-wecom"></a>
 

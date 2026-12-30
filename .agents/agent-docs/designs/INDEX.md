@@ -17,6 +17,7 @@ generated: true
 | [agentos](#module-agentos) |
 | [application](#module-application) |
 | [channel_manager](#module-channel_manager) |
+| [channel_manager/im_platforms/dingtalk](#module-channel_manager-im_platforms-dingtalk) |
 | [channel_manager/im_platforms/feishu](#module-channel_manager-im_platforms-feishu) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
@@ -82,6 +83,16 @@ generated: true
 | [D-20261210-1341-agentos-auth-revocation](active/D-20261210-1341-agentos-auth-revocation/design.md) | AgentOS 账户吊销订阅设计方案 | in-development | yechenzhen | security | 2026-12-22 |
 | [D-20261225-1045-managed-router-channel-boundary](active/D-20261225-1045-managed-router-channel-boundary/design.md) | 解除托管路由对北向渠道实现的依赖 | in-development | mingo007 | routing | 2026-12-25 |
 | [D-20261228-1631-agentos-northbound-tls](active/D-20261228-1631-agentos-northbound-tls/design.md) | AgentOS 证书模式下 Gateway 北向明文监听退场方案 | in-development | gcw_3GcDk5mt | security | 2026-12-28 |
+
+<a id="module-channel_manager-im_platforms-dingtalk"></a>
+
+## channel_manager/im_platforms/dingtalk
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261230-1357-dingtalk-upload-io](active/D-20261230-1357-dingtalk-upload-io/design.md) | 钉钉上传的本地文件准备与请求调度设计方案 | in-development | mingo007 | channel | 2026-12-30 |
 
 <a id="module-channel_manager-im_platforms-feishu"></a>
 
