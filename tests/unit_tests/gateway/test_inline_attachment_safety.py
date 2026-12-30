@@ -518,7 +518,7 @@ def test_unicode_format_characters_in_valid_text_are_preserved(
     text: str,
 ) -> None:
     path = tmp_path / "unicode.txt"
-    path.write_text(text, encoding="utf-8")
+    path.write_bytes(text.encode("utf-8"))
 
     result = MessageHandler.resolve_at_file_references(f'@"{path.name}"', cwd=str(tmp_path))
 
