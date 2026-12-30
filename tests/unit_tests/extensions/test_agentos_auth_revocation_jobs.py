@@ -82,6 +82,42 @@ async def test_drain_waits_for_every_job_scheduled_so_far() -> None:
     assert work.finished == ["a"]
 
 
+async def test_drain_includes_a_rerun_when_only_the_done_callback_is_pending() -> None:
+    calls: list[str] = []
+
+    async def finish_immediately(key: str) -> None:
+        calls.append(key)
+
+    jobs = BackgroundJobs(finish_immediately)
+    jobs.submit("a")
+    jobs.submit("a")
+    await asyncio.sleep(0)  # The first run has returned, but its callback has not run.
+    assert calls == ["a"]
+
+    await jobs.drain()
+
+    assert calls == ["a", "a"]
+    await jobs.drain()
+    assert calls == ["a", "a"]
+
+
+async def test_cancelling_drain_still_cancels_in_flight_work() -> None:
+    work = Work()
+    work.gates["a"] = asyncio.Event()
+    jobs = BackgroundJobs(work)
+    jobs.submit("a")
+    draining = asyncio.create_task(jobs.drain())
+    await asyncio.sleep(0)
+    assert work.running == 1
+
+    draining.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await draining
+
+    assert work.running == 0 and work.finished == []
+    await jobs.aclose()
+
+
 # ── One job per key ──────────────────────────────────────────────────────────
 
 
