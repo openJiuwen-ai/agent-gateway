@@ -287,6 +287,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261218_1725_ag-ui-claim-recovery](ag_ui/B_20261218_1725_ag-ui-claim-recovery.md) | B | AG-UI 未派发请求的占用恢复与主备选库 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+| [B_20261230_1017_ws-writer-drain-lifetime](routing/B_20261230_1017_ws-writer-drain-lifetime.md) | B | WebSocket 排空期间中断遗留队列或误取消注销 | mingo007 | [D-20261230-1010-ws-writer-drain-lifetime](../designs/active/D-20261230-1010-ws-writer-drain-lifetime/design.md) |
 
 <a id="module-scripts"></a>
 

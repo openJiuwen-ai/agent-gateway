@@ -10,7 +10,7 @@ writer 自身的取消被吞掉是对的，但调用方（断连/关停路径）
 from __future__ import annotations
 
 import asyncio
-import contextlib
+from unittest.mock import Mock
 
 import pytest
 
@@ -38,37 +38,127 @@ async def test_shutdown_all_writers_waits_for_cancelled_writer() -> None:
     assert "ws-1" not in channel._send_queues
 
 
+def test_shutdown_does_not_await_finished_writers_from_a_previous_loop() -> None:
+    channel = Channel(None, None)
+    with asyncio.Runner(loop_factory=asyncio.new_event_loop) as previous:
+        previous.run(channel.register_ws(FakeWs(), None))
+    assert all(writer.done() for writer in channel._writers.values())
+
+    with asyncio.Runner(loop_factory=asyncio.new_event_loop) as current:
+        current.run(channel.register_ws(FakeWs(), None))
+        current.run(channel._shutdown_all_writers())
+
+    assert not channel._writers
+    assert not channel._send_queues
+
+
 async def test_shutdown_all_writers_propagates_caller_cancellation() -> None:
     """writer 不响应取消时，调用方的取消必须继续向上传播。"""
 
     channel = Channel(None, None)
     release = asyncio.Event()
-    cancel_seen = asyncio.Event()
+    cancelled = [asyncio.Event(), asyncio.Event()]
 
-    async def _stubborn() -> None:
+    async def _stubborn(cancel_seen: asyncio.Event) -> None:
         try:
-            await asyncio.sleep(3600)
+            await asyncio.Future()
         except asyncio.CancelledError:
             cancel_seen.set()
             await release.wait()
 
-    writer = asyncio.create_task(_stubborn())
-    _install_writer(channel, "ws-1", writer)
+    writers = [asyncio.create_task(_stubborn(event)) for event in cancelled]
+    for index, writer in enumerate(writers):
+        _install_writer(channel, f"ws-{index}", writer)
+    pending = Mock()
+    channel._track_request_trace(FakeWs(), pending)
 
     shutdown = asyncio.create_task(channel._shutdown_all_writers())
-    # 等 writer 真正收到取消，而不是固定 sleep：_shutdown_all_writers 在 cancel() 与
-    # `await asyncio.gather(...)` 之间没有 await 点，所以 writer 观测到取消时，调用方
-    # 协程必定已经停在 gather 等待上——取消注入才真正打在目标路径上。
-    await asyncio.wait_for(cancel_seen.wait(), timeout=5)
+    try:
+        for event in cancelled:
+            await asyncio.wait_for(event.wait(), timeout=1)
+        # 停机已在等待旧任务；此后注册的连接不属于这批清理。
+        late = FakeWs()
+        await channel.register_ws(late, None)
+        late_id = late._jiuwen_ws_id
+        late_trace = Mock()
+        channel._track_request_trace(late, late_trace)
+        shutdown.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await shutdown
 
-    shutdown.cancel()
+        assert all(writer.done() for writer in writers)
+        assert set(channel._writers) == set(channel._send_queues) == {late_id}
+        assert not channel._writers[late_id].done()
+        pending.finish.assert_called_once_with("incomplete", reason="channel_stopped")
+        late_trace.finish.assert_not_called()
+    finally:
+        release.set()
+        await asyncio.gather(shutdown, *writers, return_exceptions=True)
+        await channel._shutdown_all_writers()
+    assert not channel._writers
+    assert not channel._send_queues
 
-    with pytest.raises(asyncio.CancelledError):
-        await shutdown
 
-    release.set()
-    with contextlib.suppress(asyncio.CancelledError):
-        await asyncio.wait_for(writer, timeout=5)
+@pytest.mark.parametrize("cancel", ["caller", "writer", "shutdown"])
+async def test_unregister_while_writer_is_sending(cancel: str) -> None:
+    channel = Channel(None, None)
+    sending = asyncio.Event()
+    draining = asyncio.Event()
+
+    class BlockedWs(FakeWs):
+        async def send(self, data: str) -> None:
+            sending.set()
+            await asyncio.Future()
+
+    ws = BlockedWs()
+    await channel.register_ws(ws, None)
+    ws_id = ws._jiuwen_ws_id
+    writer = channel._writers[ws_id]
+    channel._enqueue_send(ws, "last frame")
+    await asyncio.wait_for(sending.wait(), timeout=1)
+
+    async def unregister() -> None:
+        draining.set()
+        await channel.unregister_ws(ws)
+
+    drain = asyncio.create_task(unregister())
+    await asyncio.wait_for(draining.wait(), timeout=1)
+    assert channel.ws_by_id(ws_id) is None
+    assert not drain.done() and not writer.done()
+    if cancel == "caller":
+        drain.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await drain
+    else:
+        if cancel == "writer":
+            writer.cancel()
+        else:
+            await channel._shutdown_all_writers()
+        await drain
+
+    assert writer.done()
+    await channel.unregister_ws(ws)
+    assert not channel._writers
+    assert not channel._send_queues
+
+
+async def test_drain_timeout_with_full_queue_cancels_writer(monkeypatch, caplog) -> None:
+    from agent_gateway.routing import base_ws_channel
+
+    monkeypatch.setattr(base_ws_channel, "_WRITER_DRAIN_SECONDS", 0)
+    channel = Channel(None, None)
+    writer = asyncio.create_task(asyncio.Event().wait())
+    _install_writer(channel, "ws-1", writer)
+    queue = channel._send_queues["ws-1"]
+    for _ in range(queue.maxsize):
+        queue.put_nowait("frame")
+
+    await channel._drain_and_cleanup_writer(FakeWs(), "ws-1")
+
+    assert writer.cancelled()
+    assert "writer flush timed out" in caplog.text
+    assert not channel._writers
+    assert not channel._send_queues
 
 
 async def test_drain_and_cleanup_writer_pops_state() -> None:
