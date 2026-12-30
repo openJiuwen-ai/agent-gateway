@@ -59,6 +59,145 @@ async def test_cancelled_pool_waiter_does_not_cancel_other_waiter():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("whole_pool", [False, True])
+async def test_cancelled_retirement_fences_reuse_until_disconnect_finishes(whole_pool):
+    target = ConnectionTarget(TransportKind.WEBSOCKET, "ws://agent")
+    entered, release = asyncio.Event(), asyncio.Event()
+    events = []
+
+    async def connect(_):
+        events.append("open")
+        return object()
+
+    async def disconnect(_):
+        entered.set()
+        await release.wait()
+        events.append("closed")
+
+    pool = ConnectionPool(connect, disconnect)
+    await pool.start()
+    old = await pool.get(target)
+    retiring = asyncio.create_task(pool.close() if whole_pool else pool.disconnect(target))
+    await asyncio.wait_for(entered.wait(), 2)
+    retiring.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(retiring, 2)
+    assert pool.peek(target) is None
+
+    async def reopen():
+        if whole_pool:
+            await pool.start()
+            events.append("start")
+        return await pool.get(target)
+
+    try:
+        queued = asyncio.create_task(pool.close())
+        await asyncio.sleep(0)
+        queued.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(queued, 2)
+        opening = asyncio.create_task(reopen())
+        await asyncio.sleep(0)
+        assert events == ["open"]
+    finally:
+        release.set()
+    assert await asyncio.wait_for(opening, 2) is not old
+    assert events == (["open", "closed", "start", "open"] if whole_pool else ["open", "closed", "open"])
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_retirement_leaves_setup_rollback_with_the_factory(monkeypatch):
+    target = ConnectionTarget(TransportKind.WEBSOCKET, "ws://agent")
+    entered, rollback, release = (asyncio.Event() for _ in range(3))
+    cleaned = asyncio.Event()
+
+    async def connect(_):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            rollback.set()
+            await release.wait()
+            cleaned.set()
+
+    transport = AgentDataTransport()
+    monkeypatch.setattr(transport._pool, "_connect", connect)
+    await transport.start()
+    sending = asyncio.create_task(transport.send_request(target, E2AEnvelope(method="session.list", request_id="r")))
+    await asyncio.wait_for(entered.wait(), 2)
+    retiring = asyncio.create_task(transport.disconnect(target))
+    try:
+        await asyncio.wait_for(rollback.wait(), 2)
+        retiring.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(retiring, 2)
+    finally:
+        release.set()
+        await asyncio.wait_for(transport.close(), 2)
+    with pytest.raises(TransportError) as caught:
+        await asyncio.wait_for(sending, 2)
+    assert caught.value.delivery is DeliveryState.NOT_SENT
+    assert cleaned.is_set()
+
+
+@pytest.mark.asyncio
+async def test_retirement_drains_all_targets_before_reporting_first_error():
+    first = ConnectionTarget(TransportKind.WEBSOCKET, "ws://one")
+    second = ConnectionTarget(TransportKind.WEBSOCKET, "ws://two")
+    started, release = asyncio.Event(), asyncio.Event()
+    failures = {first: OSError("first"), second: OSError("second")}
+
+    async def disconnect(target):
+        if target == first:
+            await release.wait()
+        else:
+            started.set()
+        raise failures[target]
+
+    pool = ConnectionPool(AsyncMock(side_effect=lambda target: target), disconnect)
+    await pool.start()
+    await pool.get(first)
+    await pool.get(second)
+    stopping = asyncio.create_task(pool.close())
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        assert not stopping.done()
+    finally:
+        release.set()
+    with pytest.raises(OSError) as caught:
+        await asyncio.wait_for(stopping, 2)
+    assert caught.value is failures[first]
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_retirement_reports_late_failure_without_leaking_details(caplog):
+    target = ConnectionTarget(TransportKind.WEBSOCKET, "ws://agent")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def disconnect(_):
+        entered.set()
+        await release.wait()
+        raise OSError("private detail")
+
+    pool = ConnectionPool(AsyncMock(return_value=object()), disconnect)
+    await pool.start()
+    await pool.get(target)
+    retiring = asyncio.create_task(pool.disconnect(target))
+    await asyncio.wait_for(entered.wait(), 2)
+    retiring.cancel()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(retiring, 2)
+    finally:
+        release.set()
+        await asyncio.wait_for(pool.close(), 2)
+    assert "OSError" in caplog.text
+    assert "private detail" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_http_transport_unary_and_stream_preserve_wire_and_source(monkeypatch):
     monkeypatch.setenv("JIUWENSWARM_AGENT_RPC_TOKEN", "ab" * 32)
     spoofed = HttpSseConnection(extra_headers={"x-AGENT-rpc-Token": "spoof"})

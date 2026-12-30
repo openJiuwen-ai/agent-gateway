@@ -4,6 +4,7 @@ title: 固定目标 WebSocket 客户端规约
 type: S
 author: zhuyutong
 author_email: zhuyutong8@huawei.com
+updated: 2026-12-30
 modules: [southbound/orchestration, southbound/orchestration/static]
 files:
   - agent_gateway/southbound/orchestration/mode.py
@@ -31,6 +32,10 @@ files:
 - `StaticAgentClient` 与 Managed、Delegated 一样继承 `SouthboundAgentClient`，必须提供单次和流式两个原生发送方法。直接实现 `AgentServerClient` 的扩展不受该约束。
 - `build_static_client` 按配置的 URI 创建一份不可变的 `ConnectionTarget`，由 `StaticRouter` 和 `StaticWebSocketTransport` 共用。`StaticAgentClient` 在连接和装配个人版恢复组件时读取只读属性 `StaticRouter.target`，不单独保存目标。`connect` 拒绝与配置不一致的 URL。
 - `StaticRouter` 显式继承 `RoutePolicy[RouteRequest, RouteSelection]`。业务请求通过 `resolve` 取得固定目标，保留会话 ID，不查询控制面或创建实例。请求指定的来源目标与固定目标不一致时拒绝请求。单次发送和流式迭代均在 `resolve` 返回的异步上下文中完成。
+- 固定目标传输复用同一连接对象。`ConnectionPool` 摘除条目后，取消断开或关闭的等待者不得打断本批释放；
+  后续启动、获取连接、断开及关闭都必须等它结束。仍在排队的操作取消时不改变池状态。
+  释放本身失败不自动重试，也不把旧错误转给下一次操作。仅约束池管理的操作，不改变
+  [连接内部任务的退出规则](S_04_websocket-connection.md)。回归见[等待取消后漏关连接](../../bugfix/southbound/B_20261230_1201_southbound-pool-retirement.md)。
 
 ## 个人版进程恢复
 
