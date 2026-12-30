@@ -38,6 +38,7 @@ generated: true
 | [enterprise/config/effective](#module-enterprise-config-effective) |
 | [enterprise/config/manager_config](#module-enterprise-config-manager_config) |
 | [enterprise/config/manager_config/core/quota](#module-enterprise-config-manager_config-core-quota) |
+| [extensions](#module-extensions) |
 | [extensions/adx](#module-extensions-adx) |
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
@@ -46,6 +47,7 @@ generated: true
 | [extensions_v2/management](#module-extensions_v2-management) |
 | [heartbeat](#module-heartbeat) |
 | [message_handler](#module-message_handler) |
+| [peer](#module-peer) |
 | [routing](#module-routing) |
 | [runtime](#module-runtime) |
 | [runtime/cron](#module-runtime-cron) |
@@ -318,6 +320,14 @@ generated: true
 |---|---|---|---|---|
 | [F_20261219_1703_workspace-quota-topk](F_20261219_1703_workspace-quota-topk.md) | F | 工作区用量按页保留排名后再匹配配额策略 | mingo007 | 无独立 D：仅调整查询内部计算顺序，接口与用量存储契约不变。 |
 
+<a id="module-extensions"></a>
+
+## extensions
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261225_1509_basic_peer](F_20261225_1509_basic_peer.md) | F | 内置 OPA 基础通信实现与验证 | simonkorl28 | 无独立 D：用户确认直接实现和验收内置 OPA 基础消息与 WebSocket 直连，未另立设计评审。 |
+
 <a id="module-extensions-adx"></a>
 
 ## extensions/adx
@@ -394,6 +404,14 @@ generated: true
 | [F_20261223_1402_message-mode-rejection-events](F_20261223_1402_message-mode-rejection-events.md) | F | Team 与 PTC 模式拒绝回包共用事件发布逻辑 | mingo007 | 无独立 D：MessageHandler 内部复用四条模式拒绝路径的回包逻辑，判断顺序和事件契约不变，无需独立设计。 |
 | [F_20261225_1214_message-handler-background-task-ownership](F_20261225_1214_message-handler-background-task-ownership.md) | F | MessageHandler 统一持有并收尾后台任务 | mingo007 | 无独立 D：仅统一既有 MessageHandler 内部后台任务的所有权，不改变外部接口、任务语义或数据形态，无需独立设计。 |
 | [F_20261225_1631_southbound-readability](F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
+
+<a id="module-peer"></a>
+
+## peer
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261225_1509_basic_peer](F_20261225_1509_basic_peer.md) | F | 内置 OPA 基础通信实现与验证 | simonkorl28 | 无独立 D：用户确认直接实现和验收内置 OPA 基础消息与 WebSocket 直连，未另立设计评审。 |
 
 <a id="module-routing"></a>
 

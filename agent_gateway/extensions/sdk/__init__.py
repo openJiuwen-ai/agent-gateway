@@ -8,6 +8,16 @@ from typing import Any
 _APPLICATION_PLUGIN_MODULE = "agent_gateway.extensions.sdk.application_plugin"
 
 _EXPORTS = {
+    "PeerProvider": ("agent_gateway.extensions.sdk.peer", "PeerProvider"),
+    "PeerScope": ("agent_gateway.extensions.sdk.peer", "PeerScope"),
+    "PeerParty": ("agent_gateway.extensions.sdk.peer", "PeerParty"),
+    "PeerRoute": ("agent_gateway.extensions.sdk.peer", "PeerRoute"),
+    "PeerMessage": ("agent_gateway.extensions.sdk.peer", "PeerMessage"),
+    "PeerPort": ("agent_gateway.extensions.sdk.peer", "PeerPort"),
+    "PeerEnvelope": ("agent_gateway.extensions.sdk.peer", "PeerEnvelope"),
+    "PeerInbound": ("agent_gateway.extensions.sdk.peer", "PeerInbound"),
+    "PeerBindingError": ("agent_gateway.extensions.sdk.peer", "PeerBindingError"),
+    "NotPublished": ("agent_gateway.extensions.sdk.peer", "NotPublished"),
     "AgentServerClientExtension": (
         "agent_gateway.extensions.sdk.agent_server_client",
         "AgentServerClientExtension",

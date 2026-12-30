@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ from agent_gateway.common.paths import get_application_plugins_dir, logger
 from agent_gateway.common.security.link_tls import LinkTLSError
 from agent_gateway.extensions.loader import ExtensionLoader
 from agent_gateway.extensions.registry import ExtensionRegistry
+from agent_gateway.extensions.sdk.peer import PeerBindingError
 
 _DEFAULT_PACKAGE_EXTENSION_DIR = ("agent_gateway", "extensions")
 _DEFAULT_EXTENSION_DIR = "/".join(_DEFAULT_PACKAGE_EXTENSION_DIR)
@@ -88,6 +90,8 @@ class ExtensionManager:
         self.registry = registry
         self.loader = ExtensionLoader(registry)
         self._loaded_extensions: list[Any] = []
+        self.basic_peer = None
+        self._peer_enabled = False
         self._setup_search_paths()
 
     def _setup_search_paths(self) -> None:
@@ -111,7 +115,17 @@ class ExtensionManager:
         include_transport_extensions: bool = True,
     ) -> None:
         roots = self.loader.discover_extension_roots()
-        enabled = _enabled_extension_filter(get_config())
+        config = get_config() or {}
+        enabled = _enabled_extension_filter(config)
+        extensions = config.get("extensions")
+        direct = extensions.get("peer_bindings", {}) if isinstance(extensions, dict) else {}
+        if not isinstance(direct, dict):
+            raise PeerBindingError("extensions.peer_bindings must be a mapping")
+        from agent_gateway.peer.basic.config import select_opa
+
+        mode, basic = select_opa(config, direct)
+        self._peer_enabled = bool(direct)
+        selected = []
         logger.info("[ExtensionManager] 发现扩展路径: %s", roots)
         for path in roots:
             manifest = {}
@@ -135,6 +149,31 @@ class ExtensionManager:
                         path,
                     )
                     continue
+                # A pre-migration external mailbox would start a second listener.
+                if manifest.get("id") == "opa-basic":
+                    logger.warning("Ignoring obsolete opa-basic extension; use extensions.basic_peer")
+                    continue
+                if manifest.get("package_type") == "peer":
+                    if self._peer_enabled:
+                        try:
+                            await self.loader.load_extension(path, manifest=manifest)
+                        except Exception as exc:
+                            raise PeerBindingError(f"Failed to load peer provider {path.name}") from exc
+                    continue
+                selected.append((path, manifest))
+            except PeerBindingError:
+                raise
+            except Exception as exc:
+                if read_agent_client_mode() == "runtime" and path.name == "runtime_management_extension":
+                    raise AgentClientModeError(f"Selected runtime extension failed to load: {path}") from exc
+                logger.error("[ExtensionManager] Cannot read extension %s: %s", path, exc)
+
+        if mode == "plugin" and sum(m.get("id") == "opa" for _, m in selected) != 1:
+            raise PeerBindingError("Expected exactly one enabled OPA application")
+        if direct:
+            self.registry.prepare_peer_bindings(direct)
+        for path, manifest in selected:
+            try:
                 loaded = await self.loader.load_extension(path, manifest=manifest)
                 if loaded:
                     logger.info("[ExtensionManager] 加载 %s", loaded)
@@ -142,13 +181,17 @@ class ExtensionManager:
                         self._loaded_extensions.extend(loaded)
                     else:
                         self._loaded_extensions.append(loaded)
-            except AgentClientModeError:
+            except (PeerBindingError, AgentClientModeError):
                 # 南向客户端冲突不是可选扩展故障，不能吞掉后继续启动。
                 raise
             except LinkTLSError:
                 # 证书配置错误必须停止启动，不能吞掉后退回明文。
                 raise
             except Exception as e:
+                if mode == "plugin" and manifest.get("id") == "opa":
+                    raise PeerBindingError("Configured OPA application failed to load") from e
+                if any(spec["owner"] == manifest.get("id") for spec in direct.values()):
+                    raise PeerBindingError(f"Peer application failed to load: {path.name}") from e
                 if read_agent_client_mode() == "runtime" and (
                     path.name == "runtime_management_extension"
                     or manifest.get("id") == "openjiuwen_runtime_management"
@@ -158,7 +201,29 @@ class ExtensionManager:
                     ) from e
                 logger.error("[ExtensionManager] 加载扩展 %s 失败: %s", path, e)
 
+        if self._peer_enabled:
+            self.registry.check_peer_bindings()
+        if mode == "plugin" and self.registry.get_application_plugin("opa") is None:
+            raise PeerBindingError("OPA application did not register")
+        if basic is not None:
+            from agent_gateway.peer.basic.application import BasicPeer
+
+            if self.basic_peer is not None:
+                raise PeerBindingError("Basic peer already active")
+            try:
+                mailbox = await asyncio.to_thread(BasicPeer, basic)
+                await mailbox.start()
+                self.basic_peer = mailbox
+            except Exception as exc:
+                raise PeerBindingError("Cannot start built-in OPA basic peer") from exc
+
     async def shutdown_all_extensions(self) -> None:
+        if self.basic_peer is not None:
+            mailbox, self.basic_peer = self.basic_peer, None
+            try:
+                await mailbox.close()
+            except Exception:
+                logger.exception("Cannot close basic peer")
         for ext in self._loaded_extensions:
             try:
                 if hasattr(ext, "shutdown"):
@@ -166,6 +231,8 @@ class ExtensionManager:
             except Exception as e:
                 logger.warning("[ExtensionManager] 关闭扩展失败: %s, error=%s", ext, e)
         self._loaded_extensions.clear()
+        if self._peer_enabled:
+            await self.registry.close_peers()
 
     def list_extensions(self) -> list[dict]:
         return [

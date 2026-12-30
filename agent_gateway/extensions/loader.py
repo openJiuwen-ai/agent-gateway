@@ -90,6 +90,12 @@ class ExtensionLoader:
             await self.registry.prepare_callback_framework()
         module = self._import_module(root)
 
+        if manifest.get("package_type") == "peer":
+            providers = module.create_peer_extension()
+            for provider in providers if isinstance(providers, (tuple, list)) else (providers,):
+                self.registry.register_peer_provider(provider)
+            return None
+
         if hasattr(module, "register_extensions"):
             registered = await module.register_extensions(self.registry)
         else:
