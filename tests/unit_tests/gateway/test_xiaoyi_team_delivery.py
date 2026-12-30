@@ -14,6 +14,7 @@ import pytest
 from e2a.message import EventType, Message
 from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.im_platforms.xiaoyi.xiaoyi_connect import (
+    XiaoYiPushService,
     XiaoyiChannel,
     XiaoyiChannelConfig,
 )
@@ -105,13 +106,13 @@ def _team_message() -> Message:
     )
 
 
-def _routing_target() -> RoutingTarget:
+def _routing_target(push_id: str = _PUSH_ID) -> RoutingTarget:
     return RoutingTarget(
         intent="mention",
         member_names=("player-1",),
         delivery=XiaoyiDeliveryTarget(
             agent_id=_AGENT_ID,
-            push_id=_PUSH_ID,
+            push_id=push_id,
             xiaoyi_session_id=_PHYSICAL_SESSION_ID,
             conversation_id=_LOGICAL_SESSION_ID,
         ),
@@ -683,3 +684,67 @@ async def test_keepalive_cannot_restore_completed_team_route() -> None:
     await channel._ws_keepalive_loop()
     channel._send_status_update_with_state.assert_awaited_once()
     assert _AGENT_ID not in channel._active_push_sessions
+
+
+@pytest.mark.parametrize("first_fails", [False, True])
+async def test_push_during_webhook_is_sent_in_next_window(monkeypatch, first_fails):
+    config = XiaoyiChannelConfig(agent_id=_AGENT_ID, api_id="api-1")
+    config.message_merge_window_ms = 1
+    channel = XiaoyiChannel(config, RobotMessageRouter())
+    started = asyncio.Event()
+    release = asyncio.Event()
+    sent = []
+
+    async def send_push(service, summary, content):
+        sent.append((service.config.push_id, content))
+        if len(sent) == 1:
+            started.set()
+            await release.wait()
+            if first_fails:
+                raise RuntimeError("first webhook failed")
+        return True
+
+    monkeypatch.setattr(XiaoYiPushService, "send_push", send_push)
+    async with asyncio.timeout(3):
+        await channel.send(_team_message(), routing_target=_routing_target())
+        await started.wait()
+        worker = channel._push_flush_tasks[_AGENT_ID]
+        for text in ("second", "third"):
+            msg = _join_notice(hold=False)
+            msg.payload["content"] = text
+            await channel.send(msg, routing_target=_routing_target(push_id=text))
+        release.set()
+        await worker
+
+    assert sent[0][0] == _PUSH_ID
+    assert "#count-3 complete" in sent[0][1]
+    assert sent[1:] == [("third", "second\n\nthird")]
+    assert not channel._push_merge_buffers
+    assert not channel._push_flush_tasks
+
+
+async def test_stopped_push_worker_cannot_unregister_replacement(monkeypatch):
+    config = XiaoyiChannelConfig(agent_id=_AGENT_ID, api_id="api-1")
+    config.message_merge_window_ms = 1
+    channel = XiaoyiChannel(config, RobotMessageRouter())
+    started = asyncio.Event()
+
+    async def blocked_webhook(*args):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(XiaoYiPushService, "send_push", blocked_webhook)
+    async with asyncio.timeout(3):
+        await channel.send(_team_message(), routing_target=_routing_target())
+        await started.wait()
+        previous = channel._push_flush_tasks[_AGENT_ID]
+        await channel.stop()
+        await channel.send(_team_message(), routing_target=_routing_target())
+        replacement = channel._push_flush_tasks[_AGENT_ID]
+        try:
+            await previous
+            assert channel._push_flush_tasks.get(_AGENT_ID) is replacement
+        finally:
+            replacement.cancel()
+            await asyncio.gather(replacement, return_exceptions=True)
+            await channel.stop()

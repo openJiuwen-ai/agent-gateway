@@ -428,9 +428,8 @@ class XiaoyiChannel(BaseChannel):
             getattr(config, "team_ws_keepalive_interval", 20) or 20
         )
         self._ws_keepalive_task: asyncio.Task | None = None
-        # V2: push 合并窗口缓冲 push_id → [(ts, content, summary)]，避免短时多条 push 轰炸
+        # 每个 agent_id 只有一个发送任务，缓冲保存下一批的 (到达时间, 正文, push_id)。
         self._push_merge_buffers: dict[str, list[tuple[float, str, str]]] = {}
-        # V2: push 延迟 flush 任务 push_id → asyncio.Task，窗口到期统一发送
         self._push_flush_tasks: dict[str, asyncio.Task] = {}
         # Data-event 处理器：intent_name -> list of handlers
         self._data_event_handlers: dict[str, List[Callable[[DataEvent], Any]]] = {}
@@ -1274,9 +1273,8 @@ class XiaoyiChannel(BaseChannel):
         if not content.strip():
             return
 
-        now = time.time()
         buf = self._push_merge_buffers.setdefault(agent_id, [])
-        buf.append((now, content, content[:30], push_id))
+        buf.append((time.monotonic(), content, push_id))
 
         # 若已有 pending flush 任务，复用之（继续累积）；否则调度延迟 flush
         if agent_id not in self._push_flush_tasks or self._push_flush_tasks[agent_id].done():
@@ -1286,22 +1284,29 @@ class XiaoyiChannel(BaseChannel):
             )
 
     async def _flush_push_buffer(self, agent_id: str, window_s: float) -> None:
-        """延迟 window 秒后合并发送 buffer 全部内容。"""
+        """串行发送同一用户的各批消息，窗口从该批首条消息到达时算起。"""
+        worker = asyncio.current_task()
         try:
-            await asyncio.sleep(window_s)
-            buf = self._push_merge_buffers.pop(agent_id, [])
-            if not buf:
-                return
-            # buffer 在 flush 后整体 pop 清空，不存在跨窗口残留，无需按时间过滤
-            merged_content = "\n\n".join(b[1] for b in buf)
+            while buf := self._push_merge_buffers.get(agent_id):
+                deadline = buf[0][0] + window_s
+                await asyncio.sleep(max(0.0, deadline - time.monotonic()))
+                if self._push_flush_tasks.get(agent_id) is not worker:
+                    return
+                # 发送期间到达的消息另起一批，由同一任务继续处理。
+                self._push_merge_buffers.pop(agent_id)
+                await self._send_push_batch(agent_id, buf)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if self._push_flush_tasks.get(agent_id) is worker:
+                self._push_flush_tasks.pop(agent_id)
+
+    async def _send_push_batch(self, agent_id: str, buf: list[tuple[float, str, str]]) -> None:
+        try:
+            merged_content = "\n\n".join(content for _, content, _ in buf)
             summary = self._build_push_summary(buf[0][1]) or (
                 merged_content[:30] + "..." if len(merged_content) > 30 else merged_content)
-            # push_id 取 buffer 中最近一次的非空值（同一用户 push_id 稳定）
-            push_id = ""
-            for entry in reversed(buf):
-                if entry[3]:
-                    push_id = entry[3]
-                    break
+            push_id = next((pid for _, _, pid in reversed(buf) if pid), "")
             if not push_id:
                 logger.warning("[PUSH] team push flush 跳过：buffer 中无有效 push_id (agent_id=%s)", agent_id[:8])
                 return
@@ -1316,12 +1321,8 @@ class XiaoyiChannel(BaseChannel):
                 api_key=self.config.api_key,
             )
             await XiaoYiPushService(push_config).send_push(summary, merged_content)
-        except asyncio.CancelledError:
-            pass
         except Exception as e:
             logger.error(f"[PUSH] team push flush 失败 (agent_id=%s): %s", agent_id[:8], e)
-        finally:
-            self._push_flush_tasks.pop(agent_id, None)
 
     @staticmethod
     def _build_push_summary(content: str) -> str:
