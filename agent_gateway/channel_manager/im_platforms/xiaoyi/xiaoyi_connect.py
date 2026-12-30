@@ -415,8 +415,7 @@ class XiaoyiChannel(BaseChannel):
         self._active_push_sessions: dict[str, tuple[str, str, str, float]] = {}
         # A /join receipt keeps the platform task alive across asynchronous Team messages.
         self._team_task_holds: set[tuple[str, str]] = set()
-        # V2: team 投递 ws 活跃窗口——最近 N 秒内有该 agent_id 的 inbound 视为手机端在线，走 ws；超窗走 push。
-        # 手机端收到 final 或长时间无消息会主动关 ws（网关无法直接感知手机 ws 状态），靠 inbound 活跃度间接判断。
+        # 入站和保活写入成功会刷新 Team 的 ws 活跃窗口，不代表手机端已确认接收。
         self._team_ws_alive_window: float = float(
             getattr(config, "team_ws_alive_window", 60) or 60
         )
@@ -611,16 +610,18 @@ class XiaoyiChannel(BaseChannel):
                     sid, tid, _, ts = entry
                     # 仅对窗口内的 agent_id 保活（ws 大概率还开着）。
                     # 保活成功后刷新 last_seen，使 ws_active 持续为 True（防超窗后误走 push）。
-                    if self._active_push_sessions.get(aid) is not entry or (now - ts) >= self._team_ws_alive_window:
+                    if (now - ts) >= self._team_ws_alive_window:
                         continue
                     try:
-                        for url_key, ws in self._ws_connections.items():
-                            if ws:
-                                await self._send_status_update_with_state(
-                                    tid, sid, "", "working", url_key,
-                                )
+                        sent = False
+                        for url_key, ws in tuple(self._ws_connections.items()):
+                            # 等待上一路写入时，任务可能已经结束或被新请求替换。
+                            if self._active_push_sessions.get(aid) is not entry:
+                                break
+                            if ws and await self._send_status_update_with_state(tid, sid, "", "working", url_key):
+                                sent = True
                         # 发送期间路由可能已结束或被替换，不能写回旧快照。
-                        if self._active_push_sessions.get(aid) is not entry:
+                        if not sent or self._active_push_sessions.get(aid) is not entry:
                             continue
                         self._active_push_sessions[aid] = (sid, tid, entry[2], time.time())
                         kept += 1
@@ -1000,9 +1001,7 @@ class XiaoyiChannel(BaseChannel):
         content = self._extract_team_content(msg)
         # 预解析活跃映射，供诊断日志与通道判定共用
         ws_session, ws_task, last_seen = self._resolve_active_ws(agent_id, delivery)
-        # 手机端在线判定：最近 _team_ws_alive_window 秒内有该 agent_id 的 inbound。
-        # 手机端收到 final 或长时间无消息会主动关 ws（网关无法直接感知手机 ws 状态），
-        # 只能靠 inbound 活跃度间接判断：最近发过消息 → ws 大概率还开着 → 走 ws；否则走 push。
+        # 最近一次入站或成功写入保活帧仍在窗口内时走 ws，超窗走 push。
         now = time.time()
         ws_active = bool(
             ws_session and ws_task and last_seen
@@ -1111,7 +1110,7 @@ class XiaoyiChannel(BaseChannel):
     def _resolve_active_ws(
             self, agent_id: str, delivery: XiaoyiDeliveryTarget
     ) -> tuple[str, str, float]:
-        """解析当前活跃的 (顶层 sessionId, task_id, 最后 inbound 时间戳)。
+        """解析当前活跃的 (顶层 sessionId, task_id, 最近活跃时间戳)。
 
         优先用 _active_push_sessions[agent_id] 的最新值（inbound 实时维护），
         避免 /join 时冻结的旧 sessionId 导致 team 异步消息 ws 投递路由不到。
@@ -1842,8 +1841,8 @@ class XiaoyiChannel(BaseChannel):
             url_key: str,
             *,
             is_final: bool = False,
-    ) -> None:
-        """发送状态更新消息（A2A 格式），支持自定义状态."""
+    ) -> bool:
+        """发送状态更新消息（A2A 格式），返回该路写入是否成功。"""
         response = {
             "jsonrpc": "2.0",
             "id": f"msg_{int(time.time() * 1000)}",
@@ -1860,7 +1859,7 @@ class XiaoyiChannel(BaseChannel):
                 },
             },
         }
-        await self._send_agent_response(session_id, task_id, response, url_key)
+        return await self._send_agent_response(session_id, task_id, response, url_key)
 
     def _is_session_active(self, session_id: str) -> bool:
         """检查会话是否有活跃任务."""
@@ -2008,8 +2007,8 @@ class XiaoyiChannel(BaseChannel):
         }
         await self._send_agent_response(session_id, task_id, response, url_key)
 
-    async def _send_agent_response(self, session_id: str, task_id: str, response: dict[str, Any], url_key: str) -> None:
-        """发送 agent_response 包装的消息（A2A 格式）到指定通道."""
+    async def _send_agent_response(self, session_id: str, task_id: str, response: dict[str, Any], url_key: str) -> bool:
+        """向指定通道写入 agent_response，返回本地 WebSocket 的写入结果。"""
         wrapper = {
             "msgType": "agent_response",
             "agentId": self.config.agent_id,
@@ -2021,6 +2020,8 @@ class XiaoyiChannel(BaseChannel):
             await self._safe_ws_send(url_key, wrapper)
         except Exception as e:
             logger.warning(f"XiaoyiChannel 发送响应失败 ({url_key}): {e}")
+            return False
+        return True
 
     async def _send_rpc_error(self, message: dict[str, Any], url_key: str | None) -> None:
         """向请求来源连接返回 JSON-RPC error；来源连接不可用时不发送。"""

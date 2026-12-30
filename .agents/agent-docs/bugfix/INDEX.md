@@ -123,6 +123,7 @@ generated: true
 |---|---|---|---|---|
 | [B_20261228_1546_xiaoyi-processing-final](channel_manager/B_20261228_1546_xiaoyi-processing-final.md) | B | 小艺处理中快照提前关闭 A2A 任务 | zhongxiaotian | 无独立 D：复用现有整轮结束判定，局部纠正事件分类。 |
 | [B_20261228_2117_xiaoyi-push-window-owner](channel_manager/B_20261228_2117_xiaoyi-push-window-owner.md) | B | 小艺团队推送在等待 webhook 时收到的新消息无人发送 | mingo007 | 无独立 D：沿用每用户一个推送任务的既有规则，修复任务提前退出与旧任务误清理。 |
+| [B_20261230_1800_xiaoyi-keepalive-delivery](channel_manager/B_20261230_1800_xiaoyi-keepalive-delivery.md) | B | 小艺双路保活失败后误续期导致团队消息未进入推送 | mingo007 | 无独立 D：修正单通道内部对保活写入结果和路由有效性的判断，不新增降级策略。 |
 
 <a id="module-channel_manager-protocol-ag_ui"></a>
 
