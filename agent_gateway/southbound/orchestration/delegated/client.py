@@ -25,7 +25,6 @@ from agent_gateway.southbound.control.runtime import (
     FatalRouteError,
     RetryableRouteError,
     RuntimeSessionRouteClient,
-    RuntimeTargetControl,
 )
 from agent_gateway.southbound.data.http_sse import HttpSseConnection
 from agent_gateway.southbound.client import (
@@ -332,8 +331,8 @@ class DelegatedAgentClient(SouthboundAgentClient):
         touch_interval_seconds: float = _TOUCH_INTERVAL_SECONDS,
         route_attempts: int = _ROUTE_ATTEMPTS,
     ) -> None:
-        self._route = route_client or RuntimeSessionRouteClient(link_profile=link_profile)
-        self._owns_route = route_client is None
+        self._control = route_client or RuntimeSessionRouteClient(link_profile=link_profile)
+        self._owns_control = route_client is None
         self._authorize = authorize
         self._prepare_envelope = prepare_envelope
         self._http = http_client if http_client is not None else http_factory()
@@ -345,7 +344,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
         self._pod_clients = self._push_pool.clients  # compatibility with readiness observers
         self._rpc_origins = RpcOriginTable(logger)
         self._pod_router = DelegatedRouter(
-            RuntimeTargetControl(self._route), self._rpc_origins, route_attempts=route_attempts,
+            route=self._control.route, rpc_origins=self._rpc_origins, route_attempts=route_attempts,
         )
         self._last_rebind_warn = 0.0   # rebind 降级告警节流（滚动期旧 runtime 404 防刷屏）
         # session_id → active stream tokens and their AgentServer URLs.
@@ -449,9 +448,9 @@ class DelegatedAgentClient(SouthboundAgentClient):
                 await self._http.disconnect()
             except Exception as exc:
                 logger.warning("Failed to disconnect HTTP client: %s", exc)
-        if self._owns_route:
+        if self._owns_control:
             try:
-                await self._route.aclose()
+                await self._control.aclose()
             except Exception as exc:
                 logger.warning("Failed to close route client: %s", exc)
 
@@ -589,7 +588,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
             return
         try:
             action = await asyncio.wait_for(
-                self._route.rebind(
+                self._control.rebind(
                     from_session_id=session_id,
                     to_session_id=real or None,
                     request_id=uuid.uuid4().hex,
@@ -981,7 +980,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
 
     async def _touch_quiet(self, session_id: str, request_id: str) -> bool | None:
         try:
-            return await self._route.touch(session_id=session_id, request_id=request_id)
+            return await self._control.touch(session_id=session_id, request_id=request_id)
         except Exception:
             logger.warning(
                 "[RuntimeRouted] touch failed: session=%s request_id=%s",

@@ -220,7 +220,7 @@ async def test_managed_runtime_assembly_keeps_outbound_identity_and_pinning(
             monkeypatch.setenv("GATEWAY_RUNTIME_MANAGER_URL", runtime_url)
             client = RuntimeRoutedAgentClient()
             try:
-                result = await client._route.route(
+                result = await client._control.route(
                     session_id="s", group_id="g", bot_id="b", request_id="r",
                 )
                 await client._http.connect(result.pod_sse_url)
