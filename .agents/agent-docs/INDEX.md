@@ -303,6 +303,7 @@ generated: true
 | [F_20261229_2309_web-cron-live-response](features/F_20261229_2309_web-cron-live-response.md) | F | Web Cron 通知与会话直播共用响应级订阅 | mingo007 | [D-20261229-2304-web-cron-live-response](designs/active/D-20261229-2304-web-cron-live-response/design.md) |
 | [F_20261230_0946_web-outbound-send-sync](features/F_20261230_0946_web-outbound-send-sync.md) | F | 快慢连接隔离测试按首帧写入完成同步 | mingo007 | 无独立 D：只修正测试替身的同步点，不变更出站流控实现或对外约定。 |
 | [F_20261230_1110_workspace-error-isolation](features/F_20261230_1110_workspace-error-isolation.md) | F | Web 工作区异常匹配复用本地能力探测 | mingo007 | 无独立 D：限定既有个人版宿主探测的使用范围，不改变本地或转发路径选择、请求格式与错误契约。 |
+| [F_20261230_1116_workspace-refresh-expiry](features/F_20261230_1116_workspace-refresh-expiry.md) | F | 工作区用量刷新按完成时间清理过期尝试 | mingo007 | 无独立 D：只优化单模块内部重试时间索引，既有退避、缓存和转发契约不变。 |
 | [B_20261202_1401_standalone-enable-result](bugfix/extensions_v2/B_20261202_1401_standalone-enable-result.md) | B | 独立 Gateway 扩展重新启用的加载回执 | Song Haoran | 无独立 D：修复既有启用操作的回执与实际激活语义。 |
 | [B_20261203_0953_execution-completion-marker](bugfix/message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
 | [B_20261207_1444_team-pause-stream-scope](bugfix/message_handler/B_20261207_1444_team-pause-stream-scope.md) | B | 团队暂停被拒或回包迟到时误撤接收流 | Yoggaboomin | 无独立 D：按任务中已确认的修复方案落实，沿用现有暂停事件与协议。 |

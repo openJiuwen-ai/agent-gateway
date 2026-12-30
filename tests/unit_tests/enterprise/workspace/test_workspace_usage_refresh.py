@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -144,6 +145,52 @@ async def test_schedule_usage_cache_refresh_backs_off_after_failure(monkeypatch)
     _schedule()
     await _drain_refresh_tasks()
     assert calls["n"] == 2
+
+
+async def test_refresh_expiry_follows_completion_time_after_renewal(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(ws_mod, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    forward = AsyncMock(return_value=(True, {"used_bytes": 7}, None, None))
+    monkeypatch.setattr(ws_mod, "_forward_to_agent", forward)
+    monkeypatch.setattr(ws_mod, "upsert_usage_cache", AsyncMock())
+
+    for now, uid in [(0, "u"), (1, "old"), (2, "edge"), (30, "u")]:
+        clock.now = now
+        _schedule(uid=uid, user_id=uid)
+        await _drain_refresh_tasks()
+
+    clock.now = 2 + ws_mod._USAGE_REFRESH_ATTEMPT_TTL_SECONDS
+    _schedule(uid="new", user_id="new")
+    await _drain_refresh_tasks()
+    assert forward.await_count == 5
+    assert dict(ws_mod._USAGE_REFRESH_LAST_ATTEMPT) == {
+        ("edge", "g", "b"): 2,
+        ("u", "g", "b"): 30,
+        ("new", "g", "b"): clock.now,
+    }
+
+
+async def test_refresh_backoff_does_not_scan_unrelated_live_attempts(monkeypatch):
+    class Attempts(OrderedDict):
+        def items(self):
+            for pair in super().items():
+                visited.append(pair[0])
+                yield pair
+
+    visited = []
+    attempts = Attempts()
+    attempts[("old", "g", "b")] = 0
+    attempts[("first", "g", "b")] = 3990
+    attempts[("other", "g", "b")] = 3991
+    attempts[("u", "g", "b")] = 3992
+    monkeypatch.setattr(ws_mod, "_USAGE_REFRESH_LAST_ATTEMPT", attempts)
+    monkeypatch.setattr(ws_mod, "time", SimpleNamespace(monotonic=lambda: 4000))
+
+    _schedule()
+
+    assert visited == [("old", "g", "b"), ("first", "g", "b")]
+    assert ("old", "g", "b") not in attempts
+    assert not ws_mod._USAGE_REFRESH_TASKS
 
 
 def test_schedule_usage_cache_refresh_clears_inflight_when_create_task_fails(monkeypatch):
