@@ -40,7 +40,7 @@ Gateway 的鉴权分五层，各层独立生效、互不替代：
 `auth/session_store.py`（`AuthSessionStore`）：
 
 - **存储**：内存 + 加密落盘 `~/.jiuwenswarm/auth/sessions.json`（受 `AGENT_GATEWAY_DATA_DIR` 影响）。加密一律 AES-256-GCM，密钥为本机 `.install_key`（32 字节、权限 0600、每机一把，损坏时留档重建）。存档含 `refresh_token`，明文落盘等于交出账号额度。
-- **多进程共享**：Gateway 写、AgentServer 读。按存档 mtime 判断变化即重载；写操作前强制重读一次，防止用陈旧内存快照覆盖另一进程的更新。
+- **多进程共享**：Gateway 和 AgentServer 按存档的文件标识、修改时间和大小判断是否重载。即使修改时间相同，替换文件也会触发重载；无法取得文件标识时不复用缓存。写操作前强制重读一次，避免用陈旧快照覆盖另一进程的更新。
 - **绑定**：`session_id`（随机 24 字节 urlsafe）关联 `user_id`（华为账号 openid）。**同一账号只保留一个会话**，重新登录会顶掉旧会话。
 - **生命周期**：会话 TTL 30 天；`id_token` 约 1 小时一换，剩余不足 5 分钟时后台续期（按 user_id 加锁合并并发续期）；登出即删除会话。
 - **续期失败**：30 秒内没过期的 token 不再去续，已过期的照常重试。只有登录服务明确拒绝 refresh_token（400/401 且 `error` 指向凭据，如 `invalid_grant`）才算登录过期，之后再遇到临时故障也不会变回来，直到凭据换新。超时、408、429、5xx、响应看不懂或配置还没拉到，都是暂时续不了：`/auth/status` 返回 `islogin: true` 加 `credentialUnavailable: true`，取凭据报 `login_unavailable`，不返回 `expired`，也不撤销正在用的凭据句柄。过期的 token 任何时候都不会交给推理请求。

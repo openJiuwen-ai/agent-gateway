@@ -145,8 +145,10 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [F_20261230_1744_auth-session-file-identity](features/F_20261230_1744_auth-session-file-identity.md) | F | 登录会话按存档文件标识复用缓存 | mingo007 | 无独立 D：修正单个存储类识别已有原子替换的方式，保持跨进程读取契约、存档格式和登录接口不变。 |
 | [B_20261218_1600_login-models-block-model-list](bugfix/auth/B_20261218_1600_login-models-block-model-list.md) | B | 登录服务卡住时 models.list 整体超时 | zhangfuzhi | 无独立 D：无独立 D，方案由用户确认后直接实施；消费方改动见 jiuwenswarm 仓 B_20261218_1600_login-models-block-model-list。 |
 | [B_20261222_1718_harmonyos-startup](bugfix/startup/B_20261222_1718_harmonyos-startup.md) | B | 鸿蒙沙箱中 Gateway 配置初始化失败和单实例锁超时 | zhuyutong | 无独立 D：修复 #471 的启动故障，沿用原有配置和锁标记格式。 |
+| [B_20261230_1744_auth-session-file-identity](bugfix/auth/B_20261230_1744_auth-session-file-identity.md) | B | 同时间戳替换会话存档后读到旧登录态 | mingo007 | 无独立 D：恢复既定的跨进程会话可见性，不改变持久化数据形态或公开调用方式。 |
 
 <a id="module-channel_manager"></a>
 

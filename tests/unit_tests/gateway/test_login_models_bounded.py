@@ -11,6 +11,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from queue import Queue
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -585,6 +586,80 @@ def test_losing_the_refresh_race_to_another_process_is_not_an_expired_login(env,
     status = env.service.status(session_id)
     assert status["islogin"] and "expired" not in status
     assert model_catalog.live_session(session_id, service=env.service).credential.id_token == "id-other"
+
+
+def test_logout_in_another_process_invalidates_the_cache_even_with_same_mtime(env, tmp_path):
+    session_id = env.login(3600)
+    archive = tmp_path / "sessions.json"
+    before = archive.stat()
+    store_mod.AuthSessionStore().remove(session_id)
+    os.utime(archive, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    assert env.service.resolve_session(session_id) is None
+    assert env.store.get_by_user("u") is None
+    assert env.store.list_sessions() == []
+
+
+def test_archive_without_file_identity_does_not_reuse_cached_login(env, monkeypatch):
+    session_id = env.login(3600)
+    reader = store_mod.AuthSessionStore()
+    archive = reader._session_file()
+    path = Mock(wraps=archive)
+    before = archive.stat()
+    path.stat.return_value = SimpleNamespace(
+        st_dev=before.st_dev, st_ino=0, st_mtime_ns=before.st_mtime_ns, st_size=before.st_size,
+    )
+    monkeypatch.setattr(reader, "_session_file", lambda: path)
+    monkeypatch.setattr(store_mod, "os", Mock(wraps=os))
+    store_mod.os.fstat.return_value = path.stat.return_value
+
+    assert reader.get(session_id).user_id == "u"
+    env.store.remove(session_id)
+    assert reader.get(session_id) is None
+
+
+def test_archive_replaced_between_stat_and_open_caches_the_file_read(env, monkeypatch):
+    session_id = env.login(3600)
+    reader = store_mod.AuthSessionStore()
+    archive = reader._session_file()
+    path = Mock(wraps=archive)
+    # 第一次查询路径拿到旧标识，但打开文件时注销已经发布。
+    path.stat.return_value = archive.stat()
+    env.store.remove(session_id)
+    monkeypatch.setattr(reader, "_session_file", lambda: path)
+    decrypt = Mock(wraps=store_mod.decrypt_json)
+    monkeypatch.setattr(store_mod, "decrypt_json", decrypt)
+
+    assert reader.get(session_id) is None
+    path.stat.return_value = archive.stat()
+    assert reader.list_sessions() == []
+    assert decrypt.call_count == (1 if archive.stat().st_ino else 2)
+
+
+@pytest.mark.parametrize("denied", [False, True], ids=["invalid-json", "open-denied"])
+def test_unreadable_archive_is_retried_on_replacement(env, tmp_path, monkeypatch, denied):
+    archive = tmp_path / "sessions.json"
+    archive.write_text("{", encoding="utf-8")
+    before = archive.stat()
+    reader = store_mod.AuthSessionStore()
+    path = Mock(wraps=archive)
+    if denied:
+        path.open.side_effect = PermissionError("unavailable")
+    monkeypatch.setattr(reader, "_session_file", lambda: path)
+    logger = Mock()
+    monkeypatch.setattr(store_mod, "logger", logger)
+
+    assert reader.get("unknown") is None
+    assert reader.any_session() is None
+    assert reader.list_sessions() == []
+    expected_reads = 1 if before.st_ino else 3
+    assert path.open.call_count == logger.warning.call_count == expected_reads
+
+    path.open.side_effect = None
+    session_id = env.login(3600)
+    os.utime(archive, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert reader.get(session_id).user_id == "u"
+    assert path.open.call_count == expected_reads + 1
 
 
 @pytest.mark.asyncio

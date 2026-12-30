@@ -15,6 +15,7 @@ generated: true
 | 模块 |
 |---|
 | [application](#module-application) |
+| [auth](#module-auth) |
 | [channel_manager](#module-channel_manager) |
 | [channel_manager/im_platforms](#module-channel_manager-im_platforms) |
 | [channel_manager/im_platforms/dingtalk](#module-channel_manager-im_platforms-dingtalk) |
@@ -99,6 +100,14 @@ generated: true
 | [F_20261229_2254_redis-service-lifetime](F_20261229_2254_redis-service-lifetime.md) | F | 企业服务图接管 Redis 运行时的回滚与停止 | mingo007 | [D-20261229-2247-redis-service-lifetime](../designs/active/D-20261229-2247-redis-service-lifetime/design.md) |
 | [F_20261230_1352_persistent-output-io](F_20261230_1352_persistent-output-io.md) | F | 将持久投递内置附件校验移出事件循环 | mingo007 | [D-20261230-1346-persistent-output-io](../designs/active/D-20261230-1346-persistent-output-io/design.md) |
 | [F_20261231_0704_optional-import-join](F_20261231_0704_optional-import-join.md) | F | 可选渠道配置等待同一次模块导入结束后再传递取消 | mingo007 | 无独立 D：仅修正 application 内私有导入等待的取消隔离，不改变渠道接口、停机顺序或已发布配置的归属。 |
+
+<a id="module-auth"></a>
+
+## auth
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261230_1744_auth-session-file-identity](F_20261230_1744_auth-session-file-identity.md) | F | 登录会话按存档文件标识复用缓存 | mingo007 | 无独立 D：修正单个存储类识别已有原子替换的方式，保持跨进程读取契约、存档格式和登录接口不变。 |
 
 <a id="module-channel_manager"></a>
 
