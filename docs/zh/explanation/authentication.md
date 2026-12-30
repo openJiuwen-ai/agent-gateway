@@ -122,7 +122,9 @@ WebChannel 的 WebSocket 升级经过两道可选闸门（`channel_manager/web/w
 
 ### SSH 渠道（临时密钥）
 
-用户先经 Web / TUI 连上 Gateway 后，可切换到 SSH 渠道（`channel_manager/protocol/ssh/`）。切换时 Gateway 签发一把**短命临时密钥**（`extensions/auth/ssh_key_issuer.py`，默认 ssh-ed25519、TTL 300 秒），公钥指纹连同用户身份注册进内存注册表（`ssh_key_registry.py`，惰性过期）。SSH 服务器关闭密码认证、只接受公钥：指纹已登记且用户名一致才放行；连接的用户身份**只取自注册表命中结果**，不信任客户端声明的用户名。配置在 `channels.ssh.auth`（`enabled` 默认 `false`）。
+Gateway 的 AgentOS 模板（`config.agentos.yaml`）默认关闭 SSH 渠道。仅配置 `listen_host` 或 `listen_port` 不会启动监听。需要使用 SSH 时，将 `channels.ssh.enabled` 设为布尔值 `true`，并保持 `channels.ssh.auth.enabled` 为 `true` 以校验公钥。升级时若保留了旧配置，请核对实际生效的文件。关闭监听应使用 YAML 布尔值 `false`，带引号的字符串 `"false"` 会被视为开启。
+
+启用渠道和公钥认证后，用户可从 Web / TUI 切换到 SSH 渠道（`channel_manager/protocol/ssh/`）。Gateway 签发短期密钥（`extensions/auth/ssh_key_issuer.py`，默认 ssh-ed25519，有效期 300 秒），把公钥指纹和用户身份写入内存注册表（`ssh_key_registry.py`，惰性过期）。SSH 服务器禁用密码认证，只接受已登记且用户名匹配的公钥。连接身份只取自注册表。
 
 ### Web proxy 频道
 
@@ -197,7 +199,8 @@ A2A 出站 Agent 的领域记录只存凭据引用 `a2a/outbound/<agent_id>.api_
 | `JIUWENSWARM_GATEWAY_INTERNAL_TOKEN` | Gateway → AgentServer 内部共享密钥头 | 未设置 |
 | `JIUWEN_SECRET_MASTER_KEY` | 企业版 SecretStore AES 主密钥 | `~/.jiuwenswarm/config/.master_key` |
 | `channels.<platform>.allow_from` | IM 渠道发送者白名单（`config.yaml`） | 空 = 放行所有人 |
-| `channels.ssh.auth.*` | SSH 渠道鉴权开关与临时密钥参数（TTL 默认 300 秒） | `enabled: false` |
+| `channels.ssh.enabled` | 是否启动 SSH 监听 | `false` |
+| `channels.ssh.auth.*` | 公钥认证与临时密钥参数（默认有效期 300 秒） | 模板中 `enabled: true`，省略时为 `false` |
 
 命令行参数与运行时目录的总表见[命令行与环境变量](../reference/cli-and-environment.md)。
 

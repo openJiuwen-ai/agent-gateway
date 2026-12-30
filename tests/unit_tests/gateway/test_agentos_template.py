@@ -42,7 +42,8 @@ def test_agentos_template_has_agentos_overrides() -> None:
     assert gateway["cron"]["etcd_endpoints"] == "<<ETCD_ENDPOINTS>>"
     assert gateway["agentos"]["auth_enabled"] is True
     assert gateway["agentos"]["registry"]["endpoint"].startswith("http://")
-    assert AGENTOS["channels"]["ssh"]["enabled"] is True
+    assert AGENTOS["channels"]["ssh"]["enabled"] is False
+    assert AGENTOS["channels"]["ssh"]["auth"]["enabled"] is True
     assert AGENTOS["channels"]["web_proxy"]["enabled"] is True
     assert "code_graph" in AGENTOS
     assert "sandbox" in AGENTOS
