@@ -640,10 +640,11 @@ class WebSocketConnection:
     async def _drain_disconnect_tasks(self) -> None:
         current = asyncio.current_task()
         while True:
+            # gather() can finish inline before a completed task's discard callback runs.
             tasks = [
                 task
                 for task in self._disconnect_tasks
-                if task is not current
+                if task is not current and not task.done()
             ]
             if not tasks:
                 return
