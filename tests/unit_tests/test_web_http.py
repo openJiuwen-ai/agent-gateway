@@ -708,6 +708,41 @@ def test_http_sse_outbound_full_queue_still_merges_tail_delta():
     asyncio.run(_run())
 
 
+def test_http_sse_outbound_coalesce_does_not_mutate_shared_frame():
+    shared = _sse_delta("a", session_id="s-share", request_id="r1")
+    first = outbound_mod.HttpSseOutbound(maxsize=2, session_id="s-share")
+    second = outbound_mod.HttpSseOutbound(maxsize=2, session_id="s-share")
+    assert first.accept_frame(shared) is True
+    assert second.accept_frame(shared) is True
+    incoming = _sse_delta("b", session_id="s-share", request_id="r1")
+    assert first.accept_frame(incoming) is True
+    assert shared["payload"]["content"] == "a"
+    assert second._frames.peek_tail()["payload"]["content"] == "a"
+    assert first._frames.peek_tail()["payload"]["content"] == "ab"
+
+
+def test_http_sse_outbound_enterprise_overflow_ends_on_chat_error(monkeypatch):
+    monkeypatch.setattr(outbound_mod, "is_enterprise", lambda: True)
+
+    async def _run():
+        peer = outbound_mod.HttpSseOutbound(maxsize=2, session_id="s-overflow-ee")
+        assert peer.accept_frame(_sse_delta("a", request_id="r-a")) is True
+        assert peer.accept_frame(_sse_delta("b", request_id="r-b")) is True
+        assert peer.accept_frame(_sse_delta("c", request_id="r-c")) is True
+        assert peer.accept_frame(_sse_delta("d", request_id="r-d")) is False
+        events = []
+        async for frame in peer.iter_sse_frames("r1", timeout=2):
+            events.append(frame)
+        event_frames = [frame for frame in events if frame.get("type") == "event"]
+        assert [frame.get("event") for frame in event_frames] == [
+            "chat.delta", "chat.delta", "chat.delta", "chat.error",
+        ]
+        assert event_frames[-1]["payload"]["code"] == outbound_mod.SSE_OUTBOUND_OVERFLOW
+        assert all(frame.get("payload", {}).get("error") != "stream timeout" for frame in event_frames)
+
+    asyncio.run(_run())
+
+
 def test_http_sse_outbound_iter_ends_on_history_done():
     async def _run():
         peer = outbound_mod.HttpSseOutbound()

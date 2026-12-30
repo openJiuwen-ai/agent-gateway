@@ -185,6 +185,11 @@ class _SseFrameQueue(asyncio.Queue):
         tail = queued[-1]
         return tail if isinstance(tail, dict) else None
 
+    def replace_tail(self, frame: dict[str, Any]) -> None:
+        queued = self._queue
+        if queued:
+            queued[-1] = frame
+
 
 def _is_own_processing_false(frame: dict[str, Any], req_id: str = "") -> bool:
     if str(frame.get("event") or "") != "chat.processing_status":
@@ -475,7 +480,14 @@ class HttpSseOutbound(_HttpOutboundBase):
             return False
         payload = dict(queued[0]["payload"])
         payload["content"] = queued[1] + incoming[1]
-        queued[0]["payload"] = payload
+        # 同一原帧会分发给多个连接，队尾只能换成新对象，不能改共享 dict。
+        merged = dict(queued[0])
+        merged["payload"] = payload
+        replace_tail = getattr(self._frames, "replace_tail", None)
+        if callable(replace_tail):
+            replace_tail(merged)
+        else:
+            return False
         self._tail_coalesce_count += 1
         return True
 
