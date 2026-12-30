@@ -70,6 +70,7 @@ generated: true
 | [D-20261228-1631-agentos-northbound-tls](active/D-20261228-1631-agentos-northbound-tls/design.md) | AgentOS 证书模式下 Gateway 北向明文监听退场方案 | in-development | gcw_3GcDk5mt | security | 2026-12-28 |
 | [D-20261229-1014-application-shutdown](active/D-20261229-1014-application-shutdown/design.md) | 单进程 Gateway 停机故障隔离设计方案 | in-development | mingo007 | core | 2026-12-29 |
 | [D-20261229-2247-redis-service-lifetime](active/D-20261229-2247-redis-service-lifetime/design.md) | 企业服务图的 Redis 生命周期设计方案 | in-development | mingo007 | storage | 2026-12-29 |
+| [D-20261230-1346-persistent-output-io](active/D-20261230-1346-persistent-output-io/design.md) | 持久投递本地附件异步校验设计方案 | in-development | mingo007 | channel | 2026-12-30 |
 
 <a id="module-channel_manager"></a>
 
@@ -91,6 +92,7 @@ generated: true
 | [D-20261225-1045-managed-router-channel-boundary](active/D-20261225-1045-managed-router-channel-boundary/design.md) | 解除托管路由对北向渠道实现的依赖 | in-development | mingo007 | routing | 2026-12-25 |
 | [D-20261228-1631-agentos-northbound-tls](active/D-20261228-1631-agentos-northbound-tls/design.md) | AgentOS 证书模式下 Gateway 北向明文监听退场方案 | in-development | gcw_3GcDk5mt | security | 2026-12-28 |
 | [D-20261229-1840-channel-config-rollback](active/D-20261229-1840-channel-config-rollback/design.md) | 渠道配置回调失败时按写入范围回滚设计方案 | in-development | mingo007 | channel | 2026-12-29 |
+| [D-20261230-1346-persistent-output-io](active/D-20261230-1346-persistent-output-io/design.md) | 持久投递本地附件异步校验设计方案 | in-development | mingo007 | channel | 2026-12-30 |
 
 <a id="module-channel_manager-im_platforms-dingtalk"></a>
 

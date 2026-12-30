@@ -96,6 +96,7 @@ generated: true
 | [F_20261229_0957_assembly-edition-isolation](F_20261229_0957_assembly-edition-isolation.md) | F | 统一应用装配测试的版本输入 | mingo007 | 无独立 D：单个参数化测试的输入隔离，沿用真实版本闸门和已有行为断言。 |
 | [F_20261229_1035_application-shutdown](F_20261229_1035_application-shutdown.md) | F | 单进程 Gateway 停机故障隔离 | mingo007 | [D-20261229-1014-application-shutdown](../designs/active/D-20261229-1014-application-shutdown/design.md) |
 | [F_20261229_2254_redis-service-lifetime](F_20261229_2254_redis-service-lifetime.md) | F | 企业服务图接管 Redis 运行时的回滚与停止 | mingo007 | [D-20261229-2247-redis-service-lifetime](../designs/active/D-20261229-2247-redis-service-lifetime/design.md) |
+| [F_20261230_1352_persistent-output-io](F_20261230_1352_persistent-output-io.md) | F | 将持久投递内置附件校验移出事件循环 | mingo007 | [D-20261230-1346-persistent-output-io](../designs/active/D-20261230-1346-persistent-output-io/design.md) |
 
 <a id="module-channel_manager"></a>
 
@@ -113,6 +114,7 @@ generated: true
 | [F_20261229_1847_channel-config-rollback](F_20261229_1847_channel-config-rollback.md) | F | 渠道管理器按写入范围回滚配置 | mingo007 | [D-20261229-1840-channel-config-rollback](../designs/active/D-20261229-1840-channel-config-rollback/design.md) |
 | [F_20261229_2131_web-proxy-pump-drain](F_20261229_2131_web-proxy-pump-drain.md) | F | Web 代理隧道统一回收双向转发任务 | mingo007 | 无独立 D：局部修复既有任务生命周期，不改变握手、协议或吊销规则。 |
 | [F_20261230_1343_persistent-output-fixtures](F_20261230_1343_persistent-output-fixtures.md) | F | 分离会话附件内容校验和目录重定向测试 | mingo007 | 无独立 D：单个测试文件内隔离夹具和平台依赖，无生产改动。 |
+| [F_20261230_1352_persistent-output-io](F_20261230_1352_persistent-output-io.md) | F | 将持久投递内置附件校验移出事件循环 | mingo007 | [D-20261230-1346-persistent-output-io](../designs/active/D-20261230-1346-persistent-output-io/design.md) |
 
 <a id="module-channel_manager-im_platforms"></a>
 

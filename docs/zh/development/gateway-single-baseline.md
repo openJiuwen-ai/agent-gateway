@@ -58,6 +58,8 @@ GatewayServer、GatewayServerConfig 兼容导出仍是同一类对象的别名�
 
 - `services.py` 创建同一份 client、MessageHandler、ChannelManager 和公共服务，保留扩展
   选择、企业存储初始化与清理、provider 绑定及 AgentOS 配置轮询服务。
+- `services.py` 为飞书和钉钉持久投递注入异步附件解析器。内置解析器在工作线程校验本地文件，
+  ChannelManager 等待校验成功后再匹配当前渠道。已有平台文件键的投递不读取本地文件。
 - client 选择保持当前 agent-client 模式校验与扩展客户端直连语义；文件型 Cron 迁移使用
   AgentServer 模型目录，不回退本地目录。
 - `web.py` 装配原 WebChannel、handler、插件、Git watcher、推荐回调和首次请求门闩，不绑定监听。

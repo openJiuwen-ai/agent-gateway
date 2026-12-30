@@ -68,6 +68,7 @@ generated: true
 | [B_20261229_1035_application-shutdown](application/B_20261229_1035_application-shutdown.md) | B | 停机异常中断后续清理并覆盖原错 | mingo007 | [D-20261229-1014-application-shutdown](../designs/active/D-20261229-1014-application-shutdown/design.md) |
 | [B_20261229_2254_redis-service-lifetime](application/B_20261229_2254_redis-service-lifetime.md) | B | 企业服务图退出后仍保留 Redis 客户端和健康任务 | mingo007 | [D-20261229-2247-redis-service-lifetime](../designs/active/D-20261229-2247-redis-service-lifetime/design.md) |
 | [B_20261230_0929_agentos-ssh-default-off](application/B_20261230_0929_agentos-ssh-default-off.md) | B | AgentOS 模板开启 SSH，省略开关时端口配置也会触发监听 | gcw_3GcDk5mt | 无独立 D：修正现有 SSH 布尔开关的模板和缺省行为，沿用原有渠道生命周期。 |
+| [B_20261230_1352_persistent-output-io](channel_manager/B_20261230_1352_persistent-output-io.md) | B | 后台投递任务同步校验文件阻塞同一事件循环 | mingo007 | [D-20261230-1346-persistent-output-io](../designs/active/D-20261230-1346-persistent-output-io/design.md) |
 | [B_20261231_0854_web-start-rollback](application/B_20261231_0854_web-start-rollback.md) | B | Web 启动回滚中断后残留注册或丢失启动错误 | mingo007 | [D-20261229-1014-application-shutdown](../designs/active/D-20261229-1014-application-shutdown/design.md) |
 
 <a id="module-auth"></a>
@@ -91,6 +92,7 @@ generated: true
 | [B_20261229_1847_channel-config-rollback](channel_manager/B_20261229_1847_channel-config-rollback.md) | B | 渠道保存失败覆盖并发成功的配置 | mingo007 | [D-20261229-1840-channel-config-rollback](../designs/active/D-20261229-1840-channel-config-rollback/design.md) |
 | [B_20261229_2131_web-proxy-pump-drain](channel_manager/B_20261229_2131_web-proxy-pump-drain.md) | B | Web 代理隧道取消时转发任务仍占用连接 | mingo007 | 无独立 D：修复单个隧道的退出路径，落实已有双向转发终止约定。 |
 | [B_20261230_1343_persistent-output-fixtures](channel_manager/B_20261230_1343_persistent-output-fixtures.md) | B | 会话附件测试因目录符号链接权限而中断 | mingo007 | 无独立 D：只修正本地文件测试的前置条件，不改变附件投递契约。 |
+| [B_20261230_1352_persistent-output-io](channel_manager/B_20261230_1352_persistent-output-io.md) | B | 后台投递任务同步校验文件阻塞同一事件循环 | mingo007 | [D-20261230-1346-persistent-output-io](../designs/active/D-20261230-1346-persistent-output-io/design.md) |
 
 <a id="module-channel_manager-im_platforms-dingtalk"></a>
 

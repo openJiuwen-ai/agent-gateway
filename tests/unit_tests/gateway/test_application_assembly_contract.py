@@ -898,7 +898,7 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     from agent_gateway.southbound.orchestration.static import client as static_client
     from agent_gateway.message_handler import message_handler
     from agent_gateway.channel_manager import channel_manager
-    from agent_gateway.channel_manager.persistent_output import resolve_output_file
+    from agent_gateway.channel_manager.persistent_output import resolve_output_file_async
     from agent_gateway.im_pipeline import inbound as im_inbound, outbound as im_outbound
     from agent_gateway.common import model_migration
     from agent_gateway.enterprise.team import abandoned_hold
@@ -1080,7 +1080,7 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
             selected.set_cron_owner_reconciler.assert_called_once_with(controller.reconcile_owner)
         else:
             selected.set_cron_owner_reconciler.assert_not_called()
-        cm.set_persistent_output_file_resolver.assert_called_once_with(resolve_output_file)
+        cm.set_persistent_output_file_resolver.assert_called_once_with(resolve_output_file_async)
         scheduler_factory.assert_called_once_with(store=store, agent_client=value.client, message_handler=handler)
         session_bind.assert_called_once_with(value.client)
         mcp_bind.assert_called_once_with(value.client)

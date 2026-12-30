@@ -256,6 +256,8 @@ class ChannelManager(ABC):
             else:
                 resolver = self._output_file_resolver
                 path = resolver(file.get("key"), file.get("file_ref"), file.get("size")) if resolver else None
+                if inspect.isawaitable(path):
+                    path = await path
                 if path is None:
                     return _delivery_failed("OUTPUT_FILE_MISSING")
                 file_args = {"file_path": str(path), "file_key": None}
@@ -545,8 +547,10 @@ class ChannelManager(ABC):
             # Personal-only Feishu apps never make an E2A hop for every message.
             setter(None)
 
-    def set_persistent_output_file_resolver(self, resolver: Callable[[str, str, int], Path | None]) -> None:
-        """Resolve a logical output key and verify the archived digest and size."""
+    def set_persistent_output_file_resolver(
+        self, resolver: Callable[[str, str, int], Path | None | Awaitable[Path | None]],
+    ) -> None:
+        """Resolve and verify an output file inline or by awaiting the resolver's result."""
         self._output_file_resolver = resolver
 
     @staticmethod
