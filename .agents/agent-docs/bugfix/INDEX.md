@@ -17,6 +17,7 @@ generated: true
 | [application](#module-application) |
 | [auth](#module-auth) |
 | [channel_manager](#module-channel_manager) |
+| [channel_manager/im_platforms](#module-channel_manager-im_platforms) |
 | [channel_manager/im_platforms/dingtalk](#module-channel_manager-im_platforms-dingtalk) |
 | [channel_manager/im_platforms/feishu](#module-channel_manager-im_platforms-feishu) |
 | [channel_manager/im_platforms/wechat](#module-channel_manager-im_platforms-wechat) |
@@ -98,6 +99,14 @@ generated: true
 | [B_20261230_1343_persistent-output-fixtures](channel_manager/B_20261230_1343_persistent-output-fixtures.md) | B | 会话附件测试因目录符号链接权限而中断 | mingo007 | 无独立 D：只修正本地文件测试的前置条件，不改变附件投递契约。 |
 | [B_20261230_1352_persistent-output-io](channel_manager/B_20261230_1352_persistent-output-io.md) | B | 后台投递任务同步校验文件阻塞同一事件循环 | mingo007 | [D-20261230-1346-persistent-output-io](../designs/active/D-20261230-1346-persistent-output-io/design.md) |
 
+<a id="module-channel_manager-im_platforms"></a>
+
+## channel_manager/im_platforms
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261230_1554_im-workspace-probes](channel_manager/B_20261230_1554_im-workspace-probes.md) | B | IM 最终回复在共享事件循环上同步探测工作区 | mingo007 | [D-20261230-1531-im-workspace-probes](../designs/active/D-20261230-1531-im-workspace-probes/design.md) |
+
 <a id="module-channel_manager-im_platforms-dingtalk"></a>
 
 ## channel_manager/im_platforms/dingtalk
@@ -107,6 +116,7 @@ generated: true
 | [B_20261219_1541_dingtalk-file-delivery](channel_manager/B_20261219_1541_dingtalk-file-delivery.md) | B | 钉钉兜底文件复用原消息的投递上下文 | mingo007 | 无独立 D：在钉钉渠道内部恢复已有的兜底发送流程，沿用原有文件消息协议和上传开关。 |
 | [B_20261230_1400_dingtalk-upload-io](channel_manager/B_20261230_1400_dingtalk-upload-io.md) | B | 钉钉文件上传阻塞事件循环并在等待 HTTP 时持有媒体文件 | mingo007 | [D-20261230-1357-dingtalk-upload-io](../designs/active/D-20261230-1357-dingtalk-upload-io/design.md) |
 | [B_20261230_1409_dingtalk-callback-retirement](channel_manager/B_20261230_1409_dingtalk-callback-retirement.md) | B | 钉钉任务排空后旧 SDK 处理器仍能发起宿主投递 | mingo007 | [D-20261230-1406-dingtalk-callback-retirement](../designs/active/D-20261230-1406-dingtalk-callback-retirement/design.md) |
+| [B_20261230_1554_im-workspace-probes](channel_manager/B_20261230_1554_im-workspace-probes.md) | B | IM 最终回复在共享事件循环上同步探测工作区 | mingo007 | [D-20261230-1531-im-workspace-probes](../designs/active/D-20261230-1531-im-workspace-probes/design.md) |
 
 <a id="module-channel_manager-im_platforms-feishu"></a>
 
@@ -117,6 +127,7 @@ generated: true
 | [B_20261228_2040_feishu-reply-ack](channel_manager/B_20261228_2040_feishu-reply-ack.md) | B | 飞书停止后仍有数字分身回执在运行，迟到的主回复还能追加回执 | mingo007 | 无独立 D：恢复单渠道 stop 清理后台任务的职责，不修改消息或共享协议。 |
 | [B_20261230_1148_feishu-card-finalization](channel_manager/B_20261230_1148_feishu-card-finalization.md) | B | 飞书卡片写失败漏关及并发收尾重复请求 | mingo007 | [D-20261230-1139-feishu-card-finalization](../designs/active/D-20261230-1139-feishu-card-finalization/design.md) |
 | [B_20261230_1451_feishu-upload-receipt](channel_manager/B_20261230_1451_feishu-upload-receipt.md) | B | 飞书图片回退上传后清理临时文件导致漏发 | mingo007 | [D-20261230-1442-feishu-upload-receipt](../designs/active/D-20261230-1442-feishu-upload-receipt/design.md) |
+| [B_20261230_1554_im-workspace-probes](channel_manager/B_20261230_1554_im-workspace-probes.md) | B | IM 最终回复在共享事件循环上同步探测工作区 | mingo007 | [D-20261230-1531-im-workspace-probes](../designs/active/D-20261230-1531-im-workspace-probes/design.md) |
 
 <a id="module-channel_manager-im_platforms-wechat"></a>
 

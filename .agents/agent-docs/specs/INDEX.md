@@ -17,6 +17,7 @@ generated: true
 | [agentos](#module-agentos) |
 | [application](#module-application) |
 | [channel_manager](#module-channel_manager) |
+| [channel_manager/im_platforms](#module-channel_manager-im_platforms) |
 | [channel_manager/im_platforms/dingtalk](#module-channel_manager-im_platforms-dingtalk) |
 | [channel_manager/im_platforms/feishu](#module-channel_manager-im_platforms-feishu) |
 | [channel_manager/im_platforms/wecom](#module-channel_manager-im_platforms-wecom) |
@@ -70,6 +71,14 @@ generated: true
 | [S_03_persistent-output-io](channel_manager/S_03_persistent-output-io.md) | S | 持久投递本地附件校验规约 | mingo007 | — |
 | [S_03_web_tls_listeners](agentos/S_03_web_tls_listeners.md) | S | AgentOS Web TLS 监听规约 | gcw_3GcDk5mt | — |
 
+<a id="module-channel_manager-im_platforms"></a>
+
+## channel_manager/im_platforms
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_09_im-workspace-probes](channel_manager/S_09_im-workspace-probes.md) | S | IM 工作区附件探测规约 | mingo007 | — |
+
 <a id="module-channel_manager-im_platforms-dingtalk"></a>
 
 ## channel_manager/im_platforms/dingtalk
@@ -78,6 +87,7 @@ generated: true
 |---|---|---|---|---|
 | [S_04_dingtalk-upload-io](channel_manager/S_04_dingtalk-upload-io.md) | S | 钉钉上传文件准备规约 | mingo007 | — |
 | [S_05_dingtalk-callback-retirement](channel_manager/S_05_dingtalk-callback-retirement.md) | S | 钉钉 SDK 回调准入与停机规约 | mingo007 | — |
+| [S_09_im-workspace-probes](channel_manager/S_09_im-workspace-probes.md) | S | IM 工作区附件探测规约 | mingo007 | — |
 
 <a id="module-channel_manager-im_platforms-feishu"></a>
 
@@ -86,6 +96,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_07_feishu-upload-receipt](channel_manager/S_07_feishu-upload-receipt.md) | S | 飞书异步附件上传回执规约 | mingo007 | — |
+| [S_09_im-workspace-probes](channel_manager/S_09_im-workspace-probes.md) | S | IM 工作区附件探测规约 | mingo007 | — |
 
 <a id="module-channel_manager-im_platforms-wecom"></a>
 

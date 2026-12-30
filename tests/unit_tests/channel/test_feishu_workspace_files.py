@@ -18,7 +18,7 @@ def _make_channel() -> FeishuChannel:
     return channel
 
 
-def test_feishu_detection_resolves_each_candidate_once(tmp_path, monkeypatch):
+async def test_feishu_detection_resolves_each_candidate_once(tmp_path, monkeypatch):
     report = tmp_path / "report.pdf"
     report.touch()
     text = f'"{report}" and {report} and "report.pdf"'
@@ -31,11 +31,11 @@ def test_feishu_detection_resolves_each_candidate_once(tmp_path, monkeypatch):
 
     monkeypatch.setattr("agent_gateway.common.paths.get_agent_workspace_dir", lambda: tmp_path)
     monkeypatch.setattr(os.path, "realpath", count_probes)
-    assert _make_channel()._detect_workspace_files(text) == [str(report)]
+    assert await _make_channel()._detect_workspace_files(text) == [str(report)]
     assert probes[str(report)] == 1
 
 
-def test_detects_absolute_path_inside_workspace(tmp_path, monkeypatch):
+async def test_detects_absolute_path_inside_workspace(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "agent_gateway.common.paths.get_agent_workspace_dir",
         lambda: str(tmp_path),
@@ -44,10 +44,10 @@ def test_detects_absolute_path_inside_workspace(tmp_path, monkeypatch):
     target.write_text("hello", encoding="utf-8")
     channel = _make_channel()
 
-    assert channel._detect_workspace_files(f"see {target}") == [str(target)]
+    assert await channel._detect_workspace_files(f"see {target}") == [str(target)]
 
 
-def test_detects_quoted_file_name_inside_workspace(tmp_path, monkeypatch):
+async def test_detects_quoted_file_name_inside_workspace(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "agent_gateway.common.paths.get_agent_workspace_dir",
         lambda: str(tmp_path),
@@ -56,11 +56,11 @@ def test_detects_quoted_file_name_inside_workspace(tmp_path, monkeypatch):
     target.write_text("hello", encoding="utf-8")
     channel = _make_channel()
 
-    assert channel._detect_workspace_files("see 'report.docx'") == [str(target)]
+    assert await channel._detect_workspace_files("see 'report.docx'") == [str(target)]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows paths are case-insensitive")
-def test_detects_file_when_common_path_has_different_case(tmp_path, monkeypatch):
+async def test_detects_file_when_common_path_has_different_case(tmp_path, monkeypatch):
     workspace = tmp_path / "MixedCaseWorkspace"
     workspace.mkdir()
     target = workspace / "report.txt"
@@ -71,10 +71,10 @@ def test_detects_file_when_common_path_has_different_case(tmp_path, monkeypatch)
     commonpath = os.path.commonpath
     monkeypatch.setattr(os.path, "commonpath", lambda paths: commonpath(paths).upper())
 
-    assert _make_channel()._detect_workspace_files('"report.txt"') == [str(target)]
+    assert await _make_channel()._detect_workspace_files('"report.txt"') == [str(target)]
 
 
-def test_ignores_workspace_file_without_a_path_reference(tmp_path, monkeypatch):
+async def test_ignores_workspace_file_without_a_path_reference(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "agent_gateway.common.paths.get_agent_workspace_dir",
         lambda: str(tmp_path),
@@ -82,14 +82,14 @@ def test_ignores_workspace_file_without_a_path_reference(tmp_path, monkeypatch):
     (tmp_path / "notes.txt").write_text("hello", encoding="utf-8")
     channel = _make_channel()
 
-    assert channel._detect_workspace_files("notes.txt") == []
+    assert await channel._detect_workspace_files("notes.txt") == []
 
 
 @pytest.mark.parametrize(
     "candidate",
     ["../outside.txt", "nested/report.pdf", r"nested\report.pdf"],
 )
-def test_rejects_quoted_paths_outside_workspace_root(
+async def test_rejects_quoted_paths_outside_workspace_root(
     tmp_path, monkeypatch, candidate
 ):
     workspace = tmp_path / "workspace"
@@ -101,10 +101,10 @@ def test_rejects_quoted_paths_outside_workspace_root(
     (tmp_path / "outside.txt").write_text("secret", encoding="utf-8")
     (workspace / "report.pdf").write_text("report", encoding="utf-8")
 
-    assert _make_channel()._detect_workspace_files(f'"{candidate}"') == []
+    assert await _make_channel()._detect_workspace_files(f'"{candidate}"') == []
 
 
-def test_rejects_absolute_path_that_escapes_workspace(tmp_path, monkeypatch):
+async def test_rejects_absolute_path_that_escapes_workspace(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     outside = tmp_path / "outside.txt"
@@ -115,10 +115,10 @@ def test_rejects_absolute_path_that_escapes_workspace(tmp_path, monkeypatch):
     )
 
     escaped = workspace / ".." / outside.name
-    assert _make_channel()._detect_workspace_files(str(escaped)) == []
+    assert await _make_channel()._detect_workspace_files(str(escaped)) == []
 
 
-def test_rejects_symlink_that_resolves_outside_workspace(tmp_path, monkeypatch):
+async def test_rejects_symlink_that_resolves_outside_workspace(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     outside = tmp_path / "outside.txt"
@@ -133,5 +133,5 @@ def test_rejects_symlink_that_resolves_outside_workspace(tmp_path, monkeypatch):
         lambda: str(workspace),
     )
 
-    assert _make_channel()._detect_workspace_files(str(link)) == []
-    assert _make_channel()._detect_workspace_files("'linked.txt'") == []
+    assert await _make_channel()._detect_workspace_files(str(link)) == []
+    assert await _make_channel()._detect_workspace_files("'linked.txt'") == []

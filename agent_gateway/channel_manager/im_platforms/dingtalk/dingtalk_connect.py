@@ -31,7 +31,7 @@ from agent_gateway.channel_manager.im_platforms.errors import (
 )
 from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
 from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
-from agent_gateway.channel_manager.im_platforms.workspace_files import resolve_workspace_files
+from agent_gateway.channel_manager.im_platforms.workspace_files import resolve_workspace_files_async
 from agent_gateway.common.paths import get_agent_workspace_dir
 from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
@@ -63,8 +63,10 @@ def _workspace_path_pattern(workspace_dir: str) -> re.Pattern[str]:
     )
 
 
-def _file_path_key(path: str) -> str:
-    """Normalize local file paths so aliases share one deduplication key."""
+def _file_path_key(path: str) -> str | None:
+    """Check a local file and normalize aliases in the same worker."""
+    if not os.path.isfile(path):
+        return None
     key = os.path.realpath(path)
     return os.path.normcase(key) if os.name == "nt" else key
 
@@ -1178,9 +1180,14 @@ class DingTalkChannel(BaseChannel):
 
         return chat_id, conversation_type, open_conversation_id
 
+    def _file_delivery_current(self, service: DingTalkFileService, running: bool) -> bool:
+        """等待期间停机、重建文件服务或禁用上传后，旧路径不得继续投递。"""
+        return running == self._running and service is self._file_service and self.config.send_file_allowed
+
     async def _send_file_message(self, msg: Message, *, paths: list[str] | None = None) -> None:
         """显式文件和兜底文件共用原消息的收件人及请求级发送记录。"""
-        if not self._file_service or not self.config.send_file_allowed:
+        file_service = self._file_service
+        if not file_service or not self.config.send_file_allowed:
             logger.warning("钉钉文件发送功能未启用")
             return
 
@@ -1197,11 +1204,14 @@ class DingTalkChannel(BaseChannel):
 
         request_id = msg.id or ""
         token = None
+        running = self._running
         for file_path in paths:
-            if not file_path or not os.path.isfile(file_path):
+            file_path_key = await asyncio.to_thread(_file_path_key, file_path) if file_path else None
+            if not self._file_delivery_current(file_service, running):
+                break
+            if file_path_key is None:
                 logger.warning("钉钉文件发送: 文件不存在，跳过: %s", file_path)
                 continue
-            file_path_key = _file_path_key(file_path)
             if token is None:
                 if file_path_key in self._sent_file_paths_by_req.get(request_id, ()):
                     continue
@@ -1209,6 +1219,8 @@ class DingTalkChannel(BaseChannel):
                 if not token:
                     logger.error("钉钉文件发送: 无法获取 access_token")
                     return
+                if not self._file_delivery_current(file_service, running):
+                    break
             # 等待凭据或发送前一个文件时，其他投递可能已完成当前文件。
             if file_path_key in self._sent_file_paths_by_req.get(request_id, ()):
                 continue
@@ -1349,8 +1361,9 @@ class DingTalkChannel(BaseChannel):
     async def _send_file_notification(self, request: DingTalkFileNotificationRequest) -> None:
         """发送文件通知（Markdown 消息），用于文件发送失败时的备用通知。"""
         # 获取文件大小
+        http, running = self._http, self._running
         try:
-            file_size = os.path.getsize(request.file_path)
+            file_size = await asyncio.to_thread(os.path.getsize, request.file_path)
             if file_size < 1024:
                 size_str = f"{file_size} B"
             elif file_size < 1024 * 1024:
@@ -1359,6 +1372,9 @@ class DingTalkChannel(BaseChannel):
                 size_str = f"{file_size / (1024 * 1024):.1f} MB"
         except Exception:
             size_str = "未知大小"
+
+        if http is not self._http or running != self._running:
+            raise ConnectionAbortedError("钉钉文件通知发送前渠道已切换")
 
         if request.error_msg:
             markdown_content = (
@@ -1418,7 +1434,7 @@ class DingTalkChannel(BaseChannel):
 
     # ==================== 兜底文件发送 ====================
 
-    def _detect_workspace_files(self, text: str, workspace_dir: str) -> list[str]:
+    async def _detect_workspace_files(self, text: str, workspace_dir: str) -> list[str]:
         """检测文本中提到的 workspace 文件路径。
 
         支持两种模式：
@@ -1435,8 +1451,9 @@ class DingTalkChannel(BaseChannel):
         if not workspace_dir or not text:
             return []
 
-        return resolve_workspace_files(
+        return await resolve_workspace_files_async(
             workspace_dir,
+            require_directory=True,
             paths=(m.group(1).strip() for m in _workspace_path_pattern(workspace_dir).finditer(text)),
             filenames=(m.group(1).strip() for m in _WORKSPACE_FILENAME_PATTERN.finditer(text)),
         )
@@ -1447,12 +1464,12 @@ class DingTalkChannel(BaseChannel):
         当 LLM 未调用 send_file_to_user 但在回复中提到了文件时，
         自动检测并发送这些文件。
         """
-        if not self._file_service or not self.config.send_file_allowed:
+        file_service = self._file_service
+        if not file_service or not self.config.send_file_allowed:
             return
 
+        running = self._running
         workspace_dir = self.config.workspace_dir or str(get_agent_workspace_dir())
-        if not os.path.isdir(workspace_dir):
-            return
-
-        file_paths = self._detect_workspace_files(content, workspace_dir)
-        await self._send_file_message(msg, paths=file_paths)
+        file_paths = await self._detect_workspace_files(content, workspace_dir)
+        if file_paths and self._file_delivery_current(file_service, running):
+            await self._send_file_message(msg, paths=file_paths)

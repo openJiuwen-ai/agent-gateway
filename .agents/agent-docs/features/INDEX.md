@@ -124,6 +124,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261219_1534_im-workspace-file-dedup](F_20261219_1534_im-workspace-file-dedup.md) | F | 共享工作区文件候选解析器 | mingo007 | 无独立 D：IM 渠道内部共享文件筛选逻辑，保留各渠道的候选提取规则。 |
+| [F_20261230_1554_im-workspace-probes](F_20261230_1554_im-workspace-probes.md) | F | IM 工作区附件筛选与线程探测分离 | mingo007 | [D-20261230-1531-im-workspace-probes](../designs/active/D-20261230-1531-im-workspace-probes/design.md) |
 
 <a id="module-channel_manager-im_platforms-dingtalk"></a>
 
@@ -134,6 +135,7 @@ generated: true
 | [F_20261225_1328_dingtalk-stop-task-drain](F_20261225_1328_dingtalk-stop-task-drain.md) | F | 钉钉停机等待后台任务结束 | mingo007 | 无独立 D：单个 channel 调整既有后台任务集合的停机等待顺序，不改变任务契约或跨模块设计，因此无需独立设计。 |
 | [F_20261230_1400_dingtalk-upload-io](F_20261230_1400_dingtalk-upload-io.md) | F | 钉钉上传的本地文件准备移出事件循环 | mingo007 | [D-20261230-1357-dingtalk-upload-io](../designs/active/D-20261230-1357-dingtalk-upload-io/design.md) |
 | [F_20261230_1409_dingtalk-callback-retirement](F_20261230_1409_dingtalk-callback-retirement.md) | F | 钉钉注册停用后拒绝迟到的 SDK 回调 | mingo007 | [D-20261230-1406-dingtalk-callback-retirement](../designs/active/D-20261230-1406-dingtalk-callback-retirement/design.md) |
+| [F_20261230_1554_im-workspace-probes](F_20261230_1554_im-workspace-probes.md) | F | IM 工作区附件筛选与线程探测分离 | mingo007 | [D-20261230-1531-im-workspace-probes](../designs/active/D-20261230-1531-im-workspace-probes/design.md) |
 
 <a id="module-channel_manager-im_platforms-feishu"></a>
 
@@ -146,6 +148,7 @@ generated: true
 | [F_20261228_2040_feishu-reply-ack](F_20261228_2040_feishu-reply-ack.md) | F | 飞书渠道持有并在停机时排空数字分身回执 | mingo007 | 无独立 D：飞书渠道内部的回执任务管理，沿用主回复和回执路由，不调整跨模块契约。 |
 | [F_20261230_1148_feishu-card-finalization](F_20261230_1148_feishu-card-finalization.md) | F | 飞书已发送的流式卡片由会话统一收尾 | mingo007 | [D-20261230-1139-feishu-card-finalization](../designs/active/D-20261230-1139-feishu-card-finalization/design.md) |
 | [F_20261230_1451_feishu-upload-receipt](F_20261230_1451_feishu-upload-receipt.md) | F | 飞书上传按打开的文件校验大小并返回回执 | mingo007 | [D-20261230-1442-feishu-upload-receipt](../designs/active/D-20261230-1442-feishu-upload-receipt/design.md) |
+| [F_20261230_1554_im-workspace-probes](F_20261230_1554_im-workspace-probes.md) | F | IM 工作区附件筛选与线程探测分离 | mingo007 | [D-20261230-1531-im-workspace-probes](../designs/active/D-20261230-1531-im-workspace-probes/design.md) |
 
 <a id="module-channel_manager-im_platforms-wecom"></a>
 

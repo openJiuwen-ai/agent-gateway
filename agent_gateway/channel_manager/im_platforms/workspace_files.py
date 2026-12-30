@@ -2,6 +2,7 @@
 
 """Resolve file references for a single chat.final fallback delivery."""
 
+import asyncio
 import os
 from collections.abc import Iterable
 from itertools import chain
@@ -11,8 +12,27 @@ def resolve_workspace_files(
     workspace_dir: str, *, paths: Iterable[str], filenames: Iterable[str]
 ) -> list[str]:
     """Return existing workspace files in path-first order, once per real path."""
-    if not workspace_dir:
+    candidates = _workspace_candidates(workspace_dir, paths, filenames)
+    return _resolve_candidates(workspace_dir, candidates) if candidates else []
+
+
+async def resolve_workspace_files_async(
+    workspace_dir: str, *, paths: Iterable[str], filenames: Iterable[str], require_directory: bool = False,
+) -> list[str]:
+    """Keep plain replies local and run all filesystem probes for a reply in one worker."""
+    candidates = _workspace_candidates(workspace_dir, paths, filenames)
+    if not candidates:
         return []
+    return await asyncio.to_thread(
+        _resolve_candidates, workspace_dir, candidates, require_directory=require_directory,
+    )
+
+
+def _workspace_candidates(
+    workspace_dir: str, paths: Iterable[str], filenames: Iterable[str],
+) -> dict[str, None]:
+    if not workspace_dir:
+        return {}
 
     # Quoted names can only address direct children, never a drive or a subpath.
     children = (
@@ -20,8 +40,13 @@ def resolve_workspace_files(
         for name in filenames
         if "/" not in name and "\\" not in name and not os.path.splitdrive(name)[0]
     )
-    candidates = dict.fromkeys(chain(paths, children))
-    if not candidates:
+    return dict.fromkeys(chain(paths, children))
+
+
+def _resolve_candidates(
+    workspace_dir: str, candidates: Iterable[str], *, require_directory: bool = False,
+) -> list[str]:
+    if require_directory and not os.path.isdir(workspace_dir):
         return []
 
     try:

@@ -54,7 +54,7 @@ from agent_gateway.channel_manager.im_platforms.feishu.feishu_streaming_card imp
     FeishuStreamingSession,
 )
 from agent_gateway.channel_manager.im_platforms.platform_adapter.message import MessageStore
-from agent_gateway.channel_manager.im_platforms.workspace_files import resolve_workspace_files
+from agent_gateway.channel_manager.im_platforms.workspace_files import resolve_workspace_files_async
 from agent_gateway.common.mode_matrix import is_team_mode
 from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
@@ -2487,11 +2487,14 @@ class FeishuChannel(BaseChannel):
                 and self._file_service
             ):
                 req_id = str(getattr(msg, "id", "") or "")
+                file_service = self._file_service
+                client, running = self._api_client, self._running
+                candidates = await self._detect_workspace_files(content_str)
+                if running != self._running or client is not self._api_client:
+                    return
+                # 显式文件可能在探测工作区期间登记，读取最新的请求记录。
                 already_sent = self._already_sent_file_paths(req_id)
-                detected_files = [
-                    fp for fp in self._detect_workspace_files(content_str)
-                    if os.path.abspath(fp) not in already_sent
-                ]
+                detected_files = [fp for fp in candidates if os.path.abspath(fp) not in already_sent]
                 if detected_files:
                     logger.info(
                         "飞书兜底文件发送：从 chat.final 中检测到 %d 个未发送文件: %s",
@@ -2499,6 +2502,8 @@ class FeishuChannel(BaseChannel):
                         detected_files,
                     )
                     for fp in detected_files:
+                        if file_service is not self._file_service or not self.config.enable_file_upload:
+                            break
                         try:
                             if is_image_file(fp):
                                 await self._send_image_message(receive_id, id_type, fp)
@@ -2789,7 +2794,7 @@ class FeishuChannel(BaseChannel):
                 self._cardkit_sessions.pop(key)
                 self._cardkit_buffers.pop(key, None)
 
-    def _detect_workspace_files(self, text: str) -> list[str]:
+    async def _detect_workspace_files(self, text: str) -> list[str]:
         """从文本中提取 workspace 下实际存在的文件路径。
 
         用于兜底检测 LLM 提到但未通过 send_file_to_user 发送的文件。
@@ -2799,7 +2804,7 @@ class FeishuChannel(BaseChannel):
         """
         from agent_gateway.common.paths import get_agent_workspace_dir
         workspace_dir = str(get_agent_workspace_dir())
-        return resolve_workspace_files(
+        return await resolve_workspace_files_async(
             workspace_dir,
             paths=(m.group().rstrip(".,;:!?)") for m in _workspace_path_pattern(workspace_dir).finditer(text)),
             filenames=(m.group(1) for m in _WORKSPACE_FILE_NAME_PATTERN.finditer(text)),
