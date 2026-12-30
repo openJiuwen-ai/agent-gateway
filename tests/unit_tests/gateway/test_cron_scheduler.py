@@ -3750,6 +3750,80 @@ class TestCrashRecoveryGraceWindow:
         ]
         assert len(wake_a_after) == 1
 
+    @staticmethod
+    def _recurring_job_kwargs(cron_expr: str) -> dict:
+        return {
+            "name": "每分钟",
+            "cron_expr": cron_expr,
+            "timezone": "Asia/Shanghai",
+            "description": "输出你好两字！",
+            "targets": "tui",
+            "wake_offset_seconds": 35,
+        }
+
+    @pytest.mark.asyncio
+    async def test_boot_grace_skip_schedules_next_occurrence(self, tmp_path):
+        """周期任务：启动时唤醒已过点的那一趟被跳过，下一趟必须排上并照常执行。"""
+        tz = ZoneInfo("Asia/Shanghai")
+        clock = _Clock(datetime(2026, 12, 30, 16, 20, 30, tzinfo=tz).timestamp())
+        store = CronJobStore(path=tmp_path / "cron_jobs.json")
+        job = await store.create_job(**self._recurring_job_kwargs("0 * * * * * *"))
+        svc = _make_scheduler(store, now_fn=clock)
+        svc.boot_time = clock()
+        await svc.reload()
+
+        skipped = f"{job.id}:{int(datetime(2026, 12, 30, 16, 21, tzinfo=tz).timestamp())}"
+        next_run = f"{job.id}:{int(datetime(2026, 12, 30, 16, 22, tzinfo=tz).timestamp())}"
+        assert [(ev.kind, ev.run_id) for _, _, ev in sorted(svc.events)] == [
+            ("wake", next_run), ("push", next_run),
+        ]
+        assert skipped not in {ev.run_id for _, _, ev in svc.events}
+
+        # store 没变就不会再 reload；已排上的下一趟必须照常触发。
+        clock.advance(55)
+        assert await svc.check_store_changed() is False
+        wake = next(ev for _, _, ev in svc.events if ev.kind == "wake")
+        await svc.handle_event(wake)
+        await svc.run_tasks[wake.run_id]
+        stored = await store.get_job(job.id)
+        assert stored.last_session_id == "cron_agentserver_allocated"
+
+    @pytest.mark.asyncio
+    async def test_reload_after_skip_keeps_suppression_and_one_next_run(self, tmp_path):
+        """跳过后再 reload：被抑制的那趟不复活，下一趟不重复排。"""
+        tz = ZoneInfo("Asia/Shanghai")
+        clock = _Clock(datetime(2026, 12, 30, 16, 20, 30, tzinfo=tz).timestamp())
+        store = CronJobStore(path=tmp_path / "cron_jobs.json")
+        job = await store.create_job(**self._recurring_job_kwargs("0 * * * * * *"))
+        svc = _make_scheduler(store, now_fn=clock)
+        svc.boot_time = clock()
+        await svc.reload()
+
+        await store.update_job(job.id, {"description": "touched"})
+        clock.advance(5)
+        await svc.reload()
+
+        next_run = f"{job.id}:{int(datetime(2026, 12, 30, 16, 22, tzinfo=tz).timestamp())}"
+        assert [(ev.kind, ev.run_id) for _, _, ev in sorted(svc.events)] == [
+            ("wake", next_run), ("push", next_run),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_high_frequency_skip_drops_only_runs_with_past_wake(self, tmp_path):
+        """高频任务：唤醒早于启动的那几趟都不补排，第一趟唤醒在未来的必须排上。"""
+        tz = ZoneInfo("Asia/Shanghai")
+        clock = _Clock(datetime(2026, 12, 30, 16, 20, 30, tzinfo=tz).timestamp())
+        store = CronJobStore(path=tmp_path / "cron_jobs.json")
+        job = await store.create_job(**self._recurring_job_kwargs("0/30 * * * * * *"))
+        svc = _make_scheduler(store, now_fn=clock)
+        svc.boot_time = clock()
+        await svc.reload()
+
+        expected = f"{job.id}:{int(datetime(2026, 12, 30, 16, 21, 30, tzinfo=tz).timestamp())}"
+        assert [(ev.kind, ev.run_id) for _, _, ev in sorted(svc.events)] == [
+            ("wake", expected), ("push", expected),
+        ]
+
 
 class _MemoryCronStore:
     supports_watch = False
@@ -3776,6 +3850,7 @@ class _MemoryCronStore:
 class TestCrashRecoverySkip:
     @pytest.mark.asyncio
     async def test_skips_wake_when_offset_already_passed(self):
+        from agent_gateway.cron.domain.cron_expr import next_cron_datetime
         from agent_gateway.cron.domain.cron_job_mutations import build_cron_job
 
         job = build_cron_job(
@@ -3795,10 +3870,19 @@ class TestCrashRecoverySkip:
             now_fn=lambda: now,
         )
         await svc.reload()
+        base = datetime.fromtimestamp(now, tz=ZoneInfo("UTC"))
+        skipped_run_id = f"{job.id}:{int(next_cron_datetime(job.cron_expr, base).timestamp())}"
+        next_run_id = (
+            f"{job.id}:"
+            f"{int(next_cron_datetime(job.cron_expr, base + timedelta(seconds=120)).timestamp())}"
+        )
         wake_events = [ev for _ts, _seq, ev in svc.events if ev.kind == "wake"]
         push_events = [ev for _ts, _seq, ev in svc.events if ev.kind == "push"]
-        assert wake_events == []
-        assert push_events == []
+        # 唤醒已过点的那一趟不排（崩溃残留），但下一趟必须排上，否则任务永久停摆。
+        assert skipped_run_id not in {ev.run_id for _ts, _seq, ev in svc.events}
+        assert [ev.run_id for ev in wake_events] == [next_run_id]
+        assert [ev.run_id for ev in push_events] == [next_run_id]
+        assert wake_events[0].at_ts > now
 
     @pytest.mark.asyncio
     async def test_future_wake_is_scheduled(self):
@@ -3824,6 +3908,7 @@ class TestCrashRecoverySkip:
 
 @pytest.mark.asyncio
 async def test_crash_recovery_skip_after_etcd_full_load(tmp_path, monkeypatch):
+    from agent_gateway.cron.domain.cron_expr import next_cron_datetime
     from agent_gateway.cron.storage.etcd_store import EtcdCronJobStore
     from tests.unit_tests.gateway.test_cron_etcd_store import FakeEtcdJsonClient
 
@@ -3840,7 +3925,7 @@ async def test_crash_recovery_skip_after_etcd_full_load(tmp_path, monkeypatch):
         endpoints=["http://etcd.test:2379"],
         client=fake,
     )
-    await store.create_job(
+    job = await store.create_job(
         name="past-wake",
         cron_expr="* * * * *",
         timezone="UTC",
@@ -3857,8 +3942,15 @@ async def test_crash_recovery_skip_after_etcd_full_load(tmp_path, monkeypatch):
     )
     await svc.reload()
     assert len(svc.jobs) == 1
+    base = datetime.fromtimestamp(now, tz=ZoneInfo("UTC"))
+    skipped_run_id = f"{job.id}:{int(next_cron_datetime(job.cron_expr, base).timestamp())}"
+    next_run_id = (
+        f"{job.id}:"
+        f"{int(next_cron_datetime(job.cron_expr, base + timedelta(seconds=120)).timestamp())}"
+    )
     wake_events = [ev for _ts, _seq, ev in svc.events if ev.kind == "wake"]
-    assert wake_events == []
+    assert [ev.run_id for ev in wake_events] == [next_run_id]
+    assert skipped_run_id not in {ev.run_id for _ts, _seq, ev in svc.events}
 
 
 @pytest.mark.asyncio
