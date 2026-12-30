@@ -266,7 +266,7 @@ channels:
     # 启用前请安装可选依赖: pip install "workswarm[ssh]" 或 uv sync --extra ssh
     # 客户端: ssh -p <listen_port> user@<gateway-host>
     # 南向连接参数见 agent_gateway.agentos.ssh；agent_type 跟随用户当前值（3rdagent.switch）。
-    enabled: true
+    enabled: false
     listen_host: "<<INGRESS_VIP>>"
     listen_port: <<SSH_PORT>>
     host_key_path: ~/.jiuwenswarm/config/ssh_host_key
