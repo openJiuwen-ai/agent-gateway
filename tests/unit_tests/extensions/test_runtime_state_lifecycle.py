@@ -43,10 +43,15 @@ async def test_startup_is_not_pod_connection_and_shutdown_preserves_borrowed_cli
 
 
 @pytest.fixture()
-def client(monkeypatch):
+def route_client():
+    return AsyncMock()
+
+
+@pytest.fixture()
+def client(monkeypatch, route_client):
     monkeypatch.setattr(routed, "authorize_agent", AsyncMock(return_value=None))
     http = AsyncMock()
-    instance = RuntimeRoutedAgentClient(route_client=AsyncMock(), http_client=http)
+    instance = RuntimeRoutedAgentClient(route_client=route_client, http_client=http)
     instance._connected = True
     return instance, http
 
@@ -204,9 +209,9 @@ async def test_deferred_team_stream_keeps_busy_affinity_after_short_stream(clien
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reconnect", [False, True])
-async def test_late_deferred_cannot_claim_affinity_after_disconnect(client, monkeypatch, reconnect):
+async def test_late_deferred_cannot_claim_affinity_after_disconnect(client, route_client, monkeypatch, reconnect):
     instance, http = client
-    instance._route.route.return_value = RouteResult("http://pod/sse", "pod", "route")
+    route_client.route.return_value = RouteResult("http://pod/sse", "pod", "route")
     delta = SimpleNamespace(payload={"event_type": "chat.delta"})
     deferred = SimpleNamespace(payload={"event_type": "chat.processing_status_deferred"})
 
@@ -242,7 +247,7 @@ async def test_late_deferred_cannot_claim_affinity_after_disconnect(client, monk
 
 
 @pytest.mark.asyncio
-async def test_disconnect_during_route_prevents_new_stream_keepalive(client, monkeypatch):
+async def test_disconnect_during_route_prevents_new_stream_keepalive(client, route_client, monkeypatch):
     instance, http = client
 
     async def late_route(**_kwargs):
@@ -252,7 +257,7 @@ async def test_disconnect_during_route_prevents_new_stream_keepalive(client, mon
     async def buffered_stream(*_args, **_kwargs):
         yield SimpleNamespace(payload={"event_type": "chat.processing_status_deferred"})
 
-    instance._route.route.side_effect = late_route
+    route_client.route.side_effect = late_route
     monkeypatch.setattr(http, "send_request_stream", buffered_stream)
     envelope = routed_impl.E2AEnvelope(
         method="chat.send", request_id="r", session_id="s1", user_id="u",
@@ -262,7 +267,7 @@ async def test_disconnect_during_route_prevents_new_stream_keepalive(client, mon
         async for chunk in instance.send_request_stream(envelope):
             assert chunk.payload["event_type"] == "chat.processing_status_deferred"
             assert instance._stream_keepalives == {}
-        instance._route.touch.assert_awaited_once_with(session_id="s1", request_id="route")
+        route_client.touch.assert_awaited_once_with(session_id="s1", request_id="route")
         assert instance._busy_holds == {}
     finally:
         await instance.disconnect()
