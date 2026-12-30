@@ -1300,6 +1300,140 @@ async def test_path_select_file_returns_cancelled(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("behavior", [
+    "next", "takeover", "reject", "modified", "bad_args", "disabled",
+])
+async def test_path_select_file_registered_control_boundary(monkeypatch, behavior):
+    from dataclasses import replace
+
+    from openjiuwen.core.events import OPS_BUILD_EVENT_TYPE, Event, ExtensionEventBus
+
+    from agent_gateway.channel_manager.web import directory_picker
+    from agent_gateway.extensions_v2 import assembly, business_runtime
+    from e2a.message import ReqMethod
+
+    from agent_gateway.extensions_v2.business_models import (
+        EVENT_SOUTHBOUND_CONTROL, ControlInput, ControlValue, Rejected,
+    )
+    from agent_gateway.extensions_v2.handler_ops.gateway_ops import build_gateway_ops_build_handler
+
+    bus = ExtensionEventBus()
+    business_runtime.register_business_events(bus)
+    bus.register_event_handler(OPS_BUILD_EVENT_TYPE, build_gateway_ops_build_handler(bus), {})
+    await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    runtime = SimpleNamespace(
+        bus=bus, config=SimpleNamespace(enabled=behavior != "disabled"), _started=True,
+    )
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+    picker = Mock(return_value="/selected")
+    monkeypatch.setattr(directory_picker, "select_file_native", picker)
+    channel = _bind()
+    ws = SimpleNamespace(_web_routing={"user_id": "trusted", "group_id": "group", "bot_id": "bot"})
+    seen = []
+
+    async def handler(event, ops, next_handler):
+        value = event.event_input
+        seen.append(value)
+        assert isinstance(value, ControlInput)
+        assert value.context.principal_id == "trusted"
+        assert value.context.tenant_id == "group"
+        assert value.context.session_id == "session"
+        assert value.context.provenance == "host"
+        assert value.context.attributes == {"routing": {"group_id": "group", "bot_id": "bot"}}
+        assert value.operation is ReqMethod.PATH_SELECT_FILE
+        assert value.args == {"initial_dir": "/original"}
+        assert channel.responses == []
+        if behavior == "takeover":
+            return ControlValue({"path": "/extension", "cancelled": False})
+        if behavior == "reject":
+            return Rejected("FORBIDDEN", "denied")
+        if behavior == "modified":
+            value = replace(value, args={"initial_dir": " /changed ", "user_id": "forged"})
+        elif behavior == "bad_args":
+            value = replace(value, args={"initial_dir": 42})
+        return await next_handler(Event(event.event_type, value))
+
+    async def guarded(event, ops, next_handler):
+        return await business_runtime.run_business_handler(handler, object(), event, ops, next_handler)
+
+    bus.register_event_handler(EVENT_SOUTHBOUND_CONTROL, guarded, {})
+    await channel.methods["path.select_file"](
+        ws, "select-file", {"initial_dir": "/original"}, "session", "trusted",
+    )
+    assert len(channel.responses) == 1
+    response = channel.responses[0]
+    assert len(seen) == (0 if behavior == "disabled" else 1)
+    blocked = behavior in ("takeover", "reject", "bad_args")
+    assert picker.call_count == (0 if blocked else 1)
+    if not blocked:
+        expected_dir = "/changed" if behavior == "modified" else "/original"
+        assert picker.call_args.kwargs["initial_dir"] == expected_dir
+    if behavior == "takeover":
+        assert response == {
+            "id": "select-file", "ok": True,
+            "payload": {"path": "/extension", "cancelled": False},
+            "error": None, "code": None,
+        }
+    elif behavior == "reject":
+        assert response == {
+            "id": "select-file", "ok": False, "payload": None,
+            "error": "denied", "code": "FORBIDDEN",
+        }
+    elif behavior == "bad_args":
+        assert response == {
+            "id": "select-file", "ok": False, "payload": None,
+            "error": "initial_dir must be string", "code": "BAD_REQUEST",
+        }
+    else:
+        assert response == {
+            "id": "select-file", "ok": True,
+            "payload": {"path": "/selected", "cancelled": False},
+            "error": None, "code": None,
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state, ok, payload, code", [
+    ({"path": "/applied", "cancelled": False}, True,
+     {"path": "/applied", "cancelled": False}, None),
+    ("not-a-mapping", False, None, "INTERNAL_ERROR"),
+])
+async def test_path_select_file_control_applied_result(monkeypatch, state, ok, payload, code):
+    from openjiuwen.core.events import OPS_BUILD_EVENT_TYPE, Event, ExtensionEventBus
+
+    from agent_gateway.extensions_v2 import assembly, business_runtime
+    from agent_gateway.extensions_v2.business_models import EVENT_SOUTHBOUND_CONTROL, ControlApplied
+    from agent_gateway.extensions_v2.handler_ops.gateway_ops import build_gateway_ops_build_handler
+
+    bus = ExtensionEventBus()
+    business_runtime.register_business_events(bus)
+    bus.register_event_handler(OPS_BUILD_EVENT_TYPE, build_gateway_ops_build_handler(bus), {})
+    await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    runtime = SimpleNamespace(bus=bus, config=SimpleNamespace(enabled=True), _started=True)
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+    picker = Mock(return_value="/selected")
+    monkeypatch.setattr(
+        "agent_gateway.channel_manager.web.directory_picker.select_file_native", picker,
+    )
+    channel = _bind()
+
+    async def handler(event, ops, next_handler):
+        del event, ops, next_handler
+        return ControlApplied(state)
+
+    async def guarded(event, ops, next_handler):
+        return await business_runtime.run_business_handler(handler, object(), event, ops, next_handler)
+
+    bus.register_event_handler(EVENT_SOUTHBOUND_CONTROL, guarded, {})
+    await channel.methods["path.select_file"](object(), "select-file", {}, "session")
+    assert picker.call_count == 0
+    assert channel.responses[-1] == {
+        "id": "select-file", "ok": ok, "payload": payload,
+        "error": None if ok else "invalid path.select_file result", "code": code,
+    }
+
+
+@pytest.mark.asyncio
 async def test_session_list_forwards_via_e2a_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
     agent_client = _CapturingSessionListAgentClient()
     channel = _bind(agent_client=agent_client)
