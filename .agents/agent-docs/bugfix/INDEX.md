@@ -134,7 +134,7 @@ generated: true
 | [B_20261224_1416_skill-metadata-status](channel_manager/web/B_20261224_1416_skill-metadata-status.md) | B | 技能元数据错误在 Web 导入时被映射为 HTTP 500 | zhangmeiliang | 无独立 D：沿用已有技能包输入错误的 HTTP 400 约定，保留 RPC 响应结构。 |
 | [B_20261226_2005_websocket-probe-close](channel_manager/web/B_20261226_2005_websocket-probe-close.md) | B | 共享端口测试的 WebSocket 探针未发送关闭帧 | mingo007 | 无独立 D：仅修正本地监听测试替身的连接生命周期，不修改 Web 渠道和企业链路策略。 |
 | [B_20261228_2218_git-watch-live-delivery](channel_manager/web/B_20261228_2218_git-watch-live-delivery.md) | B | Git 共享轮询在退订后仍向旧订阅推送 | mingo007 | 无独立 D：修正注册表内部对已清理订阅的使用，不改变 /ws/git 协议或轮询策略。 |
-| [B_20261228_2243_web-test-runtime-isolation](channel_manager/web/B_20261228_2243_web-test-runtime-isolation.md) | B | 直接连接单测意外启动扩展与本机 CLI 并间歇丢失 ping 响应 | mingo007 | 无独立 D：测试夹具限定原生协议场景，不改变通道启动或请求排空策略。 |
+| [B_20261228_2243_web-test-runtime-isolation](channel_manager/web/B_20261228_2243_web-test-runtime-isolation.md) | B | 原生 Web 单测意外启动扩展与本机 CLI，影响 ping 与后续 WSS 停机 | mingo007 | 无独立 D：测试夹具限定原生协议场景，不改变通道启动或请求排空策略。 |
 | [B_20261228_2321_web-config-finite-numbers](channel_manager/web/B_20261228_2321_web-config-finite-numbers.md) | B | Web 配置转换接受非有限间隔或抛出溢出异常 | mingo007 | 无独立 D：修复现有 Web 配置入口的数值转换，不改变渠道业务规则。 |
 | [B_20261229_2309_web-cron-live-response](channel_manager/web/B_20261229_2309_web-cron-live-response.md) | B | Web Cron 直播发送中断后残留订阅和 Redis 桥接 | mingo007 | [D-20261229-2304-web-cron-live-response](../designs/active/D-20261229-2304-web-cron-live-response/design.md) |
 

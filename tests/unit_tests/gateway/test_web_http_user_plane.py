@@ -122,6 +122,7 @@ def _dispatch(channel: WebChannel, **overrides: Any) -> Any:
     return dispatch_mod.dispatch_http_request(channel, **request)
 
 
+@pytest.mark.usefixtures("native_web_transport")
 class TestDispatch:
     @pytest.mark.asyncio
     async def test_a_rejected_request_is_answered_with_the_verdict_and_not_forwarded(

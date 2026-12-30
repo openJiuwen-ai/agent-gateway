@@ -16,6 +16,7 @@ from agent_gateway.channel_manager.web.web_http_dispatch import dispatch_http_re
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("native_web_transport")
 @pytest.mark.parametrize("transport", ["ws", "http"])
 @pytest.mark.parametrize("enterprise", [False, True])
 @pytest.mark.parametrize("method,write", [
