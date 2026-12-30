@@ -18,6 +18,8 @@ import portalocker
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
+from agent_gateway.common.logging_yaml import normalize_logging_paths_yaml
+
 from agent_gateway.storage.errors import (
     DuplicateRecordError,
     StorageUnavailableError,
@@ -320,8 +322,7 @@ class FilePersistentBackend:
         """解析整个 YAML 文件；文件不存在则返回空 mapping。"""
         if not path.exists():
             return CommentedMap()
-        with open(path, "r", encoding="utf-8") as handle:
-            data = self._yaml().load(handle)
+        data = self._yaml().load(normalize_logging_paths_yaml(path.read_text(encoding="utf-8")))
         return CommentedMap() if data is None else data
 
     def _dump_yaml_root(self, path: Path, root: Any) -> None:

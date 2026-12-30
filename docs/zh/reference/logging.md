@@ -44,6 +44,8 @@
 
 Core 文件处理器挂载失败时，Gateway 会尝试通过 Runtime SDK 自带的文件处理器，将这两类日志写到数据目录下的 `logs/runtime/openjiuwen_runtime.log`。这个回退文件按 Runtime SDK 自己的规则轮转。
 
+这两个配置文件的 `logging.unified_dir` 和 `logging.gateway.dir` 都兼容双引号内的 Windows 路径，例如 `"D:\jiuwenswarm\logs"` 和 `"\\server\share\logs"`。单引号、正斜杠和按 YAML 规则转义的反斜杠写法也可以使用。
+
 进程在首次使用时读取日志目录配置。修改目录后重启服务，新的位置才会生效。
 
 ## 热路径日志契约
