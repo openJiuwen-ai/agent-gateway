@@ -25,7 +25,6 @@ from agent_gateway.channel_manager.im_platforms.welink.welink_messages import (
     WelinkHistoryMessage,
     WelinkMedia,
     is_image_media,
-    parse_auth_status,
     contact_mail_note,
     mention_accounts_in_history,
     parse_cli_json,
@@ -37,14 +36,15 @@ from agent_gateway.channel_manager.im_platforms.welink.welink_poller import (
     MEMBERSHIP_TTL_SECONDS, CursorStore, MembershipStore, WelinkPoller,
 )
 from agent_gateway.channel_manager.im_platforms.welink.welink_reader import (
+    auth_recheck_due as auth_recheck_due,
     read_checkpoint,
+    refresh_reader_auth,
     write_checkpoint,
 )
 
 logger = logging.getLogger(__name__)
 
 WelinkInboundHandler = Callable[[dict[str, Any]], Awaitable[Any]]
-_AUTH_RECHECK_SECONDS = 600
 
 
 class _ShareLock:
@@ -56,13 +56,6 @@ class _ShareLock:
 
 _SHARE_LOCKS: WeakValueDictionary[Path, _ShareLock] = WeakValueDictionary()
 _SHARE_LOCKS_GUARD = threading.Lock()
-
-
-def auth_recheck_due(last_success: float, now: float, *, interval: float = _AUTH_RECHECK_SECONDS) -> bool:
-    """Login status is checked after a success goes stale, and again on every failure."""
-    if last_success <= 0:
-        return True
-    return now - last_success >= interval
 
 
 @dataclass
@@ -168,9 +161,7 @@ class WelinkChannel(BaseChannel):
                 pending.append(WelinkHistoryMessage(**raw))
         while self._running:
             try:
-                now = time.monotonic()
-                if auth_recheck_due(self._auth_ok_at, now):
-                    self._auth_ok_at = now if await asyncio.to_thread(self._logged_in) else 0.0
+                self._auth_ok_at = await refresh_reader_auth(self._cli, self.config.account, self._auth_ok_at)
                 if self._auth_ok_at > 0:
                     if not pending:
                         pending = await asyncio.to_thread(poller.poll)
@@ -422,14 +413,6 @@ class WelinkChannel(BaseChannel):
         if learned:
             self._remember_assistant_account(learned)
         return result
-
-    def _logged_in(self) -> bool:
-        try:
-            status = self._cli.auth_status()
-        except Exception:
-            return False
-        logged_in, _account = parse_auth_status(status.stdout, status.stderr)
-        return bool(status.ok and logged_in)
 
     async def _on_mention(self, mention: Mention) -> bool:
         if not mention.direct:

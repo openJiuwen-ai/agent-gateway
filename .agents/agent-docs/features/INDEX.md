@@ -157,6 +157,7 @@ generated: true
 |---|---|---|---|---|
 | [F_20261219_1411_welink-mention-lookup](F_20261219_1411_welink-mention-lookup.md) | F | WeLink 历史消息按群、发送者和正文匹配待回复任务 | mingo007 | 无独立 D：单渠道内部查询优化，保持既有消息关联规则及投递协议。 |
 | [F_20261219_2017_welink-inbound-media](F_20261219_2017_welink-inbound-media.md) | F | 将 WeLink 入站附件下载与文件校验移出事件循环 | mingo007 | 无独立 D：只调整 WeLink 入站附件的内部 I/O 调度和文件选择，不改 CLI、消息协议或游标提交规则。 |
+| [F_20261231_0010_welink-reader-identity](F_20261231_0010_welink-reader-identity.md) | F | WeLink 共享与独立轮询统一检查读账号 | mingo007 | 无独立 D：WeLink 内部轮询检查归位，不新增用户接口或变更协议、凭据及检查点格式。 |
 
 <a id="module-channel_manager-im_platforms-xiaoyi"></a>
 
