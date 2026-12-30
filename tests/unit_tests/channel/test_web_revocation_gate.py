@@ -23,6 +23,8 @@ from agent_gateway.channel_manager.web.web_connect import (
     WebChannelConfig,
 )
 
+pytestmark = pytest.mark.usefixtures("native_web_transport")
+
 ALICE = "0b9b8f6e-4c1d-4e7a-8f2b-1c3d5e7f9a0b"
 
 
@@ -272,10 +274,10 @@ async def test_a_request_denied_before_extension_interception(
     gate = RecordingGate()
     channel = _make_channel(gate)
     _register_echo(channel)
-    intercepted: list[str] = []
+    intercepted: list[tuple[str, str]] = []
 
     async def _fake_intercept(ws, req_id, method, params, **_kwargs: Any):
-        intercepted.append(method)
+        intercepted.append((req_id, method))
         return False, dict(params)
 
     monkeypatch.setattr(extensions_v2, "intercept_gateway_frame", _fake_intercept)
@@ -298,7 +300,7 @@ async def test_a_request_denied_before_extension_interception(
     assert denial["ok"] is False
     assert denial.get("code") == "FORBIDDEN"
     # The revoked request never reaches the extension runtime.
-    assert "test.echo" in intercepted
+    assert intercepted == [("r1", "test.echo")]
 
 
 async def test_the_dispatch_recheck_works_with_a_real_connection_index() -> None:

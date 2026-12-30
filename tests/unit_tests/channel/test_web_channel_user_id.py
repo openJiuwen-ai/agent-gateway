@@ -183,6 +183,7 @@ def test_routing_key_user_id_fallback():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("native_web_transport")
 async def test_web_channel_handle_raw_message_uses_connection_user_id():
     channel = make_web_channel()
     ws = FakeWebSocket(query_user_id="alice")
@@ -216,6 +217,7 @@ async def test_web_channel_handle_raw_message_uses_connection_user_id():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("native_web_transport")
 async def test_web_channel_handle_raw_message_ignores_params_user_id():
     channel = make_web_channel()
     ws = FakeWebSocket(query_user_id="alice")
@@ -246,6 +248,7 @@ async def test_web_channel_handle_raw_message_ignores_params_user_id():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("native_web_transport")
 async def test_web_channel_handle_raw_message_without_user_id():
     channel = make_web_channel()
     ws = FakeWebSocket()

@@ -8,7 +8,16 @@ modules: [agent_gateway/channel_manager/web]
 files:
   - tests/unit_tests/conftest.py
   - tests/unit_tests/channel/test_asset_publish_auth.py
+  - tests/unit_tests/channel/test_web_a4p_identity.py
   - tests/unit_tests/channel/test_web_channel_dual_protocol.py
+  - tests/unit_tests/channel/test_web_channel_mode_type_validation.py
+  - tests/unit_tests/channel/test_web_channel_symphony_status.py
+  - tests/unit_tests/channel/test_web_channel_user_id.py
+  - tests/unit_tests/channel/test_web_channel_ws_sessions.py
+  - tests/unit_tests/channel/test_web_handshake_user_plane.py
+  - tests/unit_tests/channel/test_web_revocation_gate.py
+  - tests/unit_tests/extensions/test_agentos_handshake_identity.py
+  - tests/unit_tests/extensions/test_agentos_workspace_chat_auth.py
   - tests/unit_tests/gateway/test_expert_upload_guard.py
   - tests/unit_tests/gateway/test_inbound_identity_projection.py
   - tests/unit_tests/gateway/test_issue_5448_zombie_stream_terminal_frame.py
@@ -16,6 +25,9 @@ files:
   - tests/unit_tests/gateway/test_skill_upload_gate.py
   - tests/unit_tests/gateway/test_web_http_agent_identity.py
   - tests/unit_tests/gateway/test_web_http_user_plane.py
+  - tests/unit_tests/gateway/test_web_mode_forwarding.py
+  - tests/unit_tests/gateway/test_web_req_method_routing.py
+  - tests/unit_tests/gateway/test_web_trace.py
   - tests/unit_tests/test_web_http.py
 designs: []
 design_note: 测试夹具限定原生协议场景，不改变通道启动或请求排空策略。
@@ -64,3 +76,34 @@ Windows / Python 3.14.0，`306231b8a`，agent-core `386ec418`。在同一进程�
 - 变更的测试模块、`gateway/test_web_http_*.py`、`gateway/extensions_v2/test_gateway_{transport_events,auth_points,request,extension_runtime_lifecycle}.py`
   与 `tests/integration/gateway/test_{listener_tls,extension_cli_lifecycle}.py` 同进程运行，611 通过，
   1 项因缺少 wave 4 gateway ops 跳过。集合有重叠，未跑全仓或外部 AgentServer。
+
+## 2026-12-29：吊销测试遗留的 CLI 影响后续 WSS 停机
+
+Windows / Python 3.14.0，基线 `69a7830fe`。以 `python -m pytest --no-cov -q -o log_cli=false`
+依次运行以下两项，后者在 `channel.stop()` 中关闭前一个事件循环上的 CLI 服务，
+触发 `AttributeError: 'NoneType' object has no attribute '_stop_serving'`。单跑 TLS 文件 11 项通过。
+
+1. `tests/unit_tests/channel/test_web_revocation_gate.py::test_no_gate_leaves_the_handshake_untouched`
+2. `tests/integration/gateway/test_listener_tls.py::test_web_listener_enforces_handshake_auth_over_wss`
+
+吊销文件独立执行前后经 `pytest.main` 检查：13 项均通过，但原来从空变为留有装配与 CLI；
+复用隔离后两者均为空。预置两个哨兵后合跑双协议与吊销测试，30 项通过，宿主构造 0 次，
+两对象及配置函数均恢复。未修改真实 CLI 的关闭行为。
+
+- 最小复现两项通过。四份 `test_web_proxy_*.py`、吊销、`test_web_proxy_router_startup.py`
+  和 `test_listener_tls.py` 同进程顺序回归从 138 通过、1 失败变为 139 通过。
+- 两组原生测试与前述四份扩展测试合跑 114 项通过。上述集合有重叠，未做全仓或外部服务联调。
+
+## 2026-12-30：直接派发与握手的其他入口
+
+Windows / Python 3.14.0，agent-core `386ec418`、security-mask `40cc6de2`，基线 `264a534c2`。
+以相同 pytest 参数先运行 `tests/unit_tests/gateway/test_web_trace.py::test_distinct_roots_and_scope_restored`，
+再运行上述 WSS 握手，基线 1 通过、1 失败，修复后 2 通过。追踪首个 `_build_assembly` 调用：
+`_handle_raw_message` 经 `_handle_request_message`、`ensure_extensions` 启动宿主，测试只关了追踪
+provider。单跑 `test_agentos_workspace_chat_auth.py` 两条 Web 握手也都通过，但装配和 CLI 均残留。
+
+- 顺序运行 `tests/unit_tests/` 下 `channel/test_web_{a4p_identity,channel_mode_type_validation,channel_symphony_status,channel_user_id,channel_ws_sessions,handshake_user_plane,revocation_gate}.py`、
+  `extensions/test_agentos_{handshake_identity,workspace_chat_auth}.py`、`gateway/test_web_{mode_forwarding,req_method_routing,trace}.py`
+  和上述 TLS 文件，基线 317 通过、1 失败，候选 318 通过。
+- 在同一批单测中按夹具选出 152 项，`pytest.main` 预置装配与 CLI 哨兵并统计真实构建。
+  152 项通过，构建 0 次，每次结束原装配、CLI 和配置函数均恢复。未跑全仓，未连接外部 IAM 或 AgentServer。

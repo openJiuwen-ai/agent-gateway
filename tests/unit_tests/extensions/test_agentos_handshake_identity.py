@@ -118,6 +118,7 @@ async def test_other_channels_keep_their_own_identity_checks() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("native_web_transport")
 async def test_web_handshake_declaring_another_user_is_not_accepted() -> None:
     """End to end through the real Web upgrade: the connection is refused before it is accepted."""
     client = _router_client(FakeAdxControlClient(), auth_client=_Iam())
@@ -213,6 +214,7 @@ async def test_web_handshake_with_a_repeated_identity_header_is_not_accepted() -
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("native_web_transport")
 async def test_web_connection_uses_the_identity_the_handshake_verified() -> None:
     client = _router_client(FakeAdxControlClient(), auth_client=_Iam())
     channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
