@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 from uuid import uuid4
 
+import anyio
 import pytest
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.provider_domains import PROVIDER_DOMAIN_SESSION_METADATA
@@ -189,11 +190,15 @@ class DbStoreContract:
         committed = asyncio.Event()
 
         async def delay_first_reply(operation):
-            result = await write(operation)
-            if not committed.is_set():
+            if committed.is_set():
+                return await write(operation)
+            # Deliver the storage timeout at the missing reply, never during COMMIT.
+            with anyio.move_on_after(3, shield=True) as guard:
+                await write(operation)
                 committed.set()
-                await asyncio.Event().wait()
-            return result
+                guard.shield = False
+                await anyio.sleep_forever()
+            pytest.fail("claim did not commit and time out while waiting for its reply")
 
         monkeypatch.setattr(first, "_write", delay_first_reply)
         host, app = Host(), FastAPI()
