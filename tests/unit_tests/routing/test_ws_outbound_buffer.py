@@ -54,10 +54,50 @@ def test_ordinary_frames_stop_at_the_normal_byte_budget() -> None:
 
 
 def test_frame_larger_than_its_budget_names_the_reason() -> None:
-    buffer = WsOutboundBuffer(_budget())
+    buffer = WsOutboundBuffer(_budget(message_bytes=2_000))
 
     assert buffer.admit(_frame("x" * 2_000)) is AdmitResult.OVERLOADED
     assert buffer.stop_reason == "event_exceeds_budget"
+
+
+def test_message_limit_counts_serialized_utf8_bytes() -> None:
+    buffer = WsOutboundBuffer()
+    limit = 8 * 1024 * 1024
+    response = {"type": "res", "payload": "中"}
+    response["payload"] += "x" * (limit - buffer.encode(response)[1])
+    assert buffer.admit(response, critical=True) is AdmitResult.ADMITTED
+    assert buffer.pending_bytes == limit
+    assert buffer.get_nowait() is response
+    buffer.finish_round()
+    response["payload"] += "x"
+    assert buffer.admit(response, critical=True) is AdmitResult.OVERLOADED
+    assert buffer.stop_reason == "event_exceeds_budget"
+    assert buffer.pending_bytes == 0
+
+
+def test_large_slot_preserves_fifo_and_normal_budget() -> None:
+    buffer = WsOutboundBuffer(_budget(normal_bytes=10, message_bytes=20))
+    for text in ("aaaaa", "b" * 20, "ccccc"):
+        assert buffer.admit(text) is AdmitResult.ADMITTED
+    assert (buffer.pending_events, buffer.pending_bytes) == (3, 30)
+    assert buffer.get_nowait() == "aaaaa"
+    assert buffer.get_nowait() == "b" * 20
+    buffer.finish_round()
+    assert buffer.admit("d" * 20) is AdmitResult.ADMITTED
+    assert buffer.get_nowait() == "ccccc"
+    assert buffer.get_nowait() == "d" * 20
+    buffer.finish_round()
+    assert (buffer.pending_events, buffer.pending_bytes) == (0, 0)
+
+
+def test_large_slot_remains_charged_while_writing() -> None:
+    buffer = WsOutboundBuffer(_budget(normal_bytes=10, message_bytes=20))
+    assert buffer.admit("x" * 11, critical=True) is AdmitResult.ADMITTED
+    buffer.get_nowait()
+    assert buffer.admit("y" * 11) is AdmitResult.OVERLOADED
+    assert buffer.stop_reason == "large_message_pending"
+    buffer.finish_round(unsent=1)
+    assert buffer.pending_bytes == 0
 
 
 def test_critical_frames_fall_back_to_the_reserve() -> None:
