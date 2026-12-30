@@ -50,6 +50,7 @@ generated: true
 | [extensions_v2](#module-extensions_v2) |
 | [extensions_v2/handler_ops](#module-extensions_v2-handler_ops) |
 | [extensions_v2/management](#module-extensions_v2-management) |
+| [extensions_v2/webui](#module-extensions_v2-webui) |
 | [heartbeat](#module-heartbeat) |
 | [message_handler](#module-message_handler) |
 | [routing](#module-routing) |
@@ -465,6 +466,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261223_1804_extension-record-updates](F_20261223_1804_extension-record-updates.md) | F | 扩展安装状态更新只声明变化字段 | mingo007 | 无独立 D：仅在扩展管理内部复用冻结记录，不改变共享文件格式、持锁范围或激活规则。 |
+
+<a id="module-extensions_v2-webui"></a>
+
+## extensions_v2/webui
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261229_2208_upload-preparation-owner](F_20261229_2208_upload-preparation-owner.md) | F | 由上传准备请求负责签发前的目录清理 | mingo007 | 无独立 D：TransferManager 的单模块资源归属修复，沿用既有上传协议及 S_10 不变量。 |
 
 <a id="module-heartbeat"></a>
 
