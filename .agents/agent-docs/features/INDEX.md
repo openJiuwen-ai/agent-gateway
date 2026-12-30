@@ -108,6 +108,7 @@ generated: true
 | [F_20261225_1045_managed-router-channel-boundary](F_20261225_1045_managed-router-channel-boundary.md) | F | 应用层桥接渠道能力并解除托管路由反向依赖 | mingo007 | [D-20261225-1045-managed-router-channel-boundary](../designs/active/D-20261225-1045-managed-router-channel-boundary/design.md) |
 | [F_20261225_1226_channel-manager-background-task-ownership](F_20261225_1226_channel-manager-background-task-ownership.md) | F | ChannelManager 统一持有并收尾回调任务 | mingo007 | 无独立 D：仅统一 ChannelManager 内既有入站消息和连接事件回调的任务所有权，不改变回调内容或对外协议，无需独立设计。 |
 | [F_20261229_2131_web-proxy-pump-drain](F_20261229_2131_web-proxy-pump-drain.md) | F | Web 代理隧道统一回收双向转发任务 | mingo007 | 无独立 D：局部修复既有任务生命周期，不改变握手、协议或吊销规则。 |
+| [F_20261230_1343_persistent-output-fixtures](F_20261230_1343_persistent-output-fixtures.md) | F | 分离会话附件内容校验和目录重定向测试 | mingo007 | 无独立 D：单个测试文件内隔离夹具和平台依赖，无生产改动。 |
 
 <a id="module-channel_manager-im_platforms"></a>
 
