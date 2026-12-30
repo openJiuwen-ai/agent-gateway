@@ -7,9 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from agent_gateway.extensions.adx.control_adapter import AdxControl
-from agent_gateway.southbound.contracts import ConnectionTarget, TransportKind
 from agent_gateway.southbound.control.interfaces import ManagedControl
-from agent_gateway.southbound.control.local import FixedTargetControl
 from agent_gateway.southbound.control.managed import ManagedSandboxControl, SandboxCreateRequest, SandboxInfo
 
 
@@ -56,8 +54,3 @@ def test_managed_adapter_preserves_contract():
         assert [p.replace(annotation=p.empty) for p in actual.parameters.values()] == [
             p.replace(annotation=p.empty) for p in expected.parameters.values()
         ]
-
-
-def test_fixed_target_control_returns_original_snapshot():
-    target = ConnectionTarget(TransportKind.WEBSOCKET, "ws://agent")
-    assert FixedTargetControl(target).get_target() is target

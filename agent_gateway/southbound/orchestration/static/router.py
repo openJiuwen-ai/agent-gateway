@@ -11,7 +11,6 @@ from typing import AsyncIterator
 from e2a.models import E2AEnvelope
 
 from agent_gateway.southbound.contracts import ConnectionTarget, Source
-from agent_gateway.southbound.control.interfaces import TargetControl, TargetRequest
 from agent_gateway.southbound.orchestration.route_policy import RoutePolicy
 
 
@@ -39,13 +38,16 @@ class RouteSelection:
 
 
 class StaticRouter(RoutePolicy[RouteRequest, RouteSelection]):
-    def __init__(self, control: TargetControl) -> None:
-        self._control = control
+    def __init__(self, target: ConnectionTarget) -> None:
+        self._target = target
+
+    @property
+    def target(self) -> ConnectionTarget:
+        """Fixed target for connection setup and recovery outside a request."""
+        return self._target
 
     @asynccontextmanager
     async def resolve(self, request: RouteRequest) -> AsyncIterator[RouteSelection]:
-        resolved = await self._control.resolve_target(TargetRequest(session_id=request.envelope.session_id or ""))
-        target = resolved.target
-        if request.origin is not None and request.origin.target != target:
+        if request.origin is not None and request.origin.target != self._target:
             raise ValueError("request origin does not match the configured AgentServer")
-        yield RouteSelection((target,), session_id=request.envelope.session_id)
+        yield RouteSelection((self._target,), session_id=request.envelope.session_id)
