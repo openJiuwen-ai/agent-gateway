@@ -140,9 +140,11 @@ generated: true
 | [F_20261222_2200_dingtalk-media-message-share](features/F_20261222_2200_dingtalk-media-message-share.md) | F | 钉钉图片/音频/视频消息下载处理共用实现 | mingo007 | 无独立 D：单模块内部同构实现去重，公开方法签名与返回语义不变，按 jw-coding-flow 评估无需独立设计。 |
 | [F_20261225_1045_managed-router-channel-boundary](features/F_20261225_1045_managed-router-channel-boundary.md) | F | 应用层桥接渠道能力并解除托管路由反向依赖 | mingo007 | [D-20261225-1045-managed-router-channel-boundary](designs/active/D-20261225-1045-managed-router-channel-boundary/design.md) |
 | [F_20261225_1226_channel-manager-background-task-ownership](features/F_20261225_1226_channel-manager-background-task-ownership.md) | F | ChannelManager 统一持有并收尾回调任务 | mingo007 | 无独立 D：仅统一 ChannelManager 内既有入站消息和连接事件回调的任务所有权，不改变回调内容或对外协议，无需独立设计。 |
+| [F_20261229_2131_web-proxy-pump-drain](features/F_20261229_2131_web-proxy-pump-drain.md) | F | Web 代理隧道统一回收双向转发任务 | mingo007 | 无独立 D：局部修复既有任务生命周期，不改变握手、协议或吊销规则。 |
 | [B_20261208_2134_enterprise-models-catalog](bugfix/channel_manager/B_20261208_2134_enterprise-models-catalog.md) | B | 企业版 web models.list 下发幽灵模型条目 | zmingh | 无独立 D：无独立 D，方案取舍浓缩于修复与遗留节；服务端另一半修复见 jiuwenswarm 仓 B_20261208_2127。 |
 | [B_20261217_0823_duplicate-processing-status](bugfix/message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [B_20261228_1651_agentos_web_tls](bugfix/channel_manager/B_20261228_1651_agentos_web_tls.md) | B | AgentOS Web TLS 仍对外提供明文入口 | gcw_3GcDk5mt | [D-20261228-1631-agentos-northbound-tls](designs/active/D-20261228-1631-agentos-northbound-tls/design.md) |
+| [B_20261229_2131_web-proxy-pump-drain](bugfix/channel_manager/B_20261229_2131_web-proxy-pump-drain.md) | B | Web 代理隧道取消时转发任务仍占用连接 | mingo007 | 无独立 D：修复单个隧道的退出路径，落实已有双向转发终止约定。 |
 | [S_01_processing-status-dedup](specs/message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
 | [S_03_web_tls_listeners](specs/agentos/S_03_web_tls_listeners.md) | S | AgentOS Web TLS 监听规约 | gcw_3GcDk5mt | — |
 
@@ -677,6 +679,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261218_1455_ag-ui-shared-thread-store](features/F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+| [F_20261225_1631_southbound-readability](features/F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 | [B_20261218_1725_ag-ui-claim-recovery](bugfix/ag_ui/B_20261218_1725_ag-ui-claim-recovery.md) | B | AG-UI 未派发请求的占用恢复与主备选库 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 
 <a id="module-southbound-data"></a>

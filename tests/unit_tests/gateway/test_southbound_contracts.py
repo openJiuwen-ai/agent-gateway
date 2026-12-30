@@ -12,7 +12,8 @@ from openjiuwen_runtime.foundation.security.link_mtls_config import MTLSDeployme
 from agent_gateway.southbound.contracts import (
     ConnectionTarget, DeliveryState, Source, Sourced, TransportError, TransportKind,
 )
-from agent_gateway.southbound.control.interfaces import DelegatedControl, ManagedControl, StaticControl
+from agent_gateway.southbound.control.interfaces import DelegatedControl, ManagedControl
+from agent_gateway.southbound.control.local import PersonalRecoveryControl
 from agent_gateway.southbound.data.interfaces import DataTransport, PushTransport, TunnelTransport
 from agent_gateway.southbound.orchestration.static.router import RouteRequest, RouteSelection
 
@@ -55,7 +56,7 @@ def test_binding_epoch_distinguishes_same_pod_endpoint():
 
 
 def test_capabilities_are_not_forced_into_one_platform_interface():
-    assert not hasattr(StaticControl, "create")
+    assert not hasattr(PersonalRecoveryControl, "create")
     assert not hasattr(ManagedControl, "route")
     assert not hasattr(DelegatedControl, "delete")
     assert not hasattr(DataTransport, "route")

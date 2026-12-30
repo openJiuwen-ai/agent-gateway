@@ -532,6 +532,8 @@ class WebChannel(BaseWsChannel):
         trailing: list[Any] = []
 
         while merged_count < _STREAM_COALESCE_MAX_FRAMES:
+            if isinstance(queue, WsOutboundBuffer) and not queue.can_coalesce_next():
+                break
             try:
                 candidate = queue.get_nowait()
             except asyncio.QueueEmpty:

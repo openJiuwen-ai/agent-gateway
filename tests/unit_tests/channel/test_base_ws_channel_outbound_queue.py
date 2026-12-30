@@ -26,6 +26,22 @@ def _channel() -> WebChannel:
     return make_web_channel()
 
 
+@pytest.mark.parametrize("large_first", [True, False])
+def test_large_stream_frame_is_written_separately(large_first):
+    channel = _channel()
+    budget = ws_outbound_buffer.OutboundBudget(normal_bytes=128, message_bytes=256)
+    buffer = ws_outbound_buffer.WsOutboundBuffer(budget)
+    frames = [{"type": "event", "event": "chat.delta", "payload": {"content": text}}
+              for text in ("x" * 185, "y" * 30)]
+    if not large_first:
+        frames.reverse()
+    for frame in frames:
+        assert buffer.admit(frame) is ws_outbound_buffer.AdmitResult.ADMITTED
+    for frame in frames:
+        assert channel._coalesce(buffer.get_nowait(), buffer) == [frame]
+        buffer.finish_round()
+
+
 @pytest.mark.asyncio
 async def test_register_ws_bounds_the_outbound_queue():
     from agent_gateway.routing import ws_outbound_buffer

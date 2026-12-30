@@ -4,7 +4,7 @@ title: 南向请求链路与客户端选择的可读性重构
 type: F
 author: zhuyutong
 author_email: zhuyutong8@huawei.com
-modules: [southbound, southbound/data, southbound/orchestration, southbound/orchestration/managed,
+modules: [southbound, southbound/control, southbound/data, southbound/orchestration, southbound/orchestration/managed,
   southbound/orchestration/static, southbound/orchestration/delegated, extensions/adx, extensions/agentos,
   extensions_v2/handler_ops, runtime, message_handler, startup, extensions, extensions/runtime_management_extension,
   enterprise/user_plane_auth]
@@ -25,6 +25,10 @@ files:
   - agent_gateway/southbound/orchestration/static/client.py
   - agent_gateway/southbound/orchestration/static/router.py
   - agent_gateway/southbound/orchestration/static/recovery.py
+  - agent_gateway/southbound/control/local.py
+  - agent_gateway/southbound/control/interfaces.py
+  - tests/unit_tests/gateway/test_southbound_contracts.py
+  - tests/unit_tests/gateway/test_southbound_control.py
   - tests/unit_tests/gateway/test_agent_client_mode.py
   - tests/unit_tests/gateway/test_runtime_client_assembly.py
   - agent_gateway/southbound/orchestration/managed/client.py
@@ -97,6 +101,22 @@ design_note: 沿用 GitCode 议题 489 的分阶段方案，未另建独立设�
 - 相同的 22 个测试文件各通过 827 项，覆盖装配、直连、握手失败、业务分发和 TLS。沿用已有用例。
 - 仓外用本地 WebSocket 对比正常替换、重启回调抛错和恢复中关闭。重复故障只触发一次重启，恢复期的单次和流式请求都未发出。前两种场景仅在新连接上收到恢复后主动发送的两条请求，关闭后无残留恢复任务。
 - 独立安装 wheel 后复验上述三种场景，并核对个人版有无回调和企业直连的装配结果。未运行全仓测试或真实 AgentServer 进程重启。
+
+## P14a　固定直连共用装配时的目标
+
+2026-12-29。个人版和企业直连都在装配时确定地址。此前连接和恢复调用 `get_target()`，
+每次发送又通过 `resolve_target()` 取回同一个目标。`build_static_client` 现在直接把同一份
+`ConnectionTarget` 交给 `StaticRouter` 和 `StaticWebSocketTransport`。客户端不再单独保存目标。
+首连和个人版恢复没有业务信封，客户端从 `StaticRouter.target` 读取固定目标。发送仍走 `resolve`，
+保留来源校验和会话 ID。传输层继续校验连接目标并标记推送来源。详见[直连规约](../specs/southbound/S_03_static-client.md)。
+
+- 删除 `StaticControl` 和 `FixedTargetControl`。内部构造改用 `StaticAgentClient(StaticRouter(target), transport, ...)`。
+  基线的 Delegated 仍使用 `TargetControl` 和 `ResolvedTarget`，本步保留这两个类型，独立于 P14 合入。
+- 将固定目标的对象身份断言从控制面迁到路由器，保留来源不匹配时的拒绝用例。直连与控制面定向测试通过 34 项。
+- macOS、Python 3.11.18。基线 `develop@69a7830fe`、本分支和与 [!1444](https://gitcode.com/openJiuwen/agent-gateway/pull/1444)
+  的 `282e7ed58` 试合并版各通过同一组 78 个文件、2391 项测试。两个合入顺序得到相同文件树。
+- 仓外对照上述三版和独立安装的本分支 wheel，URL 与来源校验、预处理、流式关闭和取消顺序一致。
+  本地 WebSocket 回环验证个人版正常恢复、重启回调失败和恢复中关闭。未运行全仓测试或部署真实服务。
 
 ## R1　从固定直连提取选址协议
 
