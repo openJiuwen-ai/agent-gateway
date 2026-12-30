@@ -778,7 +778,6 @@ class OptionalChannels:
 
             if isinstance(ssh_conf, dict):
                 # 南向经 agent client（如 agentos_router -> yuanrong）动态解析。
-                enabled, reason = self._is_channel_enabled(ssh_conf, ["listen_port"])
                 full_cfg = get_config()
                 gateway_cfg = full_cfg.get("gateway") if isinstance(full_cfg, dict) else {}
                 agent_client_cfg = (
@@ -789,8 +788,9 @@ class OptionalChannels:
                     if isinstance(agent_client_cfg, dict)
                     else "websocket"
                 )
-                if not enabled:
-                    logger.info("[App] channels.ssh.%s, SshChannel disabled", reason)
+                # A deployment-provided listen port does not opt in to SSH.
+                if not ssh_conf.get("enabled", False):
+                    logger.info("[App] channels.ssh.enabled is off or missing, SshChannel disabled")
                 elif client_type not in {"agentos_router", "adx_router"}:
                     logger.warning(
                         "[App] channels.ssh.enabled=true but gateway.agent_client.type=%s "
@@ -808,7 +808,7 @@ class OptionalChannels:
                         KeyRegistry,
                     )
 
-                    ssh_config = SshChannelConfig.from_dict({**ssh_conf, "enabled": True})
+                    ssh_config = SshChannelConfig.from_dict(ssh_conf)
                     self._ssh_channel = SshChannel(
                         ssh_config,
                         _DummyBus(),
