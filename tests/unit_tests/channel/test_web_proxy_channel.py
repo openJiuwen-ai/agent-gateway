@@ -10,6 +10,7 @@ import socket
 import ssl
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -51,7 +52,6 @@ from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
 )
 from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import (
     WebPortManager,
-    _manager_for,
     _request_target_summary,
     build_agent_port_app,
     handle_3rdagent_web,
@@ -562,7 +562,9 @@ async def test_web_proxy_refresh_failure_keeps_original_401() -> None:
 
 async def _listen(channel: WebChannel, desired: dict[str, int]) -> WebPortManager:
     """Bind the given ``{agent_type: port}`` map (as registry_watcher would)."""
-    manager = _manager_for(channel)
+    manager = WebPortManager(channel)
+    channel.web_port_manager = manager
+    manager.start()
     await manager.reconcile(desired)
     return manager
 
@@ -1591,13 +1593,163 @@ async def test_3rdagent_web_not_registered_and_not_listening() -> None:
         assert sent[-1]["code"] == "NO_WEB_ENDPOINT"
 
         # Registered (desired) but not bound in this process yet.
-        manager = _manager_for(channel)
+        manager = await _listen(channel, {})
         manager._desired = {"openclaw": 19107}
         await handle_3rdagent_web(
             channel, _FakeWs("/ws"), "2", {"agent_type": "openclaw"}, user_id="alice"
         )
         assert sent[-1]["code"] == "PORT_NOT_LISTENING"
         assert sent[-1]["payload"]["port"] == 19107
+    finally:
+        await _close_manager(channel)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed", [False, True], ids=["missing", "closed"])
+async def test_3rdagent_web_never_starts_a_manager(closed: bool, monkeypatch) -> None:
+    resolver = AsyncMock()
+    channel = _proxy_channel(resolver=resolver)
+    if closed:
+        await _listen(channel, {})
+        await _close_manager(channel)
+    original = channel.web_port_manager
+    started = []
+    monkeypatch.setattr(WebPortManager, "start", lambda self: started.append(self))
+    sent = _capture_send(channel)
+    await handle_3rdagent_web(
+        channel, _FakeWs("/ws?token=test"), "1", {"agent_type": "openclaw"}, user_id="alice"
+    )
+    assert [item["code"] for item in sent] == ["NO_WEB_ENDPOINT"]
+    assert not started
+    assert channel.web_port_manager is original
+    resolver.assert_not_awaited()
+
+
+@pytest.fixture
+def simulated_web_listeners(monkeypatch) -> None:
+    async def start(channel, agent_type, port, listen_host):
+        if port == 19109:
+            raise OSError("address in use")
+        listener = SimpleNamespace(stop=AsyncMock(), bound_addresses=[(listen_host, port)])
+        return web_proxy_listen._PortBinding(agent_type, port, listener)
+
+    monkeypatch.setattr(web_proxy_listen, "_start_listener", start)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("simulated_web_listeners")
+@pytest.mark.parametrize(
+    "change, creating, code, port",
+    [
+        ("remove", False, "NO_WEB_ENDPOINT", None),
+        ("reassign", False, "NO_WEB_ENDPOINT", None),
+        ("reassign", True, "NO_WEB_ENDPOINT", None),
+        ("disable", False, "WEB_PROXY_DISABLED", None),
+        ("close", False, "NO_WEB_ENDPOINT", None),
+        ("replace", False, "NO_WEB_ENDPOINT", None),
+        ("conflict", False, "PORT_NOT_LISTENING", 19109),
+        ("move", False, None, 19108),
+        ("move", True, "AGENT_CREATING", 19108),
+        ("unrelated", False, None, 19107),
+    ],
+)
+async def test_3rdagent_web_rechecks_port_after_warmup(change, creating, code, port) -> None:
+    release = AsyncMock()
+
+    async def resolve(user_id, agent_type, protocol):
+        if change == "disable":
+            channel.web_proxy_enabled = False
+        elif change == "close":
+            await manager.close_all()
+        elif change == "replace":
+            await manager.close_all()
+            await _listen(channel, {"openclaw": 19107})
+        else:
+            desired = {
+                "remove": {},
+                "reassign": {"claude-code": 19107},
+                "conflict": {"openclaw": 19109},
+                "move": {"openclaw": 19108},
+                "unrelated": {"openclaw": 19107, "claude-code": 19108},
+            }
+            await manager.reconcile(desired[change])
+        if creating:
+            raise _Creating("creating")
+        return "http://upstream/", release
+
+    channel = _proxy_channel(resolver=resolve)
+    sent = _capture_send(channel)
+    web_proxy_listen.register_3rdagent_web_method(channel)
+    handler = channel._method_handlers["3rdagent.web"]
+    try:
+        manager = await _listen(channel, {"openclaw": 19107})
+        assert manager.port_for("openclaw") == 19107
+        await handler(_FakeWs("/ws?token=test"), "1", {"agent_type": "openclaw"}, "web_test", user_id="alice")
+        if change == "reassign":
+            assert manager.port_for("claude-code") == 19107
+        assert len(sent) == 1
+        reply = sent[0]
+        assert reply["code"] == code
+        assert reply["ok"] is (code is None)
+        payload = reply["payload"]
+        assert payload.get("port") == port
+        if code is None:
+            assert URL(payload["url"]).port == port
+        else:
+            assert "url" not in payload
+        if code == "AGENT_CREATING":
+            assert payload["retry_after_sec"] == 5
+        if creating:
+            release.assert_not_awaited()
+        else:
+            release.assert_awaited_once_with()
+    finally:
+        await _close_manager(channel)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("simulated_web_listeners")
+@pytest.mark.parametrize("mode", ["absent", "empty", "failed"])
+async def test_3rdagent_web_without_resolved_endpoint(mode: str) -> None:
+    resolver = None
+    if mode == "empty":
+        resolver = AsyncMock(return_value=None)
+    elif mode == "failed":
+        resolver = AsyncMock(side_effect=RuntimeError("unavailable"))
+    release = AsyncMock()
+    channel = _proxy_channel(resolver=resolver, releaser=release)
+    sent = _capture_send(channel)
+    try:
+        await _listen(channel, {"openclaw": 19107})
+        await handle_3rdagent_web(
+            channel, _FakeWs("/ws?token=test"), "1", {"agent_type": "openclaw"}, user_id="alice"
+        )
+        assert len(sent) == 1
+        if resolver is None:
+            assert sent[0]["ok"] and URL(sent[0]["payload"]["url"]).port == 19107
+        else:
+            resolver.assert_awaited_once_with("alice", "openclaw", "http")
+            assert sent[0]["code"] == "NO_WEB_ENDPOINT"
+            assert not sent[0]["payload"]
+        release.assert_not_awaited()
+    finally:
+        await _close_manager(channel)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("simulated_web_listeners")
+@pytest.mark.parametrize("error", [ConnectionError, asyncio.CancelledError])
+async def test_3rdagent_web_releases_hold_on_interrupted_reply(error) -> None:
+    release = AsyncMock()
+    channel = _proxy_channel(resolver=AsyncMock(return_value=("http://upstream/", release)))
+    channel.send_response = AsyncMock(side_effect=error)
+    try:
+        await _listen(channel, {"openclaw": 19107})
+        with pytest.raises(error):
+            await handle_3rdagent_web(
+                channel, _FakeWs("/ws?token=test"), "1", {"agent_type": "openclaw"}, user_id="alice"
+            )
+        release.assert_awaited_once_with()
     finally:
         await _close_manager(channel)
 
@@ -1676,9 +1828,7 @@ async def test_reconcile_binds_changes_and_removes_listener() -> None:
     base = _free_range(2)
     channel = _proxy_channel(resolver=resolver, auth_enabled=False)
     try:
-        manager = _manager_for(channel)
-
-        await manager.reconcile({"openclaw": base})
+        manager = await _listen(channel, {"openclaw": base})
         assert manager.port_for("openclaw") == base
 
         # Port change -> old listener closed, new one bound.
