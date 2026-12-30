@@ -5733,7 +5733,7 @@ async def test_reload_ghost_remote_cancel_tracked_without_blocking_reload(tmp_pa
         run_id=ghost_rid, job_id="deleted-job", wake_at_iso="", push_at_iso="", status="running"
     )
     svc.runs[ghost_rid] = ghost_state
-    run_task = asyncio.create_task(asyncio.sleep(30))
+    run_task = asyncio.create_task(asyncio.Event().wait())
     svc.run_tasks[ghost_rid] = run_task
     started = asyncio.Event()
     gate = asyncio.Event()
@@ -5745,15 +5745,17 @@ async def test_reload_ghost_remote_cancel_tracked_without_blocking_reload(tmp_pa
     monkeypatch.setattr(svc, "_cancel_agent_session", blocked_cancel)
     try:
         await asyncio.wait_for(svc.reload(), timeout=2.0)
-        assert started.is_set() and not gate.is_set()
         assert run_task.cancelling() > 0
         assert ghost_rid not in svc.runs and ghost_rid not in svc.run_tasks
         owned = list(svc.background_tasks)
         assert len(owned) == 1 and owned[0].get_name() == "cron-ghost-cancel-deleted-job"
         task = owned[0]
+        # Reload registers the cancellation but need not yield to it before returning.
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        assert not gate.is_set() and not task.done()
+        assert task in svc.background_tasks
         gate.set()
         await asyncio.wait_for(task, timeout=2.0)
-        await asyncio.sleep(0)
         assert task not in svc.background_tasks
     finally:
         gate.set()
