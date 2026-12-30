@@ -23,6 +23,7 @@ from agent_gateway.southbound.data.http_sse import HttpSseConnection
 
 # 静态检查禁止字面量 IP；测试对端用 octet 拼接，避免硬编码。
 _PEER_IP = ".".join(("10", "1", "2", "3"))
+_LOCAL_IP = ".".join(("10", "9", "8", "7"))
 _PEER_BASE = f"http://{_PEER_IP}:8080"
 
 
@@ -61,12 +62,16 @@ def _record(monkeypatch):
     monkeypatch.setattr(
         "agent_gateway.enterprise.capabilities.audit.audit_emit.emit_audit_evt", evt,
     )
-    # http_agent_send 只在审计开启时解析 DSTIP；测试侧一并打开。
+    # http_agent_send 只在审计开启时解析 DSTIP/SRCIP；测试侧一并打开。
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: True)
     monkeypatch.setattr(
         "agent_gateway.enterprise.capabilities.audit.audit_gate.is_audit_config_enabled",
         lambda: True,
     )
+    monkeypatch.setenv("POD_IP", _LOCAL_IP)
+    from agent_gateway.southbound.data import http_sse
+
+    http_sse._AUDIT_SRCIP = None
     return calls
 
 
@@ -187,6 +192,21 @@ def test_http_agent_send_uses_peer_host_as_dstip(monkeypatch):
     assert http_sse._AUDIT_PEER_IP_CACHE.get("agentserver.local") == "-"
 
 
+def test_http_agent_send_srcip_reads_pod_ip_once(monkeypatch):
+    from agent_gateway.southbound.data import http_sse
+    from agent_gateway.southbound.data.http_sse import _audit_srcip
+
+    http_sse._AUDIT_SRCIP = None
+    monkeypatch.setenv("POD_IP", _LOCAL_IP)
+    assert _audit_srcip() == _LOCAL_IP
+    monkeypatch.setenv("POD_IP", _PEER_IP)
+    # 进程内只解析一次，后续改环境变量不影响已缓存本端 IP。
+    assert _audit_srcip() == _LOCAL_IP
+    http_sse._AUDIT_SRCIP = None
+    monkeypatch.delenv("POD_IP", raising=False)
+    assert _audit_srcip() == "-"
+
+
 @pytest.mark.asyncio
 async def test_session_delete_results_missing_ok_default_success(monkeypatch):
     """results[] 缺 ok 时按成功计（与其它 lifecycle 默认一致），避免误报失败审计。"""
@@ -259,10 +279,41 @@ async def test_unary_send_records_each_method(monkeypatch):
     assert [item[1]["method"] for item in calls] == ["session.list", "skills.list"]
     assert calls[0][1]["PROC"] == "http_agent_send"
     assert calls[0][1]["DSTIP"] == _PEER_IP
+    assert calls[0][1]["SRCIP"] == _LOCAL_IP
     assert calls[0][1]["UID"] == "user1"
+    assert calls[1][1]["SRCIP"] == _LOCAL_IP
     assert calls[1][1]["session_id"] == "new"
     assert "UA" not in calls[0][1]
     assert "MSG" not in calls[0][1]
+
+
+@pytest.mark.asyncio
+async def test_unary_send_failure_records_srcip(monkeypatch):
+    calls = _record(monkeypatch)
+    client = _http_client(SimpleNamespace(
+        verb="POST",
+        url=f"{_PEER_BASE}/v1",
+        headers={},
+        json_body={},
+        query={},
+    ))
+
+    class _FailHttp:
+        async def request(self, *args, **kwargs):
+            raise RuntimeError("pod down")
+
+    client._ensure_http = lambda: _FailHttp()
+    envelope = SimpleNamespace(
+        channel="web", request_id="req-fail", user_id="user1", session_id="s1",
+        method="skills.list",
+    )
+    with pytest.raises(RuntimeError, match="pod down"):
+        await client.send_request(envelope)
+    assert calls[0][0] == "evt"
+    assert calls[0][1]["PROC"] == "http_agent_send"
+    assert calls[0][1]["DSTIP"] == _PEER_IP
+    assert calls[0][1]["SRCIP"] == _LOCAL_IP
+    assert calls[0][1]["method"] == "skills.list"
 
 
 @pytest.mark.asyncio
@@ -283,6 +334,10 @@ async def test_http_agent_send_caller_is_send_request(monkeypatch):
         "agent_gateway.enterprise.capabilities.audit.audit_emit._resolve_audit_claw_log",
         lambda: claw_log,
     )
+    monkeypatch.setenv("POD_IP", _LOCAL_IP)
+    from agent_gateway.southbound.data import http_sse
+
+    http_sse._AUDIT_SRCIP = None
     client = _http_client(SimpleNamespace(
         verb="POST", url=f"{_PEER_BASE}/v1", headers={}, json_body={}, query={},
     ))
@@ -293,6 +348,8 @@ async def test_http_agent_send_caller_is_send_request(monkeypatch):
     assert (await client.send_request(envelope)).ok is True
     assert recorded[0]["caller"].startswith("http_sse.send_request:")
     assert recorded[0]["extra"]["method"] == "skills.list"
+    assert recorded[0]["extra"]["DSTIP"] == _PEER_IP
+    assert recorded[0]["extra"]["SRCIP"] == _LOCAL_IP
     assert "_audit_http_agent_send" not in recorded[0]["caller"]
 
 
