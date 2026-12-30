@@ -96,3 +96,16 @@ class PeerPort(Protocol):
     async def call(self, actor: PeerParty, target: str, request: PeerMessage, *, deadline: float) -> object: ...
     async def send(self, actor: PeerParty, target: str, event: PeerMessage, *, deadline: float) -> None: ...
     async def reply(self, reply_ref: object, message: PeerMessage) -> None: ...
+
+
+def create_private_port(spec: dict, providers: list[PeerProvider], services=None) -> PeerPort:
+    """Compile one isolated port without mutating the application registry."""
+    from agent_gateway.peer.bindings import BindingCompiler, builtins
+
+    available = builtins()
+    for provider in providers:
+        key = provider.kind, provider.name
+        if key in available:
+            raise PeerBindingError(f"Duplicate private provider: {key}")
+        available[key] = provider
+    return BindingCompiler(available, spec).create(services)
