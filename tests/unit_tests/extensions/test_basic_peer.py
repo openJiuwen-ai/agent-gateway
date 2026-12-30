@@ -70,3 +70,54 @@ def test_text_scope_and_identity(monkeypatch):
 def test_reject_ambiguous_input(raw):
     with pytest.raises(ValueError):
         parse(raw)
+
+
+@pytest.mark.asyncio
+async def test_disabled_and_invalid_config_do_not_install_global_providers(monkeypatch, tmp_path):
+    cfg = {"extensions": {"basic_peer": {"enabled": False}, "include_package_extensions": False}}
+    monkeypatch.setattr("agent_gateway.extensions.manager.get_config", lambda: cfg)
+    monkeypatch.setattr("agent_gateway.extensions.manager.get_application_plugins_dir", lambda: tmp_path)
+    registry = ExtensionRegistry(Mock(), cfg, Mock())
+    manager = ExtensionManager(registry)
+    await manager.load_all_extensions()
+    assert not manager._loaded_extensions
+    cfg["extensions"]["basic_peer"]["enabled"] = True
+    with pytest.raises(PeerBindingError):
+        await manager.load_all_extensions()
+    assert ("protocol", "opa") not in builtins()
+    assert not manager._loaded_extensions
+    await manager.shutdown_all_extensions()
+    await registry.aclose()
+
+
+@pytest.mark.parametrize("mode", ["auto", "basic", "plugin", "disabled"])
+def test_activation_policy(mode):
+    from agent_gateway.peer.basic.config import select_opa
+
+    cfg = {"peer": {"mode": mode}, "extensions": {"basic_peer": {"api": {}}}}
+    if mode == "plugin":
+        with pytest.raises(PeerBindingError):
+            select_opa(cfg, {})
+    else:
+        assert select_opa(cfg, {})[0] == ("disabled" if mode == "disabled" else "basic")
+    cfg["gateway"] = {"opa_local_integration": {"enabled": True}}
+    if mode in ("basic", "disabled"):
+        with pytest.raises(PeerBindingError):
+            select_opa(cfg, {})
+    else:
+        assert select_opa(cfg, {}) == ("plugin", None)
+    assert select_opa({}, {}) == ("disabled", None)
+
+
+@pytest.mark.asyncio
+async def test_missing_application_never_falls_back(monkeypatch, tmp_path):
+    cfg = {"gateway": {"opa": {"enabled": True}},
+           "extensions": {"include_package_extensions": False, "basic_peer": {"enabled": True}}}
+    monkeypatch.setattr("agent_gateway.extensions.manager.get_config", lambda: cfg)
+    monkeypatch.setattr("agent_gateway.extensions.manager.get_application_plugins_dir", lambda: tmp_path)
+    registry = ExtensionRegistry(Mock(), cfg, Mock())
+    manager = ExtensionManager(registry)
+    with pytest.raises(PeerBindingError, match="exactly one"):
+        await manager.load_all_extensions()
+    assert manager.basic_peer is None
+    await registry.aclose()

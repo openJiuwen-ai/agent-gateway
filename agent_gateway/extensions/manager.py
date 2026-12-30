@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 from pathlib import Path
 from typing import Any
@@ -89,6 +90,7 @@ class ExtensionManager:
         self.registry = registry
         self.loader = ExtensionLoader(registry)
         self._loaded_extensions: list[Any] = []
+        self.basic_peer = None
         self._peer_enabled = False
         self._setup_search_paths()
 
@@ -119,6 +121,9 @@ class ExtensionManager:
         direct = extensions.get("peer_bindings", {}) if isinstance(extensions, dict) else {}
         if not isinstance(direct, dict):
             raise PeerBindingError("extensions.peer_bindings must be a mapping")
+        from agent_gateway.peer.basic.config import select_opa
+
+        mode, basic = select_opa(config, direct)
         self._peer_enabled = bool(direct)
         selected = []
         logger.info("[ExtensionManager] 发现扩展路径: %s", roots)
@@ -144,6 +149,10 @@ class ExtensionManager:
                         path,
                     )
                     continue
+                # A pre-migration external mailbox would start a second listener.
+                if manifest.get("id") == "opa-basic":
+                    logger.warning("Ignoring obsolete opa-basic extension; use extensions.basic_peer")
+                    continue
                 if manifest.get("package_type") == "peer":
                     if self._peer_enabled:
                         try:
@@ -159,6 +168,8 @@ class ExtensionManager:
                     raise AgentClientModeError(f"Selected runtime extension failed to load: {path}") from exc
                 logger.error("[ExtensionManager] Cannot read extension %s: %s", path, exc)
 
+        if mode == "plugin" and sum(m.get("id") == "opa" for _, m in selected) != 1:
+            raise PeerBindingError("Expected exactly one enabled OPA application")
         if direct:
             self.registry.prepare_peer_bindings(direct)
         for path, manifest in selected:
@@ -177,6 +188,8 @@ class ExtensionManager:
                 # 证书配置错误必须停止启动，不能吞掉后退回明文。
                 raise
             except Exception as e:
+                if mode == "plugin" and manifest.get("id") == "opa":
+                    raise PeerBindingError("Configured OPA application failed to load") from e
                 if any(spec["owner"] == manifest.get("id") for spec in direct.values()):
                     raise PeerBindingError(f"Peer application failed to load: {path.name}") from e
                 if read_agent_client_mode() == "runtime" and (
@@ -190,8 +203,27 @@ class ExtensionManager:
 
         if self._peer_enabled:
             self.registry.check_peer_bindings()
+        if mode == "plugin" and self.registry.get_application_plugin("opa") is None:
+            raise PeerBindingError("OPA application did not register")
+        if basic is not None:
+            from agent_gateway.peer.basic.application import BasicPeer
+
+            if self.basic_peer is not None:
+                raise PeerBindingError("Basic peer already active")
+            try:
+                mailbox = await asyncio.to_thread(BasicPeer, basic)
+                await mailbox.start()
+                self.basic_peer = mailbox
+            except Exception as exc:
+                raise PeerBindingError("Cannot start built-in OPA basic peer") from exc
 
     async def shutdown_all_extensions(self) -> None:
+        if self.basic_peer is not None:
+            mailbox, self.basic_peer = self.basic_peer, None
+            try:
+                await mailbox.close()
+            except Exception:
+                logger.exception("Cannot close basic peer")
         for ext in self._loaded_extensions:
             try:
                 if hasattr(ext, "shutdown"):
