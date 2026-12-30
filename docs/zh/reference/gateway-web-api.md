@@ -2145,6 +2145,9 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 
 ### 10.3 IM 渠道配置
 
+并发保存时，`cm.set_conf` 的回调失败只回滚本次写入的渠道配置，不覆盖其他渠道或同渠道更新成功的值。
+这个回滚只作用于网关内存，不撤销已发生的写盘或实例启停。
+
 **公共契约**：`channel.*` 配置族均为**网关本地 handler**（不经转发）；set_conf 链路 = `cm.set_conf`（内存整体替换 + 热重建 Channel 实例，失败回滚并标记重启待定）→ 合并写 config.yaml → 清 Agent 配置缓存；**写盘失败仅告警、响应仍成功**。企业版写保护：`channel.*.set_conf`/`unbind` 经 invoke 统一 guard 拦截（**WS/HTTP 双入口**，§1.3）；绑定方法另有 **handler 内自检**（WS/HTTP 均拦）：feishu/dingtalk 的 bind/unbind/revoke 与 **welink 全部 7 个方法（含 get_bindings）** → `FORBIDDEN "企业版配置由管理面统一下发"`；`channel.feishu.get_bindings` 企业版放行。
 
 #### channel.get
