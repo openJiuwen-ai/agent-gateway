@@ -145,7 +145,7 @@ class WelinkPoller:
         self._needs_catchup = needs_catchup
         self._group_holds: dict[str, float] = {}
         self._last_group = ""
-        self.last_page = None
+        self.catchup_page: tuple[str, list[WelinkHistoryMessage]] | None = None
         self._runner = runner
         self._account = account
         self._cursors = cursors
@@ -171,7 +171,7 @@ class WelinkPoller:
     def poll(self) -> list[WelinkHistoryMessage]:
         now = time.monotonic()
         if self._registered_groups is not None:
-            self.last_page = None
+            self.catchup_page = None
             self._snapshot = tuple(self._registered_groups())
             groups = list(self._snapshot)
             if self._last_group in groups:
@@ -380,7 +380,8 @@ class WelinkPoller:
         catch_up = group_id in self._latest_catchup
         if catch_up:
             logger.info("[Welink] catch up latest history group_id=%s", group_id)
-        history = self._runner.query_history(group_id, None if catch_up else cursor)
+        query_cursor = None if catch_up else cursor
+        history = self._runner.query_history(group_id, query_cursor)
         payload = parse_cli_json(getattr(history, "stdout", "") or "")
         if self._registered_groups is not None:
             code = payload.get("resultCode") if isinstance(payload, dict) else None
@@ -405,7 +406,9 @@ class WelinkPoller:
             # Without member discovery, skip digital-assistant echoes by their
             # platform account shape. Human reader messages remain inbound.
             assistants.update(item.sender_id for item in messages if item.sender_id.startswith("dig_"))
-            self.last_page = (group_id, [item for item in messages if item.sender_id not in assistants])
+            # A subscription can arrive while the CLI is reading an incremental page.
+            if query_cursor is None:
+                self.catchup_page = (group_id, [item for item in messages if item.sender_id not in assistants])
         newer, advanced = select_new_messages(
             messages,
             cursor,
