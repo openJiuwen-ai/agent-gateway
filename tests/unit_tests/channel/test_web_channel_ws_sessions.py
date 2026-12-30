@@ -14,6 +14,8 @@ from agent_gateway.channel_manager.web.web_connect import (
 )
 from tests.unit_tests.channel._web_channel_stub import RecordingWebSocket, build_web_request
 
+pytestmark = pytest.mark.usefixtures("native_web_transport")
+
 
 def test_ws_auth_session_falls_back_to_query_for_cookie_less_webviews():
     ws = RecordingWebSocket()

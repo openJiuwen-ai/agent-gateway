@@ -142,6 +142,7 @@ class _ClientSocket:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("native_web_transport")
 async def test_web_channel_registers_unknown_method_before_forwarding():
     """协议包没有的业务方法：Web 入站先动态登记 ReqMethod，再交给转发回调。"""
     channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())

@@ -118,6 +118,7 @@ async def test_non_string_agent_id_rejected_with_bad_request(bad_agent_id):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("native_web_transport")
 async def test_string_mode_still_dispatches_normally():
     ws = RecordingWebSocket()
     channel, seen = await _make_registered_channel(ws)

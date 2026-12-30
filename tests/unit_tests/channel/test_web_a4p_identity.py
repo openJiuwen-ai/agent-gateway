@@ -14,6 +14,8 @@ from agent_gateway.channel_manager.web.app_web_handlers import (
 from agent_gateway.routing.keys import AgentRef, RoutingKey
 from tests.unit_tests.channel._web_channel_factory import make_web_channel
 
+pytestmark = pytest.mark.usefixtures("native_web_transport")
+
 
 class Socket:
     remote_address = ("127.0.0.1", 12345)

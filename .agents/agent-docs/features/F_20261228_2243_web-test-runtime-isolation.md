@@ -8,7 +8,16 @@ modules: [agent_gateway/channel_manager/web]
 files:
   - tests/unit_tests/conftest.py
   - tests/unit_tests/channel/test_asset_publish_auth.py
+  - tests/unit_tests/channel/test_web_a4p_identity.py
   - tests/unit_tests/channel/test_web_channel_dual_protocol.py
+  - tests/unit_tests/channel/test_web_channel_mode_type_validation.py
+  - tests/unit_tests/channel/test_web_channel_symphony_status.py
+  - tests/unit_tests/channel/test_web_channel_user_id.py
+  - tests/unit_tests/channel/test_web_channel_ws_sessions.py
+  - tests/unit_tests/channel/test_web_handshake_user_plane.py
+  - tests/unit_tests/channel/test_web_revocation_gate.py
+  - tests/unit_tests/extensions/test_agentos_handshake_identity.py
+  - tests/unit_tests/extensions/test_agentos_workspace_chat_auth.py
   - tests/unit_tests/gateway/test_expert_upload_guard.py
   - tests/unit_tests/gateway/test_inbound_identity_projection.py
   - tests/unit_tests/gateway/test_issue_5448_zombie_stream_terminal_frame.py
@@ -16,6 +25,9 @@ files:
   - tests/unit_tests/gateway/test_skill_upload_gate.py
   - tests/unit_tests/gateway/test_web_http_agent_identity.py
   - tests/unit_tests/gateway/test_web_http_user_plane.py
+  - tests/unit_tests/gateway/test_web_mode_forwarding.py
+  - tests/unit_tests/gateway/test_web_req_method_routing.py
+  - tests/unit_tests/gateway/test_web_trace.py
   - tests/unit_tests/test_web_http.py
 designs: []
 design_note: 仅限定原生传输单测的运行环境，不改变生产路径或扩展契约。
@@ -43,3 +55,16 @@ HTTP 请求也可经 `intercept_gateway_http` 启动进程级宿主。将上述�
 不在全仓自动禁用扩展，也不替换分发或拦截函数。真实扩展事件、装配生命周期与 TLS 集成测试
 仍按自身配置运行。沿用扩展运行时规约 `S_01_gateway-extension-runtime.md` 的 HTTP 原生回退
 和单例生命周期；未改变生产行为。复现与覆盖范围见[故障记录](../bugfix/channel_manager/web/B_20261228_2243_web-test-runtime-isolation.md)。
+
+## 2026-12-30：原生 Web 握手、吊销和请求分发复用隔离
+
+吊销测试同样直接调用 `handle_connection`，也没有负责关闭扩展的通道生命周期。
+初版为双协议和吊销测试提取的渠道夹具已由上面的单测根夹具覆盖，改为直接使用
+`native_web_transport`，不让子目录同名夹具遮蔽它。A4P 路由、会话、吊销和模式转发
+按模块选择，消息追踪只由 `setup_trace` 引入，其余混合文件按类或函数选择。原生握手仍执行
+已有的 AgentOS 认证、用户面和身份检查。扩展业务事件、真实监听器及其他渠道不使用这项隔离。
+
+保留连接拒绝和请求拦截的显式替身，断言只有吊销前的 `r1` 到达拦截器。
+不直接跳过 `ensure_extensions`，也不对全部渠道禁用扩展，以免掩盖真实接线回归。
+沿用 `S_01_gateway-extension-runtime.md` 第 1、2、6、9 节的禁用、握手回退和单例行为。
+不改变生产转发成本。顺序回归与状态恢复见同一故障记录。
