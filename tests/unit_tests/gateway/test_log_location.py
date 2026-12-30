@@ -10,6 +10,7 @@ import pytest
 import agent_gateway.common.logging_setup as logging_setup
 import agent_gateway.common.paths as paths
 from agent_gateway.common import config
+from agent_gateway.common.logging_yaml import normalize_logging_paths_yaml
 
 
 @pytest.fixture
@@ -22,9 +23,9 @@ def data_dir(tmp_path, monkeypatch):
     paths._forget_log_dirs()
 
 
-def _write(config, logging_text: str) -> None:
+def _write(config, logging_text: str, *, encoding: str = "utf-8") -> None:
     config.parent.mkdir(parents=True, exist_ok=True)
-    config.write_text(f"logging:\n{logging_text}", encoding="utf-8")
+    config.write_text(f"logging:\n{logging_text}", encoding=encoding)
     paths._forget_log_dirs()
 
 
@@ -118,27 +119,56 @@ def test_gateway_directory_suffix_uses_the_link_name(data_dir) -> None:
     assert paths.get_runtime_log_file().resolve() == target / "runtime.log"
 
 
-def test_windows_paths_in_both_config_files_are_used_for_logging(data_dir) -> None:
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_windows_paths_in_both_config_files_are_used_for_logging(data_dir, encoding) -> None:
+    unified_dir = r"\\host\share\new"
+    gateway_dir = r"D:\logtest\new\temp"
     own_config = paths.get_config_file()
-    _write(own_config, r'''  runtime: {dir: "C:\new\temp"}
-  gateway: {gateway: DEBUG}
-''')
     shared_config = _shared_config(data_dir)
-    _write(shared_config, r'''  unified_dir: "\\host\share\new"
-  gateway: {dir: "C:\Users\tester\logs"}
-  runtime: {dir: "C:/logs/lower-priority"}
-''')
-    original = own_config.read_bytes()
+    _write(own_config, f'  unified_dir: "{unified_dir}"\n  gateway: {{gateway: DEBUG}}\n', encoding=encoding)
+    _write(
+        shared_config,
+        f'  unified_dir: "C:/logs/lower-priority"\n  gateway: {{dir: "{gateway_dir}"}}\n',
+        encoding=encoding,
+    )
+    originals = {path: path.read_bytes() for path in (own_config, shared_config)}
 
-    configured = paths._read_configured_log_dirs()
-    assert configured == {
-        "logs": paths._log_dir_path(r"\\host\share\new", "unified_dir"),
-        "gateway": paths._log_dir_path(r"C:\Users\tester\logs", "gateway.dir"),
-        "runtime": paths._log_dir_path(r"C:\new\temp", "runtime.dir"),
+    assert paths._read_configured_log_dirs() == {
+        "logs": paths._log_dir_path(unified_dir, "unified_dir"),
+        "gateway": paths._log_dir_path(gateway_dir, "gateway.dir"),
     }
-    assert config._read_with_retry(own_config)["logging"]["runtime"]["dir"] == r"C:\new\temp"
-    assert config.load_yaml_round_trip(own_config)["logging"]["runtime"]["dir"] == r"C:\new\temp"
-    assert own_config.read_bytes() == original
+    for read in (config._read_with_retry, config.load_yaml_round_trip):
+        assert read(own_config)["logging"]["unified_dir"] == unified_dir
+        assert read(shared_config)["logging"]["gateway"]["dir"] == gateway_dir
+
+    assert {path: path.read_bytes() for path in originals} == originals
+
+
+def test_only_logging_directory_values_are_normalized() -> None:
+    content = r"""model:
+  dir: "C:\new\temp"
+logging:
+  # gateway: {dir: "D:\comment"}
+  notes: |
+    gateway: {dir: "D:\example"}
+  gateway:
+    dir: "D:\logtest"
+    example: "C:\new\temp"
+  worker: {dir: 'C:\new\temp'}
+  channel: {dir: C:\new\temp}
+"""
+    expected = content.replace(r'dir: "D:\logtest"', r'dir: "D:\\logtest"')
+
+    assert normalize_logging_paths_yaml(content) == expected
+
+
+@pytest.mark.parametrize("directory", [r'"C:\\logs\\\u4e2d"', r'"\\\\server\\share\\logs"'])
+def test_log_directories_keep_standard_yaml_escapes(directory) -> None:
+    settings = f"logging:\n  unified_dir: {directory}\n"
+    content = settings + r'  gateway: {dir: "D:\logtest"}'
+    expected = settings + r'  gateway: {dir: "D:\\logtest"}'
+
+    assert normalize_logging_paths_yaml(content) == expected
 
 
 def test_a_directory_that_cannot_be_used_falls_back_to_the_default(data_dir, capsys) -> None:

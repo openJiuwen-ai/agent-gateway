@@ -44,7 +44,7 @@ The Gateway process writes Runtime SDK and E2A protocol library records to `runt
 
 If Gateway cannot attach the Core file handler, it tries the Runtime SDK's file handler for both kinds of records. The fallback file is `logs/runtime/openjiuwen_runtime.log` under the data directory and uses the SDK's own rotation settings.
 
-In both files, `logging.unified_dir`, `logging.gateway.dir`, and `logging.runtime.dir` accept double-quoted Windows paths such as `"D:\jiuwenswarm\logs"` and `"\\server\share\logs"`. Single quotes, forward slashes, and YAML-escaped backslashes also work.
+In both files, `logging.unified_dir` and `logging.gateway.dir` accept double-quoted Windows paths such as `"D:\jiuwenswarm\logs"` and `"\\server\share\logs"`. Single quotes, forward slashes, and YAML-escaped backslashes also work.
 
 The process reads log directory settings on first use. Restart the service after changing a log directory to apply the new location.
 
