@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -34,16 +35,17 @@ class Channel:
         return None
 
 
-def _runtime(tmp_path: Path, *, enabled: bool = True) -> GatewayRuntime:
-    return GatewayRuntime(
-        channel=Channel(),
-        config=GatewayExtensionConfig(
-            enabled=enabled,
-            install_dir=tmp_path / "pkgs",
-            data_dir=tmp_path / "data",
-            recovery_data_dir=tmp_path / "recovery",
-        ),
+def _config(tmp_path: Path, *, enabled: bool = True) -> GatewayExtensionConfig:
+    return GatewayExtensionConfig(
+        enabled=enabled,
+        install_dir=tmp_path / "pkgs",
+        data_dir=tmp_path / "data",
+        recovery_data_dir=tmp_path / "recovery",
     )
+
+
+def _runtime(tmp_path: Path, *, enabled: bool = True) -> GatewayRuntime:
+    return GatewayRuntime(channel=Channel(), config=_config(tmp_path, enabled=enabled))
 
 
 def _package(root: Path) -> LoadedPackage:
@@ -97,6 +99,110 @@ def isolated_assembly(monkeypatch):
     monkeypatch.setattr(assembly, "_LOCK", asyncio.Lock())
     monkeypatch.setattr(assembly, "_ASSEMBLY", None)
     monkeypatch.setattr(assembly, "_LOCAL_CLI", None)
+
+
+async def test_shutdown_releases_installed_runtime_even_when_cli_close_fails(
+    tmp_path, monkeypatch, isolated_assembly,
+):
+    error = OSError("CLI close failed")
+    cli = SimpleNamespace(close=AsyncMock(side_effect=error))
+    monkeypatch.setattr(local_cli, "start_local_cli", AsyncMock(return_value=cli))
+    runtime = await init_gateway_extensions(Channel(), _config(tmp_path))
+    assert runtime is not None
+    try:
+        runtime.publish(_package(tmp_path))
+        assert runtime.user_handler_count == 1 and runtime._data_store_bound
+        with pytest.raises(OSError) as raised:
+            await assembly.shutdown_gateway_extensions()
+        assert raised.value is error
+        await assembly.shutdown_gateway_extensions()
+        cli.close.assert_awaited_once()
+        assert assembly.get_gateway_runtime() is None
+        assert runtime._closed and not runtime._data_store_bound
+        assert runtime.user_handler_count == 0 and not runtime._builtin_ids
+    finally:
+        if not runtime._closed:
+            await runtime.shutdown()
+
+
+@pytest.mark.parametrize("phase", ["cli", "runtime"])
+async def test_shutdown_waits_for_both_stages_despite_repeated_cancellation(
+    monkeypatch, isolated_assembly, phase, caplog,
+):
+    entered, release = asyncio.Event(), asyncio.Event()
+    steps = []
+
+    async def close(name):
+        steps.append((name, assembly._LOCK.locked()))
+        if name == phase:
+            entered.set()
+            await release.wait()
+        steps.append((name, "finished"))
+        if name == "runtime":
+            raise OSError("runtime close failed")
+
+    runtime = SimpleNamespace(shutdown=lambda: close("runtime"))
+    monkeypatch.setattr(assembly, "_ASSEMBLY", SimpleNamespace(runtime=runtime))
+    monkeypatch.setattr(assembly, "_LOCAL_CLI", SimpleNamespace(close=lambda: close("cli")))
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(assembly.shutdown_gateway_extensions())
+        try:
+            await entered.wait()
+            assert assembly.get_gateway_runtime() is None and assembly._LOCAL_CLI is None
+            task.cancel("first")
+            await asyncio.sleep(0)
+            task.cancel("second")
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError, match="first"):
+            await task
+    assert steps == [("cli", True), ("cli", "finished"), ("runtime", False), ("runtime", "finished")]
+    assert "runtime shutdown also failed: OSError" in caplog.text
+
+
+@pytest.mark.parametrize("with_cli", [False, True])
+async def test_shutdown_keeps_first_error_and_leaves_replacement_alone(
+    monkeypatch, isolated_assembly, caplog, with_cli,
+):
+    replacement = SimpleNamespace(runtime=AsyncMock())
+    new_cli = AsyncMock()
+
+    async def shutdown():
+        assert not assembly._LOCK.locked()
+        monkeypatch.setattr(assembly, "_ASSEMBLY", replacement)
+        monkeypatch.setattr(assembly, "_LOCAL_CLI", new_cli)
+        raise ValueError("runtime close failed")
+
+    monkeypatch.setattr(assembly, "_ASSEMBLY", SimpleNamespace(runtime=SimpleNamespace(shutdown=shutdown)))
+    if with_cli:
+        cli = SimpleNamespace(close=AsyncMock(side_effect=OSError("first")))
+        monkeypatch.setattr(assembly, "_LOCAL_CLI", cli)
+    with pytest.raises(OSError if with_cli else ValueError):
+        await assembly.shutdown_gateway_extensions()
+    if with_cli:
+        assert "runtime shutdown also failed: ValueError" in caplog.text
+    assert assembly.get_gateway_assembly() is replacement and assembly._LOCAL_CLI is new_cli
+    new_cli.close.assert_not_awaited()
+    replacement.runtime.shutdown.assert_not_awaited()
+
+
+async def test_shutdown_cancelled_before_lock_leaves_resources_owned(monkeypatch, isolated_assembly):
+    current = SimpleNamespace(runtime=AsyncMock())
+    cli = AsyncMock()
+    monkeypatch.setattr(assembly, "_ASSEMBLY", current)
+    monkeypatch.setattr(assembly, "_LOCAL_CLI", cli)
+    async with assembly._LOCK:
+        task = asyncio.create_task(assembly.shutdown_gateway_extensions())
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert assembly.get_gateway_assembly() is current and assembly._LOCAL_CLI is cli
+    await assembly.shutdown_gateway_extensions()
+    cli.close.assert_awaited_once()
+    current.runtime.shutdown.assert_awaited_once()
 
 
 @pytest.mark.parametrize("phase", ["runtime", "cli"])
