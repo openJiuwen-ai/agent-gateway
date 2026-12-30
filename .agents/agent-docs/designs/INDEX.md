@@ -208,6 +208,7 @@ generated: true
 | [D-20261210-0927-gateway-forwarding-perf](active/D-20261210-0927-gateway-forwarding-perf/design.md) | Gateway 转发性能基线设计 | in-development | Yoggaboomin | tooling | 2026-12-10 |
 | [D-20261210-1341-agentos-auth-revocation](active/D-20261210-1341-agentos-auth-revocation/design.md) | AgentOS 账户吊销订阅设计方案 | in-development | yechenzhen | security | 2026-12-22 |
 | [D-20261218-1209-ag-ui-shared-thread-store](active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | in-development | Yukuan Jia | storage | 2026-12-22 |
+| [D-20261230-1010-ws-writer-drain-lifetime](active/D-20261230-1010-ws-writer-drain-lifetime/design.md) | WebSocket 写任务与队列成对回收设计方案 | in-development | mingo007 | routing | 2026-12-30 |
 
 <a id="module-runtime-cron"></a>
 

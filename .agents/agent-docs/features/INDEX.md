@@ -480,6 +480,7 @@ generated: true
 | [F_20261223_1552_adx-websocket-connection](F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 | [F_20261224_1535_retire-websocket-client](F_20261224_1535_retire-websocket-client.md) | F | 退役 WebSocket 兼容客户端并明确南向发送契约 | zhuyutong | 无独立 D：沿用 GitCode 议题 477 已确认的第三阶段，未另建独立设计。 |
 | [F_20261225_1334_web-lifecycle-watch-stop-ownership](F_20261225_1334_web-lifecycle-watch-stop-ownership.md) | F | Web 与 TUI 生命周期轮询停机归属 | mingo007 | 无独立 D：在现有共享生命周期注册器上补齐任务收尾，并由仅有的两个宿主调用；不新增公共协议、持久化形态或方案取舍，因此无需独立设计。 |
+| [F_20261230_1017_ws-writer-drain-lifetime](F_20261230_1017_ws-writer-drain-lifetime.md) | F | WebSocket 写任务与队列在取消时成对回收 | mingo007 | [D-20261230-1010-ws-writer-drain-lifetime](../designs/active/D-20261230-1010-ws-writer-drain-lifetime/design.md) |
 
 <a id="module-runtime"></a>
 
