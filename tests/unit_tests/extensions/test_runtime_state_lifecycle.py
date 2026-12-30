@@ -206,7 +206,7 @@ async def test_deferred_team_stream_keeps_busy_affinity_after_short_stream(clien
 @pytest.mark.parametrize("reconnect", [False, True])
 async def test_late_deferred_cannot_claim_affinity_after_disconnect(client, monkeypatch, reconnect):
     instance, http = client
-    instance._route.route.return_value = RouteResult("http://pod/sse", "pod", "route")
+    instance._control.route.return_value = RouteResult("http://pod/sse", "pod", "route")
     delta = SimpleNamespace(payload={"event_type": "chat.delta"})
     deferred = SimpleNamespace(payload={"event_type": "chat.processing_status_deferred"})
 
@@ -252,7 +252,7 @@ async def test_disconnect_during_route_prevents_new_stream_keepalive(client, mon
     async def buffered_stream(*_args, **_kwargs):
         yield SimpleNamespace(payload={"event_type": "chat.processing_status_deferred"})
 
-    instance._route.route.side_effect = late_route
+    instance._control.route.side_effect = late_route
     monkeypatch.setattr(http, "send_request_stream", buffered_stream)
     envelope = routed_impl.E2AEnvelope(
         method="chat.send", request_id="r", session_id="s1", user_id="u",
@@ -262,7 +262,7 @@ async def test_disconnect_during_route_prevents_new_stream_keepalive(client, mon
         async for chunk in instance.send_request_stream(envelope):
             assert chunk.payload["event_type"] == "chat.processing_status_deferred"
             assert instance._stream_keepalives == {}
-        instance._route.touch.assert_awaited_once_with(session_id="s1", request_id="route")
+        instance._control.touch.assert_awaited_once_with(session_id="s1", request_id="route")
         assert instance._busy_holds == {}
     finally:
         await instance.disconnect()
