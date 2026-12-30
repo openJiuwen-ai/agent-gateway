@@ -47,16 +47,30 @@ async def _rollback_service_assembly(
     cleanups: dict[str, Callable[[], Any]],
 ) -> None:
     """Release every resource acquired before a failed service assembly."""
+    task = asyncio.current_task()
+    cancellation = None
     for name in _ASSEMBLY_ROLLBACK_ORDER:
         cleanup = cleanups.get(name)
         if cleanup is None:
             continue
+        cancelling = task.cancelling() if task is not None else 0
         try:
             result = cleanup()
             if inspect.isawaitable(result):
                 await result
+        except asyncio.CancelledError as exc:
+            # Only a new cancellation of the assembly itself should escape rollback.
+            if task is not None and task.cancelling() > cancelling:
+                cancellation = cancellation or exc
+            else:
+                logger.exception("[App] service assembly rollback cancelled: %s", name)
         except Exception:  # noqa: BLE001 - preserve the startup failure
             logger.exception("[App] service assembly rollback failed: %s", name)
+        # A cleanup can absorb the caller's cancellation or translate it into another error.
+        if cancellation is None and task is not None and task.cancelling() > cancelling:
+            cancellation = asyncio.CancelledError()
+    if cancellation is not None:
+        raise cancellation
 
 
 class MessageHandlerCredentialUpdateSink:

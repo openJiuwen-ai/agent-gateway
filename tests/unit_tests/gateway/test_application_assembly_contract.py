@@ -1444,6 +1444,69 @@ async def test_service_assembly_rollback_preserves_original_error_when_cleanup_f
     ]
 
 
+@pytest.mark.parametrize("cancel_startup", [False, True])
+async def test_assembly_rollback_isolates_cancelled_extension_task(monkeypatch, cancel_startup):
+    from agent_gateway import health_check
+    from agent_gateway.extensions import manager
+
+    events = []
+    services, profile, ctx, _ = _stub_service_assembly(monkeypatch, events, fail_health_start=True)
+
+    async def cancel_assembly():
+        asyncio.current_task().cancel("startup cancelled")
+        await asyncio.sleep(0)
+
+    async def shutdown():
+        task = asyncio.create_task(asyncio.sleep(0))
+        task.cancel("extension cancelled")
+        await task
+
+    if cancel_startup:
+        health_check.GatewayHealthCheckService.return_value.start.side_effect = cancel_assembly
+    manager.ExtensionManager.return_value.shutdown_all_extensions.side_effect = shutdown
+    error = asyncio.CancelledError if cancel_startup else RuntimeError
+    with pytest.raises(error, match="startup cancelled" if cancel_startup else "health failed"):
+        await asyncio.create_task(services.assemble_services(profile, ctx))
+
+    assert events[-4:] == ["registry.close", "registry.reset", "client.disconnect", "storage.teardown"]
+
+
+@pytest.mark.parametrize("cleanup_action", ["propagate", "suppress", "fail"])
+async def test_assembly_rollback_propagates_caller_cancellation_after_remaining_cleanups(monkeypatch, cleanup_action):
+    from agent_gateway.extensions import manager
+
+    events = []
+    services, profile, ctx, _ = _stub_service_assembly(monkeypatch, events, fail_health_start=True)
+    closing = asyncio.Event()
+
+    async def shutdown():
+        closing.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            if cleanup_action == "propagate":
+                raise
+            if cleanup_action == "fail":
+                raise RuntimeError("shutdown failed") from None
+
+    manager.ExtensionManager.return_value.shutdown_all_extensions.side_effect = shutdown
+    async with asyncio.timeout(5):
+        assembly = asyncio.create_task(services.assemble_services(profile, ctx))
+        try:
+            await closing.wait()
+            assembly.cancel("caller cancelled")
+            with pytest.raises(asyncio.CancelledError) as cancelled:
+                await assembly
+            if cleanup_action == "propagate":
+                assert cancelled.value.args == ("caller cancelled",)
+            assert assembly.cancelled()
+        finally:
+            assembly.cancel()
+            await asyncio.gather(assembly, return_exceptions=True)
+
+    assert events[-4:] == ["registry.close", "registry.reset", "client.disconnect", "storage.teardown"]
+
+
 async def test_service_shutdown_retains_original_order_and_tolerates_storage_teardown_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_gateway.application.services import GatewayServices
     from agent_gateway.storage_assembly import setup
