@@ -435,6 +435,7 @@ generated: true
 | [F_20261226_1601_cron-scheduler-reload-planning](features/F_20261226_1601_cron-scheduler-reload-planning.md) | F | Cron 调度排期纯函数与重载职责拆分实施记录 | d-0771 | 无独立 D：按已确认的调度排期与重载内部职责收敛方案实施，未在仓内另建独立设计提案。 |
 | [F_20261228_1047_cron-event-admission](features/F_20261228_1047_cron-event-admission.md) | F | Cron 事件公共准入与归属重试收敛实施记录 | d-0771 | 无独立 D：按已确认的调度器事件准入收敛方案实施，未在仓内另建独立设计提案。 |
 | [F_20261228_1053_cron-schedule-following](features/F_20261228_1053_cron-schedule-following.md) | F | Cron 统一续排入口与事件分派收尾拆分实施记录 | d-0771 | 无独立 D：按已确认的调度器续排收敛与事件分派拆分方案实施，未在仓内另建独立设计提案。 |
+| [F_20261229_1823_cron-cancel-notification](features/F_20261229_1823_cron-cancel-notification.md) | F | Cron 取消收尾与可选 Web 提示分离 | mingo007 | 无独立 D：调度器内部还原既有取消语义，不改变通知开关、公开接口、事件或存储契约。 |
 | [F_20261229_2315_cron-replay-ownership](features/F_20261229_2315_cron-replay-ownership.md) | F | Cron 直播按订阅队列持有 Redis 回放查询 | mingo007 | 无独立 D：仅在总线内部配对现有回放读取与退订，不改调用方式、回放范围或帧格式。 |
 | [B_20261204_1115_etcd_watch_reload_retry](bugfix/cron/B_20261204_1115_etcd_watch_reload_retry.md) | B | 恢复 etcd 定时任务监听的重载重试 | Yoggaboomin | 无独立 D：恢复此前的监听重试行为，沿用 etcd 存储已有的退避机制。 |
 | [B_20261204_1517_workspace_result_push_retry](bugfix/cron/B_20261204_1517_workspace_result_push_retry.md) | B | workspace 归属查询失败后重试推送定时任务结果 | Yoggaboomin | 无独立 D：修复既有 workspace 归属过滤中的漏推，沿用当前调度队列，无独立设计。 |
@@ -442,6 +443,7 @@ generated: true
 | [B_20261219_1749_cron-redis-publisher](bugfix/cron/B_20261219_1749_cron-redis-publisher.md) | B | 定时任务直播的 Redis 发布任务在排空后退出 | mingo007 | 无独立 D：仅调整进程内串行发布任务的生命周期，不改变订阅接口和 Redis 协议。 |
 | [B_20261221_2130_cron-default-project-update](bugfix/cron/B_20261221_2130_cron-default-project-update.md) | B | 默认项目下的定时任务编辑后无法保存 | zhuyutong | 无独立 D：修复默认项目回传时的校验错误，沿用既有接口和存储格式。 |
 | [B_20261228_2146_cron-remote-replay-expiry](bugfix/cron/B_20261228_2146_cron-remote-replay-expiry.md) | B | 只接收远端 Cron 直播帧的副本未回收去重记录 | mingo007 | 无独立 D：沿用既有空闲回放过期和订阅隔离规则，不改变帧格式与 Redis 协议。 |
+| [B_20261229_1823_cron-cancel-notification](bugfix/cron/B_20261229_1823_cron-cancel-notification.md) | B | Cron 取消时查询存储导致错误写回或重开连接 | mingo007 | 无独立 D：单个调度器内修正取消分类对可选通知的依赖，复用已有生命周期契约。 |
 | [B_20261229_2300_cron-reload-cancel-sync](bugfix/cron/B_20261229_2300_cron-reload-cancel-sync.md) | B | Cron 重载测试将远端取消已登记误判为已启动 | mingo007 | 无独立 D：仅修正既有测试时序，不改变重载或任务托管契约。 |
 | [B_20261229_2315_cron-replay-ownership](bugfix/cron/B_20261229_2315_cron-replay-ownership.md) | B | Cron 观看者退订后未结束的回放查询仍占用连接 | mingo007 | 无独立 D：总线内部回放任务的所有权修复，沿用当前队列隔离规则。 |
 | [S_01_cron-store-capabilities](specs/runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移判定 | mingo007 | — |
