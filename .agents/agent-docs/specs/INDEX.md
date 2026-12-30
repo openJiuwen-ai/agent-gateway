@@ -26,6 +26,7 @@ generated: true
 | [enterprise/config/manager_config/routers](#module-enterprise-config-manager_config-routers) |
 | [extensions/adx](#module-extensions-adx) |
 | [extensions/agentos](#module-extensions-agentos) |
+| [extensions/redis](#module-extensions-redis) |
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
 | [extensions_v2/handler_ops](#module-extensions_v2-handler_ops) |
 | [message_handler](#module-message_handler) |
@@ -52,6 +53,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_cron-store-capabilities](runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移判定 | mingo007 | — |
+| [S_01_redis-service-lifetime](application/S_01_redis-service-lifetime.md) | S | 服务图 Redis 生命周期规约 | mingo007 | — |
 
 <a id="module-channel_manager"></a>
 
@@ -140,6 +142,14 @@ generated: true
 | [S_01_workspace_placement](agentos/S_01_workspace_placement.md) | S | 一体机 workspace 归属规约 | Yoggaboomin | — |
 | [S_02_adx-managed-client](southbound/S_02_adx-managed-client.md) | S | 一体机 ADX 托管客户端规约 | zhuyutong | — |
 | [S_02_auth_revocation_subscription](agentos/S_02_auth_revocation_subscription.md) | S | AgentOS 账户吊销订阅规约 | yechenzhen | — |
+
+<a id="module-extensions-redis"></a>
+
+## extensions/redis
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_01_redis-service-lifetime](application/S_01_redis-service-lifetime.md) | S | 服务图 Redis 生命周期规约 | mingo007 | — |
 
 <a id="module-extensions-runtime_management_extension"></a>
 
