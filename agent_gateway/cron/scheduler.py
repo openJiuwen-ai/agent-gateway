@@ -1933,7 +1933,7 @@ class CronSchedulerService:
         return session_id
 
     async def _notify_web_run(
-        self, job: CronJob, state: CronRunState, *, phase: str, notify: bool = False,
+        self, job: CronJob, state: CronRunState, *, phase: str, notify: bool = False, cancelled: bool = False,
     ) -> None:
         """Publish an online hint without creating or replacing chat content."""
         # Run-status notifications (task-list status line, toasts, unread)
@@ -1942,6 +1942,17 @@ class CronSchedulerService:
         # the cron.run.updated pipeline.
         if not _is_web_cron_job(job) or not _WEB_RUN_NOTIFICATIONS_ENABLED:
             return
+        if cancelled:
+            # Only this optional hint needs to distinguish a deleted job.
+            # Shutdown may have closed the store before cancelling the run.
+            if self._stopping:
+                return
+            try:
+                if await self._store.get_job(job.id) is None:
+                    return
+            except Exception as exc:
+                logger.warning("[Cron] skipping cancellation hint: job lookup failed (%s)", type(exc).__name__)
+                return
         state.notification_revision += 1
         payload = {
             "event_type": CRON_RUN_UPDATED_EVENT,
@@ -2638,8 +2649,7 @@ class CronSchedulerService:
             state.started_at = self._now_fn()
             ok = False
             record_session = False
-            is_cancelled_ghost = False
-            is_cancelled_run = False
+            cancelled_lifecycle = False
             mode = state.exec_mode or CRON_JOB_DEFAULT_MODE
             channel_id = ""
             exec_session_id = ""
@@ -2821,13 +2831,12 @@ class CronSchedulerService:
             except asyncio.CancelledError:
                 state.status = "failed"
                 state.error = "cancelled"
-                is_cancelled_ghost = await self._store.get_job(job.id) is None
                 # Gateway shutdown, project archive/hide and job deletion cancel
                 # this task. That is lifecycle teardown, not a model or tool
                 # failure: do not persist a chat error, schedule a reminder, or
                 # push a result. The in-memory run hint still reports that the
                 # run stopped. A removed job stays fully silent as before.
-                is_cancelled_run = True
+                cancelled_lifecycle = True
                 raise
             except Exception as exc:  # noqa: BLE001
                 state.status = "failed"
@@ -2845,7 +2854,6 @@ class CronSchedulerService:
                     state.finished_at = self._now_fn()
                     # 审批暂停仍算「进行中」，保留 active_session_id 给前端订 live
                     await self.clear_active_exec_session(job.id)
-                cancelled_lifecycle = is_cancelled_ghost or is_cancelled_run
                 # Ensure failed runs also produce result_text so push logic can deliver it.
                 # Cancelled lifecycle runs and removed jobs stay silent: neither
                 # should append a fake failure answer to the Session.
@@ -2893,10 +2901,10 @@ class CronSchedulerService:
                 if record_session and not ok and not cancelled_lifecycle:
                     # Pollers can see the failed session once history and stream cleanup have run.
                     await self._mark_last_session_ready(job, exec_session_id)
-                if not is_cancelled_ghost:
-                    await self._notify_web_run(
-                        job, state, phase="paused" if state.status == "awaiting_approval" else "finished",
-                    )
+                await self._notify_web_run(
+                    job, state, phase="paused" if state.status == "awaiting_approval" else "finished",
+                    cancelled=cancelled_lifecycle,
+                )
                 if not state.pushed_final and state.result_text and not cancelled_lifecycle:
                     logger.info(
                         "[Cron] scheduling push_update after agent finished "

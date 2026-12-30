@@ -747,7 +747,7 @@ async def test_web_cron_terminal_error_publishes_one_visible_chat_error(tmp_path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("targets", ["web", "tui"])
-async def test_lifecycle_cancel_does_not_persist_a_failure(tmp_path, targets):
+async def test_lifecycle_cancel_does_not_persist_a_failure(tmp_path, targets, monkeypatch):
     """Shutdown/project-hide/delete cancel the task; that is not a model failure."""
     store = CronJobStore(path=tmp_path / "jobs.json")
     job = await _create_one_job(store, targets=targets, user_id="owner")
@@ -759,10 +759,16 @@ async def test_lifecycle_cancel_does_not_persist_a_failure(tmp_path, targets):
     await scheduler.on_wake(job, run_id)
     task = scheduler.run_tasks[run_id]
     await asyncio.wait_for(client.stream_started.wait(), 1)
+    lookup = AsyncMock(side_effect=OSError("store unavailable"))
+    monkeypatch.setattr(store, "get_job", lookup)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
 
+    lookup.assert_not_awaited()
+    assert scheduler.runs[run_id].error == "cancelled"
+    assert not scheduler.runs[run_id].result_text
+    assert not any(event.kind == "push_update" for _, _, event in scheduler.events)
     payloads = [
         msg.payload for msg in handler.published
         if isinstance(msg.payload, dict)
@@ -781,6 +787,77 @@ async def test_lifecycle_cancel_does_not_persist_a_failure(tmp_path, targets):
         # Run-status notifications are disabled: a cancelled run stays silent.
         notices = [item for item in payloads if item.get("event_type") == "cron.run.updated"]
         assert notices == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_scheduler_shutdown_does_not_reopen_etcd_for_a_cancelled_run(tmp_path, monkeypatch, enabled):
+    import httpx
+
+    from agent_gateway.cron.storage.etcd_store import EtcdCronJobStore
+
+    job = await _create_one_job(CronJobStore(path=tmp_path / "jobs.json"), targets="web", user_id="owner")
+    clients = []
+
+    def open_http(**kwargs):
+        client = httpx_client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"kvs": []})))
+        clients.append(client)
+        return client
+
+    httpx_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", open_http)
+    store = EtcdCronJobStore(endpoints=["http://127.0.0.1:2379"])
+    agent = BlockingAgentClient()
+    handler = FakeMessageHandler()
+    handler.finish_background_stream = AsyncMock()
+    scheduler = _make_scheduler(store, handler=handler, agent_client=agent)
+    run_id = f"{job.id}:1234"
+    try:
+        await store.get_job(job.id)
+        await scheduler.on_wake(job, run_id)
+        task = scheduler.run_tasks[run_id]
+        await asyncio.wait_for(agent.stream_started.wait(), 1)
+        monkeypatch.setattr(cron_scheduler_module, "_WEB_RUN_NOTIFICATIONS_ENABLED", enabled)
+        await scheduler.stop()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        handler.finish_background_stream.assert_awaited_once()
+        assert len(clients) == 1 and clients[0].is_closed
+        assert not any((msg.payload or {}).get("phase") == "finished" for msg in handler.published)
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["present", "deleted", "unavailable"])
+async def test_cancelled_run_only_notifies_web_for_a_confirmed_job(tmp_path, monkeypatch, outcome):
+    from agent_gateway.cron.delivery import live_bus
+
+    monkeypatch.setattr(live_bus, "_redis_client", lambda: None)
+    monkeypatch.setattr(live_bus, "cron_live_bus", live_bus.CronLiveBus())
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    job = await _create_one_job(store, targets="web", user_id="owner")
+    handler = FakeMessageHandler()
+    agent = BlockingAgentClient()
+    scheduler = _make_scheduler(store, handler=handler, agent_client=agent)
+    run_id = f"{job.id}:1234"
+    await scheduler.on_wake(job, run_id)
+    task = scheduler.run_tasks[run_id]
+    await asyncio.wait_for(agent.stream_started.wait(), 1)
+    monkeypatch.setattr(cron_scheduler_module, "_WEB_RUN_NOTIFICATIONS_ENABLED", True)
+    lookup = AsyncMock(return_value=job if outcome == "present" else None)
+    if outcome == "unavailable":
+        lookup.side_effect = OSError("store unavailable")
+    monkeypatch.setattr(store, "get_job", lookup)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    lookup.assert_awaited_once_with(job.id)
+    notices = [msg.payload for msg in handler.published if (msg.payload or {}).get("event_type") == "cron.run.updated"]
+    assert [notice["phase"] for notice in notices] == (["finished"] if outcome == "present" else [])
+    assert not scheduler.runs[run_id].result_text
+    assert not any(env.method == ReqMethod.HISTORY_APPEND_RECORD.value for env in agent.unary_requests)
 
 
 @pytest.mark.asyncio
