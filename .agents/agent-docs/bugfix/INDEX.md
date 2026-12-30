@@ -134,6 +134,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [B_20261231_0001_welink-live-fanout](channel_manager/B_20261231_0001_welink-live-fanout.md) | B | WeLink 分发群消息时仍调用热更新前的助手实例 | mingo007 | 无独立 D：恢复共享读取器对当前绑定和原待办身份的既有约束，不改变配置或存档。 |
 | [B_20261231_0010_welink-reader-identity](channel_manager/B_20261231_0010_welink-reader-identity.md) | B | WeLink 轮询在 CLI 明确返回其他账号时仍读取历史和重放待办 | mingo007 | 无独立 D：轮询复用既有读账号约束，保留扫码流程、状态解析、缓存间隔和存档格式。 |
 
 <a id="module-channel_manager-im_platforms-xiaoyi"></a>
