@@ -363,7 +363,10 @@ class TestUplinkRecheck:
         channel.send_response.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_messages_arriving_together_share_one_recheck(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("cancel_first", [False, True])
+    async def test_messages_arriving_together_share_one_recheck(
+        self, monkeypatch: pytest.MonkeyPatch, cancel_first: bool
+    ) -> None:
         started = asyncio.Event()
         release = asyncio.Event()
         calls: list[Any] = []
@@ -383,10 +386,148 @@ class TestUplinkRecheck:
         await started.wait()
         second = asyncio.create_task(channel._handle_raw_message(ws, "not json", {}))
         await asyncio.sleep(0)
+        if cancel_first:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
         release.set()
-        await asyncio.gather(first, second)
+        await second
+        if not cancel_first:
+            await first
         assert len(calls) == 1
+        assert channel.send_response.await_count == (1 if cancel_first else 2)
 
         # 复核结果不缓存：之后到达的消息重新复核。
         await channel._handle_raw_message(ws, "not json", {})
         assert len(calls) == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("native_web_transport")
+    @pytest.mark.parametrize("slow_cancel", [False, True])
+    async def test_disconnect_only_retires_its_own_recheck(self, monkeypatch, gate, slow_cancel):
+        channel = make_web_channel()
+        channel.send_response = AsyncMock()
+        started = asyncio.Queue()
+        release, cancelled = asyncio.Event(), asyncio.Event()
+        frames = AsyncMock(return_value=None)
+        monkeypatch.setattr("agent_gateway.extensions_v2.apply_gateway_connect", AsyncMock(return_value=None))
+        monkeypatch.setattr("agent_gateway.extensions_v2.filter_gateway_raw_frame", frames)
+        if slow_cancel:
+            monkeypatch.setattr(connect_mod, "_MESSAGE_HANDLER_GRACE_SECONDS", 0)
+
+        async def recheck(bound):
+            started.put_nowait(asyncio.current_task())
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                if slow_cancel:
+                    await release.wait()
+            return RecheckVerdict()
+
+        def open_connection():
+            ws = _websocket()
+
+            async def receive():
+                if ws.receive.await_count == 1:
+                    return {"type": "websocket.receive", "text": "not json"}
+                await asyncio.Future()
+
+            ws.receive = AsyncMock(side_effect=receive)
+            return asyncio.create_task(_serve_channel_websocket(channel, ws))
+
+        gate.recheck = AsyncMock(side_effect=recheck)
+        tasks = []
+        try:
+            async with asyncio.timeout(5):
+                tasks.append(open_connection())
+                first = await started.get()
+                tasks.append(open_connection())
+                second = await started.get()
+                tasks[0].cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await tasks[0]
+                assert cancelled.is_set() and not second.done()
+                assert first.done() is not slow_cancel
+                if slow_cancel:
+                    assert channel._retiring_rechecks == {first}
+                release.set()
+                await asyncio.gather(first, second)
+                while not channel.send_response.await_count:
+                    await asyncio.sleep(0)
+                assert frames.await_count == channel.send_response.await_count == 1
+                assert not channel._retiring_rechecks
+        finally:
+            release.set()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    @pytest.mark.usefixtures("native_web_transport")
+    @pytest.mark.parametrize("exit_path", ["error", "cancel", "timeout", "normal", "queued"])
+    async def test_connection_owns_the_last_recheck(
+        self, monkeypatch: pytest.MonkeyPatch, gate: _FakeGate, exit_path: str
+    ) -> None:
+        channel = make_web_channel()
+        channel.send_response = AsyncMock()
+        websocket = _websocket()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        cancelled = asyncio.Event()
+        handled = asyncio.Event()
+        process = channel._handle_raw_message
+
+        async def handle(*args):
+            try:
+                await process(*args)
+            finally:
+                handled.set()
+
+        async def recheck(bound):
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                # A dependency may finish successfully as cancellation arrives.
+                cancelled.set()
+            return RecheckVerdict()
+
+        async def receive():
+            if websocket.receive.await_count == 1:
+                return {"type": "websocket.receive", "text": "not json"}
+            if exit_path == "queued":
+                raise OSError("read failed before the message ran")
+            await started.wait()
+            if exit_path == "error":
+                raise OSError("read failed during recheck")
+            if exit_path == "cancel":
+                raise asyncio.CancelledError
+            if exit_path == "normal":
+                release.set()
+            return {"type": "websocket.disconnect", "code": 1000}
+
+        if exit_path == "timeout":
+            assert connect_mod._MESSAGE_HANDLER_GRACE_SECONDS == 5.0
+            monkeypatch.setattr(connect_mod, "_MESSAGE_HANDLER_GRACE_SECONDS", 0)
+
+        monkeypatch.setattr("agent_gateway.extensions_v2.apply_gateway_connect", AsyncMock(return_value=None))
+        frames = AsyncMock(return_value=None)
+        monkeypatch.setattr("agent_gateway.extensions_v2.filter_gateway_raw_frame", frames)
+        channel._handle_raw_message = handle
+        gate.recheck = AsyncMock(side_effect=recheck)
+        websocket.receive = AsyncMock(side_effect=receive)
+        try:
+            async with asyncio.timeout(5):
+                if exit_path == "cancel":
+                    with pytest.raises(asyncio.CancelledError):
+                        await _serve_channel_websocket(channel, websocket)
+                else:
+                    await _serve_channel_websocket(channel, websocket)
+            websocket.accept.assert_awaited_once()
+            assert cancelled.is_set() == (exit_path in {"error", "cancel", "timeout"})
+        finally:
+            release.set()
+            await asyncio.wait_for(handled.wait(), 2)
+
+        assert gate.recheck.await_count == (0 if exit_path == "queued" else 1)
+        assert frames.await_count == channel.send_response.await_count == (1 if exit_path == "normal" else 0)
