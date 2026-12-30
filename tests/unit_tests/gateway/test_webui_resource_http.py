@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -171,3 +173,119 @@ async def test_invalid_route_and_traversal_paths_return_404_without_e2a_call(
             assert response.status_code == 404
             assert response.headers["access-control-allow-origin"] == "*"
     assert fetch_mock.await_count == 0
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "media_type", "size", "oversized_envelope"),
+    (
+        ("molstar.js", "text/javascript; charset=utf-8", 3_962_863, False),
+        ("near-limit.js", "text/javascript; charset=utf-8", MAX_STATIC_RESOURCE_BYTES - 1, False),
+        ("exact-limit.js", "text/javascript; charset=utf-8", MAX_STATIC_RESOURCE_BYTES, False),
+        ("exact-limit.css", "text/css; charset=utf-8", MAX_STATIC_RESOURCE_BYTES, False),
+        ("envelope.js", "text/javascript; charset=utf-8", MAX_STATIC_RESOURCE_BYTES, True),
+    ),
+)
+async def test_static_assets_across_serialized_websocket_send_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    media_type: str,
+    size: int,
+    oversized_envelope: bool,
+) -> None:
+    """Exercise E2A encoding and the real Gateway WebSocket request/receive path.
+
+    AgentServer lives in jiuwenswarm, which Gateway must not import. The peer
+    below applies the shared send budget in the same way as AgentServer.
+    """
+    from e2a.agent_models import AgentResponse
+    from e2a.wire_codec import encode_agent_response_for_wire
+
+    from agent_gateway.common.ws_limits import (
+        AGENT_WS_MAX_MESSAGE_BYTES,
+        AGENT_WS_SEND_BUDGET_BYTES,
+    )
+    from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+
+    monkeypatch.delenv(MAX_STATIC_RESOURCE_BYTES_ENV, raising=False)
+    monkeypatch.delenv("AGENT_GATEWAY_WEBUI_MAX_STATIC_RESOURCE_BYTES", raising=False)
+    content = b"/" + b"+" * (size - 1)
+    records: list[tuple[int, bool]] = []
+
+    class Peer:
+        def __init__(self) -> None:
+            self.incoming: asyncio.Queue[str] = asyncio.Queue()
+
+        async def send(self, raw: str) -> None:
+            request = json.loads(raw)
+            request_id = request["request_id"]
+            wire = encode_agent_response_for_wire(
+                AgentResponse(
+                    request_id=request_id,
+                    channel_id="web",
+                    ok=True,
+                    payload={
+                        "data": base64.b64encode(content).decode("ascii"),
+                        "media_type": media_type,
+                        "static_asset": True,
+                    },
+                ),
+                response_id=request_id,
+            )
+            wire["session_id"] = "s1"
+            if oversized_envelope:
+                wire["metadata"] = {"padding": "中" * (AGENT_WS_SEND_BUDGET_BYTES // 3)}
+            serialized = json.dumps(wire, ensure_ascii=False)
+            actual_bytes = len(serialized.encode("utf-8"))
+            accepted = actual_bytes <= AGENT_WS_SEND_BUDGET_BYTES
+            records.append((actual_bytes, accepted))
+            if not accepted:
+                serialized = json.dumps(
+                    encode_agent_response_for_wire(
+                        AgentResponse(
+                            request_id=request_id,
+                            channel_id="web",
+                            ok=False,
+                            payload={
+                                "error": "AgentServer response exceeds WebSocket send budget",
+                                "code": "response_too_large",
+                            },
+                        ),
+                        response_id=request_id,
+                    ),
+                    ensure_ascii=False,
+                )
+            self.incoming.put_nowait(serialized)
+
+        async def recv(self) -> str:
+            return await self.incoming.get()
+
+        async def close(self) -> None:
+            pass
+
+    client = WebSocketAgentServerClient()
+    client._ws = Peer()
+    client._server_ready = True
+    client._running = True
+    client._receiver_task = asyncio.create_task(client._message_receiver_loop())
+    try:
+        app = FastAPI()
+        webui_resource_http.attach_webui_resource_routes(app, SimpleNamespace(agent_client=client))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as http:
+            response = await asyncio.wait_for(http.get(_resource_url(path)), timeout=15)
+        assert len(records) == 1
+        actual_bytes, accepted = records[0]
+        assert AGENT_WS_SEND_BUDGET_BYTES < AGENT_WS_MAX_MESSAGE_BYTES
+        if oversized_envelope:
+            assert not accepted
+            assert response.status_code == 503
+        else:
+            assert accepted, f"encoded response is {actual_bytes} bytes"
+            assert response.status_code == 200
+            assert response.content == content
+            assert response.headers["content-type"] == media_type
+    finally:
+        await client.disconnect()

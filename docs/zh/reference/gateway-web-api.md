@@ -4429,7 +4429,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 | `WORKFLOW_RUN_ID_MAX_LEN` | 256 | `common/protocol_ids.py:20` |
 | `WEB_WS_MAX_MESSAGE_BYTES` | 150 MB | `common/ws_limits.py:11` |
 | `AGENT_WS_MAX_MESSAGE_BYTES` / `E2A_PAYLOAD_MAX_BYTES` | 8 MB / 4 MB（分块 2 MB） | `common/ws_limits.py:6`、`agent_http_bridge.py:31,35` |
-| `AGENT_WS_SEND_BUDGET_BYTES` | 6 MB（AgentServer 链路发送预算，新增） | `common/ws_limits.py:7` |
+| `AGENT_WS_SEND_BUDGET_BYTES` | 7 MB（AgentServer 链路发送预算，新增） | `common/ws_limits.py:7` |
 | 流帧合并上限 | 32 帧（仅 chat.delta/reasoning） | `web_connect.py:94-95` |
 | 出站队列 / 单帧发送超时 / 写停滞 abort | 512 帧 / 10s / 60s | `base_ws_channel.py:29`、`transport_stall_guard.py:33` |
 | 断连后在途任务宽限 | 5s | `web_connect.py:1456-1462` |

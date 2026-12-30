@@ -18,7 +18,7 @@ MAX_RESOURCE_SET_BYTES = 4 * MAX_RESOURCE_BYTES
 MAX_RESOURCE_FILES = 64
 # Packaged static JS/CSS bundles (for example offline visualization libraries)
 # may exceed 1 MiB. 5 MiB encodes to ~6.67 MiB in base64, which fits inside
-# the 8 MiB AGENT_WS_MAX_MESSAGE_BYTES unary frame budget with envelope headroom.
+# the 7 MiB AGENT_WS_SEND_BUDGET_BYTES with headroom for the E2A envelope.
 MAX_STATIC_RESOURCE_BYTES = 5 * 1024 * 1024
 # Legacy name kept for callers/tests; ``static_resource_limit_bytes`` reads the
 # registered pair (AGENT_GATEWAY_* first, then this JIUWENSWARM_* name).
