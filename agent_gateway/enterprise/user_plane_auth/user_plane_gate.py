@@ -15,6 +15,7 @@ WS 连接上的每条上行消息在转发之前复核一次（``UserPlaneGate.r
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Any, Mapping
@@ -172,12 +173,37 @@ class UserPlaneGate:
 
     async def aclose(self) -> None:
         """释放判定时持有的连接：身份中心的连接池和 Manager 库的连接。"""
-        for closer in (
-            getattr(self._authenticator, "aclose", None),
-            getattr(self._authorizer, "aclose", None),
-        ):
-            if callable(closer):
-                await closer()
+        # 单例已被取下，后续停机不会再找到它。即使调用方重复取消，也要等本轮收尾结束。
+        closing = asyncio.create_task(self._close_dependencies())
+        cancelled = None
+        while not closing.done():
+            try:
+                await asyncio.shield(closing)
+            except asyncio.CancelledError as exc:
+                if cancelled is None:
+                    cancelled = exc
+
+        errors = closing.result()
+        # 调用方取消优先于依赖取消，两者都不能被普通关闭错误覆盖。
+        failure = cancelled or next((exc for _, exc in errors if isinstance(exc, asyncio.CancelledError)), None)
+        for stage, error in errors:
+            if failure is None:
+                failure = error
+            elif error is not failure:
+                logger.warning("[UserPlane] %s close also failed: %s", stage, type(error).__name__)
+        if failure is not None:
+            raise failure
+
+    async def _close_dependencies(self) -> list[tuple[str, Exception | asyncio.CancelledError]]:
+        errors = []
+        for stage, dependency in (("session", self._authenticator), ("grants", self._authorizer)):
+            try:
+                close = getattr(dependency, "aclose", None)
+                if callable(close):
+                    await close()
+            except (Exception, asyncio.CancelledError) as exc:
+                errors.append((stage, exc))
+        return errors
 
     async def decide(self, facts: RequestFacts, *, websocket: bool = False) -> UserPlaneVerdict:
         """处理一次 HTTP 请求或一次 WS 握手。"""

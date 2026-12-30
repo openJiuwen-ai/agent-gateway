@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 from starlette.datastructures import Headers, QueryParams
@@ -374,6 +376,92 @@ class TestSharedInstance:
 
 
 class TestClosing:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("client_error", "grants_error", "expected"),
+        [
+            (httpx.CloseError, None, httpx.CloseError),
+            (asyncio.CancelledError, OSError, asyncio.CancelledError),
+            (httpx.CloseError, OSError, httpx.CloseError),
+            (httpx.CloseError, asyncio.CancelledError, asyncio.CancelledError),
+            (None, OSError, OSError),
+        ],
+    )
+    async def test_shared_close_attempts_both_dependencies_before_propagating_failure(
+        self, monkeypatch, caplog, client_error, grants_error, expected,
+    ) -> None:
+        gate, _, grants = _gate()
+        monkeypatch.setattr(gate_module, "_gate", gate)
+        attempts = []
+
+        async def close_session():
+            attempts.append("client")
+            if client_error:
+                raise client_error("private client detail")
+
+        async def close_grants():
+            attempts.append("grants")
+            if grants_error:
+                raise grants_error("private database detail")
+
+        gate._authenticator._client.aclose = close_session
+        grants.aclose = close_grants
+        with pytest.raises(expected) as caught:
+            await close_user_plane_gate()
+
+        assert type(caught.value) is expected
+        await close_user_plane_gate()
+        assert attempts == ["client", "grants"]
+        assert "private" not in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("grants_fail", [False, True])
+    async def test_repeated_cancellation_waits_for_the_detached_gate_only(self, monkeypatch, grants_fail) -> None:
+        gate, _, grants = _gate()
+        replacement, _, _ = _gate()
+        monkeypatch.setattr(gate_module, "_gate", gate)
+        client_started, client_release = asyncio.Event(), asyncio.Event()
+        grants_started, grants_release = asyncio.Event(), asyncio.Event()
+        closed = []
+
+        async def close_session():
+            client_started.set()
+            await client_release.wait()
+            closed.append("client")
+
+        async def close_grants():
+            grants_started.set()
+            await grants_release.wait()
+            closed.append("grants")
+            if grants_fail:
+                raise OSError("database close failed")
+
+        gate._authenticator._client.aclose = close_session
+        grants.aclose = close_grants
+        task = asyncio.create_task(close_user_plane_gate())
+        try:
+            async with asyncio.timeout(3):
+                await client_started.wait()
+                assert gate_module._gate is None
+                gate_module._gate = replacement
+                task.cancel("first")
+                await asyncio.sleep(0)
+                assert not task.done() and not grants_started.is_set()
+                client_release.set()
+                await grants_started.wait()
+                task.cancel("second")
+                await asyncio.sleep(0)
+                assert not task.done()
+                grants_release.set()
+                with pytest.raises(asyncio.CancelledError, match="first"):
+                    await task
+        finally:
+            client_release.set()
+            grants_release.set()
+            await asyncio.gather(task, return_exceptions=True)
+        assert closed == ["client", "grants"]
+        assert get_user_plane_gate() is replacement
+
     @pytest.mark.asyncio
     async def test_closing_the_gate_closes_the_session_client_and_the_grant_source(self) -> None:
         gate, _, grants = _gate()

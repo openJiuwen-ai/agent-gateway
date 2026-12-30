@@ -484,8 +484,11 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | D | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | Yukuan Jia | — |
+| [D-20261230-1048-user-plane-gate-close](designs/active/D-20261230-1048-user-plane-gate-close/design.md) | D | 企业用户面门禁停机时的连接回收设计方案 | mingo007 | — |
 | [F_20261225_1631_southbound-readability](features/F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
+| [F_20261230_1051_user-plane-gate-close](features/F_20261230_1051_user-plane-gate-close.md) | F | 企业用户面门禁等两项连接收尾后再传递取消和错误 | mingo007 | [D-20261230-1048-user-plane-gate-close](designs/active/D-20261230-1048-user-plane-gate-close/design.md) |
 | [B_20261209_1710_user-plane-no-organization-admission](bugfix/enterprise/user_plane_auth/B_20261209_1710_user-plane-no-organization-admission.md) | B | 不属于任何组织的用户被 Gateway 的组织归属核对拒绝 | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
+| [B_20261230_1051_user-plane-gate-close](bugfix/enterprise/user_plane_auth/B_20261230_1051_user-plane-gate-close.md) | B | 身份中心关闭异常或停机取消后遗留 Manager 连接 | mingo007 | [D-20261230-1048-user-plane-gate-close](designs/active/D-20261230-1048-user-plane-gate-close/design.md) |
 
 <a id="module-extensions"></a>
 

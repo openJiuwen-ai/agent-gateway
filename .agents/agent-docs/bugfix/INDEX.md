@@ -214,6 +214,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261209_1710_user-plane-no-organization-admission](enterprise/user_plane_auth/B_20261209_1710_user-plane-no-organization-admission.md) | B | 不属于任何组织的用户被 Gateway 的组织归属核对拒绝 | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
+| [B_20261230_1051_user-plane-gate-close](enterprise/user_plane_auth/B_20261230_1051_user-plane-gate-close.md) | B | 身份中心关闭异常或停机取消后遗留 Manager 连接 | mingo007 | [D-20261230-1048-user-plane-gate-close](../designs/active/D-20261230-1048-user-plane-gate-close/design.md) |
 
 <a id="module-extensions-agentos"></a>
 

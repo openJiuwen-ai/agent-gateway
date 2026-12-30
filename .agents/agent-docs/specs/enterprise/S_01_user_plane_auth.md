@@ -17,7 +17,7 @@ files: [agent_gateway/enterprise/user_plane_auth/__init__.py, agent_gateway/ente
 | 类型 | spec |
 | 编号 / slug | S_01 / user_plane_auth |
 | 关联模块 | `agent_gateway/enterprise/user_plane_auth`（判定）；`agent_gateway/channel_manager/web`（HTTP 与 WS 入口）；`agent_gateway/extensions/runtime_management_extension`（Agent 准入） |
-| 最近一次修订日期 | 2026-12-18 |
+| 最近一次修订日期 | 2026-12-30 |
 | 关联 feature | [F_20261205_1754_enterprise_user_plane_auth](../../features/F_20261205_1754_enterprise_user_plane_auth.md) |
 | 设计依据 | [D-20261205-1646-enterprise-user-plane-auth](../../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
 
@@ -129,6 +129,7 @@ AG-UI 保留 `{"error", "code"}` 响应结构。公共门禁核对请求头、qu
 ## 5. 适用限制与兼容性
 
 - 调用身份中心和读取 Manager 库都是每个请求一次、每条上行消息一次，不缓存。身份中心和 Manager 库的时延直接计入请求时延。身份中心的连接池随门禁实例复用，Gateway 停止时随门禁一起关闭。
+- `close_user_plane_gate()` 先取下当前实例，没有实例时直接返回。旧实例依次尝试关闭身份中心连接池和 Manager 库连接，前一步报错或取消不跳过后一步。等待期间重复取消不打断收尾，也不清除新实例。两步结束后优先传播调用方的首次取消，其次是依赖取消，最后是首个普通错误。门禁不另设关闭超时，也不重试依赖内部失败。
 - 启用后，直接访问 Gateway 且只带 `X-User-Id` 这类身份头的请求会被拒绝（401），因为它们没有平台会话。
 - 企业版 `off` 部署模式下本规约不生效，Gateway 沿用原有的认证方式。这类环境不能部署停止校验的 user-backend。
 - 启用后配置不完整或两项超时取值矛盾时启动失败，错误信息列出有问题的变量。
@@ -138,4 +139,5 @@ AG-UI 保留 `{"error", "code"}` 响应结构。公共门禁核对请求头、qu
 
 - 设计与决策依据：[D-20261205-1646-enterprise-user-plane-auth](../../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md)。
 - 实施记录与验证证据：[F_20261205_1754_enterprise_user_plane_auth](../../features/F_20261205_1754_enterprise_user_plane_auth.md)。
+- 门禁停机：[连接回收设计](../../designs/active/D-20261230-1048-user-plane-gate-close/design.md)、[关闭故障与回归](../../bugfix/enterprise/user_plane_auth/B_20261230_1051_user-plane-gate-close.md)，检查入口 `test_user_plane_gate.py::TestClosing`。
 - 契约检查：`tests/unit_tests/enterprise/user_plane_auth/`（判定规则）、`tests/unit_tests/gateway/test_web_http_user_plane.py` 与 `test_enterprise_user_plane_entries.py`（HTTP 入口）、`tests/unit_tests/channel/test_web_handshake_user_plane.py`（握手、连接身份、上行复核）、`tests/unit_tests/extensions/test_runtime_tenant_and_admission.py`（Agent 准入）。
