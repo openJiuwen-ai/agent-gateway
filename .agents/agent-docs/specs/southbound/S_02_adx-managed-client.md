@@ -9,6 +9,7 @@ files:
   - agent_gateway/application/channel_mount.py
   - agent_gateway/extensions/adx/router_client.py
   - agent_gateway/extensions/agentos/agentos_router/agentos_authenticator.py
+  - agent_gateway/extensions/agentos/agentos_router/extension.py
   - agent_gateway/extensions/agentos/agentos_router/router_client.py
   - agent_gateway/southbound/orchestration/route_policy.py
   - agent_gateway/southbound/orchestration/managed/client.py
@@ -58,11 +59,19 @@ files:
 - 中断和仅清理请求通过 `_send_existing` 调用 `resolve_existing`，不创建或准备实例。仅命中 READY 实例时，客户端才在发送结束后按 `expected_agent_id` 释放一次引用。未找到或尚未就绪时，客户端直接返回相应的成功结果。缺必需键时，中断透传 `ValueError`，Web 关闭通知仍成功，定时任务会话删除返回路由错误以便调度器重试。
 - V2 的 `ops.targets()` 按当前已验证用户读取本进程中已有且带实例 ID 的记录，逐条核对归属。仅声明身份或匿名访问被拒绝。每条结果仅暴露 `instance_id`、`agent_type`、`status`，跨用户筛选返回空页。查询不创建实例、不触发连接。
 
+## 断开与最终关停
+
+- `ManagedAgentClient` 开始断开时撤销就绪。关闭标记不代表完成；并发 `disconnect()` 等待同一轮断开，完成后重复断开为空操作。取消等待者不取消已登记的清理。
+- 首次连接和重新连接在控制端返回前也受断开约束。断开退役本轮全部在途连接；迟到的返回不得覆盖下一轮的就绪或计数。
+- `AgentOSRouter.shutdown()` 委托给客户端。最终 `shutdown()` 等待正在进行的断开，再在 `finally` 调用可选的认证器关闭方法和 ADX 控制端兜底清理。即使未连接也执行最终清理。重复关停共享结果或异常；清理任务不等待自己。
+- `connect()` 在断开进行中和最终关停开始后抛出 `RuntimeError`，跨过清理操作的连接返回也不能恢复就绪。普通断开完成后保留连接入口，不保证具体控制端的 HTTP 资源可重新打开。见[实施记录](../../features/F_20261230_1252_managed-client-shutdown.md)与[取消回归](../../bugfix/southbound/B_20261230_1252_managed-client-shutdown.md)。
+
 ## 验证入口
 
 - IAM 生命周期与双向 TLS 见 `tests/unit_tests/gateway/test_adx_gateway_identity.py` 和 `tests/integration/gateway/test_link_tls_clients.py`。
 - 尝试替换、退役与冷启动重试见 `tests/unit_tests/gateway/test_managed_websocket_pool.py`、`tests/unit_tests/extensions/test_agentos_router.py`。
 - 装配、文件挂载与健康检查见 `tests/unit_tests/extensions/test_adx_router.py`、`test_adx_control_files.py`。
+- 断开和关停交错、取消等待及重连见 `tests/unit_tests/extensions/` 下的 `test_adx_router.py`、`test_adx_router_network.py`、`test_agentos_router.py`。
 - 连接复用、推送、断线、预处理和渠道同步见 `tests/unit_tests/extensions/test_adx_router_network.py`、`test_agentos_router.py` 和 `tests/unit_tests/gateway/test_channel_sync.py`。
 - 分发与资源查询见 `tests/unit_tests/gateway/test_business_southbound_dispatch.py`、`extensions_v2/test_resource_queries.py`。
 - SSH 与网络异常释放见 `tests/unit_tests/extensions/test_adx_ssh_relay.py`、`test_adx_live_network_policy.py`。

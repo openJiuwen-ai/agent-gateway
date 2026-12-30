@@ -239,6 +239,7 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261225-1045-managed-router-channel-boundary](active/D-20261225-1045-managed-router-channel-boundary/design.md) | 解除托管路由对北向渠道实现的依赖 | in-development | mingo007 | routing | 2026-12-25 |
+| [D-20261230-1247-managed-client-shutdown](active/D-20261230-1247-managed-client-shutdown/design.md) | 托管客户端持有断开与最终关停任务 | in-development | mingo007 | routing | 2026-12-30 |
 
 <a id="module-extensions-agentos"></a>
 
@@ -260,6 +261,7 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261230-1236-agentos-iam-transport-close](active/D-20261230-1236-agentos-iam-transport-close/design.md) | AgentOS 认证器接入托管客户端关停 | in-development | mingo007 | extensions | 2026-12-30 |
+| [D-20261230-1247-managed-client-shutdown](active/D-20261230-1247-managed-client-shutdown/design.md) | 托管客户端持有断开与最终关停任务 | in-development | mingo007 | routing | 2026-12-30 |
 
 <a id="module-extensions-redis"></a>
 
@@ -362,6 +364,7 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261225-1045-managed-router-channel-boundary](active/D-20261225-1045-managed-router-channel-boundary/design.md) | 解除托管路由对北向渠道实现的依赖 | in-development | mingo007 | routing | 2026-12-25 |
+| [D-20261230-1247-managed-client-shutdown](active/D-20261230-1247-managed-client-shutdown/design.md) | 托管客户端持有断开与最终关停任务 | in-development | mingo007 | routing | 2026-12-30 |
 | [D-20261230-1257-managed-ws-retry-guard](active/D-20261230-1257-managed-ws-retry-guard/design.md) | 托管 WebSocket 按建连尝试校验重试资格 | in-development | mingo007 | routing | 2026-12-30 |
 
 <a id="module-storage_assembly"></a>

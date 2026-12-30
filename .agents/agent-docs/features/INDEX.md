@@ -419,6 +419,7 @@ generated: true
 | [F_20261223_1552_adx-websocket-connection](F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 | [F_20261225_1045_managed-router-channel-boundary](F_20261225_1045_managed-router-channel-boundary.md) | F | 应用层桥接渠道能力并解除托管路由反向依赖 | mingo007 | [D-20261225-1045-managed-router-channel-boundary](../designs/active/D-20261225-1045-managed-router-channel-boundary/design.md) |
 | [F_20261225_1631_southbound-readability](F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
+| [F_20261230_1252_managed-client-shutdown](F_20261230_1252_managed-client-shutdown.md) | F | 托管客户端按阶段共享断开与最终关停 | mingo007 | [D-20261230-1247-managed-client-shutdown](../designs/active/D-20261230-1247-managed-client-shutdown/design.md) |
 
 <a id="module-extensions-agentos"></a>
 
@@ -438,6 +439,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261230_1242_agentos-iam-transport-close](F_20261230_1242_agentos-iam-transport-close.md) | F | AgentOS 认证器随托管客户端释放 IAM 连接 | mingo007 | [D-20261230-1236-agentos-iam-transport-close](../designs/active/D-20261230-1236-agentos-iam-transport-close/design.md) |
+| [F_20261230_1252_managed-client-shutdown](F_20261230_1252_managed-client-shutdown.md) | F | 托管客户端按阶段共享断开与最终关停 | mingo007 | [D-20261230-1247-managed-client-shutdown](../designs/active/D-20261230-1247-managed-client-shutdown/design.md) |
 
 <a id="module-extensions-redis"></a>
 
@@ -650,6 +652,7 @@ generated: true
 | [F_20261223_1552_adx-websocket-connection](F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 | [F_20261225_1045_managed-router-channel-boundary](F_20261225_1045_managed-router-channel-boundary.md) | F | 应用层桥接渠道能力并解除托管路由反向依赖 | mingo007 | [D-20261225-1045-managed-router-channel-boundary](../designs/active/D-20261225-1045-managed-router-channel-boundary/design.md) |
 | [F_20261225_1631_southbound-readability](F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
+| [F_20261230_1252_managed-client-shutdown](F_20261230_1252_managed-client-shutdown.md) | F | 托管客户端按阶段共享断开与最终关停 | mingo007 | [D-20261230-1247-managed-client-shutdown](../designs/active/D-20261230-1247-managed-client-shutdown/design.md) |
 | [F_20261230_1300_managed-ws-retry-guard](F_20261230_1300_managed-ws-retry-guard.md) | F | 托管连接池在冷启动重试前复查建连尝试 | mingo007 | [D-20261230-1257-managed-ws-retry-guard](../designs/active/D-20261230-1257-managed-ws-retry-guard/design.md) |
 
 <a id="module-southbound-orchestration-static"></a>

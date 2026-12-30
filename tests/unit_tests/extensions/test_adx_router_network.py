@@ -185,6 +185,49 @@ async def test_wss_proxy_isolates_users_reuses_connections_and_multiplexes_strea
         assert all(METADATA_KEY not in request["channel_context"] for request in requests)
 
 
+@pytest.mark.parametrize("final", [False, True])
+async def test_cancelled_waiter_does_not_abandon_wss_connections(tmp_path, monkeypatch, final):
+    async with _network(tmp_path, monkeypatch) as (router, _, handshakes, _):
+        for user in ("alice", "bob"):
+            assert (await router.send_request(_request(user, user))).ok
+        first, second = router._ws_pool.clients.values()
+        sockets = [first._ws, second._ws]
+        entered, release = asyncio.Event(), asyncio.Event()
+        disconnect = first.disconnect
+
+        async def blocked_disconnect():
+            entered.set()
+            await release.wait()
+            await disconnect()
+
+        monkeypatch.setattr(first, "disconnect", blocked_disconnect)
+        registry_close = AsyncMock(wraps=router._registry.close)
+        monkeypatch.setattr(router._registry, "close", registry_close)
+        stop = router.shutdown if final else router.disconnect
+        waiter = asyncio.create_task(stop())
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(waiter, 3)
+            retry = asyncio.create_task(stop())
+            await asyncio.sleep(0)
+            assert not retry.done() and not router.server_ready
+            assert not router._control.http.is_closed
+            registry_close.assert_not_awaited()
+            release.set()
+            await asyncio.wait_for(retry, 3)
+            assert all(ws.close_code is not None for ws in sockets)
+            assert not first.server_ready and not second.server_ready
+            assert router._control.http.is_closed
+            registry_close.assert_awaited_once()
+            assert len(handshakes) == 2
+        finally:
+            release.set()
+            await stop()
+            await asyncio.gather(disconnect(), second.disconnect())
+
+
 async def test_managed_connection_delivers_push_separately_from_reply(tmp_path, monkeypatch):
     async with _network(tmp_path, monkeypatch) as (router, _, _, _):
         pushes = asyncio.Queue()

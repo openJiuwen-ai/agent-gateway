@@ -586,10 +586,13 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [D-20261225-1045-managed-router-channel-boundary](designs/active/D-20261225-1045-managed-router-channel-boundary/design.md) | D | 解除托管路由对北向渠道实现的依赖 | mingo007 | — |
+| [D-20261230-1247-managed-client-shutdown](designs/active/D-20261230-1247-managed-client-shutdown/design.md) | D | 托管客户端持有断开与最终关停任务 | mingo007 | — |
 | [F_20261221_1037_adx-managed-client](features/F_20261221_1037_adx-managed-client.md) | F | 一体机 ADX 南向客户端合并 | zhuyutong | 无独立 D：沿用 GitCode issue 452 已确认的局部重构方案，未另建仓内设计。 |
 | [F_20261223_1552_adx-websocket-connection](features/F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 | [F_20261225_1045_managed-router-channel-boundary](features/F_20261225_1045_managed-router-channel-boundary.md) | F | 应用层桥接渠道能力并解除托管路由反向依赖 | mingo007 | [D-20261225-1045-managed-router-channel-boundary](designs/active/D-20261225-1045-managed-router-channel-boundary/design.md) |
 | [F_20261225_1631_southbound-readability](features/F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
+| [F_20261230_1252_managed-client-shutdown](features/F_20261230_1252_managed-client-shutdown.md) | F | 托管客户端按阶段共享断开与最终关停 | mingo007 | [D-20261230-1247-managed-client-shutdown](designs/active/D-20261230-1247-managed-client-shutdown/design.md) |
+| [B_20261230_1252_managed-client-shutdown](bugfix/southbound/B_20261230_1252_managed-client-shutdown.md) | B | 托管客户端关停等待被取消后遗留连接 | mingo007 | [D-20261230-1247-managed-client-shutdown](designs/active/D-20261230-1247-managed-client-shutdown/design.md) |
 | [S_02_adx-managed-client](specs/southbound/S_02_adx-managed-client.md) | S | 一体机 ADX 托管客户端规约 | zhuyutong | — |
 
 <a id="module-extensions-agentos"></a>
@@ -620,8 +623,11 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [D-20261230-1236-agentos-iam-transport-close](designs/active/D-20261230-1236-agentos-iam-transport-close/design.md) | D | AgentOS 认证器接入托管客户端关停 | mingo007 | — |
+| [D-20261230-1247-managed-client-shutdown](designs/active/D-20261230-1247-managed-client-shutdown/design.md) | D | 托管客户端持有断开与最终关停任务 | mingo007 | — |
 | [F_20261230_1242_agentos-iam-transport-close](features/F_20261230_1242_agentos-iam-transport-close.md) | F | AgentOS 认证器随托管客户端释放 IAM 连接 | mingo007 | [D-20261230-1236-agentos-iam-transport-close](designs/active/D-20261230-1236-agentos-iam-transport-close/design.md) |
+| [F_20261230_1252_managed-client-shutdown](features/F_20261230_1252_managed-client-shutdown.md) | F | 托管客户端按阶段共享断开与最终关停 | mingo007 | [D-20261230-1247-managed-client-shutdown](designs/active/D-20261230-1247-managed-client-shutdown/design.md) |
 | [B_20261230_1242_agentos-iam-transport-close](bugfix/agentos/B_20261230_1242_agentos-iam-transport-close.md) | B | AgentOS 扩展正常关停遗留 IAM 长连接 | mingo007 | [D-20261230-1236-agentos-iam-transport-close](designs/active/D-20261230-1236-agentos-iam-transport-close/design.md) |
+| [B_20261230_1252_managed-client-shutdown](bugfix/southbound/B_20261230_1252_managed-client-shutdown.md) | B | 托管客户端关停等待被取消后遗留连接 | mingo007 | [D-20261230-1247-managed-client-shutdown](designs/active/D-20261230-1247-managed-client-shutdown/design.md) |
 
 <a id="module-extensions-redis"></a>
 
@@ -910,11 +916,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [D-20261225-1045-managed-router-channel-boundary](designs/active/D-20261225-1045-managed-router-channel-boundary/design.md) | D | 解除托管路由对北向渠道实现的依赖 | mingo007 | — |
+| [D-20261230-1247-managed-client-shutdown](designs/active/D-20261230-1247-managed-client-shutdown/design.md) | D | 托管客户端持有断开与最终关停任务 | mingo007 | — |
 | [D-20261230-1257-managed-ws-retry-guard](designs/active/D-20261230-1257-managed-ws-retry-guard/design.md) | D | 托管 WebSocket 按建连尝试校验重试资格 | mingo007 | — |
 | [F_20261223_1552_adx-websocket-connection](features/F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 | [F_20261225_1045_managed-router-channel-boundary](features/F_20261225_1045_managed-router-channel-boundary.md) | F | 应用层桥接渠道能力并解除托管路由反向依赖 | mingo007 | [D-20261225-1045-managed-router-channel-boundary](designs/active/D-20261225-1045-managed-router-channel-boundary/design.md) |
 | [F_20261225_1631_southbound-readability](features/F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
+| [F_20261230_1252_managed-client-shutdown](features/F_20261230_1252_managed-client-shutdown.md) | F | 托管客户端按阶段共享断开与最终关停 | mingo007 | [D-20261230-1247-managed-client-shutdown](designs/active/D-20261230-1247-managed-client-shutdown/design.md) |
 | [F_20261230_1300_managed-ws-retry-guard](features/F_20261230_1300_managed-ws-retry-guard.md) | F | 托管连接池在冷启动重试前复查建连尝试 | mingo007 | [D-20261230-1257-managed-ws-retry-guard](designs/active/D-20261230-1257-managed-ws-retry-guard/design.md) |
+| [B_20261230_1252_managed-client-shutdown](bugfix/southbound/B_20261230_1252_managed-client-shutdown.md) | B | 托管客户端关停等待被取消后遗留连接 | mingo007 | [D-20261230-1247-managed-client-shutdown](designs/active/D-20261230-1247-managed-client-shutdown/design.md) |
 | [B_20261230_1300_managed-ws-retry-guard](bugfix/southbound/B_20261230_1300_managed-ws-retry-guard.md) | B | 托管 WebSocket 退役后仍向旧目标重试握手 | mingo007 | [D-20261230-1257-managed-ws-retry-guard](designs/active/D-20261230-1257-managed-ws-retry-guard/design.md) |
 | [S_02_adx-managed-client](specs/southbound/S_02_adx-managed-client.md) | S | 一体机 ADX 托管客户端规约 | zhuyutong | — |
 
