@@ -60,6 +60,7 @@ generated: true
 | [routing](#module-routing) |
 | [runtime](#module-runtime) |
 | [runtime/cron](#module-runtime-cron) |
+| [scripts](#module-scripts) |
 | [scripts/gateway_perf](#module-scripts-gateway_perf) |
 | [southbound](#module-southbound) |
 | [southbound/control](#module-southbound-control) |
@@ -685,6 +686,15 @@ generated: true
 | [F_20261224_1721_cron-layered-store-factory](features/F_20261224_1721_cron-layered-store-factory.md) | F | Cron 目录分层与统一存储工厂实施与决策归档 | d-0771 | 无独立 D：基于已确认的目录分层、工厂收敛与接口兼容方案实施，未在仓内另建独立设计提案。 |
 | [F_20261225_1155_cron-store-migration-capability](features/F_20261225_1155_cron-store-migration-capability.md) | F | Cron 启动迁移改由存储能力驱动 | mingo007 | [D-20261225-1152-cron-store-migration-capability](designs/active/D-20261225-1152-cron-store-migration-capability/design.md) |
 | [S_01_cron-store-capabilities](specs/runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移判定 | mingo007 | — |
+
+<a id="module-scripts"></a>
+
+## scripts
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261230_1101_import-guard-source-encoding](features/F_20261230_1101_import-guard-source-encoding.md) | F | 反向依赖守卫按 Python 源码规则识别编码 | mingo007 | 无独立 D：仅修正既有 AST 守卫的源码输入，不改变依赖规则、命令参数、基线键或报告格式。 |
+| [B_20261230_1101_import-guard-source-encoding](bugfix/scripts/B_20261230_1101_import-guard-source-encoding.md) | B | UTF-8 BOM 误报让反向依赖守卫看不到文件内的导入 | mingo007 | 无独立 D：修正单个工具对合法 Python 源文件的解析，不扩展允许的依赖或基线。 |
 
 <a id="module-scripts-gateway_perf"></a>
 

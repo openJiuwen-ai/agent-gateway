@@ -38,6 +38,7 @@ generated: true
 | [message_handler](#module-message_handler) |
 | [resources](#module-resources) |
 | [routing](#module-routing) |
+| [scripts](#module-scripts) |
 | [southbound/control](#module-southbound-control) |
 | [southbound/data](#module-southbound-data) |
 | [southbound/orchestration](#module-southbound-orchestration) |
@@ -282,6 +283,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261218_1725_ag-ui-claim-recovery](ag_ui/B_20261218_1725_ag-ui-claim-recovery.md) | B | AG-UI 未派发请求的占用恢复与主备选库 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+
+<a id="module-scripts"></a>
+
+## scripts
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261230_1101_import-guard-source-encoding](scripts/B_20261230_1101_import-guard-source-encoding.md) | B | UTF-8 BOM 误报让反向依赖守卫看不到文件内的导入 | mingo007 | 无独立 D：修正单个工具对合法 Python 源文件的解析，不扩展允许的依赖或基线。 |
 
 <a id="module-southbound-control"></a>
 
