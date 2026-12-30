@@ -4,11 +4,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 from urllib import error, request
@@ -54,12 +56,12 @@ class AssistantLoginSession:
     status: str = "pending"
     qr_payload: str = ""
     error: str = ""
-    saved: bool = False
     _qrcode: str = field(default="", repr=False)
     _access_token: str = field(default="", repr=False)
     _credential_id: str = field(default="", repr=False)
     _secret: str = field(default="", repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _save_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
 
     def snapshot(self) -> dict[str, str]:
         with self._lock:
@@ -76,6 +78,53 @@ class AssistantLoginSession:
         with self._lock:
             return self._credential_id, self._secret
 
+    def is_pending(self) -> bool:
+        with self._lock:
+            return self.status == "pending"
+
+    def set_qr(self, qrcode: str, token: str, url: str) -> None:
+        with self._lock:
+            self._qrcode, self._access_token, self.qr_payload = qrcode, token, url
+
+    def poll_request(self) -> tuple[str, str] | None:
+        with self._lock:
+            if self.status != "pending" or not self._qrcode or not self._access_token:
+                return None
+            return self._qrcode, self._access_token
+
+    def complete(self, *, error: str = "", credential_id: str = "", secret: str = "") -> None:
+        # Requests run outside the lock and can return after another poll has finished.
+        with self._lock:
+            if self.status != "pending":
+                return
+            self._qrcode = self._access_token = ""
+            if error or not credential_id or not secret:
+                self.status = "failed"
+                self.error = error or "扫码成功，但没有拿到助手凭证"
+                return
+            self._credential_id, self._secret = credential_id, secret
+            self.status = "success"
+
+    @asynccontextmanager
+    async def credentials_for_save(self) -> AsyncIterator[tuple[str, str] | None]:
+        """Only the first poll to save gets the credentials, even if it is cancelled."""
+        async with self._save_lock:
+            credentials = self.credentials()
+            if not credentials[0]:
+                yield None
+                return
+            saved = False
+            try:
+                yield credentials
+                saved = True
+            finally:
+                # The binding may already be on disk when the live update fails.
+                with self._lock:
+                    self._credential_id = self._secret = ""
+                    if not saved:
+                        self.status = "failed"
+                        self.error = "保存助手凭证失败"
+
 
 class AssistantLoginManager:
     def __init__(self, fetch: Fetch | None = None) -> None:
@@ -86,7 +135,7 @@ class AssistantLoginManager:
     def start(self, *, agent_id: str, account: str) -> AssistantLoginSession:
         with self._lock:
             for existing in list(self._sessions.values()):
-                if existing.agent_id == agent_id and existing.account == account and existing.status == "pending":
+                if existing.agent_id == agent_id and existing.account == account and existing.is_pending():
                     return existing
             session = AssistantLoginSession(session_id=uuid.uuid4().hex, agent_id=agent_id, account=account)
             self._sessions[session.session_id] = session
@@ -98,11 +147,10 @@ class AssistantLoginManager:
             return self._sessions.get(session_id)
 
     def refresh(self, session: AssistantLoginSession) -> dict[str, str]:
-        with session._lock:
-            if session.status != "pending" or not session._qrcode or not session._access_token:
-                return session.snapshot()
-            qrcode = session._qrcode
-            token = session._access_token
+        query = session.poll_request()
+        if query is None:
+            return session.snapshot()
+        qrcode, token = query
         status, payload = self._fetch(
             "GET",
             f"{ASSISTANT_AUTH_API}/qrcode-detail/{qrcode}",
@@ -123,66 +171,42 @@ class AssistantLoginManager:
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("[Welink] assistant qr create failed: %s", type(exc).__name__)
-            session.status = "failed"
-            session.error = "助手授权码申请失败"
+            session.complete(error="助手授权码申请失败")
             return
         if not _accepted(payload):
-            session.status = "failed"
-            session.error = _safe_message(payload) or f"助手授权码申请失败（HTTP {status}）"
+            session.complete(error=_safe_message(payload) or f"助手授权码申请失败（HTTP {status}）")
             return
         data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
         qrcode = str(data.get("qrcode") or "").strip()
         access_token = str(data.get("accessToken") or "").strip()
         we_url = str(data.get("weUrl") or "").strip()
         if not qrcode or not access_token or not we_url:
-            session.status = "failed"
-            session.error = "助手授权码返回不完整"
+            session.complete(error="助手授权码返回不完整")
             return
-        with session._lock:
-            session._qrcode = qrcode
-            session._access_token = access_token
-            session.qr_payload = we_url
-            session.status = "pending"
-            session.error = ""
+        session.set_qr(qrcode, access_token, we_url)
         logger.info("[Welink] assistant qr created for agent=%s", session.agent_id)
 
     def _apply_status(self, session: AssistantLoginSession, http_status: int, payload: Any) -> None:
         if not _accepted(payload):
-            session.status = "failed"
-            session.error = _safe_message(payload) or f"助手授权状态查询失败（HTTP {http_status}）"
+            session.complete(error=_safe_message(payload) or f"助手授权状态查询失败（HTTP {http_status}）")
             return
         data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
         if _expired(data.get("expired")):
-            session.status = "failed"
-            session.error = "授权码已过期，请再次点击弹出扫码登录"
+            session.complete(error="授权码已过期，请再次点击弹出扫码登录")
             return
         state = data.get("status")
-        if state == 0:
-            session.status = "pending"
-            return
-        if state == 1:
-            session.status = "pending"
+        if state in (0, 1):
             return
         if state == 3:
-            session.status = "failed"
-            session.error = "已取消助手授权"
+            session.complete(error="已取消助手授权")
             return
         if state == 2:
-            credential_id = str(data.get("ak") or "").strip()
-            secret = str(data.get("sk") or "").strip()
-            if not credential_id or not secret:
-                session.status = "failed"
-                session.error = "扫码成功，但没有拿到助手凭证"
-                return
-            with session._lock:
-                session._credential_id = credential_id
-                session._secret = secret
-                session.status = "success"
-                session.error = ""
-            logger.info("[Welink] assistant credential confirmed id_len=%s", len(credential_id))
+            session.complete(
+                credential_id=str(data.get("ak") or "").strip(),
+                secret=str(data.get("sk") or "").strip(),
+            )
             return
-        session.status = "failed"
-        session.error = "助手授权状态无法识别"
+        session.complete(error="助手授权状态无法识别")
 
 
 def _accepted(payload: Any) -> bool:

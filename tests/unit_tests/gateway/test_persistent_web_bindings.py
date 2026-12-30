@@ -1,6 +1,7 @@
 """Exercise owner RPCs against the same saved config and live manager used at startup."""
 
 import asyncio
+import threading
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -74,7 +75,10 @@ def owner(tmp_path, monkeypatch):
     async def invoke(method, params):
         return await rpc("channel." + method, params)
 
-    return SimpleNamespace(invoke=invoke, rpc=rpc, cm=cm, service=service, settings=settings, path=path)
+    return SimpleNamespace(
+        invoke=invoke, rpc=rpc, cm=cm, service=service, settings=settings, path=path,
+        send_response=channel.send_response,
+    )
 
 
 @pytest.fixture
@@ -505,6 +509,122 @@ async def test_welink_status_revoke_and_colleague_delete_keep_shared_reader(owne
     assert saved == owner.cm.get_conf("welink")
     assert saved["bindings"] == [] and saved["reader_credential_dir"] == "/reader"
     assert owner.service.send_request.await_args.args[0].method == "jiuwenmate.colleague.remove"
+
+
+@pytest.fixture
+async def assistant_scan(colleagues, monkeypatch):
+    from agent_gateway.channel_manager.im_platforms.welink import welink_assistant_login as login
+
+    def fetch(method, *_args):
+        if method == "POST":
+            return 200, {"code": 200, "data": {"qrcode": "qr", "accessToken": "token", "weUrl": "welink://qr"}}
+        if barrier is not None:
+            barrier.wait(5)
+        return 200, {"code": 200, "data": {"status": 2, "ak": "test-id", "sk": "test-secret"}}
+
+    barrier = None
+    manager = login.AssistantLoginManager(fetch=fetch)
+    monkeypatch.setattr(login, "ASSISTANT_LOGIN_MANAGER", manager)
+    monkeypatch.setattr(login, "mac_address", lambda: "test")
+    start = {"config_id": "mate", "account": "reader"}
+    result = await colleagues.invoke("welink.assistant_login_start", start)
+    session = manager.get(result["payload"]["session_id"])
+    colleagues.send_response.reset_mock()
+
+    async def poll():
+        return await colleagues.invoke("welink.assistant_login_status", {"session_id": session.session_id})
+
+    def overlap():
+        nonlocal barrier
+        barrier = threading.Barrier(2)
+
+    return SimpleNamespace(session=session, poll=poll, overlap=overlap, start=start)
+
+
+@pytest.mark.asyncio
+async def test_assistant_scan_persists_and_reveals_credentials_once(assistant_scan, colleagues, monkeypatch):
+    from agent_gateway.channel_manager.web import welink_bindings
+
+    # Both refreshes must return to the handlers before the first attach can complete.
+    assistant_scan.overlap()
+    refreshed = asyncio.Barrier(2)
+
+    async def refresh(*args):
+        result = await asyncio.to_thread(*args)
+        await refreshed.wait()
+        return result
+
+    apply = AsyncMock(wraps=colleagues.cm.set_conf)
+    monkeypatch.setattr(colleagues.cm, "set_conf", apply)
+    with monkeypatch.context() as patch:
+        patch.setattr(welink_bindings, "asyncio", SimpleNamespace(to_thread=refresh))
+        async with asyncio.timeout(10):
+            await asyncio.gather(assistant_scan.poll(), assistant_scan.poll())
+
+    responses = [call.kwargs["payload"] for call in colleagues.send_response.await_args_list]
+    assert [item["status"] for item in responses] == ["success", "success"]
+    assert [item["assistant_secret"] for item in responses if "assistant_secret" in item] == ["test-secret"]
+    assert assistant_scan.session.credentials() == ("", "")
+    assert (await assistant_scan.poll())["payload"] == assistant_scan.session.snapshot()
+    assert [call.args[0].method for call in colleagues.service.send_request.await_args_list] == [
+        "jiuwenmate.colleague.connections", "jiuwenmate.connection.attach",
+    ]
+    apply.assert_awaited_once()
+    stored = yaml.safe_load(colleagues.path.read_text())["channels"]["welink"]
+    assert stored == colleagues.cm.get_conf("welink")
+    assert stored["bindings"][0]["assistant_secret"] == "test-secret"
+
+
+@pytest.mark.asyncio
+async def test_assistant_scan_cannot_bypass_edition_or_failed_attach(assistant_scan, colleagues, monkeypatch):
+    before = colleagues.path.read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setenv("JIUWENSWARM_EDITION", "enterprise")
+        assert (await assistant_scan.poll())["code"] == "FORBIDDEN"
+    assert assistant_scan.session.snapshot()["status"] == "pending"
+    colleagues.service.send_request.assert_not_awaited()
+
+    colleagues.service.send_request.side_effect = [
+        SimpleNamespace(ok=True, payload={"connections": []}),
+        SimpleNamespace(ok=False, payload={"error": "test-secret"}),
+    ]
+    refused = await assistant_scan.poll()
+    assert refused["payload"]["status"] == "failed" and "test-secret" not in str(refused)
+    assert assistant_scan.session.credentials() == ("", "")
+    assert colleagues.path.read_bytes() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True], ids=["failed", "cancelled"])
+async def test_assistant_scan_does_not_replay_a_partial_save(assistant_scan, colleagues, monkeypatch, caplog, cancel):
+    applying = asyncio.Event()
+
+    async def interrupt(*_args):
+        applying.set()
+        if cancel:
+            await asyncio.Event().wait()
+        raise ValueError("test-secret")
+
+    monkeypatch.setattr(colleagues.cm, "set_conf", interrupt)
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(assistant_scan.poll())
+        await applying.wait()
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert (await task)["payload"]["status"] == "failed"
+    assert assistant_scan.session.credentials() == ("", "")
+    assert "test-secret" not in caplog.text
+    assert "test-secret" not in str(colleagues.send_response.await_args_list)
+    stored = yaml.safe_load(colleagues.path.read_text())["channels"]["welink"]
+    assert stored["bindings"][0]["assistant_secret"] == "test-secret"
+    repeated = await assistant_scan.poll()
+    assert repeated["payload"]["status"] == "failed" and "test-secret" not in str(repeated)
+    assert colleagues.service.send_request.await_count == 2
+    retry = await colleagues.invoke("welink.assistant_login_start", assistant_scan.start)
+    assert retry["payload"]["session_id"] != assistant_scan.session.session_id
 
 
 @pytest.mark.asyncio
