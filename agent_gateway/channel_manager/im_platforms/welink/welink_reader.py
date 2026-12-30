@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 from .facts import welink_connection_key
 from .welink_cli import WelinkCli
 from .welink_messages import WelinkHistoryMessage, WelinkMedia, parse_auth_status, select_new_messages
-from .welink_poller import CursorStore, WelinkPoller
+from .welink_poller import CursorStore, HistoryMode, WelinkPoller
 from .welink_subscriptions import MentionSubscriptions
 
 if TYPE_CHECKING:
@@ -83,10 +83,9 @@ class WelinkReader:
         self._subscriptions = MentionSubscriptions(self.directory / 'mention-subscriptions.sqlite3', account)
         self._poller = WelinkPoller(
             cli, account, CursorStore(self.directory / 'cursors.json'),
-            registered_groups=lambda: self._subscriptions.groups(self._target_agents(self.channels)),
+            registered_groups=self._registered_groups,
             revoke_group=self._subscriptions.revoke,
-            needs_catchup=lambda group: any(self._key(key, group) not in self._seen
-                                           for key in self._eligible(group)),
+            history_mode=self._history_mode,
         )
         self._pending_path = self.directory / 'fanout-pending.json'
         self._seen_path = self.directory / 'assistant-observations.json'
@@ -117,8 +116,24 @@ class WelinkReader:
         values['media'] = tuple(WelinkMedia(**item) for item in values.get('media', ()))
         return WelinkHistoryMessage(**values)
 
-    def _key(self, credential: str, group: str) -> str:
-        return json.dumps([credential, self.channels[credential].config.agent_id, group])
+    def _registered_groups(self) -> list[str]:
+        # The runtime updates this dict in place while poll() runs in a worker.
+        bindings = {key: channel.config.agent_id for key, channel in self.channels.copy().items()}
+        return self._subscriptions.groups(bindings)
+
+    def _history_mode(self, group: str) -> HistoryMode:
+        eligible = self._eligible(group)
+        if not eligible:
+            return HistoryMode.SKIP
+        for credential, channel in eligible.items():
+            if self._key(credential, group, channel) not in self._seen:
+                return HistoryMode.CATCH_UP
+        return HistoryMode.INCREMENTAL
+
+    def _key(self, credential: str, group: str, channel: WelinkChannel | None = None) -> str:
+        if channel is None:
+            channel = self.channels[credential]
+        return json.dumps([credential, channel.config.agent_id, group])
 
     def _target_agents(self, credentials) -> dict[str, str]:
         return {key: self.channels[key].config.agent_id for key in credentials if key in self.channels}
@@ -136,7 +151,7 @@ class WelinkReader:
             if page is not None:
                 group, history = page
                 for credential, channel in self._eligible(group).items():
-                    key = self._key(credential, group)
+                    key = self._key(credential, group, channel)
                     if key in self._seen:
                         continue
                     jobs.append({'prepare_catchup': True, 'group': group, 'credential': credential, 'seen_key': key,
