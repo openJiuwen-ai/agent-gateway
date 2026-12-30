@@ -253,6 +253,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | D | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | Yukuan Jia | — |
+| [D-20261229-2304-web-cron-live-response](designs/active/D-20261229-2304-web-cron-live-response/design.md) | D | Web Cron 直播响应持有订阅设计方案 | mingo007 | — |
 | [F_20261204_0931_agentos_workspace_affinity](features/F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
 | [F_20261205_1754_enterprise_user_plane_auth](features/F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
 | [F_20261215_2310_builtin_system_plugins](features/F_20261215_2310_builtin_system_plugins.md) | F | Gateway 如何加载内置系统插件和普通系统插件 | lizhiyuan | 无独立 D：沿用 Gateway 扩展运行时规约，在现有加载流程中读取应用准备的安装记录。 |
@@ -282,6 +283,7 @@ generated: true
 | [F_20261228_2236_git-watch-project-wakeup](features/F_20261228_2236_git-watch-project-wakeup.md) | F | Git 差异轮询按项目持有唤醒事件 | mingo007 | 无独立 D：注册表内部对齐唤醒与轮询的生命周期，保留项目共享、周期、去抖和协议约定。 |
 | [F_20261228_2243_web-test-runtime-isolation](features/F_20261228_2243_web-test-runtime-isolation.md) | F | Web 原生双协议单测隔离进程级扩展装配 | mingo007 | 无独立 D：仅限定原生传输单测的运行环境，不改变生产路径或扩展契约。 |
 | [F_20261228_2321_web-config-finite-numbers](features/F_20261228_2321_web-config-finite-numbers.md) | F | Web 探活与微信配置共用有限数解析 | mingo007 | 无独立 D：Web 模块内落实既有数值输入和 BAD_REQUEST 约定，不改各字段范围和配置格式。 |
+| [F_20261229_2309_web-cron-live-response](features/F_20261229_2309_web-cron-live-response.md) | F | Web Cron 通知与会话直播共用响应级订阅 | mingo007 | [D-20261229-2304-web-cron-live-response](designs/active/D-20261229-2304-web-cron-live-response/design.md) |
 | [B_20261202_1401_standalone-enable-result](bugfix/extensions_v2/B_20261202_1401_standalone-enable-result.md) | B | 独立 Gateway 扩展重新启用的加载回执 | Song Haoran | 无独立 D：修复既有启用操作的回执与实际激活语义。 |
 | [B_20261203_0953_execution-completion-marker](bugfix/message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
 | [B_20261207_1444_team-pause-stream-scope](bugfix/message_handler/B_20261207_1444_team-pause-stream-scope.md) | B | 团队暂停被拒或回包迟到时误撤接收流 | Yoggaboomin | 无独立 D：按任务中已确认的修复方案落实，沿用现有暂停事件与协议。 |
@@ -293,6 +295,7 @@ generated: true
 | [B_20261228_2218_git-watch-live-delivery](bugfix/channel_manager/web/B_20261228_2218_git-watch-live-delivery.md) | B | Git 共享轮询在退订后仍向旧订阅推送 | mingo007 | 无独立 D：修正注册表内部对已清理订阅的使用，不改变 /ws/git 协议或轮询策略。 |
 | [B_20261228_2243_web-test-runtime-isolation](bugfix/channel_manager/web/B_20261228_2243_web-test-runtime-isolation.md) | B | 直接连接单测意外启动扩展与本机 CLI 并间歇丢失 ping 响应 | mingo007 | 无独立 D：测试夹具限定原生协议场景，不改变通道启动或请求排空策略。 |
 | [B_20261228_2321_web-config-finite-numbers](bugfix/channel_manager/web/B_20261228_2321_web-config-finite-numbers.md) | B | Web 配置转换接受非有限间隔或抛出溢出异常 | mingo007 | 无独立 D：修复现有 Web 配置入口的数值转换，不改变渠道业务规则。 |
+| [B_20261229_2309_web-cron-live-response](bugfix/channel_manager/web/B_20261229_2309_web-cron-live-response.md) | B | Web Cron 直播发送中断后残留订阅和 Redis 桥接 | mingo007 | [D-20261229-2304-web-cron-live-response](designs/active/D-20261229-2304-web-cron-live-response/design.md) |
 | [S_01_user_plane_auth](specs/enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
 | [S_02_user_plane_expert_http](specs/enterprise/S_02_user_plane_expert_http.md) | S | 企业版用户面专家包 HTTP 路径规约 | whds5279 | — |
 
