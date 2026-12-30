@@ -19,25 +19,28 @@ from agent_gateway.southbound.control.runtime import (
     RetryableRouteError,
     RouteResult,
     RuntimeSessionRouteClient,
-    RuntimeTargetControl,
     _error_from_response,
+    connection_target_from_route,
 )
 from agent_gateway.southbound.data.http_sse import HttpSseConnection
 
 
-async def test_runtime_target_resolver_preserves_route_identity():
-    client = AsyncMock()
-    client.route.return_value = RouteResult("https://pod1:8080/sse", "pod-1", "r", "dep", "bind", 2)
+async def test_runtime_lookup_preserves_route_identity():
+    runtime = AsyncMock()
+    result = RouteResult("https://pod1:8080/sse", "pod-1", "r", "dep", "bind", 2)
+    runtime.route.return_value = result
+    client = routed.RuntimeRoutedAgentClient(route_client=runtime, http_client=AsyncMock())
 
-    result = await RuntimeTargetControl(client).resolve_target(TargetRequest("s", "r", "g", "b", "u"))
+    endpoint, route_id = await client._pod_router.lookup(TargetRequest("s", "r", "g", "b", "u"))
 
-    client.route.assert_awaited_once_with(session_id="s", request_id="r", group_id="g", bot_id="b", user_id="u")
-    assert result.route_request_id == "r"
-    assert result.target.transport is TransportKind.HTTP_SSE
-    assert result.target.endpoint == "https://pod1:8080"
-    assert result.target.instance_id == "pod-1"
-    assert result.target.binding is not None
-    assert result.target.binding.mtls_binding_epoch == 2
+    runtime.route.assert_awaited_once_with(session_id="s", request_id="r", group_id="g", bot_id="b", user_id="u")
+    assert route_id == "r"
+    target = connection_target_from_route(result)
+    assert target.transport is TransportKind.HTTP_SSE
+    assert endpoint == target.endpoint == "https://pod1:8080"
+    assert target.instance_id == "pod-1"
+    assert target.binding is not None
+    assert target.binding.mtls_binding_epoch == 2
 
 
 @pytest.mark.parametrize(

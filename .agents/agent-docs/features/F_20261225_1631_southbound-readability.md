@@ -42,6 +42,8 @@ files:
   - tests/integration/gateway/test_link_tls_clients.py
   - tests/unit_tests/gateway/test_application_assembly_contract.py
   - tests/unit_tests/gateway/test_static_southbound_client.py
+  - agent_gateway/southbound/control/runtime.py
+  - tests/unit_tests/gateway/test_enterprise_link_mtls.py
   - agent_gateway/southbound/orchestration/delegated/router.py
   - agent_gateway/southbound/orchestration/delegated/rpc_origins.py
   - tests/unit_tests/extensions/test_runtime_route_errors.py
@@ -330,3 +332,20 @@ SSH 中继复用选址和准备，成功后的引用仍由会话持有。每个�
   以及交付分片后断流不重发。单次和流式均检查重发更换路由请求 ID、保留业务请求 ID。
 - 同一组 6 个相关测试文件在 R4 和 R5 各通过 177 项。临时副本中分别引入 11 种错误，均触发对应测试失败，
   其中反转未派发判断触发 7 项既有 AG-UI 用例失败。补测后在 R5 复跑上述 78 个文件，2390 项通过。
+
+## P14　委托路由器直接调用 Runtime 的 route 方法
+
+2026-12-29。R4、R5 已将 Pod 查询策略集中在 `DelegatedRouter.lookup`。按
+[#489](https://gitcode.com/openJiuwen/agent-gateway/issues/489) 的方案，装配时只给 Router 传入
+`RuntimeSessionRouteClient.route` 绑定方法。普通请求走 `resolve → lookup → route`，中断和亲和恢复
+仍可直接调用 `lookup`。客户端用 `_control` 保存控制面对象，传给 Router 的是 `_control.route`。
+客户端继续负责续租、改绑，断开时只关闭自己创建的控制面客户端。构造参数 `route_client` 保持不变。
+
+- 移除内部适配器 `RuntimeTargetControl`，固定直连仍使用 `TargetControl`。Runtime 仍返回 `RouteResult`。
+  `lookup` 对每个成功结果调用 `control/runtime.py` 中的 `connection_target_from_route`，
+  让注入的查询结果也经过 URL 校验和基址转换，保留 Pod ID 与 mTLS 绑定。查询预算、重试和路由 ID 回退不变。
+- 构造后重新赋值 `route_client.route` 不会更换已绑定的回调。两个预算测试在创建客户端前设置替身。
+  原适配器用例改从实际 Router 检查传参和选址结果，并核对转换后的连接身份。
+- macOS、Python 3.11.18。基线 `develop@69a7830fe` 和本次改动各运行 78 个文件，均通过 2391 项。
+  仓外对照两版源码及独立安装的 wheel，19 组流式场景和 HTTP/SSE 回环事件顺序一致，
+  每版 12 次查询、13 次业务请求、9 次续租、2 次改绑。未跑全仓测试或连接真实企业 Runtime。
