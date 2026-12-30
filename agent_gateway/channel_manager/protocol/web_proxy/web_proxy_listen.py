@@ -262,7 +262,8 @@ class WebPortManager:
                 for agent_type, port in self._desired.items()
                 if agent_type not in self._bindings
             ]
-        await _stop_bindings(stale)
+            # Do not let the keeper or a second update reuse an address mid-stop.
+            await _stop_bindings(stale)
         for binding in stale:
             logger.info(
                 "[WebProxy] listener closed: agent=%s port=%s",
@@ -329,18 +330,25 @@ class WebPortManager:
             self._bindings.clear()
             keeper = self._keeper
             self._keeper = None
-        if keeper is not None:
-            keeper.cancel()
-            try:
-                await keeper
-            except asyncio.CancelledError:
-                pass
-        await _stop_bindings(bindings)
-        for attr in ("web_proxy_session", "web_proxy_http_session"):
-            session = getattr(self._channel, attr, None)
-            if session is not None and not getattr(session, "closed", True):
-                await session.close()
+            await _stop_bindings(bindings, keeper=keeper, close_session=self._close_session)
+
+    async def _close_session(self, attr: str) -> None:
+        owner = getattr(self._channel, "web_port_manager", None)
+        if owner is not None and owner is not self:
+            return
+        session = getattr(self._channel, attr, None)
+        if session is not None and not getattr(session, "closed", True):
+            await session.close()
+            if getattr(self._channel, attr, None) is session:
                 setattr(self._channel, attr, None)
+
+
+async def _stop_keeper(keeper: asyncio.Task[None]) -> None:
+    keeper.cancel()
+    try:
+        await keeper
+    except asyncio.CancelledError:
+        pass
 
 
 async def _start_listener(
@@ -365,19 +373,49 @@ async def _start_listener(
     return binding
 
 
-async def _stop_bindings(bindings: list[_PortBinding]) -> None:
-    if not bindings:
+async def _stop_bindings(
+    bindings: list[_PortBinding],
+    *,
+    keeper: asyncio.Task[None] | None = None,
+    close_session: Callable[[str], Awaitable[None]] | None = None,
+) -> None:
+    """Drain detached listeners, and on full shutdown also the keeper and shared sessions."""
+    if not bindings and keeper is None and close_session is None:
         return
     for binding in bindings:
         binding.closed = True
-    # A registry reload can cancel reconcile after these ports left _bindings.
-    # Finish releasing every address before the replacement manager starts.
-    closing = asyncio.gather(*(binding.listener.stop() for binding in bindings))
-    try:
-        await asyncio.shield(closing)
-    except asyncio.CancelledError:
-        await closing
-        raise
+    cancelled: asyncio.CancelledError | None = None
+    failure: BaseException | None = None
+
+    async def join(resource: str, *stops: Awaitable[None]) -> None:
+        nonlocal cancelled, failure
+        closing = asyncio.gather(*stops, return_exceptions=True)
+        # A watcher stop and a concurrent shutdown can both cancel the waiter.
+        while not closing.done():
+            try:
+                await asyncio.shield(closing)
+            except asyncio.CancelledError as exc:
+                cancelled = cancelled or exc
+        for index, result in enumerate(closing.result()):
+            if isinstance(result, asyncio.CancelledError):
+                cancelled = cancelled or result
+            elif isinstance(result, BaseException):
+                if failure is None:
+                    failure = result
+                logger.warning(
+                    "[WebProxy] %s stop failed: index=%d error=%s", resource, index, type(result).__name__,
+                )
+
+    if keeper is not None:
+        await join("keeper", _stop_keeper(keeper))
+    if bindings:
+        await join("listener", *(binding.listener.stop() for binding in bindings))
+    if close_session is not None:
+        await join("session", close_session("web_proxy_session"), close_session("web_proxy_http_session"))
+    if cancelled is not None:
+        raise cancelled
+    if failure is not None:
+        raise failure
 
 
 def build_agent_port_app(channel: Any, agent_type: str) -> FastAPI:
