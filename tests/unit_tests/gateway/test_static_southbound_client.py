@@ -309,6 +309,42 @@ async def test_connect_retry_after_failed_handshake(monkeypatch, sockets):
     await client.disconnect()
 
 
+async def test_cancelled_disconnect_still_drains_push_and_closes_the_static_socket(sockets):
+    entered, draining, release, drained = (asyncio.Event() for _ in range(4))
+
+    async def handle(_wire):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            draining.set()
+            await release.wait()
+            drained.set()
+
+    client = build_static_client(URL)
+    client.set_server_push_handler(handle)
+    await client.connect(URL)
+    socket = sockets[0]
+    socket.frames.put_nowait(json.dumps({
+        "request_id": "push", "metadata": {E2A_WIRE_SERVER_PUSH_KEY: True},
+    }))
+    await asyncio.wait_for(entered.wait(), 2)
+    stopping = asyncio.create_task(client.disconnect())
+    try:
+        await asyncio.wait_for(draining.wait(), 2)
+        stopping.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(stopping, 2)
+        again = asyncio.create_task(client.disconnect())
+        await asyncio.sleep(0)
+        assert not again.done()
+    finally:
+        release.set()
+    await asyncio.wait_for(again, 2)
+    assert drained.is_set() and socket.closed
+    assert not client.server_ready and not client.agent_ready
+
+
 async def test_static_route_returns_original_snapshot():
     target = ConnectionTarget(TransportKind.WEBSOCKET, URL)
     request = RouteRequest(E2AEnvelope(method="session.list"), allow_create=False)
