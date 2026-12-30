@@ -44,6 +44,16 @@ _OUTCOME_UNKNOWN = "unknown"
 # fan_out 分发失败原因。
 _DELIVERY_FAILED = "delivery_failed"
 
+_MISSING_SECTION = object()
+
+
+@dataclass(eq=False, repr=False, slots=True)
+class _SectionRollback:
+    """An in-flight write is identified by the record, not by its value."""
+
+    previous: Any
+
+
 def _persistent_delivery_channels() -> frozenset[str]:
     """持久结果回投直接接受的载荷 channel，由目录能力派生。
 
@@ -176,6 +186,7 @@ class ChannelManager(ABC):
         # state from a user changing or disabling that same channel while the
         # retry is sleeping.
         self._conf_revisions: dict[str, int] = {}
+        self._conf_rollbacks: dict[str, list[_SectionRollback]] = {}
         self._on_config_updated = on_config_updated
         # 下一次 on_config_updated 时强制重启的 channel_id（例如微信解绑：YAML 中 bot_token 本就为空时配置 dict 对比不会变，但内存里仍有旧凭据）
         self._pending_channel_restart: set[str] = set()
@@ -1009,38 +1020,63 @@ class ChannelManager(ABC):
         以兼容现有回调实现（如根据 channels.feishu 重建 FeishuChannel）。
         """
         self._conf_revisions[channel_id] = self.get_conf_revision(channel_id) + 1
-        previous = self._config
-        merged = dict(previous)
+        merged = dict(self._config)
         merged[channel_id] = dict(new_conf or {})
-        self._config = merged
-        cb = self._on_config_updated
-        if cb is not None:
-            try:
-                await cb(self._config)
-            except Exception:
-                # A channel callback may fail while constructing an optional
-                # integration.  Keep the manager's visible configuration in
-                # sync with the integrations that actually started, so a
-                # later retry is not mistaken for an unchanged no-op.
-                self._config = previous
-                self.mark_channel_restart_pending(channel_id)
-                raise
+        try:
+            await self._apply_config(merged, {channel_id})
+        except Exception:
+            self.mark_channel_restart_pending(channel_id)
+            raise
 
     async def set_config(self, new_conf: dict[str, Any]) -> None:
         """兼容保留：整体替换配置的旧接口（不推荐新调用方使用）."""
-        previous = self._config
         replacement = dict(new_conf or {})
-        for channel_id in set(previous) | set(replacement):
+        keys = self._config.keys() | replacement.keys()
+        for channel_id in keys:
             if isinstance(channel_id, str):
                 self._conf_revisions[channel_id] = self.get_conf_revision(channel_id) + 1
+        # A full replacement also confirms omissions hidden by an earlier pending removal.
+        await self._apply_config(replacement, keys | self._conf_rollbacks.keys())
+
+    async def _apply_config(self, replacement: dict[str, Any], keys: set[str]) -> None:
+        writes = {key: _SectionRollback(self._config.get(key, _MISSING_SECTION)) for key in keys}
+        for key, write in writes.items():
+            self._conf_rollbacks.setdefault(key, []).append(write)
         self._config = replacement
-        cb = self._on_config_updated
-        if cb is not None:
-            try:
-                await cb(self._config)
-            except Exception:
-                self._config = previous
-                raise
+        failed = False
+        try:
+            if self._on_config_updated is not None:
+                await self._on_config_updated(replacement)
+        except Exception:
+            failed = True
+            raise
+        finally:
+            # Cancellation still propagates without undoing the published configuration.
+            self._finish_config_writes(writes, failed=failed)
+
+    def _finish_config_writes(self, writes: dict[str, _SectionRollback], *, failed: bool) -> None:
+        restored = dict(self._config) if failed else None
+        for key, write in writes.items():
+            pending = self._conf_rollbacks.get(key)
+            if not pending or write not in pending:
+                continue  # A newer write already committed this section.
+            index = pending.index(write)
+            if restored is None:
+                del pending[:index + 1]
+            elif index + 1 < len(pending):
+                # If the next write also fails, it must not restore a rejected value.
+                pending[index + 1].previous = write.previous
+                del pending[index]
+            else:
+                pending.pop()
+                if write.previous is _MISSING_SECTION:
+                    restored.pop(key, None)
+                else:
+                    restored[key] = write.previous
+            if not pending:
+                del self._conf_rollbacks[key]
+        if restored is not None:
+            self._config = restored
 
     def commit_conf_snapshot(self, sections: dict[str, Any]) -> dict[str, int]:
         """提交局部配置快照与单调 revision，不触发 on_config_updated 回调。
@@ -1055,6 +1091,8 @@ class ChannelManager(ABC):
             self._conf_revisions[key] = self.get_conf_revision(key) + 1
             revisions[key] = self._conf_revisions[key]
         self._config = merged
+        for key in revisions:
+            self._conf_rollbacks.pop(key, None)
         return revisions
 
     def set_config_callback(
