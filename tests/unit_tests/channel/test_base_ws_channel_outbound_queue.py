@@ -234,6 +234,7 @@ class _Peer:
         self.sent: list[dict] = []
         self.close_requests: list[tuple[int, str]] = []
         self.started = asyncio.Event()
+        self.first_sent = asyncio.Event()
         self.release = asyncio.Event()
         self.delay = delay
         if not block:
@@ -247,6 +248,7 @@ class _Peer:
         else:
             await asyncio.sleep(0)
         self.sent.append(json.loads(data))
+        self.first_sent.set()
 
     async def close(self, code: int, reason: str) -> None:
         self.closed = True
@@ -305,9 +307,10 @@ async def test_slow_connection_overloads_alone_and_is_closed_with_1013():
 
         # The other connection is served at once and stays open.
         await asyncio.wait_for(channel._broadcast_to(_event("chat.final", content="done"), {fast}), timeout=1)
-        await asyncio.wait_for(fast.started.wait(), timeout=1)
+        await asyncio.wait_for(fast.first_sent.wait(), timeout=1)
         assert fast.events == ["chat.final"]
         assert fast.close_requests == []
+        assert slow.sent == []
 
         slow.release.set()
         await _finish_writer(channel, slow)
