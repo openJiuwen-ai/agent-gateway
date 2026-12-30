@@ -114,6 +114,70 @@ def test_personal_may_fallback_to_params(personal):
     assert (uid, gid, bid) == ("local", "g", "b")
 
 
+_FILE_METHODS = (
+    ReqMethod.WORKSPACE_TREE.value,
+    ReqMethod.WORKSPACE_PREVIEW.value,
+    ReqMethod.WORKSPACE_DOWNLOAD.value,
+    ReqMethod.WORKSPACE_ENTRIES_DELETE.value,
+)
+
+
+@pytest.mark.parametrize("enterprise_mode, probes", [(True, 0), (False, 1)])
+async def test_forward_failure_does_not_load_local_error_type(monkeypatch, enterprise_mode, probes):
+    monkeypatch.setattr(ws_mod, "is_enterprise", lambda: enterprise_mode)
+    monkeypatch.setattr(ws_mod, "_local_workspace_errors", None)
+    load = MagicMock(side_effect=RuntimeError("no local workspace"))
+    monkeypatch.setattr(ws_mod, "_import_local_workspace", load)
+    methods = {}
+    channel = SimpleNamespace(register_method=methods.__setitem__, send_response=AsyncMock())
+    client = MagicMock(side_effect=RuntimeError("client unavailable"))
+    register_workspace_web_methods(channel, agent_client=client)
+    ws = SimpleNamespace(_web_routing={"user_id": "u", "group_id": "g", "bot_id": "b"})
+
+    for method in _FILE_METHODS:
+        await methods[method](ws, "req", {"relative_path": "a", "relative_paths": ["a"]}, "s")
+        channel.send_response.assert_awaited_once_with(
+            ws, "req", ok=False, error="client unavailable", code="INTERNAL_ERROR"
+        )
+        channel.send_response.reset_mock()
+    assert client.call_count == len(_FILE_METHODS)
+    assert load.call_count == probes
+
+
+@pytest.mark.parametrize("method", _FILE_METHODS)
+async def test_local_error_mapping_is_confined_to_personal_mode(monkeypatch, personal, method):
+    class LocalError(Exception):
+        code = "NOT_FOUND"
+        message = "missing"
+        details = {"relative_path": "a"}
+
+    load = MagicMock(return_value=(None, None, None, None, LocalError, None))
+    monkeypatch.setattr(ws_mod, "_local_workspace_errors", None)
+    monkeypatch.setattr(ws_mod, "_import_local_workspace", load)
+    monkeypatch.setattr(ws_mod, "_local_service", MagicMock(side_effect=LocalError("missing")))
+    methods = {}
+    channel = SimpleNamespace(register_method=methods.__setitem__, send_response=AsyncMock())
+    client = MagicMock(side_effect=LocalError("client unavailable"))
+    register_workspace_web_methods(channel, agent_client=client)
+    ws = SimpleNamespace(_web_routing={"user_id": "u", "group_id": "g", "bot_id": "b"})
+    params = {"relative_path": "a", "relative_paths": ["a"]}
+
+    await methods[method](ws, "local", params, "s")
+    details = {} if method == ReqMethod.WORKSPACE_ENTRIES_DELETE.value else {"payload": LocalError.details}
+    channel.send_response.assert_awaited_once_with(
+        ws, "local", ok=False, error="missing", code="NOT_FOUND", **details
+    )
+    client.assert_not_called()
+
+    monkeypatch.setattr(ws_mod, "is_enterprise", lambda: True)
+    channel.send_response.reset_mock()
+    await methods[method](ws, "remote", params, "s")
+    channel.send_response.assert_awaited_once_with(
+        ws, "remote", ok=False, error="client unavailable", code="INTERNAL_ERROR"
+    )
+    load.assert_called_once_with()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "method",
