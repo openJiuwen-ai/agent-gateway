@@ -124,6 +124,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261225_1328_dingtalk-stop-task-drain](F_20261225_1328_dingtalk-stop-task-drain.md) | F | 钉钉停机等待后台任务结束 | mingo007 | 无独立 D：单个 channel 调整既有后台任务集合的停机等待顺序，不改变任务契约或跨模块设计，因此无需独立设计。 |
+| [F_20261230_1400_dingtalk-upload-io](F_20261230_1400_dingtalk-upload-io.md) | F | 钉钉上传的本地文件准备移出事件循环 | mingo007 | [D-20261230-1357-dingtalk-upload-io](../designs/active/D-20261230-1357-dingtalk-upload-io/design.md) |
 
 <a id="module-channel_manager-im_platforms-feishu"></a>
 
