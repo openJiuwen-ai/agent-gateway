@@ -951,8 +951,10 @@ generated: true
 | [F_20261225_1631_southbound-readability](features/F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 | [F_20261230_1252_managed-client-shutdown](features/F_20261230_1252_managed-client-shutdown.md) | F | 托管客户端按阶段共享断开与最终关停 | mingo007 | [D-20261230-1247-managed-client-shutdown](designs/active/D-20261230-1247-managed-client-shutdown/design.md) |
 | [F_20261230_1300_managed-ws-retry-guard](features/F_20261230_1300_managed-ws-retry-guard.md) | F | 托管连接池在冷启动重试前复查建连尝试 | mingo007 | [D-20261230-1257-managed-ws-retry-guard](designs/active/D-20261230-1257-managed-ws-retry-guard/design.md) |
+| [F_20261231_0417_web-endpoint-hold](features/F_20261231_0417_web-endpoint-hold.md) | F | 托管 Web 端点在交付前统一归还活动引用 | mingo007 | 无独立 D：单个托管客户端内修正既有资源清理约定，不改公开签名和协议。 |
 | [B_20261230_1252_managed-client-shutdown](bugfix/southbound/B_20261230_1252_managed-client-shutdown.md) | B | 托管客户端关停等待被取消后遗留连接 | mingo007 | [D-20261230-1247-managed-client-shutdown](designs/active/D-20261230-1247-managed-client-shutdown/design.md) |
 | [B_20261230_1300_managed-ws-retry-guard](bugfix/southbound/B_20261230_1300_managed-ws-retry-guard.md) | B | 托管 WebSocket 退役后仍向旧目标重试握手 | mingo007 | [D-20261230-1257-managed-ws-retry-guard](designs/active/D-20261230-1257-managed-ws-retry-guard/design.md) |
+| [B_20261231_0417_web-endpoint-hold](bugfix/southbound/B_20261231_0417_web-endpoint-hold.md) | B | Web 端点交付前取消导致保留的实例无法空闲回收 | mingo007 | 无独立 D：落实既有 Web 活动引用交接约定，不改变平台保留策略。 |
 | [S_02_adx-managed-client](specs/southbound/S_02_adx-managed-client.md) | S | 一体机 ADX 托管客户端规约 | zhuyutong | — |
 
 <a id="module-southbound-orchestration-static"></a>

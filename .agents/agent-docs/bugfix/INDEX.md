@@ -463,6 +463,7 @@ generated: true
 |---|---|---|---|---|
 | [B_20261230_1252_managed-client-shutdown](southbound/B_20261230_1252_managed-client-shutdown.md) | B | 托管客户端关停等待被取消后遗留连接 | mingo007 | [D-20261230-1247-managed-client-shutdown](../designs/active/D-20261230-1247-managed-client-shutdown/design.md) |
 | [B_20261230_1300_managed-ws-retry-guard](southbound/B_20261230_1300_managed-ws-retry-guard.md) | B | 托管 WebSocket 退役后仍向旧目标重试握手 | mingo007 | [D-20261230-1257-managed-ws-retry-guard](../designs/active/D-20261230-1257-managed-ws-retry-guard/design.md) |
+| [B_20261231_0417_web-endpoint-hold](southbound/B_20261231_0417_web-endpoint-hold.md) | B | Web 端点交付前取消导致保留的实例无法空闲回收 | mingo007 | 无独立 D：落实既有 Web 活动引用交接约定，不改变平台保留策略。 |
 
 <a id="module-startup"></a>
 
