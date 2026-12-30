@@ -3340,6 +3340,72 @@
         ]
       }
     },
+    "/api/v1/permissions/session-authorization-mode": {
+      "get": {
+        "description": "读取企业版当前会话授权模式",
+        "operationId": "webhttp_permissions_session_authorization_mode_get_GET__permissions_session_authorization_mode_api_v1_permissions_session_authorization_mode_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "读取企业版当前会话授权模式",
+        "tags": [
+          "permissions"
+        ]
+      },
+      "post": {
+        "description": "设置企业版当前会话授权模式（body.session_id + body.mode）",
+        "operationId": "webhttp_permissions_session_authorization_mode_set_POST__permissions_session_authorization_mode_api_v1_permissions_session_authorization_mode_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "设置企业版当前会话授权模式（body.session_id + body.mode）",
+        "tags": [
+          "permissions"
+        ]
+      }
+    },
     "/api/v1/permissions/tools": {
       "get": {
         "description": "工具级 allow/ask/deny",

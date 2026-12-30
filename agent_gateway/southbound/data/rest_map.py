@@ -262,6 +262,8 @@ _ROUTE_ROWS: tuple[tuple[str, str, str], ...] = (
     ("permissions.file_guard.workspace.rw_enabled.set", "PUT", "/permissions/file-guard/workspace"),
     ("permissions.file_guard.workspace.access.get", "GET", "/permissions/file-guard/workspace/access"),
     ("permissions.file_guard.workspace.access.set", "PUT", "/permissions/file-guard/workspace/access"),
+    ("permissions.session.authorization_mode.get", "GET", "/permissions/session-authorization-mode"),
+    ("permissions.session.authorization_mode.set", "POST", "/permissions/session-authorization-mode"),
     ("config.cache_clear", "POST", "/config/actions/cache-clear"),
     ("agent.reload_config", "POST", "/config/actions/agent-reload"),
     ("sync_agents_configs", "POST", "/config/actions/sync-agents"),

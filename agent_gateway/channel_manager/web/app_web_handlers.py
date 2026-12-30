@@ -5414,7 +5414,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             label="permissions",
         )
 
-    from e2a.message import ReqMethod as _PermReq
+    # 协议包尚未发布 PERMISSIONS_SESSION_AUTHORIZATION_MODE_*，统一从 protocol_methods 取值。
+    from agent_gateway.common.protocol_methods import ReqMethod as _PermReq
 
     def _register_perm(method_name: str, rm: Any) -> None:
         async def _handler(ws, req_id, params, session_id, user_id=None):
@@ -5433,6 +5434,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     _register_perm("permissions.rules.delete", _PermReq.PERMISSIONS_RULES_DELETE)
     _register_perm("permissions.approval_overrides.get", _PermReq.PERMISSIONS_APPROVAL_OVERRIDES_GET)
     _register_perm("permissions.approval_overrides.delete", _PermReq.PERMISSIONS_APPROVAL_OVERRIDES_DELETE)
+    _register_perm("permissions.session.authorization_mode.get", _PermReq.PERMISSIONS_SESSION_AUTHORIZATION_MODE_GET)
+    _register_perm("permissions.session.authorization_mode.set", _PermReq.PERMISSIONS_SESSION_AUTHORIZATION_MODE_SET)
 
     def _a4p_candidate_ids(candidates, user_id, app_id, session_id, mode):
         """Distinct agent IDs within one complete user/app/session/mode scope."""

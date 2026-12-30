@@ -116,3 +116,8 @@ _ensure_req_method("COMMAND_COMPACT_STATUS", "command.compact.status")
 # 专家团编辑：与 Agent 侧 message.py 的 AGENT_GROUPS_UPDATE 对齐（协议包尚未发布）。
 # 缺失时 agent_groups.update 在转发门禁被 METHOD_NOT_FOUND，企业 web/TUI 无法保存团编辑。
 _ensure_req_method("AGENT_GROUPS_UPDATE", "agent_groups.update")
+# 企业版会话级授权模式：与 Agent 侧 message.py 的 PERMISSIONS_SESSION_AUTHORIZATION_MODE_* 对齐。
+# 缺失时 permissions.session.authorization_mode.* 在转发门禁被 METHOD_NOT_FOUND，
+# 企业版会话页读取不到授权模式、也无法切换。
+_ensure_req_method("PERMISSIONS_SESSION_AUTHORIZATION_MODE_GET", "permissions.session.authorization_mode.get")
+_ensure_req_method("PERMISSIONS_SESSION_AUTHORIZATION_MODE_SET", "permissions.session.authorization_mode.set")

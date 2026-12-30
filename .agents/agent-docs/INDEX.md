@@ -349,6 +349,7 @@ generated: true
 | [F_20261230_1002_web-registration-lifetime](features/F_20261230_1002_web-registration-lifetime.md) | F | Web 主连接从注册成功起统一收尾 | mingo007 | [D-20261230-0956-web-registration-lifetime](designs/active/D-20261230-0956-web-registration-lifetime/design.md) |
 | [F_20261230_1110_workspace-error-isolation](features/F_20261230_1110_workspace-error-isolation.md) | F | Web 工作区异常匹配复用本地能力探测 | mingo007 | 无独立 D：限定既有个人版宿主探测的使用范围，不改变本地或转发路径选择、请求格式与错误契约。 |
 | [F_20261230_1116_workspace-refresh-expiry](features/F_20261230_1116_workspace-refresh-expiry.md) | F | 工作区用量刷新按完成时间清理过期尝试 | mingo007 | 无独立 D：只优化单模块内部重试时间索引，既有退避、缓存和转发契约不变。 |
+| [F_20261230_1614_enterprise-session-authorization-mode-routes](features/F_20261230_1614_enterprise-session-authorization-mode-routes.md) | F | 企业版会话授权模式的北向路由与转发登记 | yuzengjie01 | 无独立 D：只登记两个既有 RPC 的路由与转发，无独立设计；方法语义与契约见 jiuwenswarm 仓设计 D-20261230-1526-enterprise-session-authorization-mode。 |
 | [F_20261230_1931_web-registration-order](features/F_20261230_1931_web-registration-order.md) | F | Web 重连按物理连接首次注册顺序认领在途回复 | mingo007 | 无独立 D：仅修正 Web 通道内部的连接先后判定，沿用既有续投契约。 |
 | [F_20261230_2247_listener-extension-isolation](features/F_20261230_2247_listener-extension-isolation.md) | F | 共享端口监听测试隔离进程级扩展启动 | mingo007 | 无独立 D：单文件测试夹具修复，不改变生产代码、配置或通信契约。 |
 | [B_20261202_1401_standalone-enable-result](bugfix/extensions_v2/B_20261202_1401_standalone-enable-result.md) | B | 独立 Gateway 扩展重新启用的加载回执 | Song Haoran | 无独立 D：修复既有启用操作的回执与实际激活语义。 |
@@ -389,6 +390,7 @@ generated: true
 | [F_20261223_1658_model-default-inference](features/F_20261223_1658_model-default-inference.md) | F | 在已隔离的模型条目上推断默认项 | mingo007 | 无独立 D：仅调整私有推断函数的副本所有权，不改变模型配置契约。 |
 | [F_20261224_2158_user-plane-expert-http](features/F_20261224_2158_user-plane-expert-http.md) | F | 企业版用户面专家包路由与上传门禁 | whds5279 | 无独立 D：无独立 D：在既有统一 HTTP 面与专家包白名单契约上新增企业版用户面专家包写接口和上传门禁，不改管理面同步契约；当前契约见 S_02_user_plane_expert_http。 |
 | [F_20261228_2205_cli-control-drain](features/F_20261228_2205_cli-control-drain.md) | F | 本机扩展管理入口先排空连接再等待关服 | mingo007 | 无独立 D：恢复 LocalControl 既有的关停宽限期，不改变命令、协议或配置。 |
+| [F_20261230_1614_enterprise-session-authorization-mode-routes](features/F_20261230_1614_enterprise-session-authorization-mode-routes.md) | F | 企业版会话授权模式的北向路由与转发登记 | yuzengjie01 | 无独立 D：只登记两个既有 RPC 的路由与转发，无独立设计；方法语义与契约见 jiuwenswarm 仓设计 D-20261230-1526-enterprise-session-authorization-mode。 |
 | [F_20261230_2002_shared-profile-fixtures](features/F_20261230_2002_shared-profile-fixtures.md) | F | 共享 profile 测试先准备卷再验证挂载 | mingo007 | 无独立 D：单文件测试夹具修复，沿用现有业务目录共享和日志本地隔离行为。 |
 | [B_20261215_1553_parallel-swarmflow-round](bugfix/cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
 | [B_20261217_0823_duplicate-processing-status](bugfix/message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
@@ -858,6 +860,7 @@ generated: true
 | [D-20261210-0927-gateway-forwarding-perf](designs/active/D-20261210-0927-gateway-forwarding-perf/design.md) | D | Gateway 转发性能基线设计 | Yoggaboomin | — |
 | [F_20261224_1535_retire-websocket-client](features/F_20261224_1535_retire-websocket-client.md) | F | 退役 WebSocket 兼容客户端并明确南向发送契约 | zhuyutong | 无独立 D：沿用 GitCode 议题 477 已确认的第三阶段，未另建独立设计。 |
 | [F_20261225_1631_southbound-readability](features/F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
+| [F_20261230_1614_enterprise-session-authorization-mode-routes](features/F_20261230_1614_enterprise-session-authorization-mode-routes.md) | F | 企业版会话授权模式的北向路由与转发登记 | yuzengjie01 | 无独立 D：只登记两个既有 RPC 的路由与转发，无独立设计；方法语义与契约见 jiuwenswarm 仓设计 D-20261230-1526-enterprise-session-authorization-mode。 |
 
 <a id="module-southbound-control"></a>
 
