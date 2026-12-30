@@ -143,6 +143,7 @@ generated: true
 | [B_20261228_2321_web-config-finite-numbers](channel_manager/web/B_20261228_2321_web-config-finite-numbers.md) | B | Web 配置转换接受非有限间隔或抛出溢出异常 | mingo007 | 无独立 D：修复现有 Web 配置入口的数值转换，不改变渠道业务规则。 |
 | [B_20261229_2309_web-cron-live-response](channel_manager/web/B_20261229_2309_web-cron-live-response.md) | B | Web Cron 直播发送中断后残留订阅和 Redis 桥接 | mingo007 | [D-20261229-2304-web-cron-live-response](../designs/active/D-20261229-2304-web-cron-live-response/design.md) |
 | [B_20261230_0946_web-outbound-send-sync](channel_manager/web/B_20261230_0946_web-outbound-send-sync.md) | B | 出站隔离用例在快连接记录最终帧前误报丢帧 | mingo007 | 无独立 D：测试等待开始信号却断言完成状态，不涉及生产契约。 |
+| [B_20261230_1110_workspace-error-isolation](channel_manager/web/B_20261230_1110_workspace-error-isolation.md) | B | 工作区转发异常和取消会触发个人版宿主导入 | mingo007 | 无独立 D：修复单模块异常分支绕过现有版本和宿主能力判断的问题，不改变公开接口。 |
 
 <a id="module-common"></a>
 

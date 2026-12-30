@@ -171,19 +171,20 @@ def _import_local_workspace():
     )
 
 
-_local_workspace_available: bool | None = None
+# None 表示未探测；空元组表示无宿主，不匹配任何本地业务异常。
+_local_workspace_errors: tuple[type[Exception], ...] | None = None
 
 
 def _has_local_workspace() -> bool:
     """Gateway PYTHONPATH 是否含 jiuwenswarm（可做进程内本地盘）。"""
-    global _local_workspace_available
-    if _local_workspace_available is None:
+    global _local_workspace_errors
+    if _local_workspace_errors is None:
         try:
-            _import_local_workspace()
-            _local_workspace_available = True
+            *_, workspace_error, _service = _import_local_workspace()
+            _local_workspace_errors = (workspace_error,)
         except RuntimeError:
-            _local_workspace_available = False
-    return _local_workspace_available
+            _local_workspace_errors = ()
+    return bool(_local_workspace_errors)
 
 
 def _use_local_workspace() -> bool:
@@ -395,11 +396,9 @@ def _local_service(params: dict[str, Any] | None) -> Any:
     return WorkspaceService(tenant_root=root)
 
 
-def _workspace_error_type() -> type[BaseException]:
-    try:
-        return _import_local_workspace()[4]
-    except Exception:  # noqa: BLE001
-        return type("_NoWorkspaceError", (Exception,), {})
+def _workspace_error_types() -> tuple[type[Exception], ...]:
+    """异常匹配只读探测结果，企业版不使用个人版加载过的宿主类型。"""
+    return () if is_enterprise() else _local_workspace_errors or ()
 
 
 def _local_list_tree(params: dict[str, Any], relative_path: Any) -> Any:
@@ -782,7 +781,7 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
 
             data = await asyncio.to_thread(_local_list_tree, p, relative_path)
             await channel.send_response(ws, req_id, ok=True, payload=data)
-        except _workspace_error_type() as exc:
+        except _workspace_error_types() as exc:
             await channel.send_response(
                 ws, req_id, ok=False, error=exc.message, code=exc.code, payload=exc.details or None
             )
@@ -929,7 +928,7 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
                 used_bytes=used,
             )
             await channel.send_response(ws, req_id, ok=True, payload=data)
-        except _workspace_error_type() as exc:
+        except _workspace_error_types() as exc:
             await channel.send_response(
                 ws, req_id, ok=False, error=exc.message, code=exc.code
             )
@@ -972,7 +971,7 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
 
             data = await asyncio.to_thread(_local_preview_file, p, relative_path, max_n)
             await channel.send_response(ws, req_id, ok=True, payload=data)
-        except _workspace_error_type() as exc:
+        except _workspace_error_types() as exc:
             await channel.send_response(
                 ws, req_id, ok=False, error=exc.message, code=exc.code, payload=exc.details or None
             )
@@ -1003,7 +1002,7 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
 
             payload = await asyncio.to_thread(_local_download_payload, p, relative_path)
             await channel.send_response(ws, req_id, ok=True, payload=payload)
-        except _workspace_error_type() as exc:
+        except _workspace_error_types() as exc:
             await channel.send_response(
                 ws, req_id, ok=False, error=exc.message, code=exc.code, payload=exc.details or None
             )
