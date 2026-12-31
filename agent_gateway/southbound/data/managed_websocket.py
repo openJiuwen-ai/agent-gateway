@@ -48,10 +48,13 @@ class ManagedWebSocketPool:
         self, uri: str, *, headers: dict[str, str], timeout: float, interval: float,
         retryable: Callable[[BaseException], bool], on_connected: Callable[[Any], None],
         context: dict[str, Any], strict_headers: bool = False, jitter: bool = True,
+        validate_retry: Callable[[], Awaitable[None]] | None = None,
     ) -> Any:
         deadline = asyncio.get_running_loop().time() + timeout
         attempt = 0
         while True:
+            if attempt and validate_retry is not None:
+                await validate_retry()
             attempt += 1
             client = self._factory()
             if self._push_handler is not None:
@@ -121,10 +124,15 @@ class ManagedWebSocketPool:
                                  links=[attempt.owner] if attempt.owner is not None else None):
                 return await asyncio.shield(attempt.future)
 
-        async def validate_attempt() -> None:
+        def check_owner() -> None:
             if self.connecting.get(instance_id) is not attempt:
                 raise retired_error()
+
+        async def validate_attempt() -> None:
+            check_owner()
             await validate()
+            # The instance may have been closed and replaced while validation waited.
+            check_owner()
 
         client = None
         try:

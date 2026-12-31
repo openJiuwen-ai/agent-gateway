@@ -21,6 +21,7 @@ from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import _p
 from agent_gateway.extensions.agentos.agentos_router.agent_manager import (
     AgentCreateFailed,
     AgentCreating,
+    AgentDeleted,
     AgentFailure,
     AgentManager,
     AgentPreCreateError,
@@ -826,6 +827,54 @@ async def test_get_ws_client_retries_http_502_until_ready(monkeypatch) -> None:
     assert len(trace_ids) == 3
     assert all(trace_ids)
     assert len(set(trace_ids)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retire", ["instance", "shutdown", "runtime"])
+async def test_ws_retry_stops_when_the_original_attempt_is_retired(monkeypatch, retire) -> None:
+    from agent_gateway.southbound.data import managed_websocket
+
+    backend = FakeAdxControlClient()
+    sockets = []
+    sleeping, resume = asyncio.Event(), asyncio.Event()
+
+    async def backoff(delay):
+        sleeping.set()
+        await resume.wait()
+
+    class ColdSocket(FakeAgentWsClient):
+        async def connect(self, uri, extra_headers=None):
+            if len(sockets) == 1:
+                raise _Http502("HTTP 502")
+            await super().connect(uri)
+
+    def factory():
+        sockets.append(ColdSocket(backend))
+        return sockets[-1]
+
+    pool_asyncio = SimpleNamespace(**vars(asyncio))
+    pool_asyncio.sleep = backoff
+    monkeypatch.setattr(managed_websocket, "asyncio", pool_asyncio)
+    client = _router_client(backend, ws_client_factory=factory)
+    sending = asyncio.create_task(client.send_request(_envelope()))
+    try:
+        await asyncio.wait_for(sleeping.wait(), 3)
+        assert sockets[0].disconnected
+        if retire == "instance":
+            await client._close_ws_client("sbx-1")
+        elif retire == "shutdown":
+            await client.shutdown()
+        else:
+            await client._agent_manager.pop_agent("u1", "jiuwenswarm")
+        resume.set()
+        with pytest.raises(AgentDeleted):
+            await asyncio.wait_for(sending, 3)
+        assert len(sockets) == 1
+        assert not backend.send_calls and not client._ws_pool.connecting and not client._ws_pool.clients
+    finally:
+        resume.set()
+        await asyncio.gather(sending, return_exceptions=True)
+        await client.shutdown()
 
 
 @pytest.mark.asyncio

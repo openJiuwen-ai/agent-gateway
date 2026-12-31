@@ -4,7 +4,7 @@ title: 一体机 ADX 托管客户端规约
 type: S
 author: zhuyutong
 author_email: zhuyutong8@huawei.com
-modules: [extensions/adx, extensions/agentos, southbound/orchestration, southbound/orchestration/managed, extensions_v2/handler_ops]
+modules: [extensions/adx, extensions/agentos, southbound/orchestration, southbound/orchestration/managed, southbound/data, extensions_v2/handler_ops]
 files:
   - agent_gateway/application/channel_mount.py
   - agent_gateway/extensions/adx/router_client.py
@@ -12,6 +12,7 @@ files:
   - agent_gateway/extensions/agentos/agentos_router/router_client.py
   - agent_gateway/southbound/orchestration/route_policy.py
   - agent_gateway/southbound/orchestration/managed/client.py
+  - agent_gateway/southbound/data/managed_websocket.py
   - agent_gateway/southbound/orchestration/managed/router.py
   - agent_gateway/extensions_v2/handler_ops/gateway_ops.py
   - agent_gateway/southbound/orchestration/managed/channel_sync.py
@@ -19,7 +20,7 @@ files:
 
 # 一体机 ADX 托管客户端规约
 
-修订于 2026-12-30。适用于 `agentos_router` 扩展装配的 ADX 客户端。见[客户端合并](../../features/F_20261221_1037_adx-managed-client.md)、[托管连接解耦](../../features/F_20261223_1552_adx-websocket-connection.md)、[渠道边界设计](../../designs/active/D-20261225-1045-managed-router-channel-boundary/design.md)和[IAM 资源释放](../../features/F_20261230_1242_agentos-iam-transport-close.md)。
+修订于 2026-12-31。适用于 `agentos_router` 扩展装配的 ADX 客户端。见[客户端合并](../../features/F_20261221_1037_adx-managed-client.md)、[托管连接解耦](../../features/F_20261223_1552_adx-websocket-connection.md)、[渠道边界设计](../../designs/active/D-20261225-1045-managed-router-channel-boundary/design.md)和[IAM 资源释放](../../features/F_20261230_1242_agentos-iam-transport-close.md)。
 
 ## 装配与职责
 
@@ -27,6 +28,7 @@ files:
 - `extensions.agentos.agentos_router.router_client` 与 `southbound.orchestration.managed.client` 指向同一模块，保留包级 `AgentOSRouterClient` 的按需导出及构造适配。`managed.router.ManagedRouter` 负责选址及普通单次与流式请求的实例引用，不提供旧客户端接口。
 - `ManagedAgentClient` 管理实例、连接与请求编排。`AdxControl` 将托管控制操作适配到 `AdxControlClient`。ADX 客户端负责工作区校验、沙箱命名、内置实例网络更新和入口 TLS，`AdxFileMixin` 提供文件操作。
 - `ManagedWebSocketPool` 按沙箱复用 `WebSocketConnection`。默认连接只承担数据面职责，不继承 `SouthboundAgentClient`。ADX 创建连接时提供入口 TLS 上下文和握手追踪函数。
+- 池内建连尝试在首次握手、每次退避后重试和发布连接前均须有效。托管客户端校验运行实例是否仍为当前代，连接池在异步校验前后核对尝试身份。关闭单实例、清空池或同名替换后，旧尝试不得再发起握手；已在途的握手仍须通过发布校验。见[实施记录](../../features/F_20261230_1300_managed-ws-retry-guard.md)和[退役回归](../../bugfix/southbound/B_20261230_1300_managed-ws-retry-guard.md)。
 - 装配时选择可选的出站预处理函数。`ManagedAgentClient` 在单次、流式、初次渠道配置同步和配置广播时按信封调用。企业版按当前机器人的绑定覆盖专家包，无绑定时写空列表。连接预热和本地健康检查不触发预处理。
 
 ## 渠道运行时绑定
@@ -59,6 +61,7 @@ files:
 ## 验证入口
 
 - IAM 生命周期与双向 TLS 见 `tests/unit_tests/gateway/test_adx_gateway_identity.py` 和 `tests/integration/gateway/test_link_tls_clients.py`。
+- 尝试替换、退役与冷启动重试见 `tests/unit_tests/gateway/test_managed_websocket_pool.py`、`tests/unit_tests/extensions/test_agentos_router.py`。
 - 装配、文件挂载与健康检查见 `tests/unit_tests/extensions/test_adx_router.py`、`test_adx_control_files.py`。
 - 连接复用、推送、断线、预处理和渠道同步见 `tests/unit_tests/extensions/test_adx_router_network.py`、`test_agentos_router.py` 和 `tests/unit_tests/gateway/test_channel_sync.py`。
 - 分发与资源查询见 `tests/unit_tests/gateway/test_business_southbound_dispatch.py`、`extensions_v2/test_resource_queries.py`。
