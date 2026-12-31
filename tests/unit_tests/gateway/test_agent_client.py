@@ -120,10 +120,10 @@ class AgentClientHarness(WebSocketConnection):
         self._message_queues[request_id] = queue
 
     async def run_message_receiver_loop_for_test(self) -> None:
-        await self._message_receiver_loop()
+        await self._message_receiver_loop(self._connection_generation)
 
     async def stop_receiver_after_fatal_error_for_test(self, exc: BaseException) -> None:
-        await self._stop_receiver_after_fatal_error(exc)
+        await self._stop_receiver_after_fatal_error(exc, self._connection_generation)
 
     def get_disconnect_tasks_for_test(self) -> set[asyncio.Task]:
         return self._disconnect_tasks
