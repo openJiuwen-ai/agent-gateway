@@ -585,6 +585,23 @@ async def test_catalog_omits_mcp_when_no_whitelisted_args_checked(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("checked", [False, True])
+async def test_catalog_filters_plan_by_template_check(monkeypatch, fetchers, checked):
+    """模板勾选 plan 时目录返回 plan（allowed_args=[]），未勾选时整条过滤掉。"""
+    _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
+    fetchers.template.return_value = _template_row({"plan": []} if checked else {})
+    metadata = {"routing": {"bot_id": "bot-1"}}
+    out = await guard.filter_commands_for_enterprise(
+        {"commands": [{"name": "plan"}, {"name": "compact"}]}, metadata
+    )
+    if checked:
+        assert out == {"commands": [{"name": "plan", "allowed_args": []}]}
+    else:
+        assert out == {"commands": []}
+
+
+@pytest.mark.asyncio
 async def test_fallback_bot_template_requires_match_expr_scope(monkeypatch, fetchers):
     """客户端声明 bot_id 回退模板时，实例行 match_expr 不匹配则失败关闭。"""
     _set_edition(monkeypatch, True)
@@ -664,3 +681,171 @@ async def test_config_bot_fallback_without_identity_fails_closed(monkeypatch, fe
         )
         == {"compact": []}
     )
+
+
+# ── plan 模式执行门禁：chat.send / session.create 按自身 mode 判定 ──
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["chat.send", "session.create"])
+@pytest.mark.parametrize("checked", [False, True])
+async def test_enterprise_plan_mode_checked_controls_denial(
+    monkeypatch, fetchers, method, checked
+):
+    _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
+    fetchers.template.return_value = _template_row({"plan": []} if checked else {})
+    denial = await guard.enterprise_slash_command_denial(
+        method=method,
+        metadata={"routing": {"bot_id": "bot-1"}},
+        params={"mode": "agent.work.plan"},
+    )
+    if checked:
+        assert denial is None
+    else:
+        assert denial is not None
+        assert denial[1] == "FORBIDDEN"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "agent.plan",
+        "code.plan",
+        "agent.work.plan",
+        "agent.code.plan",
+        "team.plan",
+        "team.plan.normal",
+        "team.plan.code",
+        "team.work.plan",
+        "team.code.plan",
+        "ptc.work.plan",
+        "AGENT.WORK.PLAN",
+    ],
+)
+async def test_enterprise_plan_denies_all_plan_wire_modes(monkeypatch, fetchers, mode):
+    _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
+    fetchers.template.return_value = _template_row({})
+    denial = await guard.enterprise_slash_command_denial(
+        method="chat.send",
+        metadata={"routing": {"bot_id": "bot-1"}},
+        params={"mode": mode},
+    )
+    assert denial is not None
+    assert denial[1] == "FORBIDDEN"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["chat.send", "session.create"])
+@pytest.mark.parametrize("mode", ["agent.work.normal", "team.work.normal", "team.code.normal", "", None])
+async def test_enterprise_non_plan_mode_passes_without_config_read(
+    monkeypatch, fetchers, method, mode
+):
+    _set_edition(monkeypatch, True)
+    fetchers.instance.side_effect = AssertionError("non-plan must not read config")
+    fetchers.template.side_effect = AssertionError("non-plan must not read config")
+    denial = await guard.enterprise_slash_command_denial(
+        method=method,
+        metadata={"routing": {"bot_id": "bot-1"}},
+        params={"mode": mode},
+    )
+    assert denial is None
+
+
+@pytest.mark.asyncio
+async def test_enterprise_chat_send_without_plan_param_passes_without_config_read(
+    monkeypatch, fetchers
+):
+    _set_edition(monkeypatch, True)
+    fetchers.instance.side_effect = AssertionError("non-plan must not read config")
+    fetchers.template.side_effect = AssertionError("non-plan must not read config")
+    assert await guard.enterprise_slash_command_denial(
+        method="chat.send",
+        metadata={"routing": {"bot_id": "bot-1"}},
+    ) is None
+
+
+@pytest.mark.asyncio
+async def test_enterprise_plan_config_failure_denies(monkeypatch, fetchers):
+    _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
+    fetchers.template.side_effect = RuntimeError("db down")
+    denial = await guard.enterprise_slash_command_denial(
+        method="chat.send",
+        metadata={"routing": {"bot_id": "bot-1"}},
+        params={"mode": "agent.work.plan"},
+    )
+    assert denial is not None
+    assert denial[1] == "FORBIDDEN"
+
+
+@pytest.mark.asyncio
+async def test_personal_edition_plan_chat_send_passes_without_config(monkeypatch, fetchers):
+    _set_edition(monkeypatch, False)
+    fetchers.instance.side_effect = AssertionError("personal must not read config")
+    fetchers.template.side_effect = AssertionError("personal must not read config")
+    denial = await guard.enterprise_slash_command_denial(
+        method="chat.send",
+        metadata={"routing": {"bot_id": "bot-1"}},
+        params={"mode": "agent.work.plan"},
+    )
+    assert denial is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checked", [False, True])
+async def test_plan_catalog_and_gate_share_one_decision(monkeypatch, fetchers, checked):
+    _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
+    fetchers.template.return_value = _template_row({"plan": []} if checked else {})
+    metadata = {"routing": {"bot_id": "bot-1"}}
+    denial = await guard.enterprise_slash_command_denial(
+        method="chat.send",
+        metadata=metadata,
+        params={"mode": "team.work.plan"},
+    )
+    out = await guard.filter_commands_for_enterprise(
+        {"commands": [{"name": "plan"}]}, metadata
+    )
+    assert (denial is None) == bool(out["commands"])
+
+
+@pytest.mark.asyncio
+async def test_dispatch_denies_unchecked_plan_mode_chat_send(
+    monkeypatch, fetchers, dispatch_channel
+):
+    _patch_dispatch(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
+    fetchers.template.return_value = _template_row({})
+    message = SimpleNamespace(metadata={"routing": {"bot_id": "bot-1"}})
+    await _dispatch(
+        dispatch_channel,
+        "chat.send",
+        message,
+        {"mode": "agent.work.plan", "content": "hi"},
+    )
+    dispatch_channel.send_response.assert_awaited_once()
+    kwargs = dispatch_channel.send_response.await_args.kwargs
+    assert kwargs["ok"] is False
+    assert kwargs["code"] == "FORBIDDEN"
+    dispatch_channel._on_message_cb.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_dispatch_forwards_checked_plan_mode_chat_send(
+    monkeypatch, fetchers, dispatch_channel
+):
+    _patch_dispatch(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
+    fetchers.template.return_value = _template_row({"plan": []})
+    message = SimpleNamespace(metadata={"routing": {"bot_id": "bot-1"}})
+    await _dispatch(
+        dispatch_channel,
+        "chat.send",
+        message,
+        {"mode": "agent.work.plan", "content": "hi"},
+    )
+    dispatch_channel._on_message_cb.assert_awaited_once()
+    dispatch_channel.send_response.assert_not_awaited()
