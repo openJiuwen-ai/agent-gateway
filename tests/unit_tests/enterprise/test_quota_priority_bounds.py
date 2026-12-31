@@ -3,8 +3,7 @@
 """issue #200：配额策略 priority 必须落在 INT32 范围内，超大值应在 Schema 层 422 拦截，
 而不是落到 MySQL INT 列触发 1264 Out of range 后以 500 Internal Server Error 暴露。
 
-负数域保留给审批策略（Manager 审批通过下发 priority=-1，可多条并存），故下界取
-INT32_MIN 而非 0；本测试同时覆盖 Schema 边界、审批 -1 合法、以及 service 层
+管理员策略 priority 须 >= 0。本测试覆盖 Schema 边界，以及 service 层
 DataError 兜底不外泄原始 SQL/绑定参数。
 """
 
@@ -77,17 +76,17 @@ def test_workspace_priority_accepts_int32_max() -> None:
     assert req.priority == INT32_MAX
 
 
-def test_workspace_priority_accepts_int32_min() -> None:
-    req = PolicyUpsertRequest.model_validate(_workspace_body(priority=INT32_MIN))
-    assert req.priority == INT32_MIN
+def test_workspace_priority_rejects_negative() -> None:
+    with pytest.raises(ValidationError) as exc:
+        PolicyUpsertRequest.model_validate(_workspace_body(priority=-1))
+    assert "priority" in str(exc.value)
 
 
-def test_workspace_priority_accepts_approval_minus_one() -> None:
-    # 审批策略由 Manager 下发 priority=-1，Gateway 须接受（issue #200 检视意见）。
-    req = PolicyUpsertRequest.model_validate(
-        _workspace_body(priority=-1, source="approval", source_order_num="ORD-1")
-    )
-    assert req.priority == -1
+def test_workspace_priority_rejects_approval_source() -> None:
+    with pytest.raises(ValidationError):
+        PolicyUpsertRequest.model_validate(
+            _workspace_body(priority=0, source="approval", source_order_num="ORD-1")
+        )
 
 
 def test_team_priority_rejects_overflow() -> None:

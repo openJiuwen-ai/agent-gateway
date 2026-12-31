@@ -127,7 +127,7 @@ def test_every_surrogate_id_column_equals_the_shared_definition() -> None:
                 assert column == expected, table_name
                 matched += 1
 
-    assert matched == 37, "本轮收敛的 37 处自增整数主键列全部来自共享助手"
+    assert matched == 38, "当前 38 处自增整数主键列全部来自共享助手"
 
 
 def test_no_two_tables_share_an_id_column_instance() -> None:

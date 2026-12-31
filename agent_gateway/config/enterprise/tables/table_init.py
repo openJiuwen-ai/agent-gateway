@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from openjiuwen_runtime.foundation.db.handler import DBHandler
 from openjiuwen_runtime.foundation.db.table_def import TableDefinition
+from openjiuwen_runtime.foundation.log import get_logger
 
 from .a2a_models import (
     A2A_OUTBOUND_DISPATCH_TABLE_DEF,
@@ -110,8 +111,19 @@ ALL_TABLE_DEFINITIONS: tuple[TableDefinition, ...] = (
     *AG_UI_TABLE_DEFINITIONS,
 )
 
+logger = get_logger(__name__)
+
 
 async def init_all_tables(handler: DBHandler) -> None:
     """对已连接的 ``handler`` 依次 ``init_table``，幂等（表已存在则跳过创建逻辑）。"""
     for table_def in ALL_TABLE_DEFINITIONS:
         await handler.init_table(table_def)
+    from .quota_grant_migrate import migrate_approval_policies_to_grants
+
+    try:
+        await migrate_approval_policies_to_grants(handler)
+    except Exception:
+        logger.warning(
+            "workspace quota grant migration failed after table init; continuing",
+            exc_info=True,
+        )

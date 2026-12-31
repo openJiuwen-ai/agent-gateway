@@ -217,11 +217,79 @@ async def list_enabled_policies() -> list[dict[str, Any]]:
     if repo is None:
         return []
     try:
-        rows = await repo.list(filters={"enabled": True}, order_by="priority", limit=500)
+        rows = await _list_all_enabled(repo, order_by="priority")
     except Exception as exc:  # noqa: BLE001
         logger.warning("[workspace.quota] list policies failed: %s", exc)
         return []
     return [row for row in rows if isinstance(row, dict)]
+
+
+async def list_enabled_grants() -> list[dict[str, Any]]:
+    """读取本集群启用中的配额授权；个人版 / 未装配时返回空。"""
+    try:
+        from agent_gateway.config.enterprise.access import (
+            get_enterprise_record_repository,
+        )
+    except Exception:  # noqa: BLE001
+        return []
+    repo = get_enterprise_record_repository("workspace_quota_grant")
+    if repo is None:
+        return []
+    try:
+        rows = await _list_all_enabled(repo)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[workspace.quota] list grants failed: %s", exc)
+        return []
+    return [row for row in rows if isinstance(row, dict)]
+
+
+async def _list_all_enabled(repo: Any, *, order_by: str = "") -> list[Any]:
+    rows: list[Any] = []
+    offset = 0
+    page = 500
+    while True:
+        batch = await repo.list(
+            filters={"enabled": True},
+            order_by=order_by,
+            limit=page,
+            offset=offset,
+        )
+        rows.extend(batch)
+        if len(batch) < page:
+            return rows
+        offset += page
+
+
+def pick_grant(
+    grants: list[dict[str, Any]],
+    *,
+    user_id: str,
+    group_id: str,
+    bot_id: str,
+) -> dict[str, Any] | None:
+    """命中启用且三元组完全相同的授权。"""
+    uid = str(user_id or "")
+    gid = str(group_id or "")
+    bid = str(bot_id or "")
+    for row in grants:
+        if not bool(row.get("enabled", True)):
+            continue
+        if (
+            str(row.get("user_id") or "") == uid
+            and str(row.get("group_id") or "") == gid
+            and str(row.get("bot_id") or "") == bid
+        ):
+            return row
+    return None
+
+
+def _is_admin_policy(row: dict[str, Any]) -> bool:
+    source = str(row.get("source") or "").strip().lower()
+    if source == "approval":
+        return False
+    if str(row.get("source_order_num") or "").strip() and source != "manual":
+        return False
+    return True
 
 
 def pick_policy(
@@ -231,7 +299,7 @@ def pick_policy(
     group_id: str,
     bot_id: str,
 ) -> dict[str, Any] | None:
-    """命中 enabled 策略中 priority 最小的一条。"""
+    """命中 enabled 管理员策略中 priority 最小的一条。"""
     from agent_gateway.config.enterprise.expressions import matches
 
     identity = {
@@ -241,7 +309,7 @@ def pick_policy(
     }
     hits: list[tuple[int, dict[str, Any]]] = []
     for row in policies:
-        if not bool(row.get("enabled", True)):
+        if not bool(row.get("enabled", True)) or not _is_admin_policy(row):
             continue
         expr = row.get("match_expr")
         try:
@@ -315,7 +383,36 @@ async def resolve_quota_snapshot(
     group_id: str,
     bot_id: str,
 ) -> QuotaSnapshot:
+    grants = await list_enabled_grants()
+    grant = pick_grant(
+        grants,
+        user_id=user_id,
+        group_id=group_id,
+        bot_id=bot_id,
+    )
+    if grant is not None:
+        return compute_quota_status(
+            used_bytes,
+            coerce_policy_int(grant.get("limit_bytes"), 0),
+            soft_percent=coerce_policy_int(grant.get("soft_percent"), 80),
+            hard_percent=coerce_policy_int(grant.get("hard_percent"), 100),
+            source_policy_id=str(grant.get("grant_id") or ""),
+        )
     policies = await list_enabled_policies()
+    leftover = _pick_leftover_approval_policy(
+        policies,
+        user_id=user_id,
+        group_id=group_id,
+        bot_id=bot_id,
+    )
+    if leftover is not None:
+        return compute_quota_status(
+            used_bytes,
+            coerce_policy_int(leftover.get("limit_bytes"), 0),
+            soft_percent=coerce_policy_int(leftover.get("soft_percent"), 80),
+            hard_percent=coerce_policy_int(leftover.get("hard_percent"), 100),
+            source_policy_id=str(leftover.get("policy_id") or ""),
+        )
     policy = pick_policy(
         policies,
         user_id=user_id,
@@ -338,6 +435,36 @@ async def resolve_quota_snapshot(
         hard_percent=coerce_policy_int(policy.get("hard_percent"), 100),
         source_policy_id=str(policy.get("policy_id") or ""),
     )
+
+
+def _pick_leftover_approval_policy(
+    policies: list[dict[str, Any]],
+    *,
+    user_id: str,
+    group_id: str,
+    bot_id: str,
+) -> dict[str, Any] | None:
+    """Compatibility path for approval rows not yet moved into workspace_quota_grant."""
+    from agent_gateway.config.enterprise.expressions import matches
+
+    identity = {
+        "user_id": str(user_id or ""),
+        "group_id": str(group_id or ""),
+        "bot_id": str(bot_id or ""),
+    }
+    for row in policies:
+        if not bool(row.get("enabled", True)) or _is_admin_policy(row):
+            continue
+        try:
+            if matches(row.get("match_expr"), identity):
+                return row
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[workspace.quota] skip leftover approval policy_id=%s: %s",
+                row.get("policy_id"),
+                exc,
+            )
+    return None
 
 
 async def get_cached_usage(

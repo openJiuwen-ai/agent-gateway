@@ -10,9 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from agent_gateway.enterprise.team_quota_selection import INT32_MAX
 
-# 与 Manager 侧 INT32 边界对齐：priority 列为 MySQL INT（4 字节，[-2147483648, 2147483647]）。
-# 负数域保留给审批策略（Manager 审批通过下发 priority=-1，可多条并存，不参与 priority 唯一约束），
-# 故下界取 INT32_MIN 而非 0；超大值落库会触发 MySQL 1264 Out of range，
+# 与 Manager 侧 INT32 边界对齐：priority 列为 MySQL INT。
+# 管理员策略 priority 须 >= 0；超大值落库会触发 MySQL 1264 Out of range，
 # 需在 Schema 层提前拦截（issue #200）。
 # INT32_MAX 以 enterprise.team_quota_selection 为权威定义（团队配额三参数与 priority
 # 共用同一 INT 上界），本模块直接复用，不再各自维护一份常量。
@@ -31,7 +30,7 @@ class PolicyUpsertRequest(BaseModel):
     policy_name: str = Field(min_length=1, max_length=128)
     policy_desc: str | None = Field(default=None, max_length=512)
     match_expr: Any = None
-    priority: int = Field(ge=INT32_MIN, le=INT32_MAX)
+    priority: int = Field(ge=0, le=INT32_MAX)
     # -1=无限制；0=零配额；>0=正常限额
     limit_bytes: int = Field(ge=-1)
     soft_percent: int = Field(ge=0, le=100, default=80)
@@ -59,13 +58,43 @@ class PolicyUpsertRequest(BaseModel):
     @model_validator(mode="after")
     def _normalize_source(self) -> PolicyUpsertRequest:
         raw = (self.source or "").strip().lower() or "manual"
-        if raw not in {"manual", "approval"}:
-            raise ValueError("source must be manual or approval")
-        self.source = raw
-        order = (self.source_order_num or "").strip() or None
-        if self.source != "approval":
-            order = None
-        self.source_order_num = order
+        if raw != "manual":
+            raise ValueError("source must be manual")
+        self.source = "manual"
+        self.source_order_num = None
+        return self
+
+
+class GrantUpsertRequest(BaseModel):
+    """工作区配额授权按 grant_id 全量 upsert。不含 cluster_id。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    grant_id: str = Field(min_length=1, max_length=64)
+    user_id: str = Field(min_length=1, max_length=64)
+    group_id: str = Field(default="", max_length=64)
+    bot_id: str = Field(min_length=1, max_length=64)
+    limit_bytes: int = Field(ge=-1)
+    soft_percent: int = Field(ge=0, le=100, default=80)
+    hard_percent: int = Field(ge=0, le=100, default=100)
+    source_order_num: str = Field(min_length=1, max_length=64)
+    enabled: bool
+
+    @model_validator(mode="after")
+    def _percents(self) -> GrantUpsertRequest:
+        if self.hard_percent <= self.soft_percent:
+            raise ValueError("hard_percent must be greater than soft_percent")
+        return self
+
+    @model_validator(mode="after")
+    def _normalize_ids(self) -> GrantUpsertRequest:
+        self.grant_id = self.grant_id.strip()
+        self.user_id = self.user_id.strip()
+        self.group_id = (self.group_id or "").strip()
+        self.bot_id = self.bot_id.strip()
+        self.source_order_num = self.source_order_num.strip()
+        if not self.grant_id or not self.user_id or not self.bot_id or not self.source_order_num:
+            raise ValueError("grant_id, user_id, bot_id and source_order_num are required")
         return self
 
 
