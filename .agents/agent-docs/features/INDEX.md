@@ -116,6 +116,7 @@ generated: true
 | [F_20261229_2131_web-proxy-pump-drain](F_20261229_2131_web-proxy-pump-drain.md) | F | Web 代理隧道统一回收双向转发任务 | mingo007 | 无独立 D：局部修复既有任务生命周期，不改变握手、协议或吊销规则。 |
 | [F_20261230_1343_persistent-output-fixtures](F_20261230_1343_persistent-output-fixtures.md) | F | 分离会话附件内容校验和目录重定向测试 | mingo007 | 无独立 D：单个测试文件内隔离夹具和平台依赖，无生产改动。 |
 | [F_20261230_1352_persistent-output-io](F_20261230_1352_persistent-output-io.md) | F | 将持久投递内置附件校验移出事件循环 | mingo007 | [D-20261230-1346-persistent-output-io](../designs/active/D-20261230-1346-persistent-output-io/design.md) |
+| [F_20261231_0139_welink-checkpoint-publish](F_20261231_0139_welink-checkpoint-publish.md) | F | WeLink 统一 JSON 检查点发布与缓存确认 | mingo007 | [D-20261231-0133-welink-checkpoint-publish](../designs/active/D-20261231-0133-welink-checkpoint-publish/design.md) |
 
 <a id="module-channel_manager-im_platforms"></a>
 

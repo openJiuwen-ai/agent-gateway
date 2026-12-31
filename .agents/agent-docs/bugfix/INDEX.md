@@ -97,6 +97,7 @@ generated: true
 | [B_20261229_2131_web-proxy-pump-drain](channel_manager/B_20261229_2131_web-proxy-pump-drain.md) | B | Web 代理隧道取消时转发任务仍占用连接 | mingo007 | 无独立 D：修复单个隧道的退出路径，落实已有双向转发终止约定。 |
 | [B_20261230_1343_persistent-output-fixtures](channel_manager/B_20261230_1343_persistent-output-fixtures.md) | B | 会话附件测试因目录符号链接权限而中断 | mingo007 | 无独立 D：只修正本地文件测试的前置条件，不改变附件投递契约。 |
 | [B_20261230_1352_persistent-output-io](channel_manager/B_20261230_1352_persistent-output-io.md) | B | 后台投递任务同步校验文件阻塞同一事件循环 | mingo007 | [D-20261230-1346-persistent-output-io](../designs/active/D-20261230-1346-persistent-output-io/design.md) |
+| [B_20261231_0139_welink-checkpoint-publish](channel_manager/B_20261231_0139_welink-checkpoint-publish.md) | B | Windows 拒绝替换 WeLink 文件后内存游标领先磁盘 | mingo007 | [D-20261231-0133-welink-checkpoint-publish](../designs/active/D-20261231-0133-welink-checkpoint-publish/design.md) |
 
 <a id="module-channel_manager-im_platforms-dingtalk"></a>
 
