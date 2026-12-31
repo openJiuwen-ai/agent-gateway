@@ -89,11 +89,13 @@ class WorkspaceQuotaPolicyService:
         priority = int(req.priority)
         repo = require_enterprise_repository(_TABLE)
         existing = await repo.get(policy_id=pid)
+        if priority < 0:
+            raise ValueError("priority must be >= 0")
         if enabled:
             await self._assert_unique(repo, expr, priority, exclude_policy_id=pid)
         now = utc_now()
-        source = req.source
-        source_order_num = req.source_order_num
+        source = "manual"
+        source_order_num = None
         try:
             if existing is None:
                 await repo.create(
@@ -171,8 +173,7 @@ class WorkspaceQuotaPolicyService:
             pid = str(row.get("policy_id") or "")
             if pid == exclude_policy_id:
                 continue
-            # 与 Manager 对齐：负数域（审批 -1）可多条并存；非负 priority 仍唯一
-            if int(priority) >= 0 and int(row.get("priority") or 0) == int(priority):
+            if int(row.get("priority") or 0) == int(priority):
                 raise ValueError("priority already used by an enabled policy")
             if _match_key(row.get("match_expr")) == key:
                 raise ValueError("match_expr already used by an enabled policy")

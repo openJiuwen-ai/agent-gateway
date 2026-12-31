@@ -3,12 +3,14 @@
 
 from .team_quota import TeamQuotaPolicyService
 from .team_swarmflow import TeamSwarmflowPolicyService
+from .workspace_quota_grant import WorkspaceQuotaGrantService
 from .workspace_quota_policy import WorkspaceQuotaPolicyService
 from .workspace_quota_usage import WorkspaceQuotaUsageService
 
 __all__ = (
     "TeamQuotaPolicyService",
     "TeamSwarmflowPolicyService",
+    "WorkspaceQuotaGrantService",
     "WorkspaceQuotaPolicyService",
     "WorkspaceQuotaUsageService",
 )

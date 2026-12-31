@@ -16,11 +16,13 @@ from agent_gateway.southbound.client import broadcast_agent_request
 from ..core.quota import (
     TeamQuotaPolicyService,
     TeamSwarmflowPolicyService,
+    WorkspaceQuotaGrantService,
     WorkspaceQuotaPolicyService,
     WorkspaceQuotaUsageService,
 )
 from ..schemas.common_schemas import ResponseModel
 from ..schemas.quota_schemas import (
+    GrantUpsertRequest,
     PolicyUpsertRequest,
     TeamQuotaPolicyUpsertRequest,
     TeamQuotaUserStopRequest,
@@ -310,6 +312,39 @@ async def delete_workspace_quota_policy(
 ):
     try:
         await WorkspaceQuotaPolicyService().delete(policy_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await notify_workspace_quota_policy_refresh(request, background_retries=True)
+    return ResponseModel(code=200, message="success", data=sync_write_data(sync, None))
+
+
+GrantSyncBody = make_sync_body("GrantSyncBody", GrantUpsertRequest)
+
+
+@quota_router.put("/workspace-quota/grants", response_model=ResponseModel)
+async def upsert_workspace_quota_grant(
+    request: Request,
+    sync: Annotated[SyncContext, Depends(verify_sync(GrantSyncBody))],
+):
+    """工作区配额授权投影。管理面不直接调用。"""
+    try:
+        await WorkspaceQuotaGrantService().upsert(sync.business)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await notify_workspace_quota_policy_refresh(request, background_retries=True)
+    return ResponseModel(code=200, message="success", data=sync_write_data(sync, None))
+
+
+@quota_router.delete(
+    "/workspace-quota/grants/{grant_id}", response_model=ResponseModel
+)
+async def delete_workspace_quota_grant(
+    grant_id: str,
+    request: Request,
+    sync: VerifySyncEnvelopeOnly,
+):
+    try:
+        await WorkspaceQuotaGrantService().delete(grant_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     await notify_workspace_quota_policy_refresh(request, background_retries=True)

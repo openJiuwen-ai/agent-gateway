@@ -37,6 +37,30 @@ WORKSPACE_QUOTA_POLICY_TABLE_DEF = TableDefinition(
     ],
 )
 
+WORKSPACE_QUOTA_GRANT_TABLE_DEF = TableDefinition(
+    table_name="workspace_quota_grant",
+    columns=with_reserve_columns([
+        id_column(),
+        ColumnDefinition("grant_id", "string", length=64, nullable=False),
+        ColumnDefinition("user_id", "string", length=64, nullable=False),
+        ColumnDefinition("group_id", "string", length=64, nullable=False, default=""),
+        ColumnDefinition("bot_id", "string", length=64, nullable=False),
+        ColumnDefinition("limit_bytes", "bigint", nullable=False),
+        ColumnDefinition("soft_percent", "integer", nullable=False, default=80),
+        ColumnDefinition("hard_percent", "integer", nullable=False, default=100),
+        ColumnDefinition("source_order_num", "string", length=64, nullable=False),
+        ColumnDefinition("enabled", "boolean", nullable=False, default=True),
+        ColumnDefinition("created_at", "datetime", nullable=False),
+        ColumnDefinition("created_by", "string", length=64, nullable=True),
+        ColumnDefinition("updated_at", "datetime", nullable=False),
+        ColumnDefinition("updated_by", "string", length=64, nullable=True),
+    ]),
+    indexes=[
+        IndexDefinition(["grant_id"], unique=True),
+        IndexDefinition(["user_id", "group_id", "bot_id"], unique=True),
+    ],
+)
+
 WORKSPACE_QUOTA_USAGE_TABLE_DEF = TableDefinition(
     table_name="workspace_quota_usage",
     columns=with_reserve_columns([
@@ -61,5 +85,6 @@ WORKSPACE_QUOTA_USAGE_TABLE_DEF = TableDefinition(
 
 QUOTA_TABLE_DEFINITIONS = (
     WORKSPACE_QUOTA_POLICY_TABLE_DEF,
+    WORKSPACE_QUOTA_GRANT_TABLE_DEF,
     WORKSPACE_QUOTA_USAGE_TABLE_DEF,
 )

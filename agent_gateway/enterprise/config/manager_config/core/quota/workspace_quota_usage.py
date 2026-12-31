@@ -12,7 +12,9 @@ from agent_gateway.enterprise.capabilities.workspace.quota import (
     FALLBACK_POLICY_ID,
     compute_quota_status,
     fallback_limit_bytes,
+    list_enabled_grants,
     list_enabled_policies,
+    pick_grant,
     pick_policy,
 )
 
@@ -80,31 +82,56 @@ class WorkspaceQuotaUsageService:
             filters["bot_id"] = bid
 
         rows = await self._top_usage(filters or None, page_size)
+        grants = await list_enabled_grants()
         policies = await list_enabled_policies()
         items: list[dict[str, Any]] = []
         for row in rows:
-            policy = pick_policy(
-                policies,
+            grant = pick_grant(
+                grants,
                 user_id=row.user_id,
                 group_id=row.group_id,
                 bot_id=row.bot_id,
             )
-            if policy is None:
+            if grant is not None:
                 snap = compute_quota_status(
                     row.used_bytes,
-                    fallback_limit_bytes(),
-                    soft_percent=80,
-                    hard_percent=100,
-                    source_policy_id=FALLBACK_POLICY_ID,
+                    _as_int(grant.get("limit_bytes"), 0),
+                    soft_percent=_as_int(grant.get("soft_percent"), 80),
+                    hard_percent=_as_int(grant.get("hard_percent"), 100),
+                    source_policy_id=_as_str(grant.get("grant_id")),
                 )
             else:
-                snap = compute_quota_status(
-                    row.used_bytes,
-                    _as_int(policy.get("limit_bytes"), 0),
-                    soft_percent=_as_int(policy.get("soft_percent"), 80),
-                    hard_percent=_as_int(policy.get("hard_percent"), 100),
-                    source_policy_id=_as_str(policy.get("policy_id")),
+                from agent_gateway.enterprise.capabilities.workspace.quota import (
+                    _pick_leftover_approval_policy,
                 )
+
+                policy = _pick_leftover_approval_policy(
+                    policies,
+                    user_id=row.user_id,
+                    group_id=row.group_id,
+                    bot_id=row.bot_id,
+                ) or pick_policy(
+                    policies,
+                    user_id=row.user_id,
+                    group_id=row.group_id,
+                    bot_id=row.bot_id,
+                )
+                if policy is None:
+                    snap = compute_quota_status(
+                        row.used_bytes,
+                        fallback_limit_bytes(),
+                        soft_percent=80,
+                        hard_percent=100,
+                        source_policy_id=FALLBACK_POLICY_ID,
+                    )
+                else:
+                    snap = compute_quota_status(
+                        row.used_bytes,
+                        _as_int(policy.get("limit_bytes"), 0),
+                        soft_percent=_as_int(policy.get("soft_percent"), 80),
+                        hard_percent=_as_int(policy.get("hard_percent"), 100),
+                        source_policy_id=_as_str(policy.get("policy_id")),
+                    )
             items.append(
                 {
                     "user_id": row.user_id,

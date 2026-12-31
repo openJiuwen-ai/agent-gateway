@@ -49,6 +49,7 @@ ENTERPRISE_RECORD_SPECS: dict[str, EnterpriseRecordSpec] = {
     "instance_agent_resource": EnterpriseRecordSpec(key_fields=("resource_id",)),
     "log_masking_rule": EnterpriseRecordSpec(key_fields=("rule_id",)),
     "workspace_quota_policy": EnterpriseRecordSpec(key_fields=("policy_id",)),
+    "workspace_quota_grant": EnterpriseRecordSpec(key_fields=("grant_id",)),
     "workspace_quota_usage": EnterpriseRecordSpec(
         key_fields=("user_id", "group_id", "bot_id"),
     ),

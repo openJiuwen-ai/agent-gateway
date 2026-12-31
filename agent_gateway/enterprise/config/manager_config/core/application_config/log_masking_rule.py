@@ -117,20 +117,17 @@ def _normalized_rule_row(request: LogMaskingRuleCreateRequest) -> dict[str, Any]
 async def _upsert_log_masking_rule_once(
     repo: EnterpriseRecordRepository,
     request: LogMaskingRuleCreateRequest,
-    *,
-    check_priority: bool = True,
 ) -> dict[str, Any]:
     row_data = _normalized_rule_row(request)
     rule_id = str(row_data["rule_id"])
 
     existing = await repo.get(rule_id=rule_id)
-    if check_priority:
-        await _assert_unique_enabled_priority(
-            repo,
-            priority=int(row_data["priority"]),
-            enabled=bool(row_data["enabled"]),
-            exclude_rule_id=rule_id if existing is not None else None,
-        )
+    await _assert_unique_enabled_priority(
+        repo,
+        priority=int(row_data["priority"]),
+        enabled=bool(row_data["enabled"]),
+        exclude_rule_id=rule_id if existing is not None else None,
+    )
     if existing is None:
         record = await repo.create(row_data)
         return _rule_row_to_dict(record)
@@ -240,6 +237,47 @@ async def _delete_log_masking_rule_record(
     return await repo.delete(rule_id=rid)
 
 
+async def _log_masking_db_handler() -> Any:
+    from agent_gateway.enterprise.db.database import Database
+
+    return await Database.current().ensure_ready(log_prefix="log_masking_rule")
+
+
+def _encode_log_masking_rule_inserts(
+    handler: Any,
+    rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    from agent_gateway.storage.backends.db.bool_codec import (
+        normalize_boolean_columns_for_write,
+    )
+    from agent_gateway.storage.backends.db.datetime_codec import (
+        normalize_datetime_columns_for_write,
+    )
+
+    encoded: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        item["revision"] = 1
+        item = normalize_datetime_columns_for_write(handler, _TABLE, item)
+        item = normalize_boolean_columns_for_write(handler, _TABLE, item)
+        encoded.append(item)
+    return encoded
+
+
+async def _replace_all_log_masking_rule_rows(rows: list[dict[str, Any]]) -> None:
+    """同一事务内清空 ``log_masking_rule`` 并按 payload 批量插入。"""
+    from sqlalchemy import delete, insert
+
+    handler = await _log_masking_db_handler()
+    table = handler.get_table(_TABLE)
+    engine = handler.get_engine()
+    encoded = _encode_log_masking_rule_inserts(handler, rows)
+    async with engine.begin() as conn:
+        await conn.execute(delete(table))
+        if encoded:
+            await conn.execute(insert(table), encoded)
+
+
 class LogMaskingRuleService:
 
     async def create(
@@ -261,14 +299,13 @@ class LogMaskingRuleService:
         return result
 
     async def replace(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """PUT 全量替换：先校验并规范化全部规则，再 upsert 目标集并删除多余规则。"""
+        """PUT 全量替换：先校验并规范化全部规则，再在同一事务内删表并批量插入。"""
         if not isinstance(payload, dict):
             raise ValueError("log_masking_rule.replace requires payload object")
         req = LogMaskingRuleReplaceRequest.model_validate(payload)
         seen_ids: set[str] = set()
         seen_priorities: set[int] = set()
-        parsed: list[LogMaskingRuleCreateRequest] = []
-        wanted: set[str] = set()
+        rows: list[dict[str, Any]] = []
         for item in req.rules:
             row = _normalized_rule_row(item)
             rule_id = str(row["rule_id"])
@@ -282,20 +319,11 @@ class LogMaskingRuleService:
                         "priority already used by an enabled rule in this cluster"
                     )
                 seen_priorities.add(priority)
-            parsed.append(item)
-            wanted.add(rule_id)
+            rows.append(row)
 
-        repo = require_enterprise_repository(_TABLE)
-        existing = await repo.list(limit=_LIST_ALL_CAP)
-        # 全量替换期间库内仍保留旧规则，priority 以目标集为准，避免中间态误判冲突。
-        for item in parsed:
-            await _upsert_log_masking_rule_once(repo, item, check_priority=False)
-        for row in existing:
-            rid = str(row.get("rule_id") or "").strip()
-            if rid and rid not in wanted:
-                await _delete_log_masking_rule_record(repo, rid)
+        await _replace_all_log_masking_rule_rows(rows)
         await LogMaskingEngine.reload_log_masking_rule(db_authoritative=True)
-        result = {"synced": len(parsed)}
+        result = {"synced": len(rows)}
         logger.info(
             "[ManagerConfigReceiver] log_masking_rule replace synced=%s",
             result["synced"],

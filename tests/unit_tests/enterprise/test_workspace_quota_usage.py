@@ -14,6 +14,7 @@ def _install(monkeypatch, rows, policies=()):
     repo = Mock()
     repo.list = AsyncMock(side_effect=lambda *, filters, offset, limit: rows[offset:offset + limit])
     monkeypatch.setattr(usage, "require_enterprise_repository", lambda table: repo)
+    monkeypatch.setattr(usage, "list_enabled_grants", AsyncMock(return_value=[]))
     monkeypatch.setattr(usage, "list_enabled_policies", AsyncMock(return_value=list(policies)))
     monkeypatch.setattr(usage, "pick_policy", Mock(wraps=usage.pick_policy))
     return repo
