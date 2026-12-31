@@ -392,6 +392,145 @@ async def test_claimed_route_rejects_whitelist_and_robot_identity_mismatch():
     callback.assert_not_awaited()
 
 
+def _start_stream(monkeypatch, channel, start):
+    http = channel._http
+    monkeypatch.setattr(dingtalk_connect, "httpx", SimpleNamespace(AsyncClient=lambda: http))
+    monkeypatch.setattr(dingtalk_connect, "DINGTALK_AVAILABLE", True)
+    client = SimpleNamespace(start=start, websocket=None)
+    monkeypatch.setattr(channel, "_initialize_stream_client", lambda: setattr(channel, "_client", client))
+    return asyncio.create_task(channel.start())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["cancel_start", "direct_stop", "overlap"])
+async def test_stream_shutdown_interrupts_sdk_reconnect_backoff(monkeypatch, mode):
+    channel = _channel()
+    ready = asyncio.Event()
+    backoff = asyncio.Event()
+    release = asyncio.Event()
+    events = []
+
+    async def start():
+        ready.set()
+        try:
+            try:
+                await release.wait()
+            finally:
+                await asyncio.sleep(0)  # The WebSocket context exits before the SDK catches cancellation.
+        except asyncio.CancelledError:
+            backoff.set()
+            await release.wait()  # The SDK retries network errors, including cancellation.
+            events.append("reconnect")
+        finally:
+            events.append("exit")
+
+    channel._http.aclose.side_effect = lambda: events.append("close")
+    running = _start_stream(monkeypatch, channel, start)
+    tasks = {running}
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=1)
+        if mode != "direct_stop":
+            running.cancel()
+        if mode != "cancel_start":
+            tasks.add(asyncio.create_task(channel.stop()))
+        await asyncio.wait_for(backoff.wait(), timeout=1)
+        _, pending = await asyncio.wait(tasks, timeout=1)
+        assert not pending
+        await asyncio.gather(*tasks)
+        await channel.stop()
+        assert events == ["exit", "close"]
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await channel.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [False, True])
+async def test_stream_shutdown_drains_after_stop_cancellation(monkeypatch, failure):
+    channel = _channel()
+    http = channel._http
+    client = channel._client = SimpleNamespace(websocket=AsyncMock(), stop=AsyncMock())
+    entered, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    logger = MagicMock()
+    monkeypatch.setattr(dingtalk_connect, "logger", logger)
+
+    async def supervise():
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            draining.set()
+            await release.wait()
+            if failure:
+                raise OSError("private detail")
+
+    stream = channel._stream_task = asyncio.create_task(supervise())
+    await asyncio.wait_for(entered.wait(), 2)
+    stopping = asyncio.create_task(channel.stop())
+    try:
+        await asyncio.wait_for(draining.wait(), 2)
+        for _ in range(2):
+            stopping.cancel()
+            await asyncio.sleep(0)
+            assert not stopping.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(stopping, 2)
+        assert stream.done() and channel._stream_task is None
+        client.websocket.close.assert_awaited_once()
+        client.stop.assert_awaited_once()
+        http.aclose.assert_awaited_once()
+        if failure:
+            assert logger.warning.call_args.args[-1] == "OSError"
+            assert "private detail" not in str(logger.warning.call_args_list)
+    finally:
+        release.set()
+        await asyncio.gather(stopping, stream, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_stream_shutdown_still_closes_http_if_sdk_ignores_cancellation(monkeypatch):
+    monkeypatch.setattr(dingtalk_connect, "_STOP_CANCEL_TIMEOUT_SECONDS", 0.05)
+    logger = MagicMock()
+    monkeypatch.setattr(dingtalk_connect, "logger", logger)
+    loop_errors = []
+    monkeypatch.setattr(asyncio.get_running_loop(), "call_exception_handler", loop_errors.append)
+    channel = _channel()
+    http = channel._http
+    ready = asyncio.Event()
+    release = asyncio.Event()
+    exited = asyncio.Event()
+
+    async def start():
+        ready.set()
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                continue
+        exited.set()
+        raise RuntimeError("late SDK error")
+
+    running = _start_stream(monkeypatch, channel, start)
+    await asyncio.wait_for(ready.wait(), timeout=1)
+    stopping = asyncio.create_task(channel.stop())
+    try:
+        _, pending = await asyncio.wait({running, stopping}, timeout=1)
+        assert not pending
+        await asyncio.gather(running, stopping)
+        http.aclose.assert_awaited_once()
+        assert not exited.is_set()
+    finally:
+        release.set()
+        await asyncio.wait_for(exited.wait(), timeout=1)
+        await asyncio.sleep(0)  # Let the SDK task's completion callbacks run.
+        await asyncio.gather(running, stopping, return_exceptions=True)
+    assert not loop_errors
+    assert logger.warning.call_args.args[-1] == "RuntimeError"
+    assert "late SDK error" not in str(logger.warning.call_args_list)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("persistent", [False, True], ids=["ordinary", "persistent"])
 async def test_stop_drains_owned_background_tasks_before_closing_http(persistent):

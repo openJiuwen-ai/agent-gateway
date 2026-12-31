@@ -161,6 +161,12 @@ without starting new host work. Group events already sent to the host retain
 their original acknowledgement rules. Ordinary message deduplication survives
 transport reconnects but does not span SDK registrations.
 
+The DingTalk channel handles startup task cancellation and direct `stop()` through
+the same stream supervisor. The SDK may treat cancellation during receive as a
+network failure, so the supervisor retries cancellation within a five-second
+budget to interrupt reconnect backoff. On timeout, cleanup continues with a
+warning. This neither guarantees SDK termination nor bounds total shutdown time.
+
 The single-process host creates one `application/single.py::AgentPrewarmSync` per run.
 Initial configuration, channel changes and local configuration reloads share a debounce
 task. A separate task syncs every 60 seconds. Before sending, the synchronizer checks

@@ -78,6 +78,7 @@ generated: true
 |---|---|---|---|---|
 | [S_04_dingtalk-upload-io](channel_manager/S_04_dingtalk-upload-io.md) | S | 钉钉上传文件准备规约 | mingo007 | — |
 | [S_05_dingtalk-callback-retirement](channel_manager/S_05_dingtalk-callback-retirement.md) | S | 钉钉 SDK 回调准入与停机规约 | mingo007 | — |
+| [S_06_dingtalk-stream-cancel](channel_manager/S_06_dingtalk-stream-cancel.md) | S | 钉钉 Stream 任务取消规约 | mingo007 | — |
 
 <a id="module-channel_manager-im_platforms-feishu"></a>
 
