@@ -220,6 +220,7 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261218-1209-ag-ui-shared-thread-store](active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | in-development | Yukuan Jia | storage | 2026-12-22 |
+| [D-20261230-1048-user-plane-gate-close](active/D-20261230-1048-user-plane-gate-close/design.md) | 企业用户面门禁停机时的连接回收设计方案 | in-development | mingo007 | enterprise | 2026-12-30 |
 
 <a id="module-extensions"></a>
 

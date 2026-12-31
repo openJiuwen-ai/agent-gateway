@@ -415,6 +415,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261225_1631_southbound-readability](F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
+| [F_20261230_1051_user-plane-gate-close](F_20261230_1051_user-plane-gate-close.md) | F | 企业用户面门禁等两项连接收尾后再传递取消和错误 | mingo007 | [D-20261230-1048-user-plane-gate-close](../designs/active/D-20261230-1048-user-plane-gate-close/design.md) |
 
 <a id="module-extensions"></a>
 
