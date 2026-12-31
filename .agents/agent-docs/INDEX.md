@@ -240,9 +240,13 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [D-20261230-1640-wecom-upload-preparation](designs/active/D-20261230-1640-wecom-upload-preparation/design.md) | D | 企微出站文件准备与连接归属设计方案 | mingo007 | — |
 | [F_20261222_1635_wecom-media-download](features/F_20261222_1635_wecom-media-download.md) | F | 企业微信按媒体类型处理附件下载 | mingo007 | 无独立 D：仅调整企微内部的媒体下载流程，按文件服务约定传递媒体类型，保留现有落盘目录。 |
 | [F_20261225_1306_wecom-ack-task-ownership](features/F_20261225_1306_wecom-ack-task-ownership.md) | F | WeCom 数字分身回执任务所有权 | mingo007 | 无独立 D：单渠道内的生命周期归属修复，沿用既有回执语义，不涉及跨模块契约或方案选择，因此无需独立设计。 |
+| [F_20261230_1646_wecom-upload-preparation](features/F_20261230_1646_wecom-upload-preparation.md) | F | 企微出站文件准备与连接归属 | mingo007 | [D-20261230-1640-wecom-upload-preparation](designs/active/D-20261230-1640-wecom-upload-preparation/design.md) |
+| [B_20261230_1646_wecom-upload-preparation](bugfix/channel_manager/B_20261230_1646_wecom-upload-preparation.md) | B | 企微文件整读占用事件循环且旧批次可跨客户端发送 | mingo007 | [D-20261230-1640-wecom-upload-preparation](designs/active/D-20261230-1640-wecom-upload-preparation/design.md) |
 | [S_01_wecom-ack-lifecycle](specs/channel_manager/S_01_wecom-ack-lifecycle.md) | S | WeCom 数字分身回执生命周期规约 | mingo007 | — |
+| [S_11_wecom-upload-preparation](specs/channel_manager/S_11_wecom-upload-preparation.md) | S | 企微出站文件准备与连接归属规约 | mingo007 | — |
 
 <a id="module-channel_manager-im_platforms-welink"></a>
 

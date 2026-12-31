@@ -1611,12 +1611,22 @@ class WecomChannel(BaseChannel):
 
     async def _send_file_message(self, msg: Message) -> None:
         """发送文件消息"""
-        if not self._file_service or not self.config.send_file_allowed:
+        service = self._file_service
+        client = self._ws_client
+        if not service or not self.config.send_file_allowed:
             logger.warning("WecomChannel 文件发送功能未启用")
             return
 
-        if not self._ws_client or not getattr(self._ws_client, "is_connected", False):
-            logger.warning("WecomChannel 未连接，跳过文件发送")
+        def can_upload() -> bool:
+            return (
+                not self._stopping
+                and self.config.send_file_allowed
+                and self._file_service is service
+                and self._ws_client is client
+                and getattr(client, "is_connected", False)
+            )
+
+        if not can_upload():
             return
 
         payload = msg.payload if isinstance(msg.payload, dict) else {}
@@ -1636,49 +1646,46 @@ class WecomChannel(BaseChannel):
 
         # 获取当前 request_id 用于去重
         request_id = getattr(msg, "id", "") or ""
-        if request_id not in self._sent_file_paths_by_req:
-            self._sent_file_paths_by_req[request_id] = set()
+        sent_paths = self._sent_file_paths_by_req.setdefault(request_id, set())
+        # 在首次等待前清理，避免读取被取消时跳过容量限制。
+        if len(self._sent_file_paths_by_req) > 100:
+            for key in list(self._sent_file_paths_by_req)[:50]:
+                del self._sent_file_paths_by_req[key]
 
         for file_info in files:
-            file_path = file_info if isinstance(file_info, str) else file_info.get("path", "")
-            if not file_path or not os.path.isfile(file_path):
-                logger.warning(f"WecomChannel 文件发送: 文件不存在 {file_path}")
+            if not can_upload():
+                break
+            if not isinstance(file_info, (str, dict)):
                 continue
-
-            # 检查是否已发送
-            if file_path in self._sent_file_paths_by_req[request_id]:
+            file_path = file_info if isinstance(file_info, str) else file_info.get("path", "")
+            if not isinstance(file_path, (str, bytes, os.PathLike)) or not file_path or file_path in sent_paths:
                 continue
 
             # 确定媒体类型
-            media_type = self._file_service.get_media_type_for_file(file_path)
+            media_type = service.get_media_type_for_file(file_path)
 
             try:
                 # 上传文件
-                media_id = await self._file_service.upload_file(file_path, media_type)
+                media_id = await service.upload_file(file_path, media_type, can_upload=can_upload)
+                if not can_upload():
+                    break
                 if not media_id:
                     logger.error(f"WecomChannel 文件上传失败: {file_path}")
                     continue
 
                 # 发送媒体消息
-                await self._ws_client.send_media_message(
+                await client.send_media_message(
                     chatid=chatid,
                     media_type=media_type,
                     media_id=media_id,
                 )
 
                 # 记录已发送
-                self._sent_file_paths_by_req[request_id].add(file_path)
+                sent_paths.add(file_path)
                 logger.info(f"WecomChannel 文件发送成功: {file_path} -> {chatid}")
 
             except Exception as e:
                 logger.error(f"WecomChannel 文件发送失败: {file_path}, error: {e}")
-
-        # 清理过期的去重记录
-        if len(self._sent_file_paths_by_req) > 100:
-            # 删除最早的 50 个
-            keys_to_remove = list(self._sent_file_paths_by_req.keys())[:50]
-            for key in keys_to_remove:
-                del self._sent_file_paths_by_req[key]
 
     def get_metadata(self) -> ChannelMetadata:
         return ChannelMetadata(

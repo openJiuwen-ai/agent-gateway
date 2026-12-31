@@ -20,6 +20,7 @@ generated: true
 | [channel_manager/im_platforms/dingtalk](#module-channel_manager-im_platforms-dingtalk) |
 | [channel_manager/im_platforms/feishu](#module-channel_manager-im_platforms-feishu) |
 | [channel_manager/im_platforms/wechat](#module-channel_manager-im_platforms-wechat) |
+| [channel_manager/im_platforms/wecom](#module-channel_manager-im_platforms-wecom) |
 | [channel_manager/im_platforms/welink](#module-channel_manager-im_platforms-welink) |
 | [channel_manager/im_platforms/xiaoyi](#module-channel_manager-im_platforms-xiaoyi) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
@@ -125,6 +126,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261203_0953_execution-completion-marker](message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
+
+<a id="module-channel_manager-im_platforms-wecom"></a>
+
+## channel_manager/im_platforms/wecom
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261230_1646_wecom-upload-preparation](channel_manager/B_20261230_1646_wecom-upload-preparation.md) | B | 企微文件整读占用事件循环且旧批次可跨客户端发送 | mingo007 | [D-20261230-1640-wecom-upload-preparation](../designs/active/D-20261230-1640-wecom-upload-preparation/design.md) |
 
 <a id="module-channel_manager-im_platforms-welink"></a>
 
