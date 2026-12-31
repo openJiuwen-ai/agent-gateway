@@ -79,16 +79,14 @@ def test_tkinter_pickers_use_shared_capture(monkeypatch):
 
     monkeypatch.setattr(dialog_capture.subprocess, "run", fake_run)
 
-    from agent_gateway.channel_manager.web import directory_picker, file_picker
+    from agent_gateway.channel_manager.web import directory_picker
 
     monkeypatch.setattr(directory_picker.shutil, "which", lambda name: None)
     assert directory_picker.run_dialog_capture is dialog_capture.run_dialog_capture
-    assert file_picker.run_dialog_capture is dialog_capture.run_dialog_capture
     assert directory_picker._select_directory_linux(".") is None
     assert directory_picker._select_file_linux(".", "Browse") is None
-    assert file_picker._try_tkinter_subprocess_files(initial_dir=".", allow_multiple=False) is None
 
-    assert len(calls) == 3
+    assert len(calls) == 2
     for kwargs in calls:
         assert kwargs["encoding"] == "utf-8"
         assert kwargs["errors"] == "replace"

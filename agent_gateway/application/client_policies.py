@@ -74,6 +74,7 @@ def select_container_file_backend(
 @dataclass(frozen=True)
 class WebHandlerPolicies:
     gateway_owns_config: bool
+    # 交互历史意图：目录/附件选择器经 E2A 转发时由 Gateway 写入 interactive。
     native_file_picker: bool
     personal_cron_browser: bool
     inherit_cron_project: bool

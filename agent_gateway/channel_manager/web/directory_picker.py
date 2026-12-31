@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""浏览器 / Web 通道使用的本机目录与 CLI 单文件选择器（非 pywebview）。
+"""本机目录与 CLI 单文件选择器（非 pywebview）。
 
 策略：
 - Windows：目录和单文件均由调用方启动独立 Tk 子进程；目录由 Worker 调用，
@@ -137,7 +137,7 @@ def _select_file_windows_tk(
     deadline: DialogDeadline | None = None,
     command_resolver: CommandResolver | None = None,
 ) -> str | None:
-    """Windows：单文件选择通过独立 Tk 子进程执行。"""
+    """Windows：CLI 单文件由 Gateway 拉起独立 Tk 子进程执行。"""
     filetypes = [("Executable files", "*.exe"), ("All files", "*.*")]
     if extensions:
         filetypes = [("Supported files", tuple(f"*.{ext}" for ext in extensions))]
