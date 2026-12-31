@@ -1,3 +1,4 @@
+import json
 import logging
 import subprocess
 import sys
@@ -6,7 +7,14 @@ from unittest.mock import Mock
 
 import pytest
 
-from agent_gateway.channel_manager.web import dialog_capture
+from agent_gateway.channel_manager.web import dialog_capture, tk_dialog
+
+
+def test_applescript_literal_escapes_quotes_and_backslashes():
+    assert dialog_capture.applescript_literal('x" & (do shell script "id") & "') == (
+        'x\\" & (do shell script \\"id\\") & \\"'
+    )
+    assert dialog_capture.applescript_literal("a\\b") == "a\\\\b"
 
 
 def test_run_dialog_capture_forwards_subprocess_options(monkeypatch):
@@ -67,67 +75,42 @@ def test_tkinter_pickers_use_shared_capture(monkeypatch):
 
     def fake_run(command, **kwargs):
         calls.append(kwargs)
-        return subprocess.CompletedProcess(command, 1)
+        return subprocess.CompletedProcess(command, 0, stdout='{"cancelled": true, "paths": []}')
 
     monkeypatch.setattr(dialog_capture.subprocess, "run", fake_run)
 
-    from agent_gateway.channel_manager.web import directory_picker, file_picker
+    from agent_gateway.channel_manager.web import directory_picker
 
     monkeypatch.setattr(directory_picker.shutil, "which", lambda name: None)
     assert directory_picker.run_dialog_capture is dialog_capture.run_dialog_capture
-    assert file_picker.run_dialog_capture is dialog_capture.run_dialog_capture
     assert directory_picker._select_directory_linux(".") is None
     assert directory_picker._select_file_linux(".", "Browse") is None
-    assert file_picker._try_tkinter_subprocess_files(initial_dir=".", allow_multiple=False) is None
 
-    assert len(calls) == 3
+    assert len(calls) == 2
     for kwargs in calls:
         assert kwargs["encoding"] == "utf-8"
         assert kwargs["errors"] == "replace"
-        assert kwargs["timeout"] == 600.0
+        assert kwargs["timeout"] == dialog_capture.DEFAULT_DIALOG_TIMEOUT_SECONDS
         assert kwargs["env"]["PYTHONIOENCODING"] == "utf-8"
 
 
-@pytest.mark.parametrize("expected_mode", ["DIR", "FILE"])
-def test_linux_tk_child_uses_the_requested_single_picker(monkeypatch, expected_mode):
+def test_linux_tk_fallbacks_use_module_entry_and_requested_mode(monkeypatch):
     from agent_gateway.channel_manager.web import directory_picker
 
-    # Exercise the actual child script without importing Tk or opening a window.
-    fake_tk = """
-import sys
-from unittest.mock import Mock
-root = Mock()
-root.destroy.side_effect = lambda: sys.stderr.write('destroyed')
-tk = sys.modules['tkinter'] = Mock()
-tk.Tk.return_value = root
-def ask(*, parent, initialdir, title, mustexist=False):
-    assert parent is root and initialdir == '起始 目录'
-    root.withdraw.assert_called_once_with()
-    return '已选目录' if mustexist is True and title == '选择项目目录' else ''
-tk.filedialog.askdirectory = ask
-def open_file(*, parent, initialdir, title):
-    assert parent is root and initialdir == '起始 目录'
-    root.withdraw.assert_called_once_with()
-    return '已选文件' if title == '选择 "程序"' else ''
-tk.filedialog.askopenfilename = open_file
-"""
+    calls: list[dict] = []
 
-    def capture(command, *, env):
-        assert command[-1] == expected_mode
-        command[2] = fake_tk + command[2]
-        completed = dialog_capture.run_dialog_capture(command, env=env)
-        assert completed.returncode == 0, completed.stderr
-        assert completed.stderr == "destroyed"
-        return completed
+    def fake_run(**kwargs):
+        calls.append(kwargs)
+        return ["/tmp/picked"]
 
-    monkeypatch.setattr(directory_picker, "run_dialog_capture", capture)
+    monkeypatch.setattr(directory_picker, "run_tk_picker_subprocess", fake_run)
     monkeypatch.setattr(directory_picker.shutil, "which", lambda name: None)
-    if expected_mode == "DIR":
-        selected = directory_picker._select_directory_linux("起始 目录")
-        assert selected == str(Path("已选目录").resolve())
-    else:
-        selected = directory_picker._select_file_linux("起始 目录", '选择 "程序"')
-        assert selected == str(Path("已选文件").resolve())
+
+    assert directory_picker._select_directory_linux("起始 目录") == str(Path("/tmp/picked"))
+    assert directory_picker._select_file_linux("起始 目录", '选择 "程序"') == str(Path("/tmp/picked"))
+
+    assert calls[0]["mode"] == "directory" and calls[0]["title"] == directory_picker._DIALOG_TITLE
+    assert calls[1]["mode"] == "single_path" and calls[1]["title"] == '选择 "程序"'
 
 
 def test_filtered_macos_file_picker_keeps_filter_without_default_folder(monkeypatch):
@@ -148,22 +131,29 @@ def test_filtered_linux_file_picker_keeps_filter_on_backend_fallback(monkeypatch
     from agent_gateway.channel_manager.web import directory_picker
 
     commands = []
+    tk_calls = []
 
     def capture(command, **kwargs):
         commands.append(command)
-        if command[0] == sys.executable:
-            assert kwargs["env"]["JIUWEN_FILE_PICKER_PATTERNS"] == "*.csv *.CSV *.xlsx *.XLSX"
-            return subprocess.CompletedProcess(command, 1)
         return subprocess.CompletedProcess(command, 2)
 
-    monkeypatch.setattr(directory_picker, "sys", Mock(platform="linux", executable=sys.executable))
+    def fake_tk(**kwargs):
+        tk_calls.append(kwargs)
+        return []
+
+    monkeypatch.setattr(directory_picker, "sys", Mock(platform="linux"))
     monkeypatch.setattr(directory_picker.shutil, "which", lambda name: name)
     monkeypatch.setattr(directory_picker, "run_dialog_capture", capture)
+    monkeypatch.setattr(directory_picker, "run_tk_picker_subprocess", fake_tk)
     assert directory_picker.select_file_native(extensions=("csv", "xlsx")) is None
-    assert [command[0] for command in commands] == ["zenity", "kdialog", "yad", sys.executable]
+    assert [command[0] for command in commands] == ["zenity", "kdialog", "yad"]
     assert "--file-filter=*.csv *.CSV *.xlsx *.XLSX" in commands[0]
     assert commands[1][3] == "*.csv *.CSV *.xlsx *.XLSX"
     assert "--file-filter=*.csv *.CSV *.xlsx *.XLSX" in commands[2]
+    assert tk_calls[0]["mode"] == "single_path"
+    assert tk_calls[0]["filetypes"] == [
+        ("Supported files", ("*.csv", "*.CSV", "*.xlsx", "*.XLSX"))
+    ]
 
 
 def test_decode_dialog_stdout_handles_ok_cancel_and_error():
@@ -174,32 +164,142 @@ def test_decode_dialog_stdout_handles_ok_cancel_and_error():
     assert dialog_capture.decode_dialog_stdout(cancel_proc, failure_label="zenity failed") is None
 
     err_proc = subprocess.CompletedProcess(["zenity"], 2, stderr="  boom  ")
-    with pytest.raises(RuntimeError, match="boom"):
+    with pytest.raises(RuntimeError, match="zenity failed") as exc_info:
         dialog_capture.decode_dialog_stdout(err_proc, failure_label="zenity failed")
+    assert "boom" not in str(exc_info.value)
 
     empty_err = subprocess.CompletedProcess(["zenity"], 2, stderr="   ")
     with pytest.raises(RuntimeError, match="zenity failed"):
         dialog_capture.decode_dialog_stdout(empty_err, failure_label="zenity failed")
 
 
-def test_run_tk_dialog_converts_root_creation_failures_and_destroys_root(monkeypatch):
+def test_run_tk_picker_subprocess_invokes_module_and_parses_json(monkeypatch):
+    seen: dict = {}
+
+    def fake_capture(command, **kwargs):
+        seen["command"] = command
+        seen["kwargs"] = kwargs
+        return subprocess.CompletedProcess(command, 0, stdout='{"cancelled": false, "paths": ["C:/a b/中文.txt"]}')
+
+    monkeypatch.setattr(dialog_capture, "run_dialog_capture", fake_capture)
+
+    def resolve(command, env):
+        seen["resolved_env"] = dict(env)
+        return ["base-python", *command[1:]]
+
+    result = dialog_capture.run_tk_picker_subprocess(
+        mode="single_path", initial_dir="C:/work", title='Pick "tool"',
+        picker_label="file picker", filetypes=[("Executable files", "*.exe")],
+        command_resolver=resolve,
+    )
+
+    assert result == ["C:/a b/中文.txt"]
+    assert seen["command"] == [
+        "base-python", "-m", "agent_gateway.channel_manager.web.tk_dialog",
+    ]
+    payload = json.loads(seen["kwargs"]["env"][tk_dialog.REQUEST_ENV_KEY])
+    assert payload == {
+        "mode": "single_path", "initial_dir": "C:/work", "title": 'Pick "tool"',
+        "allow_multiple": False, "filetypes": [["Executable files", "*.exe"]],
+    }
+    assert seen["kwargs"]["env"]["PYTHONIOENCODING"] == "utf-8"
+    assert seen["resolved_env"]["JIUWEN_NATIVE_PICKER_REQUEST"]
+
+    monkeypatch.setattr(
+        dialog_capture, "run_dialog_capture",
+        lambda command, **kw: subprocess.CompletedProcess(command, 0, stdout='{"cancelled": true, "paths": []}'),
+    )
+    assert dialog_capture.run_tk_picker_subprocess(
+        mode="directory", initial_dir="C:/work", title="t", picker_label="directory picker",
+    ) is None
+
+
+def test_run_dialog_capture_converts_timeout(monkeypatch):
+    def fake_run(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, 560)
+
+    monkeypatch.setattr(dialog_capture.subprocess, "run", fake_run)
+    with pytest.raises(dialog_capture.NativePickerTimeoutError) as exc_info:
+        dialog_capture.run_dialog_capture(["zenity"])
+    assert isinstance(exc_info.value.__cause__, subprocess.TimeoutExpired)
+
+
+def test_run_tk_picker_subprocess_timeout_error_and_invalid_output(monkeypatch):
+    def timeout_capture(command, **kwargs):
+        raise dialog_capture.NativePickerTimeoutError("native dialog timed out")
+
+    monkeypatch.setattr(dialog_capture, "run_dialog_capture", timeout_capture)
+    with pytest.raises(dialog_capture.NativePickerTimeoutError):
+        dialog_capture.run_tk_picker_subprocess(
+            mode="directory", initial_dir="C:/work", title="t", picker_label="directory picker",
+        )
+
+    monkeypatch.setattr(
+        dialog_capture, "run_dialog_capture",
+        lambda command, **kw: subprocess.CompletedProcess(command, 2, stderr="tcl failed"),
+    )
+    with pytest.raises(RuntimeError, match="unavailable \\(exit code 2\\)"):
+        dialog_capture.run_tk_picker_subprocess(
+            mode="directory", initial_dir="C:/work", title="t", picker_label="directory picker",
+        )
+
+    for bad_stdout in ("not-json", '{"paths": "not-list"}'):
+        monkeypatch.setattr(
+            dialog_capture, "run_dialog_capture",
+            lambda command, _out=bad_stdout, **kw: subprocess.CompletedProcess(command, 0, stdout=_out),
+        )
+        with pytest.raises(RuntimeError, match="invalid picker output"):
+            dialog_capture.run_tk_picker_subprocess(
+                mode="directory", initial_dir="C:/work", title="t", picker_label="directory picker",
+            )
+
+
+@pytest.mark.parametrize(
+    "mode, allow_multiple, expected_fn, raw_return, expected_paths, cancelled",
+    [
+        ("directory", False, "askdirectory", "/tmp/picked", ["/tmp/picked"], False),
+        ("single_path", False, "askopenfilename", "/tmp/a.exe", ["/tmp/a.exe"], False),
+        ("attachments", True, "askopenfilenames", ("/tmp/a.txt", "/tmp/b.txt"), ["/tmp/a.txt", "/tmp/b.txt"], False),
+        ("attachments", False, "askopenfilename", "", [], True),
+    ],
+)
+def test_tk_dialog_entry_dispatches_modes(
+    monkeypatch, capsys, mode, allow_multiple, expected_fn, raw_return, expected_paths, cancelled,
+):
+    tkinter = pytest.importorskip("tkinter")
+    from tkinter import filedialog
+
+    root = Mock()
+    monkeypatch.setattr(tkinter, "Tk", Mock(return_value=root))
+    ask = Mock(return_value=raw_return)
+    for name in ("askdirectory", "askopenfilename", "askopenfilenames"):
+        monkeypatch.setattr(filedialog, name, ask if name == expected_fn else Mock())
+    monkeypatch.setenv(tk_dialog.REQUEST_ENV_KEY, json.dumps({
+        "mode": mode, "initial_dir": "/tmp", "title": "标题", "allow_multiple": allow_multiple,
+    }))
+
+    assert tk_dialog.main() == 0
+    assert json.loads(capsys.readouterr().out) == {"cancelled": cancelled, "paths": expected_paths}
+    _, kwargs = ask.call_args
+    assert kwargs["title"] == "标题" and kwargs["initialdir"] == "/tmp"
+    if mode == "directory":
+        assert kwargs["mustexist"] is True
+    root.destroy.assert_called_once_with()
+
+
+def test_tk_dialog_entry_root_failure_returns_nonzero_without_stdout(monkeypatch, capsys):
     tkinter = pytest.importorskip("tkinter")
 
     def fail_root():
-        raise tkinter.TclError("no display")
+        raise tkinter.TclError("no display /secret/path")
 
     monkeypatch.setattr(tkinter, "Tk", fail_root)
-    with pytest.raises(RuntimeError, match="file picker unavailable: no display") as exc_info:
-        dialog_capture.run_tk_dialog(picker_label="file picker", ask_fn=lambda root, dialog: root)
-    assert isinstance(exc_info.value.__cause__, tkinter.TclError)
+    monkeypatch.setenv(tk_dialog.REQUEST_ENV_KEY, json.dumps({"mode": "directory", "initial_dir": "/tmp"}))
 
-    root = Mock()
-    monkeypatch.setattr(tkinter, "Tk", lambda: root)
-    result = dialog_capture.run_tk_dialog(picker_label="file picker", ask_fn=lambda item, dialog: item is root)
-
-    assert result is True
-    root.withdraw.assert_called_once_with()
-    root.destroy.assert_called_once_with()
+    assert tk_dialog.main() == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "TclError" in captured.err and "/secret/path" not in captured.err
 
 
 def test_run_osascript_dialog_retries_plain_script_and_handles_cancel():
@@ -211,7 +311,7 @@ def test_run_osascript_dialog_retries_plain_script_and_handles_cancel():
         ]
     )
 
-    def fake_capture(cmd):
+    def fake_capture(cmd, **kwargs):
         attempts.append(cmd)
         return next(responses)
 
@@ -223,7 +323,7 @@ def test_run_osascript_dialog_retries_plain_script_and_handles_cancel():
 
     canceled = dialog_capture.run_osascript_dialog(
         ("script-default", "script-plain"), picker_label="file picker",
-        capture_fn=lambda cmd: subprocess.CompletedProcess(cmd, 1, stderr="User canceled (-128)"),
+        capture_fn=lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 1, stderr="User canceled (-128)"),
     )
     assert canceled is None
 
@@ -256,9 +356,9 @@ def test_run_linux_dialog_backends_falls_back_and_aborts_on_timeout():
     assert called == ["zenity", "tkinter"]
 
     def timeout_backend():
-        raise subprocess.TimeoutExpired(["zenity"], 600.0)
+        raise dialog_capture.NativePickerTimeoutError("native dialog timed out")
 
-    with pytest.raises(RuntimeError, match="file picker timed out"):
+    with pytest.raises(dialog_capture.NativePickerTimeoutError, match="timed out"):
         dialog_capture.run_linux_dialog_backends(
             candidates=(("zenity", None, timeout_backend),),
             picker_label="file picker",
@@ -266,3 +366,108 @@ def test_run_linux_dialog_backends_falls_back_and_aborts_on_timeout():
             log=log,
             log_prefix="[picker] failed",
         )
+
+
+def test_run_linux_dialog_backends_uses_shared_deadline_and_skips_next_after_timeout(monkeypatch):
+    log = logging.getLogger("test.dialog_capture")
+    called: list[str] = []
+
+    def fail_zenity():
+        called.append("zenity")
+        raise RuntimeError("display missing")
+
+    def ok_tkinter():
+        called.append("tkinter")
+        return "/home/demo"
+
+    deadline = dialog_capture.DialogDeadline(0.0)
+    with pytest.raises(dialog_capture.NativePickerTimeoutError, match="timed out"):
+        dialog_capture.run_linux_dialog_backends(
+            candidates=(
+                ("zenity", None, fail_zenity),
+                ("tkinter", None, ok_tkinter),
+            ),
+            picker_label="directory picker",
+            fallback_hint="fallback hint",
+            log=log,
+            log_prefix="[picker] failed",
+            deadline=deadline,
+        )
+    assert called == []
+
+
+def test_run_linux_dialog_backends_does_not_reset_budget_across_backends(monkeypatch):
+    log = logging.getLogger("test.dialog_capture")
+    ticks = iter([0.0, 1.0, 6.0])
+    monkeypatch.setattr(dialog_capture.time, "monotonic", lambda: next(ticks))
+    deadline = dialog_capture.DialogDeadline(5.0)
+    called: list[str] = []
+
+    def fail_zenity():
+        called.append("zenity")
+        raise RuntimeError("display missing")
+
+    def ok_tkinter():
+        called.append("tkinter")
+        return "/home/demo"
+
+    with pytest.raises(dialog_capture.NativePickerTimeoutError, match="timed out"):
+        dialog_capture.run_linux_dialog_backends(
+            candidates=(
+                ("zenity", None, fail_zenity),
+                ("tkinter", None, ok_tkinter),
+            ),
+            picker_label="directory picker",
+            fallback_hint="fallback hint",
+            log=log,
+            log_prefix="[picker] failed",
+            deadline=deadline,
+        )
+    assert called == ["zenity"]
+
+
+def test_run_linux_dialog_backends_cancel_does_not_try_next_backend():
+    log = logging.getLogger("test.dialog_capture")
+    called: list[str] = []
+
+    def cancel_zenity():
+        called.append("zenity")
+        return None
+
+    def ok_tkinter():
+        called.append("tkinter")
+        return "/home/demo"
+
+    result = dialog_capture.run_linux_dialog_backends(
+        candidates=(
+            ("zenity", None, cancel_zenity),
+            ("tkinter", None, ok_tkinter),
+        ),
+        picker_label="directory picker",
+        fallback_hint="fallback hint",
+        log=log,
+        log_prefix="[picker] failed",
+    )
+    assert result is None
+    assert called == ["zenity"]
+
+
+def test_backend_failure_logs_and_errors_hide_private_paths(caplog):
+    private_path = "/home/secret-user/private-dir/file.txt"
+
+    def failing_backend():
+        raise RuntimeError(f"{private_path}: permission denied")
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(RuntimeError) as exc_info:
+            dialog_capture.run_linux_dialog_backends(
+                candidates=(("zenity", None, failing_backend),),
+                picker_label="file picker",
+                fallback_hint="fallback",
+                log=dialog_capture.logging.getLogger("test_dialog_capture"),
+                log_prefix="[dialog_capture] linux backend failed",
+                which_fn=lambda _name: "/usr/bin/zenity",
+            )
+    assert private_path not in str(exc_info.value)
+    assert private_path not in caplog.text
+    assert "zenity" in caplog.text and "RuntimeError" in caplog.text

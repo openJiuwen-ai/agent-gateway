@@ -3375,114 +3375,31 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             payload={"chrome_path": chrome_path, "headless": headless, **browser_decision_state(get_config())},
         )
 
-    async def _path_select_directory(ws, req_id, params, session_id, user_id=None):
-        """在 AgentServer 注入目录内选择项目目录（决策 D3：返回 AgentServer 侧绝对路径）。
+    def _register_picker_proxy(
+        method: ReqMethod, keys: tuple[str, ...]
+    ) -> None:
+        """目录/附件选择器经 E2A 转发 AgentServer；interactive 由 Gateway 策略覆盖写入。"""
+        async def handler(ws, req_id, params, session_id, user_id=None):
+            from agent_gateway.routing.e2a_proxy import proxy_unary_request
 
-        经统一薄代理 E2A 转发目标 AgentServer（WorkspaceFileAdapter
-        PATH_SELECT_DIRECTORY，注入 workspace 内解析/校验，越界返回 BAD_REQUEST）。
-        """
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        # A local single-user deployment historically opened a native picker in
-        # the Gateway process.  Keep that UI contract there; AgentOS cannot use
-        # a deployment-side picker because it would expose the wrong machine and
-        # user directory.
-        resolved_client = _resolve(agent_client)
-        if policies(resolved_client).native_file_picker:
-            if not isinstance(params, dict):
-                params = {}
-            initial_dir = params.get("initial_dir")
-            if initial_dir is not None and not isinstance(initial_dir, str):
-                await channel.send_response(
-                    ws, req_id, ok=False, error="initial_dir must be string", code="BAD_REQUEST",
-                )
-                return
-            from agent_gateway.channel_manager.web.directory_picker import (
-                select_directory_native,
+            client = _resolve(agent_client)
+            source = params if isinstance(params, dict) else {}
+            interactive = policies(client).native_file_picker
+            await proxy_unary_request(
+                channel=channel,
+                agent_client=client,
+                ws=ws,
+                req_id=req_id,
+                params={key: source[key] for key in keys if key in source},
+                session_id=session_id,
+                user_id=user_id,
+                req_method=method,
+                label=method.value,
+                extra_params={"interactive": interactive},
+                timeout_seconds=590.0 if interactive else None,
             )
-            try:
-                selected = await asyncio.to_thread(
-                    select_directory_native,
-                    initial_dir=initial_dir.strip() if isinstance(initial_dir, str) else None,
-                )
-            except Exception as exc:  # noqa: BLE001
-                await channel.send_response(ws, req_id, ok=False, error=str(exc), code="UNSUPPORTED")
-                return
-            await channel.send_response(
-                ws, req_id, ok=True,
-                payload={"path": selected, "cancelled": not bool(selected)},
-            )
-            return
 
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=resolved_client,
-            ws=ws,
-            req_id=req_id,
-            params=params,
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.PATH_SELECT_DIRECTORY,
-            label="path.select_directory",
-        )
-
-    async def _path_select_files(ws, req_id, params, session_id, user_id=None):
-        """枚举 AgentServer 注入目录下的可上传文件（决策 D3：返回 AgentServer 侧绝对路径）。
-
-        经统一薄代理 E2A 转发目标 AgentServer（WorkspaceFileAdapter
-        PATH_SELECT_FILES，注入 workspace 内枚举，返回与桌面端同形元数据）。
-        """
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        resolved_client = _resolve(agent_client)
-        if policies(resolved_client).native_file_picker:
-            if not isinstance(params, dict):
-                params = {}
-            initial_dir = params.get("initial_dir")
-            allow_multiple = params.get("allow_multiple", True)
-            if initial_dir is not None and not isinstance(initial_dir, str):
-                await channel.send_response(
-                    ws, req_id, ok=False, error="initial_dir must be string", code="BAD_REQUEST",
-                )
-                return
-            if not isinstance(allow_multiple, bool):
-                await channel.send_response(
-                    ws, req_id, ok=False, error="allow_multiple must be boolean", code="BAD_REQUEST",
-                )
-                return
-            from agent_gateway.channel_manager.web.file_picker import (
-                select_and_describe_files,
-            )
-            try:
-                selected = await asyncio.to_thread(
-                    select_and_describe_files,
-                    allow_multiple=allow_multiple,
-                    initial_dir=initial_dir.strip() if isinstance(initial_dir, str) else None,
-                )
-            except Exception as exc:  # noqa: BLE001
-                await channel.send_response(ws, req_id, ok=False, error=str(exc), code="UNSUPPORTED")
-                return
-            await channel.send_response(
-                ws, req_id, ok=True,
-                payload={"files": selected or [], "cancelled": selected is None},
-            )
-            return
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=resolved_client,
-            ws=ws,
-            req_id=req_id,
-            params=params,
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.PATH_SELECT_FILES,
-            label="path.select_files",
-        )
+        channel.register_method(method.value, handler)
 
     async def _path_select_file(ws, req_id, params, _session_id):
         if not isinstance(params, dict):
@@ -5227,8 +5144,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
 
     channel.register_method("path.get", _path_get)
     channel.register_method("path.set", _path_set)
-    channel.register_method("path.select_directory", _path_select_directory)
-    channel.register_method("path.select_files", _path_select_files)
+    _register_picker_proxy(ReqMethod.PATH_SELECT_DIRECTORY, ("initial_dir",))
+    _register_picker_proxy(ReqMethod.PATH_SELECT_FILES, ("initial_dir", "allow_multiple"))
     channel.register_method("path.select_file", _path_select_file)
 
     from agent_gateway.hooks.handler import make_hooks_list_handler

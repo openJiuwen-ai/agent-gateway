@@ -2308,7 +2308,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 
 #### path.get / set / select_directory / select_files / select_file
 
-> **网关处理**：**分流**——legacy 本地读 browser 配置 / AgentOS E2A；返回 {chrome_path, headless, decision_*...}。
+> **网关处理**：`path.get/set` 为分流（legacy 本地读 browser 配置 / AgentOS E2A，返回 `{chrome_path, headless, decision_*...}`）；`path.select_directory`、`path.select_files` 为 **E2A 代理**（Gateway 只复制白名单业务参数并写入策略计算出的 `interactive`，原生弹窗、附件业务与文件描述由目标 AgentServer 执行；附件由 AgentServer 自有模块负责，Gateway 保留目录选择器和通用弹窗工具）；`path.select_file` 保持**纯本地**单选（Gateway 本机弹框，仅返回路径，不做附件过滤、不读文件内容）。
 
 **请求/返回帧**：
 
@@ -2339,7 +2339,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 ← {"type": "res", "id": "req_x", "ok": true, "payload": {"chrome_path": "/usr/bin/google-chrome", "headless": true}}
 ```
 
-| `path.select_directory` **纯本地** | `initial_dir`（可选 string） | **legacy → 网关进程原生目录选择器**（异常 `UNSUPPORTED`）；**AgentOS → E2A 在注入 workspace 内解析**：空 initial_dir → `UNSUPPORTED "...enter the project name and absolute path manually"`（前端回落手动输入）；越界 `BAD_REQUEST`；不存在 → `{path:null, cancelled:true}` |
+| `path.select_directory` **E2A 代理** | `initial_dir`（可选 string） | 转发 `PATH_SELECT_DIRECTORY`，只复制 `initial_dir` 并由 Gateway 覆盖写入 `interactive: bool`（来自装配策略 `native_file_picker`，客户端同名字段一律丢弃）。`interactive=true` 时由 AgentServer 原生目录框执行（Gateway 代理超时 590s）；`interactive=false` 保持工作区解析（空 `initial_dir` → `UNSUPPORTED`、越界 `BAD_REQUEST`、不存在按取消）；无交互能力或弹窗不可用 → `UNSUPPORTED`；返回 `{path, cancelled}` |
 
 
 **请求/返回帧**：
@@ -2349,7 +2349,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 ← {"type": "res", "id": "req_x", "ok": true, "payload": {"path": "/Users/me/project/src", "cancelled": false}}
 ```
 
-| `path.select_files` **纯本地** | `initial_dir`（可选）、`allow_multiple`（bool 缺省 true，仅影响前端） | legacy → 原生选择器；AgentOS → E2A 枚举注入目录：排序跳过 `.`/`_` 前缀、仅普通文件、**上限 200 条**；图片（png/jpg/jpeg/webp/gif/jfif）≤4MB 附 base64 预览 → `{files:[{path, filename, size, mime_type, kind:image\|document, base64?}], cancelled:false}` |
+| `path.select_files` **E2A 代理** | `initial_dir`（可选 string）、`allow_multiple`（bool 缺省 true） | 转发 `PATH_SELECT_FILES`，只复制 `initial_dir`/`allow_multiple` 并由 Gateway 覆盖写入 `interactive: bool`（客户端同名字段一律丢弃）。`interactive=true` 时由 AgentServer 原生文件框执行（代理超时 590s），返回用户实际选中项元数据（图片受 5.5MiB 累计内联预算约束，单图原图约 ≤4.1MiB 可内联；超 10MiB 或超剩余预算标 `image_too_large`，禁止类型标 `forbidden`）；`interactive=false` 保持工作区单层枚举契约（排序跳过 `.`/`_` 前缀、仅普通文件、**上限 200 条**，累计内联图片同样受预算约束、超预算仅省略 `base64`）→ `{files:[...], cancelled}` |
 
 
 **请求/返回帧**：
@@ -2359,7 +2359,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 ← {"type": "res", "id": "req_x", "ok": true, "payload": {"files": [{"path": "/Users/me/project/a.py", "kind": "document"}], "cancelled": false}}
 ```
 
-| `path.select_file` **纯本地** | `initial_dir`、`initial_path`、`title`（可选 string），`extensions`（可选 string[]） | 在 Gateway 本机选择一个文件，返回 `{path, cancelled}`，不经过 E2A |
+| `path.select_file` **纯本地** | `initial_dir`/`initial_path`/`title`（均可选 string）、`extensions`（可选 string[]）、`cli_agent`（可选兼容上下文，不参与授权） | **纯本地**原生单选（无 E2A 分支，Gateway 本机执行）：`initial_path` 父目录优先于 `initial_dir`，支持 `extensions` 筛选；类型非法 `BAD_REQUEST`，不可用 `UNSUPPORTED`；仅返回路径，不按附件过滤、不读文件内容；`{path, cancelled}` |
 
 - 如果 `initial_path` 是已有目录，直接打开该目录。如果它指向文件或尚不存在的路径，打开已存在的父目录。无法确定起始目录时，依次使用有效的 `initial_dir` 和当前用户的主目录。
 - 省略 `extensions`、传 `null` 或 `[]` 时，Windows 仍提供“可执行文件（`*.exe`）”和“所有文件”两项，macOS 和 Linux 不限制文件类型。未指定标题时默认显示 `Select executable file`。
@@ -2372,6 +2372,10 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 → {"type": "req", "id": "req_x", "method": "path.select_file", "params": {"initial_path": "/Users/me/project", "title": "选择数据文件", "extensions": [".xlsx", "CSV"]}}
 ← {"type": "res", "id": "req_x", "ok": true, "payload": {"path": "/Users/me/project/summary.csv", "cancelled": false}}
 ```
+
+> 目录/附件选择器规则：`interactive` 是内部意图字段，仅由 Gateway 按当前解析 client 的可信部署策略写入，前端传入无效，也不作为授权依据；`params` 非对象时按 `{}` 归一，其它字段（如 `interactive`、`picker_version`、`selection_mode`、`picker_result`、`user_id`）被丢弃。超时为递减梯度：AgentServer 原生弹窗总预算 560s < Gateway 代理 590s（仅 `interactive=true`）< Web 前端 600s；原生超时返回 `AGENT_SERVER_TIMEOUT`，用户取消为 `cancelled: true`，无交互能力/弹窗不可用为 `UNSUPPORTED`，AgentServer 不可达为 `SERVICE_UNAVAILABLE`；不自动重试弹窗，不记录绝对路径/图片内容。原生弹窗只能选择 AgentServer 所在机器的授权交互会话，不能选择远程浏览器访问者电脑上的文件（后者用浏览器上传或 Desktop Bridge）。
+>
+> **部署准入**：新 Gateway 的交互请求要求目标 AgentServer 已支持 `interactive`（且 `interactive=true` 时服务端策略允许本机原生执行）；滚动升级须先完成目标 AgentServer 升级再接入新 Gateway 流量（或将两者作为同一交付包整体升级）。旧 AgentServer 会忽略未知字段并走旧工作区枚举且不会返回可区分标识，响应侧无法兜底，禁止将新 Gateway 单独部署到未升级的 AgentServer 池。
 
 
 #### external_cli.*（8 个，全部本地）
@@ -4445,8 +4449,8 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 
 | 处理位置 | 方法 |
 |---------|------|
-| 本地（纯本地逻辑） | `memory.compute`、`hooks.list`、`commands.list`、`path.*`、`updater.*`、`health_check.*`（+heartbeat 别名）、`channel.*` 配置族、`task.asr.transcribe`、`external_cli.*`、`openai_account.*`、`cron.job.*`（9 个）、`project.remove`（Gateway 编排）、`chat.send/interrupt/resume/user_answer/swarmflow_reply`（空 ack shell）、`history.get`（ack shell）、`connection.status`、`topic_starters.*`、`prompt_suggestion.*` |
-| E2A 代理（本地 handler + 转发） | `session.list/create/get_metadata/rename/pin/plan_status/message.continue_queued`、`session.selection.set`、`project.list/info/get_sessions/get_cron_sessions/create/rename/pin/restore/pinned_sessions`、`project.git.*`（11 个）、`media.persist/discard`、`document.persist/formats`、`heartbeat.job.*`（10 个，经 HeartbeatControllerProxy）、`permissions.*`（tools/rules/approval_overrides/owner_scopes）、`a4p.*`（6 个，含 authorization.pending）、`harness.*`、`rsi.*`、`designer.*`（13 个，§10.7）、`workspace.tree/preview/usage/entries.delete`、`file.import_url`、`file.upload_chunk`、`config.get/set/save_all`、`models.*`、`model_groups.*`、`multimodal.*`（6 个，§10.1）、`vendors.*`、`channel.get`、`memory.forbidden.get/set`（分流） |
+| 本地（纯本地逻辑） | `memory.compute`、`hooks.list`、`commands.list`、`path.get/set/select_file`、`updater.*`、`health_check.*`（+heartbeat 别名）、`channel.*` 配置族、`task.asr.transcribe`、`external_cli.*`、`openai_account.*`、`cron.job.*`（9 个）、`project.remove`（Gateway 编排）、`chat.send/interrupt/resume/user_answer/swarmflow_reply`（空 ack shell）、`history.get`（ack shell）、`connection.status`、`topic_starters.*`、`prompt_suggestion.*` |
+| E2A 代理（本地 handler + 转发） | `session.list/create/get_metadata/rename/pin/plan_status/message.continue_queued`、`session.selection.set`、`project.list/info/get_sessions/get_cron_sessions/create/rename/pin/restore/pinned_sessions`、`project.git.*`（11 个）、`media.persist/discard`、`document.persist/formats`、`path.select_directory/select_files`、`heartbeat.job.*`（10 个，经 HeartbeatControllerProxy）、`permissions.*`（tools/rules/approval_overrides/owner_scopes）、`a4p.*`（6 个，含 authorization.pending）、`harness.*`、`rsi.*`、`designer.*`（13 个，§10.7）、`workspace.tree/preview/usage/entries.delete`、`file.import_url`、`file.upload_chunk`、`config.get/set/save_all`、`models.*`、`model_groups.*`、`multimodal.*`（6 个，§10.1）、`vendors.*`、`channel.get`、`memory.forbidden.get/set`（分流） |
 | 白名单转发（无本地 handler） | `initialize`、`session.switch/fork`、`mode.set/get`、`session.assets.list/register/rename`、`team.*`（templates.list/bindings.list/binding.create/binding.generate/session.bind/delete/snapshot/history.get/mq.publish/list）、`group.*`、`org.snapshot`、`swarmflow.pause/resume/stop`、`command.goal/btw/compact/compact.status/mcp/workflows`、`chat.*`（上述空 ack 之外的转发主体）、`history.get`（数据主体）、`schedule.*`、`issue.*`、`skills.*`（40+）、`assets.publish.*`、`mcp.*`、`agents.*`、`agent_groups.*`、`agent_templates.*`、`plugins.*`、`plugin_packages.*`、`extensions.*`、`personal_context.*`、`proactive.feedback` |
 
 `/ws/git` 封闭方法集（6 个）：`project.git.diff_watch/diff_files_watch/diff_detail_watch/diff_unwatch/discard_turn_changes/redo_turn_changes`（§7.3）。
@@ -4978,8 +4982,8 @@ ws.addEventListener('open', async () => {
 | 网关注册、AgentServer 未实现 | 7 | group.execution.list/get、group.file.rename/delete、group.history.clear（含于纯透传 233）；client.conversations（含于纯透传）；models.refresh_status（E2A 代理） | 网关经 `protocol_compat` 注入枚举，帧级可解析、正常转发（网关侧透传已由 ST 验证）；**AgentServer 当前版本无对应成员与 handler**，南向落通用 fall-through——业务契约未定义 |
 | 派发等同纯透传 | 13 | issue.\*（4）+ schedule.\*（9）——白名单在册但未列入 no-local 名单、无本地 handler | 无（ST 已验证 params 相等） |
 | 白名单 + 网关处理 | 6 | chat.send / chat.interrupt / chat.resume / chat.user_answer / chat.swarmflow_reply / history.get | 见 F.3 逐方法改写 |
-| E2A 代理 | 134 | session.\*、project.\*、project.git.\*、media.\*、document.\*、heartbeat.job.\*、permissions.\*、a4p.\*、harness.\*、rsi.\*、designer.\*（13）、config 面板（config.\*/models.\*/model_groups.\*）、multimodal.\*（6）、session.selection.set、workspace.\*、file.import_url/upload_chunk 等（注册本地 handler 内构造 E2A 请求） | 见 F.4 网关侧处理点 |
-| 纯本地 | 68 | cron.job.\*（9）、updater.\*（7）、channel.get + 九渠道 get_conf/set_conf（19）+ wechat 登录/解绑（2）、path.\*（5）、external_cli.\*（8）、task.asr.transcribe、memory.compute、memory.forbidden.get/set、hooks.list、commands.list、locale.\*、openai_account.\*（6）、health_check/heartbeat.get_conf/set_conf（4）、connection.status、vendors.\*（2） | 网关内执行不触达 AgentServer；path.select_\*/path.get/set、hooks.list、memory.forbidden、locale 带 legacy 本地 / AgentOS→E2A 分流 |
+| E2A 代理 | 136 | session.\*、project.\*、project.git.\*、media.\*、document.\*、heartbeat.job.\*、permissions.\*、a4p.\*、harness.\*、rsi.\*、designer.\*（13）、config 面板（config.\*/models.\*/model_groups.\*）、multimodal.\*（6）、session.selection.set、workspace.\*、file.import_url/upload_chunk、path.select_directory/select_files 等（注册本地 handler 内构造 E2A 请求） | 见 F.4 网关侧处理点 |
+| 纯本地 | 66 | cron.job.\*（9）、updater.\*（7）、channel.get + 九渠道 get_conf/set_conf（19）+ wechat 登录/解绑（2）、path.get/set/select_file（3）、external_cli.\*（8）、task.asr.transcribe、memory.compute、memory.forbidden.get/set、hooks.list、commands.list、locale.\*、openai_account.\*（6）、health_check/heartbeat.get_conf/set_conf（4）、connection.status、vendors.\*（2） | 网关内执行不触达 AgentServer；path.get/set、hooks.list、memory.forbidden、locale 带 legacy 本地 / AgentOS→E2A 分流；path.select_file 始终本机执行 |
 | 网关薄包装转发 | 10 | topic_starters.\*（8）、prompt_suggestion.\*（2） | RPC 名改写为 `action` 字段经 `recommendation.job` 转发（注入 auth_session）；与纯本地/纯透传均不同 |
 
 > **逐方法标注**：全量 496 个方法的分类与处理要点见 **F.6 逐方法标注总表**（程序化生成，与注册表同口径）。
@@ -5770,7 +5774,7 @@ ws.addEventListener('open', async () => {
 ← {"type": "res", "id": "req_x", "ok": true, "payload": {"chrome_path": "/usr/bin/google-chrome", "headless": true, "decision_mode": "llm"}}
 ```
 
-| `path.select_directory` | 纯本地 | legacy 本地 / AgentOS 走 E2A 分流 |
+| `path.select_directory` | E2A 代理（本地 handler 构造请求） | `PATH_SELECT_DIRECTORY`；白名单仅 `initial_dir`，Gateway 覆盖写入策略 `interactive` |
 
 
 **请求/返回帧**：
@@ -5780,7 +5784,7 @@ ws.addEventListener('open', async () => {
 ← {"type": "res", "id": "req_x", "ok": true, "payload": {"path": "/Users/me/project/src", "cancelled": false}}
 ```
 
-| `path.select_file` | 纯本地 | legacy 和 AgentOS 均在 Gateway 本机选择单个文件，可用 `extensions` 筛选文件类型 |
+| `path.select_file` | 纯本地 | 无 E2A 分支；Gateway 本机单选，`initial_path` 父目录优先，可用 `extensions` 筛选文件类型，仅返回路径 |
 
 
 **请求/返回帧**：
@@ -5790,7 +5794,7 @@ ws.addEventListener('open', async () => {
 ← {"type": "res", "id": "req_x", "ok": true, "payload": {"path": "/Users/me/project/main.py", "cancelled": false}}
 ```
 
-| `path.select_files` | 纯本地 | legacy 本地 / AgentOS 走 E2A 分流 |
+| `path.select_files` | E2A 代理（本地 handler 构造请求） | `PATH_SELECT_FILES`；白名单 `initial_dir`/`allow_multiple`，Gateway 覆盖写入策略 `interactive` |
 
 
 **请求/返回帧**：

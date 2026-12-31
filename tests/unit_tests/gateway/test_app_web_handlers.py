@@ -1292,22 +1292,23 @@ async def test_path_select_file_scopes_filters_to_one_dialog(monkeypatch, tmp_pa
 
     channel = _bind()
     selected = tmp_path / "report.CsV"
-    dialog = Mock(side_effect=[str(selected), str(tmp_path / "claude.cmd")])
+    picks = [str(selected), str(tmp_path / "claude.cmd")]
+    dialog = Mock(side_effect=lambda **kwargs: [picks.pop(0)])
     monkeypatch.setattr(directory_picker, "sys", SimpleNamespace(platform="win32"))
-    filedialog = SimpleNamespace(askopenfilename=dialog)
-    monkeypatch.setattr(directory_picker, "run_tk_dialog", lambda **kw: kw["ask_fn"](None, filedialog))
+    monkeypatch.setattr(directory_picker, "run_tk_picker_subprocess", dialog)
     selected.touch()
     await channel.methods["path.select_file"](
         object(), "filtered", {"initial_path": str(tmp_path), "extensions": [".XLSX", " csv ", ".Csv"]}, "s",
     )
     assert channel.responses[-1]["payload"] == {"path": str(selected.resolve()), "cancelled": False}
-    assert dialog.call_args.kwargs["initialdir"] == str(tmp_path.resolve())
+    assert dialog.call_args.kwargs["mode"] == "single_path"
+    assert dialog.call_args.kwargs["initial_dir"] == str(tmp_path.resolve())
     assert dialog.call_args.kwargs["filetypes"] == [("Supported files", ("*.xlsx", "*.csv"))]
 
     cli = {"cli_agent": "claude", "initial_path": str(selected), "title": "Choose Claude"}
     await channel.methods["path.select_file"](object(), "cli", cli, "s")
     assert channel.responses[-1]["payload"]["path"] == str((tmp_path / "claude.cmd").resolve())
-    assert dialog.call_args.kwargs["initialdir"] == str(tmp_path.resolve())
+    assert dialog.call_args.kwargs["initial_dir"] == str(tmp_path.resolve())
     assert dialog.call_args.kwargs["title"] == "Choose Claude"
     assert dialog.call_args.kwargs["filetypes"] == [("Executable files", "*.exe"), ("All files", "*.*")]
 
@@ -1356,6 +1357,175 @@ async def test_path_select_file_returns_cancelled(monkeypatch: pytest.MonkeyPatc
     await channel.methods["path.select_file"](object(), "req-file-cancel", {}, "sess-1")
     assert channel.responses[-1]["ok"] is True
     assert channel.responses[-1]["payload"] == {"path": None, "cancelled": True}
+
+
+def _picker_proxy_client(payload: dict, *, shared: bool) -> SimpleNamespace:
+    send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload=payload))
+    return SimpleNamespace(
+        server_ready=True,
+        shared_directory_layout=shared,
+        send_request=send_request,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [True, False])
+@pytest.mark.parametrize(
+    "web_method, params, expected_method, expected_params, server_payload",
+    [
+        (
+            "path.select_directory",
+            {
+                "initial_dir": " /work ",
+                "interactive": "spoof",
+                "picker_version": 99,
+                "selection_mode": "attachments",
+                "user_id": "spoof",
+            },
+            ReqMethod.PATH_SELECT_DIRECTORY,
+            {"initial_dir": " /work "},
+            {"path": "/picked/dir", "cancelled": False},
+        ),
+        (
+            "path.select_files",
+            {
+                "initial_dir": "/work",
+                "allow_multiple": False,
+                "interactive": "spoof",
+                "initial_path": "/spoof",
+                "picker_result": {"version": 1},
+            },
+            ReqMethod.PATH_SELECT_FILES,
+            {"initial_dir": "/work", "allow_multiple": False},
+            {"files": [{"path": "/a.txt", "filename": "a.txt", "kind": "document"}], "cancelled": False},
+        ),
+    ],
+)
+async def test_path_picker_proxy_forwards_whitelisted_params_and_policy(
+    shared: bool, web_method: str, params: dict, expected_method, expected_params: dict,
+    server_payload: dict,
+) -> None:
+    client = _picker_proxy_client(server_payload, shared=shared)
+    channel = _bind(agent_client=client)
+    await channel.methods[web_method](object(), "req-p", params, "sess-1", "user-1")
+
+    client.send_request.assert_awaited_once()
+    env = client.send_request.await_args.args[0]
+    assert env.method == expected_method.value
+    assert env.params == {**expected_params, "interactive": shared}
+    assert env.is_stream is False
+    assert env.session_id == "sess-1" and env.user_id == "user-1"
+    assert env.request_id == "req-p"
+    assert len(channel.responses) == 1
+    assert channel.responses[-1] == {
+        "id": "req-p",
+        "ok": True,
+        "payload": server_payload,
+        "error": None,
+        "code": None,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared, expected_timeout", [(True, 590.0), (False, None)])
+async def test_path_picker_proxy_timeout_and_interactive_extra_params(
+    monkeypatch: pytest.MonkeyPatch, shared: bool, expected_timeout,
+) -> None:
+    from agent_gateway.routing import e2a_proxy
+
+    proxy = AsyncMock()
+    monkeypatch.setattr(e2a_proxy, "proxy_unary_request", proxy)
+    client = SimpleNamespace(server_ready=True, shared_directory_layout=shared)
+    channel = _bind(agent_client=client)
+    await channel.methods["path.select_files"](
+        object(), "req-p", {"initial_dir": "/w", "interactive": not shared}, "s", "u",
+    )
+    kwargs = proxy.await_args.kwargs
+    assert kwargs["req_method"] == ReqMethod.PATH_SELECT_FILES
+    assert kwargs["label"] == "path.select_files"
+    assert kwargs["params"] == {"initial_dir": "/w"}
+    assert kwargs["extra_params"] == {"interactive": shared}
+    assert kwargs["timeout_seconds"] == expected_timeout
+    assert kwargs["agent_client"] is client
+    assert kwargs["session_id"] == "s" and kwargs["user_id"] == "u"
+
+
+@pytest.mark.asyncio
+async def test_path_picker_proxy_resolves_delayed_client_and_normalizes_params() -> None:
+    box: dict[str, object] = {"value": None}
+    channel = _bind(agent_client=box)
+    first = _picker_proxy_client({"path": "/one", "cancelled": False}, shared=True)
+    box["value"] = first
+    await channel.methods["path.select_directory"](object(), "r1", None, "s")
+    assert first.send_request.await_args.args[0].params == {
+        "interactive": True,
+    }
+
+    second = _picker_proxy_client({"path": "/two", "cancelled": False}, shared=False)
+    box["value"] = second
+    await channel.methods["path.select_directory"](object(), "r2", ["bad"], "s")
+    second.send_request.assert_awaited_once()
+    assert first.send_request.await_count == 1
+    assert second.send_request.await_args.args[0].params == {"interactive": False}
+    assert channel.responses[-1]["payload"]["path"] == "/two"
+
+
+@pytest.mark.asyncio
+async def test_path_picker_proxy_unreachable_does_not_fallback_to_local(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("picker proxy must not call local native pickers")
+
+    monkeypatch.setattr(
+        "agent_gateway.channel_manager.web.directory_picker.select_directory_native", forbidden,
+    )
+    offline = SimpleNamespace(server_ready=False, send_request=AsyncMock())
+    channel = _bind(agent_client=offline)
+    for method in ("path.select_directory", "path.select_files"):
+        await channel.methods[method](object(), "req-off", {}, "sess-1")
+        assert channel.responses[-1]["ok"] is False
+        assert channel.responses[-1]["code"] == "SERVICE_UNAVAILABLE"
+    offline.send_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_path_select_file_stays_local_without_e2a(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = SimpleNamespace(server_ready=True, send_request=AsyncMock())
+    channel = _bind(agent_client=client)
+    monkeypatch.setattr(
+        "agent_gateway.channel_manager.web.directory_picker.select_file_native",
+        lambda **_kwargs: "/picked/tool",
+    )
+    await channel.methods["path.select_file"](
+        object(), "req-local", {"initial_dir": "/work"}, "sess-1",
+    )
+    assert channel.responses[-1]["ok"] is True
+    assert channel.responses[-1]["payload"] == {"path": "/picked/tool", "cancelled": False}
+    client.send_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params, error",
+    [
+        ({"initial_dir": 1}, "initial_dir must be string"),
+        ({"initial_path": 1}, "initial_path must be string"),
+        ({"title": 1}, "title must be string"),
+    ],
+)
+async def test_path_select_file_rejects_invalid_param_types(
+    monkeypatch: pytest.MonkeyPatch, params: dict, error: str,
+) -> None:
+    monkeypatch.setattr(
+        "agent_gateway.channel_manager.web.directory_picker.select_file_native",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("must validate before picker")),
+    )
+    channel = _bind()
+    await channel.methods["path.select_file"](object(), "req-bad", params, "sess-1")
+    assert channel.responses[-1]["ok"] is False
+    assert channel.responses[-1]["error"] == error
+    assert channel.responses[-1]["code"] == "BAD_REQUEST"
 
 
 @pytest.mark.asyncio
