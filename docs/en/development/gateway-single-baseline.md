@@ -77,6 +77,10 @@ connection and startup-timing inputs to `application/single.py`.
 - `services.py` constructs one client, MessageHandler, ChannelManager and shared
   service graph, preserving extension selection, enterprise storage initialization
   and teardown, provider binding and the AgentOS configuration updater.
+- `services.py` injects an asynchronous attachment resolver for Feishu and DingTalk
+  persistent deliveries. It verifies local files in a worker thread. ChannelManager
+  waits for verification before matching the current channel. Deliveries with a
+  platform file key skip local verification.
 - Client selection retains the current agent-client mode validation and direct
   extension-client behavior; file-backed Cron migration uses the AgentServer model
   catalog instead of the local catalog.

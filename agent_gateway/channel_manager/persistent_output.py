@@ -1,5 +1,6 @@
 """Resolve a verified, session-scoped attachment on the shared host filesystem."""
 
+import asyncio
 import hashlib
 import os
 import re
@@ -11,6 +12,11 @@ from agent_gateway.common.paths import get_profile_data_dir
 
 _SAFE_PATH_SEGMENT_RE: re.Pattern[str] = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _SHA256_FILE_REF_RE: re.Pattern[str] = re.compile(r"sha256:[a-f0-9]{64}")
+
+
+async def resolve_output_file_async(key: object, file_ref: object, size: object) -> Path | None:
+    """Run the filesystem checks and full digest read off the delivery event loop."""
+    return await asyncio.to_thread(resolve_output_file, key, file_ref, size)
 
 
 def resolve_output_file(key: object, file_ref: object, size: object) -> Path | None:
