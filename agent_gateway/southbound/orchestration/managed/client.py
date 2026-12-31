@@ -1684,7 +1684,8 @@ class ManagedAgentClient(SouthboundAgentClient):
 
         With ``acquire=True`` the runtime ``task_count`` is held so the idle
         reaper cannot delete the sandbox while HTTP/WS proxy is in flight.
-        Callers must pair a non-``None`` return with :meth:`release_web_endpoint`.
+        On success, use the returned generation-specific callback when
+        ``return_hold=True``, otherwise pair with :meth:`release_web_endpoint`.
         """
         uid = str(user_id or "").strip()
         if not uid:
@@ -1696,8 +1697,6 @@ class ManagedAgentClient(SouthboundAgentClient):
         runtime = await self._agent_manager.get_agent(
             uid, normalized, acquire=acquire
         )
-        # 仅当返回 endpoint 时，才把活动计数交给调用方；其余退出路径本次自行释放。
-        held = bool(acquire and runtime is not None and runtime.is_ready())
         if runtime is None or not runtime.is_ready():
             if uses_websocket(normalized):
                 return None
@@ -1710,7 +1709,6 @@ class ManagedAgentClient(SouthboundAgentClient):
                     acquire=acquire,
                     trace_id=trace_id,
                 )
-                held = bool(acquire)
             except AgentRebuildPending:
                 raise
             except AgentCreateFailed:
@@ -1728,65 +1726,58 @@ class ManagedAgentClient(SouthboundAgentClient):
                 ) from exc
             except ValueError:
                 return None
-        if runtime is None or not runtime.is_ready():
-            await self._release_web_hold(runtime, held)
+        if runtime is None:
             return None
-        sandbox_id = runtime.info.sandbox_id
-        port = _web_port_from_runtime(runtime)
-        if not sandbox_id or not port:
-            await self._release_web_hold(runtime, held)
-            return None
-        # create 返回不代表端口就绪：按 sandbox_id 共享就绪结果，所有访问同一
-        # 沙箱的请求都等到 running；确认后记入缓存，后续请求直接跳过。
-        readiness_key = (sandbox_id, runtime.info.agent_id)
-        if (
-            not uses_websocket(normalized)
-            and readiness_key not in self._web_ready_sandboxes
-        ):
-            try:
-                await self._wait_environment_running(
-                    sandbox_id,
-                    user_id=uid,
-                    session_id=str(runtime.info.metadata.get("session_id") or ""),
-                    agent_type=normalized,
-                    trace_id=trace_id or "",
-                )
-            except AgentApiError as exc:
-                await self._cleanup_agent_on_instance_unavailable(runtime, exc=exc)
-                await self._release_web_hold(runtime, held)
-                return None
-            except BaseException:
-                await self._release_web_hold(runtime, held)
-                raise
-            if not await self._agent_manager.is_current(runtime):
-                await self._release_web_hold(runtime, held)
-                return None
-            self._web_ready_sandboxes.add(readiness_key)
-        if not await self._agent_manager.is_current(runtime):
-            await self._release_web_hold(runtime, held)
-            return None
+
         async def release_hold() -> None:
-            await self._release_web_hold(runtime, held)
+            if acquire:
+                await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
 
-        protocol_name = str(protocol or "").strip().lower()
-        operation = current_request_trace()
-        if operation is not None and operation.method == "gw.web_proxy.request" and protocol_name in ("http", "ws"):
-            operation.set_environment(sandbox_id)
-        if protocol_name == "http":
-            endpoint = self._agent_http_url(sandbox_id, port)
-            return (endpoint, release_hold) if return_hold else endpoint
-        if protocol_name == "ws":
-            endpoint = self._agent_web_ws_url(sandbox_id, port)
-            return (endpoint, release_hold) if return_hold else endpoint
-        await self._release_web_hold(runtime, held)
-        return None
+        # Until a usable URL is returned, this call still owns the activity hold.
+        endpoint = None
+        try:
+            if not runtime.is_ready():
+                return None
+            sandbox_id = runtime.info.sandbox_id
+            port = _web_port_from_runtime(runtime)
+            if not sandbox_id or not port:
+                return None
+            # A created sandbox may not be running yet. Cache readiness per generation.
+            readiness_key = (sandbox_id, runtime.info.agent_id)
+            if not uses_websocket(normalized) and readiness_key not in self._web_ready_sandboxes:
+                try:
+                    await self._wait_environment_running(
+                        sandbox_id,
+                        user_id=uid,
+                        session_id=str(runtime.info.metadata.get("session_id") or ""),
+                        agent_type=normalized,
+                        trace_id=trace_id or "",
+                    )
+                except AgentApiError as exc:
+                    await self._cleanup_agent_on_instance_unavailable(runtime, exc=exc)
+                    return None
+                if not await self._agent_manager.is_current(runtime):
+                    return None
+                self._web_ready_sandboxes.add(readiness_key)
+            if not await self._agent_manager.is_current(runtime):
+                return None
 
-    async def _release_web_hold(
-        self, runtime: AgentRuntime | None, held: bool
-    ) -> None:
-        """Release this call's activity hold when no endpoint is handed to the caller."""
-        if held and runtime is not None:
-            await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
+            protocol_name = str(protocol or "").strip().lower()
+            if protocol_name not in ("http", "ws"):
+                return None
+            operation = current_request_trace()
+            if operation is not None and operation.method == "gw.web_proxy.request":
+                operation.set_environment(sandbox_id)
+            if protocol_name == "http":
+                endpoint = self._agent_http_url(sandbox_id, port)
+            else:
+                endpoint = self._agent_web_ws_url(sandbox_id, port)
+            if not endpoint:
+                return None
+            return (endpoint, release_hold) if return_hold else endpoint
+        finally:
+            if not endpoint:
+                await release_hold()
 
     async def release_web_endpoint(self, user_id: str, agent_type: str) -> None:
         """Drop one web-proxy task hold taken by ``resolve_web_endpoint``."""

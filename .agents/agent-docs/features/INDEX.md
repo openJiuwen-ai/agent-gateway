@@ -669,6 +669,7 @@ generated: true
 | [F_20261225_1631_southbound-readability](F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 | [F_20261230_1252_managed-client-shutdown](F_20261230_1252_managed-client-shutdown.md) | F | 托管客户端按阶段共享断开与最终关停 | mingo007 | [D-20261230-1247-managed-client-shutdown](../designs/active/D-20261230-1247-managed-client-shutdown/design.md) |
 | [F_20261230_1300_managed-ws-retry-guard](F_20261230_1300_managed-ws-retry-guard.md) | F | 托管连接池在冷启动重试前复查建连尝试 | mingo007 | [D-20261230-1257-managed-ws-retry-guard](../designs/active/D-20261230-1257-managed-ws-retry-guard/design.md) |
+| [F_20261231_0417_web-endpoint-hold](F_20261231_0417_web-endpoint-hold.md) | F | 托管 Web 端点在交付前统一归还活动引用 | mingo007 | 无独立 D：单个托管客户端内修正既有资源清理约定，不改公开签名和协议。 |
 
 <a id="module-southbound-orchestration-static"></a>
 

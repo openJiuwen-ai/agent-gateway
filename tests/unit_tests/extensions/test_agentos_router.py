@@ -6652,6 +6652,106 @@ def _web_router(manager):
     )
 
 
+@pytest.mark.parametrize("outcome", ["cancel", "error", "retained"])
+async def test_web_hold_during_instance_cleanup(outcome: str) -> None:
+    manager = AgentManager()
+    runtime = await _ready_web_runtime(manager)
+    backend = FakeAdxControlClient()
+    backend.resolve_runtime_class = lambda spec, *, builtin: "runsc"
+    backend.wait_until_running = AsyncMock(side_effect=AgentApiError("unavailable"))
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def lookup(instance_id: str) -> dict:
+        assert instance_id == runtime.info.sandbox_id
+        entered.set()
+        await resume.wait()
+        if outcome == "error":
+            raise RuntimeError("lookup failed")
+        return {"status": "running"}
+
+    backend.get_agent_info = lookup
+    client = _router_client(backend, agent_manager=manager)
+    extension = AgentOSRouter.__new__(AgentOSRouter)
+    extension._router_client = client
+    request = asyncio.create_task(extension.acquire_web_endpoint("u1", "third-party", "http"))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert (await manager.get_agent("u1", "third-party")).task_count == 1
+        if outcome == "cancel":
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+            # The platform lookup outlives the cancelled request.
+            pending = list(client._background_tasks)
+            assert pending
+            resume.set()
+            await asyncio.wait_for(asyncio.gather(*pending), 2)
+        else:
+            resume.set()
+            if outcome == "error":
+                with pytest.raises(RuntimeError, match="lookup failed"):
+                    await request
+            else:
+                assert await request is None
+
+        current = await manager.get_agent("u1", "third-party")
+        assert current is not None and current.is_ready() and current.task_count == 0
+        assert not backend.delete_calls
+        manager._runtimes[runtime.key].last_active_at = 0.0
+        assert await manager.pop_if_idle(runtime.key, 60, expected_agent_id=runtime.info.agent_id)
+    finally:
+        resume.set()
+        await _drain_tasks([request])
+        await client.shutdown()
+
+
+@pytest.mark.parametrize("stage", ["current", "http", "ws", "unsupported", "no-acquire"])
+async def test_web_hold_failed_resolution_preserves_other_request(stage: str, monkeypatch) -> None:
+    manager = AgentManager()
+    client = _web_router(manager)
+    await _ready_web_runtime(manager)
+    client._wait_environment_running = AsyncMock()
+    _, release = await client.resolve_web_endpoint(
+        "u1", "third-party", "http", acquire=True, return_hold=True,
+    )
+    try:
+        if stage == "unsupported":
+            assert await client.resolve_web_endpoint("u1", "third-party", "tcp", acquire=True) is None
+        else:
+            if stage == "current":
+                monkeypatch.setattr(manager, "is_current", AsyncMock(side_effect=RuntimeError("check failed")))
+            else:
+                client._managed_control.backend.frontend_endpoint = "http://["
+            with pytest.raises(RuntimeError if stage == "current" else ValueError):
+                await client.resolve_web_endpoint(
+                    "u1", "third-party", "ws" if stage == "ws" else "http", acquire=stage != "no-acquire",
+                )
+        assert (await manager.get_agent("u1", "third-party")).task_count == 1
+    finally:
+        await release()
+    assert (await manager.get_agent("u1", "third-party")).task_count == 0
+
+
+async def test_web_hold_new_runtime_without_usable_url(monkeypatch) -> None:
+    manager = AgentManager()
+    client = _web_router(manager)
+
+    async def create(info):
+        info.sandbox_id = "new"
+        info.metadata["web_port"] = 8080
+        return info
+
+    monkeypatch.setattr(client, "_create_agent", create)
+    monkeypatch.setattr(client, "_wait_environment_running", AsyncMock())
+    monkeypatch.setattr(client._managed_control, "http_url", lambda instance_id, port: "")
+    assert await client.resolve_web_endpoint(
+        "u1", "third-party", "http", acquire=True, return_hold=True,
+    ) is None
+    runtime = await manager.get_agent("u1", "third-party")
+    assert runtime is not None and runtime.is_ready() and runtime.task_count == 0
+
+
 async def test_web_hold_releases_original_runtime_after_replacement():
     manager = AgentManager()
     router = _web_router(manager)

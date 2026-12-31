@@ -50,6 +50,7 @@ files:
 ## 请求与资源边界
 
 - 启用 IAM 时，`AgentOSAuthenticator` 持有校验和刷新共用的 HTTP 客户端。普通 `disconnect` 不关闭认证器；最终 `shutdown` 通过可选的 `aclose` 释放它，首次连接前也适用。关闭不等同于禁用鉴权：有效格式的非空令牌校验返回 `IAM_UNAVAILABLE`，刷新返回 `None`，退避结束后不再发起请求。见[故障记录](../../bugfix/agentos/B_20261230_1242_agentos-iam-transport-close.md)。
+- [Web 端点解析](../../features/F_20261231_0417_web-endpoint-hold.md)使用 `acquire=True` 取得的活动引用，只有在返回有效 URL 后才交给调用方。此时 `return_hold=True` 由调用方使用随结果返回的代次回调释放一次，否则沿用 `release_web_endpoint`。若未交付端点（包括空结果、异常或取消），客户端按实例键和 `expected_agent_id` 归还本次引用，不扣减同键新实例的计数；未申请引用时不释放。
 - 普通单次和流式请求各进入一次 `gateway.southbound_dispatch`。ADX 单次健康检查在客户端本地响应，关闭状态返回 `ADX_ROUTER_CLOSED` 错误。健康检查不进入业务分发，不激活用户实例。
 - `ManagedAgentClient` 持有的 `ManagedRouter` 与客户端共享同一 `AgentManager`。允许创建实例的请求保留创建回调、会话键和追踪标识。信封中的实例类型优先取 `params`，缺省时取 `channel_context`，沿用 `AgentRuntime` 的归一规则。
 - `ManagedRouter` 显式继承 `RoutePolicy[ManagedRouteRequest, AgentRuntime]`。普通单次和流式入口直接使用 `async with self._instance_router.resolve(request) as runtime`。Router 以 `acquire=True` 取得实例，准备成功后交给客户端。单次响应返回、流结束、提前关闭、出错或取消时，Router 按实例键和 `expected_agent_id` 归还一次引用，同键新实例不受影响。
