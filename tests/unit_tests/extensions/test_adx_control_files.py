@@ -1,6 +1,8 @@
 """Environment-scoped file contracts through the ADX adapter."""
 import asyncio
+import os
 import shlex
+import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
@@ -436,19 +438,35 @@ async def test_mkdir_rejects_invalid_input_before_activation(file_router, recurs
     control.invoke.assert_not_awaited()
 
 
+def _posix_shell() -> str:
+    if os.name != 'nt':
+        return 'sh'
+    shell = shutil.which('sh.exe')
+    if shell and Path(shell).is_absolute():
+        return shell
+    # Git for Windows can expose only Git/cmd on PATH, leaving sh in Git/bin.
+    git = shutil.which('git.exe')
+    if git and Path(git).is_absolute() and Path(git).parent.name.lower() == 'cmd':
+        bundled = Path(git).parent.parent / 'bin' / 'sh.exe'
+        if bundled.is_file():
+            return str(bundled)
+    pytest.fail('ADX mkdir requires a POSIX shell: add sh.exe or Git for Windows (Git/cmd) to PATH')
+
+
 async def test_nonrecursive_mkdir_preserves_filesystem_contract(file_router, monkeypatch, tmp_path):
     import subprocess
     from agent_gateway.routing import container_files
 
     # ADX runs a POSIX shell. Use its view of the temporary directory on every host.
-    pwd = await asyncio.to_thread(subprocess.check_output, ['sh', '-c', 'pwd'], cwd=tmp_path, encoding='utf-8')
+    shell = _posix_shell()
+    pwd = await asyncio.to_thread(subprocess.check_output, [shell, '-c', 'pwd'], cwd=tmp_path, encoding='utf-8')
     root = PurePosixPath(pwd.strip())
     monkeypatch.setattr(container_files, 'AGENT_FILE_PATH_ROOT', str(root))
     router, control = file_router
 
     async def invoke(environment, action, args):
         assert action == 'cmd.run'
-        value = await asyncio.to_thread(subprocess.run, ['sh', '-c', args['cmd']],
+        value = await asyncio.to_thread(subprocess.run, [shell, '-c', args['cmd']],
                                        capture_output=True, encoding='utf-8')
         return {'exit_code': value.returncode, 'stdout': value.stdout, 'stderr': value.stderr}
 
