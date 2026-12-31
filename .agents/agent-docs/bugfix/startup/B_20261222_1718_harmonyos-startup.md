@@ -12,6 +12,7 @@ files:
   - agent_gateway/gateway_lock.py
   - agent_gateway/auth/session_store.py
   - agent_gateway/common/config_panel/config_set_handlers.py
+  - tests/unit_tests/gateway/test_gateway_main_contract.py
 designs: []
 design_note: "修复 #471 的启动故障，沿用原有配置和锁标记格式。"
 ---
@@ -54,3 +55,15 @@ python -m pytest --no-cov -q -rs \
 ## 联调条件
 
 父进程需保证启动标记来源可信，并串行初始化共享配置。Gateway 无法识别父进程从用户环境文件继承的值。尚未使用目标 HNP 在真机验证外壳的单实例保证、Worker 工作区迁移、WebChannel 和 `models.list` 往返。
+
+## 2026-12-30 桌面互斥测试复验
+
+`develop` 的 `2616fd3d5` 上，Windows 虚拟环境下 `Popen.pid` 指向启动器，实际持锁的是它拉起的解释器。
+测试让持锁脚本在拿到锁后通过原有就绪文件报告 `os.getpid()`，写完再原子替换。仍要求重复启动被拒、
+原持锁者存活、`find_holder()` 的 PID 精确匹配，持锁者退出后由另一进程重新取锁。
+不从锁文件推导期望值，不跳过 Windows 断言，不改变桌面或鸿蒙的生产逻辑。
+
+Windows、Python 3.14.0 下，虚拟环境和基础解释器直接启动均通过。仅在内存中让脚本改报父进程 PID，
+断言在身份比对处如期失败。`test_gateway_main_contract.py` 6 项通过；连同关闭、启动生命周期、
+引导、鸿蒙运行时、dotenv、企业 Web 配置、配置文件覆盖及应用装配共 9 个文件 154 项通过。
+未在 Linux 或鸿蒙真机复验。
