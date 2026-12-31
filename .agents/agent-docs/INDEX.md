@@ -189,7 +189,11 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [D-20261230-1622-wecom-batch-retirement](designs/active/D-20261230-1622-wecom-batch-retirement/design.md) | D | 企业微信数字分身入站批次的停止边界 | mingo007 | — |
 | [F_20261219_1534_im-workspace-file-dedup](features/F_20261219_1534_im-workspace-file-dedup.md) | F | 共享工作区文件候选解析器 | mingo007 | 无独立 D：IM 渠道内部共享文件筛选逻辑，保留各渠道的候选提取规则。 |
+| [F_20261230_1628_wecom-batch-retirement](features/F_20261230_1628_wecom-batch-retirement.md) | F | 企业微信数字分身合并任务随渠道停止 | mingo007 | [D-20261230-1622-wecom-batch-retirement](designs/active/D-20261230-1622-wecom-batch-retirement/design.md) |
+| [B_20261230_1628_wecom-batch-retirement](bugfix/channel_manager/B_20261230_1628_wecom-batch-retirement.md) | B | 企业微信热重配后原实例继续投递合并文本 | mingo007 | [D-20261230-1622-wecom-batch-retirement](designs/active/D-20261230-1622-wecom-batch-retirement/design.md) |
+| [S_10_wecom-batch-retirement](specs/channel_manager/S_10_wecom-batch-retirement.md) | S | 企业微信数字分身入站批次规约 | mingo007 | — |
 
 <a id="module-channel_manager-im_platforms-dingtalk"></a>
 
@@ -240,9 +244,13 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [D-20261230-1622-wecom-batch-retirement](designs/active/D-20261230-1622-wecom-batch-retirement/design.md) | D | 企业微信数字分身入站批次的停止边界 | mingo007 | — |
 | [F_20261222_1635_wecom-media-download](features/F_20261222_1635_wecom-media-download.md) | F | 企业微信按媒体类型处理附件下载 | mingo007 | 无独立 D：仅调整企微内部的媒体下载流程，按文件服务约定传递媒体类型，保留现有落盘目录。 |
 | [F_20261225_1306_wecom-ack-task-ownership](features/F_20261225_1306_wecom-ack-task-ownership.md) | F | WeCom 数字分身回执任务所有权 | mingo007 | 无独立 D：单渠道内的生命周期归属修复，沿用既有回执语义，不涉及跨模块契约或方案选择，因此无需独立设计。 |
+| [F_20261230_1628_wecom-batch-retirement](features/F_20261230_1628_wecom-batch-retirement.md) | F | 企业微信数字分身合并任务随渠道停止 | mingo007 | [D-20261230-1622-wecom-batch-retirement](designs/active/D-20261230-1622-wecom-batch-retirement/design.md) |
+| [B_20261230_1628_wecom-batch-retirement](bugfix/channel_manager/B_20261230_1628_wecom-batch-retirement.md) | B | 企业微信热重配后原实例继续投递合并文本 | mingo007 | [D-20261230-1622-wecom-batch-retirement](designs/active/D-20261230-1622-wecom-batch-retirement/design.md) |
 | [S_01_wecom-ack-lifecycle](specs/channel_manager/S_01_wecom-ack-lifecycle.md) | S | WeCom 数字分身回执生命周期规约 | mingo007 | — |
+| [S_10_wecom-batch-retirement](specs/channel_manager/S_10_wecom-batch-retirement.md) | S | 企业微信数字分身入站批次规约 | mingo007 | — |
 
 <a id="module-channel_manager-im_platforms-welink"></a>
 

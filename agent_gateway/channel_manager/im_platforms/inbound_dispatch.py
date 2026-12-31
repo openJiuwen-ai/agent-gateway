@@ -26,12 +26,15 @@ async def dispatch_inbound_message(
     *,
     router: RobotMessageRouter,
     callback: Callable[[Message], Any] | None,
+    claim_delivery: Callable[[], bool] | None = None,
 ) -> None:
     """Dispatch a message through the channel callback, falling back to the bus.
 
     A registered callback owns the message: any awaitable result (coroutine,
     generator-coroutine, future) is awaited and its return value is ignored.
     Without a registered callback the message is routed to the bus.
+    A deferred sender may synchronously claim delivery after admission.
+    A failed claim suppresses both destinations.
     """
     metadata = dict(message.metadata or {})
     provider = str(message.provider or metadata.get("platform") or message.channel_id)
@@ -103,6 +106,9 @@ async def dispatch_inbound_message(
     }
     metadata["gateway_admission"] = dict(admission.attributes)
     message.metadata = metadata
+
+    if claim_delivery is not None and not claim_delivery():
+        return
 
     if callback is not None:
         result = callback(message)

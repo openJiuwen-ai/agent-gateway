@@ -1036,6 +1036,59 @@ def _wecom_digital_avatar(monkeypatch):
     return owner, manager, adapters
 
 
+async def test_wecom_replacement_does_not_deliver_previous_avatar_window(monkeypatch, tmp_path):
+    from agent_gateway.channel_manager.im_platforms.wecom import wecom_connect as wecom
+
+    connected = asyncio.Event()
+    expires = asyncio.Event()
+    callbacks = {}
+    client = SimpleNamespace(
+        connect=AsyncMock(side_effect=connected.set), disconnect=AsyncMock(),
+        on=callbacks.__setitem__, is_connected=True,
+    )
+    monkeypatch.setattr(wecom, 'WECOM_AVAILABLE', True)
+    monkeypatch.setattr(wecom, 'WSClient', Mock(return_value=client))
+    monkeypatch.setattr(wecom, 'get_agent_workspace_dir', lambda: tmp_path)
+    monkeypatch.setattr('agent_gateway.common.config.update_channel_in_config', Mock())
+    monkeypatch.setattr(wecom.MessageStore, 'add_message_to_memory', Mock())
+    clock = SimpleNamespace(**vars(asyncio))
+
+    async def sleep(delay):
+        if delay == 15:
+            await expires.wait()
+        else:
+            await asyncio.sleep(delay)
+
+    clock.sleep = sleep
+    monkeypatch.setattr(wecom, 'asyncio', clock)
+    handler = SimpleNamespace(handle_message=AsyncMock())
+    owner, manager = _owner(manager=ChannelManager(handler))
+    owner._im_inbound = Mock()
+    owner._im_outbound = Mock()
+    key = ChannelKey('wecom', 'default')
+    conf = {**_WECOM_AVATAR_CONF, 'group_digital_avatar': True}
+    try:
+        await manager.set_conf('wecom', conf)
+        await asyncio.wait_for(connected.wait(), timeout=2)
+        previous = manager.get_by_key(key)
+        await callbacks['message.text']({'body': {
+            'chatid': 'room', 'chattype': 'group', 'msgid': 'before',
+            'from': {'userid': 'alice'}, 'text': {'content': 'old message'},
+        }})
+        timer = previous._pending_message_batches['room', 'alice']['flush_task']
+        await manager.set_conf('wecom', {**conf, 'bot_id': 'replacement'})
+        assert manager.get_by_key(key) not in (None, previous)
+        assert timer.done()
+        expires.set()
+        if not timer.cancelled():
+            await timer
+        handler.handle_message.assert_not_called()
+        assert not previous._pending_message_batches
+    finally:
+        expires.set()
+        await _close(owner)
+
+
 async def test_wecom_digital_avatar_adapter_is_unregistered_on_disable(monkeypatch):
     owner, manager, adapters = _wecom_digital_avatar(monkeypatch)
     try:
