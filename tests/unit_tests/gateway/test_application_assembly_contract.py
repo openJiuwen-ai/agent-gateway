@@ -656,7 +656,7 @@ async def test_partial_protocol_mount_failure_cleans_already_mounted_tui(monkeyp
     assert ChannelKey('acp', 'default') not in owner._runtimes
 
 
-async def test_web_start_failure_stops_channel_only_once_and_unregisters() -> None:
+def _web_mount_testbed():
     from agent_gateway.application.channel_mount import ChannelMountPlan
     from agent_gateway.application.channel_runtime import ChannelSpec, constant_factory
     from agent_gateway.application.optional_channels import OptionalChannels
@@ -683,12 +683,105 @@ async def test_web_start_failure_stops_channel_only_once_and_unregisters() -> No
         key=ChannelKey('web', 'default'), config={}, factory=constant_factory(web),
         on_message=AsyncMock(),
     )
-    plan = ChannelMountPlan(owner=owner, services=SimpleNamespace(), log_stage=Mock())
-    with pytest.raises(OSError, match='bind failed'):
+    services = SimpleNamespace(channel_manager=manager, config_updater=None)
+    plan = ChannelMountPlan(owner=owner, services=services, log_stage=Mock())
+    return plan, owner, services, web
+
+
+@pytest.mark.parametrize('stop_fails', [False, True])
+async def test_web_start_failure_stops_channel_only_once_and_unregisters(stop_fails) -> None:
+    plan, owner, services, web = _web_mount_testbed()
+    if stop_fails:
+        web.stop.side_effect = ValueError('stop failed')
+    with pytest.raises(OSError, match='bind failed') as caught:
         await plan.mount_web_core(web)
+    assert caught.value is web.start.side_effect
+    await plan.stop_web()
     assert web.stop.await_count == 1
-    assert ChannelKey('web', 'default') not in owner._runtimes
-    assert manager.get_by_key(ChannelKey('web', 'default')) is None
+    assert web.mount_spec.key not in owner._runtimes
+    assert services.channel_manager.get_by_key(web.mount_spec.key) is None
+
+
+@pytest.mark.parametrize('stage', ['ready', 'updater', 'replaced'])
+async def test_web_mount_cancellation_releases_only_its_own_registration(stage) -> None:
+    plan, owner, services, web = _web_mount_testbed()
+    key = web.mount_spec.key
+    manager = services.channel_manager
+    entered = asyncio.Event()
+    workers = []
+
+    async def block():
+        workers.append(asyncio.current_task())
+        entered.set()
+        await asyncio.Event().wait()
+
+    async def serve():
+        workers.append(asyncio.current_task())
+        await asyncio.Event().wait()
+
+    web.start.side_effect = serve
+    web.config = SimpleNamespace(host='127.0.0.1', port=0, path='/ws')
+    manager.start_dispatch = AsyncMock()
+    services.config_updater = SimpleNamespace(start=AsyncMock(side_effect=block))
+    if stage == 'ready':
+        web.wait_ready.side_effect = block
+    replacement = object() if stage == 'replaced' else None
+    mounting = asyncio.create_task(plan.mount_web_core(web))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert manager.get_by_key(key) is web
+        if replacement is not None:
+            manager.register_external_channel(key, replacement)
+        mounting.cancel('stop startup')
+        with pytest.raises(asyncio.CancelledError, match='stop startup'):
+            await mounting
+        await plan.stop_web()
+        assert manager.get_by_key(key) is replacement
+        assert key not in owner._runtimes
+        assert len(workers) == 2 and all(task.done() for task in workers)
+        web.stop.assert_awaited_once()
+        assert manager.start_dispatch.await_count == (0 if stage == 'ready' else 1)
+    finally:
+        mounting.cancel()
+        await asyncio.gather(mounting, return_exceptions=True)
+
+
+async def test_web_start_error_survives_cancellation_while_joining_ready_waiter() -> None:
+    plan, owner, services, web = _web_mount_testbed()
+    waiting, joining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original = OSError('listener failed')
+    drained = asyncio.Event()
+
+    async def fail():
+        await waiting.wait()
+        raise original
+
+    async def ready():
+        waiting.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            joining.set()
+            await release.wait()
+            drained.set()
+
+    web.start.side_effect = fail
+    web.wait_ready.side_effect = ready
+    mounting = asyncio.create_task(plan.mount_web_core(web))
+    try:
+        await asyncio.wait_for(joining.wait(), 2)
+        mounting.cancel('late cancellation')
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(OSError) as caught:
+            await mounting
+        assert caught.value is original and drained.is_set()
+        web.stop.assert_awaited_once()
+        assert services.channel_manager.get_by_key(web.mount_spec.key) is None
+        assert web.mount_spec.key not in owner._runtimes
+    finally:
+        release.set()
+        await asyncio.gather(mounting, return_exceptions=True)
 
 
 async def test_preprocessor_keeps_refresh_normalize_work_mode_and_local_dispatch_order(
