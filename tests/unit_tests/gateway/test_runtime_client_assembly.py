@@ -1,6 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Southbound client assembly errors must survive optional extension loading."""
 import asyncio
+from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -31,6 +32,18 @@ def _profile(*, enterprise: bool = False, client_mode: str = ""):
         requires_initial_connection=True,
         agent_client_mode="websocket",
     )
+
+
+@pytest.mark.parametrize(("legacy", "implementation"), [
+    ("agent_client_mode", "southbound.orchestration.mode"),
+    ("common.client.agent_client", "southbound.client"),
+    ("southbound.orchestration.client", "southbound.orchestration.assembly"),
+    ("extensions.agentos.agentos_router.router_client", "southbound.orchestration.managed.router"),
+    ("extensions.agentos.agentos_router.agent_manager", "southbound.orchestration.managed.agent_manager"),
+])
+def test_legacy_client_imports_share_the_implementation_module(legacy: str, implementation: str) -> None:
+    """Patches through a legacy path must reach the module used by the client."""
+    assert import_module(f"agent_gateway.{legacy}") is import_module(f"agent_gateway.{implementation}")
 
 
 @pytest.mark.parametrize("selected", ["agentos_router", "adx_router"])

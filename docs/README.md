@@ -38,7 +38,7 @@
 
 | 文档 | 说明 |
 | --- | --- |
-| [architecture](zh/explanation/architecture.md) | Gateway 的定位、数据流、模块划分、启动顺序与关键设计决策 |
+| [architecture](zh/explanation/architecture.md) | Gateway 的定位、数据流、南向三条发送路径、模块划分与启动顺序 |
 | [authentication](zh/explanation/authentication.md) | 认证与鉴权体系：登录会话、模型凭据链路、渠道接入鉴权与安全边界 |
 
 ## 英文文档
