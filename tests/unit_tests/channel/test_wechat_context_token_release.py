@@ -44,8 +44,11 @@ async def test_stop_releases_context_tokens() -> None:
 
 
 @pytest.mark.asyncio
-async def test_qrcode_login_success_releases_stale_context_tokens(monkeypatch) -> None:
-    ch = _channel(qrcode_poll_interval_sec=0.0)
+async def test_qrcode_login_success_releases_stale_context_tokens(tmp_path, monkeypatch) -> None:
+    outside = tmp_path / "outside.json"
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    ch = _channel(qrcode_poll_interval_sec=0.0, credential_file=str(outside))
     ch._http = object()
     ch._context_tokens["user-a"] = "token-a"
     calls: list[dict] = []
@@ -67,10 +70,10 @@ async def test_qrcode_login_success_releases_stale_context_tokens(monkeypatch) -
     monkeypatch.setattr(wechat_connect, "push_wechat_login_ui", fake_push)
     monkeypatch.setattr(ch, "_get_qrcode", fake_qrcode)
     monkeypatch.setattr(ch, "_get_qrcode_status", fake_status)
-    monkeypatch.setattr(ch, "_save_credentials", lambda: None)
 
     await ch._login_by_qrcode()
 
+    assert not outside.exists()
     assert ch.config.bot_token == "new-token"
     assert ch._context_tokens == {}
     assert calls[-1]["phase"] == "success"
