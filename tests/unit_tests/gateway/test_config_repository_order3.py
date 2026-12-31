@@ -240,8 +240,8 @@ async def test_setup_wires_and_teardown(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.delenv("GATEWAY_SESSION_MAP_REPOSITORY", raising=False)
     ctx = _test_ctx()
     monkeypatch.setattr(
-        "agent_gateway.storage_assembly.setup.create_gateway_storage_context",
-        lambda cfg=None: ctx,
+        "agent_gateway.storage_assembly.setup._create_context",
+        lambda *args, **kwargs: ctx,
     )
     wired = await setup_gateway_storage_repositories({})
     assert wired is ctx
@@ -272,12 +272,12 @@ async def test_start_gateway_storage_skips_personal(
     monkeypatch.delenv("JIUWENSWARM_EDITION", raising=False)
     called = {"n": 0}
 
-    async def _setup(cfg=None):
+    def _setup(*args, **kwargs):
         called["n"] += 1
         return _test_ctx()
 
     monkeypatch.setattr(
-        "agent_gateway.storage_assembly.setup.setup_gateway_storage_repositories",
+        "agent_gateway.storage_assembly.setup._create_context",
         _setup,
     )
     assert await start_gateway_storage({}) is None
@@ -295,8 +295,8 @@ async def test_start_gateway_storage_wires_enterprise(
     monkeypatch.delenv("GATEWAY_SESSION_MAP_REPOSITORY", raising=False)
     ctx = _test_ctx()
     monkeypatch.setattr(
-        "agent_gateway.storage_assembly.setup.create_gateway_storage_context",
-        lambda cfg=None: ctx,
+        "agent_gateway.storage_assembly.setup._create_context",
+        lambda *args, **kwargs: ctx,
     )
     wired = await start_gateway_storage({})
     try:
@@ -364,8 +364,8 @@ async def test_gateway_startup_does_not_load_execution_memory(monkeypatch):
     monkeypatch.setattr(builtins, "__import__", reject_execution_memory)
     ctx = _test_ctx()
     monkeypatch.setattr(
-        "agent_gateway.storage_assembly.setup.create_gateway_storage_context",
-        lambda cfg=None: ctx,
+        "agent_gateway.storage_assembly.setup._create_context",
+        lambda *args, **kwargs: ctx,
     )
     wired = await setup_gateway_storage_repositories({})
     try:

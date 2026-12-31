@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,7 @@ from agent_gateway.storage.errors import StorageUnavailableError
 from agent_gateway.storage.protocols.ephemeral import EphemeralStore
 from agent_gateway.storage.protocols.persistent import PersistentStore
 from agent_gateway.storage_assembly.layouts import build_gateway_store_registry
+from agent_gateway.storage_assembly.lifecycle import Binding, StorageAssembly
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +43,9 @@ def _redis_client() -> Any | None:
     return client
 
 
-def _create_persistent() -> PersistentStore:
+def _create_persistent(
+    assembly: StorageAssembly | None = None, *, link_profile: Any = None,
+) -> PersistentStore:
     if is_enterprise():
         from agent_gateway.enterprise.plane import load_gateway_link_profile
         from agent_gateway.storage.backends.db.persistent_store import (
@@ -52,10 +57,13 @@ def _create_persistent() -> PersistentStore:
         )
 
         assert_replicas_db_compat()
-        return DbPersistentBackend(
-            GatewayDbConnection(link_profile=load_gateway_link_profile()),
-            build_gateway_store_registry(),
+        connection = GatewayDbConnection(
+            link_profile=link_profile if link_profile is not None else load_gateway_link_profile(),
+            defer_publish=assembly is not None,
         )
+        if assembly is not None:
+            assembly.connection = connection
+        return DbPersistentBackend(connection, build_gateway_store_registry())
 
     from agent_gateway.common.config import config_write_lock
     from agent_gateway.common.paths import (
@@ -204,53 +212,55 @@ async def create_session_sharing_registry(
     return registry
 
 
-def _wire_config_repositories(
+def _bindings(
     store: PersistentStore,
-    cfg: dict[str, Any] | None,
-) -> None:
-    """注入 channel / permissions / logging / memory Repository。"""
-    from agent_gateway.config.channel.access import set_channel_config_repository
-    from agent_gateway.config.logging.access import set_logging_config_repository
-    from agent_gateway.config.memory.access import set_memory_config_repository
-    from agent_gateway.config.permissions.access import (
-        set_permissions_config_repository,
-    )
-    from agent_gateway.storage.access import set_persistent_store
+    *,
+    session: bool,
+    repositories: bool,
+    records: bool,
+) -> Iterator[Binding]:
+    if session:
+        from agent_gateway.routing import session_map_access as sessions
 
-    instance_id = ""
-    set_channel_config_repository(
-        create_channel_config_repository(store, instance_id=instance_id)
-    )
-    set_permissions_config_repository(
-        create_permissions_config_repository(store, instance_id=instance_id)
-    )
-    set_logging_config_repository(
-        create_logging_config_repository(store, instance_id=instance_id)
-    )
-    set_memory_config_repository(
-        create_memory_config_repository(store, instance_id=instance_id)
-    )
-    set_persistent_store(store)
+        yield Binding(
+            "session", sessions.get_session_map_repository, sessions.set_session_map_repository,
+            partial(create_session_map_repository, store),
+        )
+    if repositories:
+        from agent_gateway.config.channel import access as channel
+        from agent_gateway.config.logging import access as logging_config
+        from agent_gateway.config.memory import access as memory
+        from agent_gateway.config.permissions import access as permissions
+        from agent_gateway.storage.access import get_persistent_store, set_persistent_store
 
+        yield Binding(
+            "channel", channel.get_channel_config_repository, channel.set_channel_config_repository,
+            partial(create_channel_config_repository, store),
+        )
+        yield Binding(
+            "permissions", permissions.get_permissions_config_repository, permissions.set_permissions_config_repository,
+            partial(create_permissions_config_repository, store),
+        )
+        yield Binding(
+            "logging", logging_config.get_logging_config_repository, logging_config.set_logging_config_repository,
+            partial(create_logging_config_repository, store),
+        )
+        yield Binding(
+            "memory", memory.get_memory_config_repository, memory.set_memory_config_repository,
+            partial(create_memory_config_repository, store),
+        )
+        yield Binding("store", get_persistent_store, set_persistent_store, lambda: store)
+    if records:
+        from agent_gateway.config.enterprise import access
+        from agent_gateway.config.enterprise.catalog import ENTERPRISE_RECORD_STORE_NAMES
 
-def _clear_config_repositories() -> None:
-    from agent_gateway.config.channel.access import clear_channel_config_repository
-    from agent_gateway.config.enterprise.access import (
-        clear_enterprise_record_repositories,
-    )
-    from agent_gateway.config.logging.access import clear_logging_config_repository
-    from agent_gateway.config.memory.access import clear_memory_config_repository
-    from agent_gateway.config.permissions.access import (
-        clear_permissions_config_repository,
-    )
-    from agent_gateway.storage.access import clear_persistent_store
-
-    clear_channel_config_repository()
-    clear_permissions_config_repository()
-    clear_logging_config_repository()
-    clear_memory_config_repository()
-    clear_enterprise_record_repositories()
-    clear_persistent_store()
+        for name in ENTERPRISE_RECORD_STORE_NAMES:
+            yield Binding(
+                f"enterprise:{name}",
+                partial(access.get_enterprise_record_repository, name),
+                partial(access.set_enterprise_record_repository, name),
+                partial(create_enterprise_record_repository, store, name),
+            )
 
 
 async def setup_gateway_storage_repositories(
@@ -264,59 +274,11 @@ async def setup_gateway_storage_repositories(
     任一开启则创建 Context；全关返回 ``None``。须在 MessageHandler
     创建 tenant store 之前调用。
     """
-    session_on = is_session_map_repository_enabled(cfg)
-    repos_on = is_storage_repositories_enabled(cfg)
-    if not session_on and not repos_on:
-        return None
-    if cfg is None:
-        from agent_gateway.common.config import get_config
-
-        cfg = get_config()
-
-    ctx = create_gateway_storage_context(cfg)
-    store = await ctx.persistent()
-
-    if session_on:
-        from agent_gateway.routing.session_map_access import (
-            set_session_map_repository,
-        )
-
-        set_session_map_repository(create_session_map_repository(store))
-
-    if repos_on:
-        _wire_config_repositories(store, cfg)
-
-    if is_enterprise():
-        from agent_gateway.config.enterprise.access import (
-            set_enterprise_record_repositories,
-        )
-
-        set_enterprise_record_repositories(
-            create_enterprise_record_repositories(
-                store,
-                instance_id="",
-            )
-        )
-
-    return ctx
+    return await _assemble(cfg)
 
 
 async def teardown_gateway_storage_repositories(ctx: StorageContext) -> None:
-    from agent_gateway.routing.session_map_access import clear_session_map_repository
-
-    try:
-        from agent_gateway.config_poll import get_config_poll_scheduler
-
-        await get_config_poll_scheduler().stop()
-    except Exception:  # noqa: BLE001
-        # 停机路径兜底：调度器停不下来（如 interval_seconds 配置非法）也不阻断清理。
-        logger.warning(
-            "[StorageAssembly] config_poll scheduler stop failed",
-            exc_info=True,
-        )
-    clear_session_map_repository()
-    _clear_config_repositories()
-    await ctx.shutdown()
+    await StorageAssembly.teardown(ctx)
 
 
 async def start_gateway_storage(
@@ -333,19 +295,53 @@ async def start_gateway_storage(
     """
     if not is_enterprise():
         return None
-    ctx = await setup_gateway_storage_repositories(cfg)
-    if ctx is None:
-        logger.warning(
-            "[StorageAssembly] enterprise storage repositories disabled by flag"
-        )
+    return await _assemble(cfg, startup=True)
+
+
+async def _assemble(
+    cfg: dict[str, Any] | None, *, startup: bool = False, session_only: bool = False,
+) -> StorageContext | None:
+    if cfg is None:
+        from agent_gateway.common.config import get_config
+
+        cfg = get_config()
+    session = is_session_map_repository_enabled(cfg)
+    repositories = not session_only and is_storage_repositories_enabled(cfg)
+    profile = None
+    if not session and not repositories:
+        if not startup:
+            return None
+        logger.warning("[StorageAssembly] enterprise storage repositories disabled by flag")
         from agent_gateway.enterprise.plane import load_gateway_link_profile
 
         # Binding verification is required even when all repositories are disabled.
-        if load_gateway_link_profile() is not None:
-            ctx = create_gateway_storage_context(cfg)
-            await ctx.persistent()
-            return ctx
-        return None
+        profile = load_gateway_link_profile()
+        if profile is None:
+            return None
+
+    assembly = StorageAssembly.reserve()
+    try:
+        ctx = _create_context(assembly, link_profile=profile)
+        assembly.ctx = ctx
+        store = await ctx.persistent()
+        if session or repositories:
+            assembly.install(_bindings(
+                store, session=session, repositories=repositories,
+                records=not session_only and is_enterprise(),
+            ))
+            if startup:
+                await _cold_load()
+                if repositories:
+                    await assembly.start_poll()
+                logger.info("[StorageAssembly] enterprise storage repositories wired")
+        assembly.hand_over()
+        return ctx
+    except BaseException:
+        await assembly.rollback()
+        raise
+
+
+async def _cold_load() -> None:
     try:
         from agent_gateway.config.audit.access import (
             reload_audit_log_config_from_db,
@@ -379,24 +375,6 @@ async def start_gateway_storage(
             "[StorageAssembly] content_masking_config cold load skipped",
             exc_info=True,
         )
-
-    # 多副本共享库同步：仅当 overlay 仓库（channel/logging/memory）开启时才启动轮询，
-    # 让其它存活副本无需重建即可感知 logging / channel 等配置变更；repositories 关闭时
-    # 运维期望走文件配置，不应被共享库中的行覆盖进程日志级别等本地状态。
-    if is_storage_repositories_enabled(cfg):
-        try:
-            from agent_gateway.config_poll import get_config_poll_scheduler
-
-            await get_config_poll_scheduler().start()
-        except Exception:  # noqa: BLE001
-            # 轮询器是辅助子系统，配置错误（如 interval_seconds 非数字）不应阻断网关启动。
-            logger.warning(
-                "[StorageAssembly] config_poll scheduler start skipped",
-                exc_info=True,
-            )
-
-    logger.info("[StorageAssembly] enterprise storage repositories wired")
-    return ctx
 
 
 def ensure_enterprise_storage_context(
@@ -437,53 +415,23 @@ async def wire_enterprise_persistent_repositories_async(
         cfg = get_config()
     if not is_enterprise():
         return
-    store = await ctx.persistent()
-    from agent_gateway.config.enterprise.access import (
-        set_enterprise_record_repositories,
-    )
-    from agent_gateway.storage.access import (
-        get_persistent_store,
-        set_persistent_store,
-    )
-
-    set_enterprise_record_repositories(
-        create_enterprise_record_repositories(
-            store,
-            instance_id="",
+    with StorageAssembly.wiring(ctx) as assembly:
+        store = await ctx.persistent()
+        assembly.install(
+            _bindings(store, session=False, repositories=True, records=True),
+            borrowed_store=store,
         )
-    )
-    if get_persistent_store() is None:
-        set_persistent_store(store)
-
-    from agent_gateway.config.channel.access import get_channel_config_repository
-
-    if get_channel_config_repository() is None:
-        _wire_config_repositories(store, cfg)
 
 
 async def setup_session_map_repository(
     cfg: dict[str, Any] | None = None,
 ) -> StorageContext | None:
     """装配 SessionMap Repository（兼容旧入口；其它域见 ``setup_gateway_storage_repositories``）。"""
-    if not is_session_map_repository_enabled(cfg):
-        return None
-    if cfg is None:
-        from agent_gateway.common.config import get_config
-
-        cfg = get_config()
-    ctx = create_gateway_storage_context(cfg)
-    store = await ctx.persistent()
-    from agent_gateway.routing.session_map_access import set_session_map_repository
-
-    set_session_map_repository(create_session_map_repository(store))
-    return ctx
+    return await _assemble(cfg, session_only=True)
 
 
 async def teardown_session_map_repository(ctx: StorageContext) -> None:
-    from agent_gateway.routing.session_map_access import clear_session_map_repository
-
-    clear_session_map_repository()
-    await ctx.shutdown()
+    await StorageAssembly.teardown(ctx)
 
 
 def create_gateway_storage_context(cfg: dict[str, Any] | None = None) -> StorageContext:
@@ -500,8 +448,14 @@ def create_gateway_storage_context(cfg: dict[str, Any] | None = None) -> Storage
         from agent_gateway.common.config import get_config
 
         cfg = get_config()
+    return _create_context()
+
+
+def _create_context(
+    assembly: StorageAssembly | None = None, *, link_profile: Any = None,
+) -> StorageContext:
     return StorageContext(
-        _create_persistent(),
+        _create_persistent(assembly, link_profile=link_profile),
         ephemeral_factory=_create_ephemeral_factory(),
     )
 
@@ -608,8 +562,7 @@ def create_enterprise_record_repositories(
 ) -> dict[str, Any]:
     """为全部企业专属 store name 创建 ``EnterpriseRecordRepository``。
 
-    返回 ``{store_name: repo}``；企业启动时由
-    ``set_enterprise_record_repositories`` / ``wire_enterprise_persistent_repositories_async`` 注入。
+    返回 ``{store_name: repo}``；启动时按同一目录逐项构造、注入和撤销。
     """
     from agent_gateway.config.enterprise.catalog import (
         ENTERPRISE_RECORD_STORE_NAMES,

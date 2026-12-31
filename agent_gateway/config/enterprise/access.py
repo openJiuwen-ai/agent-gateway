@@ -1,7 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """企业专属表 Repository 注入入口。
 
-企业版启动时由 ``set_enterprise_record_repositories`` 注入；
+企业版启动时由装配层按名称注入；
 EE Manager 写路径经 ``require_enterprise_repository``，未注入则 fail-fast。
 """
 

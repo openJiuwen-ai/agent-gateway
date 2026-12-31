@@ -53,6 +53,7 @@ generated: true
 | [southbound/orchestration/delegated](#module-southbound-orchestration-delegated) |
 | [southbound/orchestration/managed](#module-southbound-orchestration-managed) |
 | [startup](#module-startup) |
+| [storage](#module-storage) |
 | [storage_assembly](#module-storage_assembly) |
 | [tests/unit_tests/extensions](#module-tests-unit_tests-extensions) |
 | [transport](#module-transport) |
@@ -67,6 +68,7 @@ generated: true
 | [B_20261228_1651_agentos_web_tls](channel_manager/B_20261228_1651_agentos_web_tls.md) | B | AgentOS Web TLS 仍对外提供明文入口 | gcw_3GcDk5mt | [D-20261228-1631-agentos-northbound-tls](../designs/active/D-20261228-1631-agentos-northbound-tls/design.md) |
 | [B_20261228_2033_startup-tcp-probe](application/B_20261228_2033_startup-tcp-probe.md) | B | 首连探测占用事件循环使启动取消晚于握手 | mingo007 | 无独立 D：落实已有异步 I/O 规则，不改变首连策略。 |
 | [B_20261228_2156_assembly-rollback-cancellation](application/B_20261228_2156_assembly-rollback-cancellation.md) | B | 扩展清理被取消截断服务装配回滚 | mingo007 | 无独立 D：恢复已有装配失败清理约束，未变更扩展协议。 |
+| [B_20261229_0950_enterprise-storage-rollback](storage_assembly/B_20261229_0950_enterprise-storage-rollback.md) | B | 企业启动未交接存储时残留连接与仓储 | mingo007 | [D-20261229-0928-enterprise-storage-rollback](../designs/active/D-20261229-0928-enterprise-storage-rollback/design.md) |
 | [B_20261229_0957_assembly-edition-isolation](application/B_20261229_0957_assembly-edition-isolation.md) | B | 应用装配测试把版本替身留在惰性导入的 Cron 工厂 | mingo007 | 无独立 D：只隔离一个测试的进程级输入，不改变版本判定、选库或对外行为。 |
 | [B_20261229_1035_application-shutdown](application/B_20261229_1035_application-shutdown.md) | B | 停机异常中断后续清理并覆盖原错 | mingo007 | [D-20261229-1014-application-shutdown](../designs/active/D-20261229-1014-application-shutdown/design.md) |
 | [B_20261229_1833_prewarm-stop-admission](application/B_20261229_1833_prewarm-stop-admission.md) | B | 渠道预热停止后仍能登记工作或继续周期同步 | mingo007 | 无独立 D：同一宿主内完善已确认的预热任务归属，沿用开关、启停顺序及南向请求契约。 |
@@ -221,6 +223,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [B_20261229_0950_enterprise-storage-rollback](storage_assembly/B_20261229_0950_enterprise-storage-rollback.md) | B | 企业启动未交接存储时残留连接与仓储 | mingo007 | [D-20261229-0928-enterprise-storage-rollback](../designs/active/D-20261229-0928-enterprise-storage-rollback/design.md) |
 | [B_20261230_0912_cluster-identity-publication](config/B_20261230_0912_cluster-identity-publication.md) | B | 迟到的集群身份读取覆盖本机已完成的变更 | mingo007 | [D-20261230-0907-cluster-identity-publication](../designs/active/D-20261230-0907-cluster-identity-publication/design.md) |
 
 <a id="module-cron"></a>
@@ -269,6 +272,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [B_20261229_0950_enterprise-storage-rollback](storage_assembly/B_20261229_0950_enterprise-storage-rollback.md) | B | 企业启动未交接存储时残留连接与仓储 | mingo007 | [D-20261229-0928-enterprise-storage-rollback](../designs/active/D-20261229-0928-enterprise-storage-rollback/design.md) |
 | [B_20261229_2344_team-store-startup-rollback](enterprise/db/B_20261229_2344_team-store-startup-rollback.md) | B | 团队共享库初始化失败后遗留工作线程和候选连接 | mingo007 | [D-20261229-2336-team-store-startup-rollback](../designs/active/D-20261229-2336-team-store-startup-rollback/design.md) |
 | [B_20261229_2354_team-store-call-deadline](enterprise/db/B_20261229_2354_team-store-call-deadline.md) | B | 团队库已结束的超时查询误触发断开和重连 | mingo007 | [D-20261229-2350-team-store-call-deadline](../designs/active/D-20261229-2350-team-store-call-deadline/design.md) |
 | [B_20261230_0002_team-store-reconnect-owner](enterprise/db/B_20261230_0002_team-store-reconnect-owner.md) | B | 共享团队库并发超时导致重复建连并遗留未接管连接 | mingo007 | [D-20261229-2359-team-store-reconnect-owner](../designs/active/D-20261229-2359-team-store-reconnect-owner/design.md) |
@@ -455,6 +459,14 @@ generated: true
 |---|---|---|---|---|
 | [B_20261222_1718_harmonyos-startup](startup/B_20261222_1718_harmonyos-startup.md) | B | 鸿蒙沙箱中 Gateway 配置初始化失败和单实例锁超时 | zhuyutong | 无独立 D：修复 #471 的启动故障，沿用原有配置和锁标记格式。 |
 
+<a id="module-storage"></a>
+
+## storage
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261229_0950_enterprise-storage-rollback](storage_assembly/B_20261229_0950_enterprise-storage-rollback.md) | B | 企业启动未交接存储时残留连接与仓储 | mingo007 | [D-20261229-0928-enterprise-storage-rollback](../designs/active/D-20261229-0928-enterprise-storage-rollback/design.md) |
+
 <a id="module-storage_assembly"></a>
 
 ## storage_assembly
@@ -462,6 +474,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261218_1725_ag-ui-claim-recovery](ag_ui/B_20261218_1725_ag-ui-claim-recovery.md) | B | AG-UI 未派发请求的占用恢复与主备选库 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+| [B_20261229_0950_enterprise-storage-rollback](storage_assembly/B_20261229_0950_enterprise-storage-rollback.md) | B | 企业启动未交接存储时残留连接与仓储 | mingo007 | [D-20261229-0928-enterprise-storage-rollback](../designs/active/D-20261229-0928-enterprise-storage-rollback/design.md) |
 
 <a id="module-tests-unit_tests-extensions"></a>
 

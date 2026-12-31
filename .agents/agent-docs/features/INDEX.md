@@ -29,6 +29,7 @@ generated: true
 | [common](#module-common) |
 | [config](#module-config) |
 | [config/channel](#module-config-channel) |
+| [config/enterprise](#module-config-enterprise) |
 | [config/enterprise/tables](#module-config-enterprise-tables) |
 | [config/permissions](#module-config-permissions) |
 | [config/user_preference](#module-config-user_preference) |
@@ -94,6 +95,7 @@ generated: true
 | [F_20261225_1155_cron-store-migration-capability](F_20261225_1155_cron-store-migration-capability.md) | F | Cron 启动迁移改由存储能力驱动 | mingo007 | [D-20261225-1152-cron-store-migration-capability](../designs/active/D-20261225-1152-cron-store-migration-capability/design.md) |
 | [F_20261228_2033_startup-tcp-probe](F_20261228_2033_startup-tcp-probe.md) | F | 将启动时的同步 TCP 探测移出事件循环 | mingo007 | 无独立 D：仅调整 application 内部探测的执行位置，保留首连契约。 |
 | [F_20261228_2156_assembly-rollback-cancellation](F_20261228_2156_assembly-rollback-cancellation.md) | F | 服务装配回滚隔离清理项的取消 | mingo007 | 无独立 D：补齐应用装配内部已有的逐项回滚语义，不改变公开接口与正常停机顺序。 |
+| [F_20261229_0950_enterprise-storage-rollback](F_20261229_0950_enterprise-storage-rollback.md) | F | 企业存储装配按资源归属回滚 | mingo007 | [D-20261229-0928-enterprise-storage-rollback](../designs/active/D-20261229-0928-enterprise-storage-rollback/design.md) |
 | [F_20261229_0957_assembly-edition-isolation](F_20261229_0957_assembly-edition-isolation.md) | F | 统一应用装配测试的版本输入 | mingo007 | 无独立 D：单个参数化测试的输入隔离，沿用真实版本闸门和已有行为断言。 |
 | [F_20261229_1035_application-shutdown](F_20261229_1035_application-shutdown.md) | F | 单进程 Gateway 停机故障隔离 | mingo007 | [D-20261229-1014-application-shutdown](../designs/active/D-20261229-1014-application-shutdown/design.md) |
 | [F_20261229_2254_redis-service-lifetime](F_20261229_2254_redis-service-lifetime.md) | F | 企业服务图接管 Redis 运行时的回滚与停止 | mingo007 | [D-20261229-2247-redis-service-lifetime](../designs/active/D-20261229-2247-redis-service-lifetime/design.md) |
@@ -284,6 +286,14 @@ generated: true
 |---|---|---|---|---|
 | [F_20261218_1131_channel-config-retries](F_20261218_1131_channel-config-retries.md) | F | 渠道配置写入共用版本冲突重试流程 | mingo007 | 无独立 D：单模块重构，保持渠道配置接口、存储格式和版本冲突规则。 |
 
+<a id="module-config-enterprise"></a>
+
+## config/enterprise
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261229_0950_enterprise-storage-rollback](F_20261229_0950_enterprise-storage-rollback.md) | F | 企业存储装配按资源归属回滚 | mingo007 | [D-20261229-0928-enterprise-storage-rollback](../designs/active/D-20261229-0928-enterprise-storage-rollback/design.md) |
+
 <a id="module-config-enterprise-tables"></a>
 
 ## config/enterprise/tables
@@ -317,6 +327,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261224_1947_config-poll-table-order](F_20261224_1947_config-poll-table-order.md) | F | 企业配置按处理器注册顺序轮询 | mingo007 | 无独立 D：轮询模块内部复用现有处理器顺序，保留版本表约束、读取顺序和快照语义。 |
+| [F_20261229_0950_enterprise-storage-rollback](F_20261229_0950_enterprise-storage-rollback.md) | F | 企业存储装配按资源归属回滚 | mingo007 | [D-20261229-0928-enterprise-storage-rollback](../designs/active/D-20261229-0928-enterprise-storage-rollback/design.md) |
 | [F_20261230_0912_cluster-identity-publication](F_20261230_0912_cluster-identity-publication.md) | F | 集群身份按读库前的缓存对象确认发布资格 | mingo007 | [D-20261230-0907-cluster-identity-publication](../designs/active/D-20261230-0907-cluster-identity-publication/design.md) |
 
 <a id="module-cron"></a>
@@ -391,6 +402,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [F_20261229_0950_enterprise-storage-rollback](F_20261229_0950_enterprise-storage-rollback.md) | F | 企业存储装配按资源归属回滚 | mingo007 | [D-20261229-0928-enterprise-storage-rollback](../designs/active/D-20261229-0928-enterprise-storage-rollback/design.md) |
 | [F_20261229_2344_team-store-startup-rollback](F_20261229_2344_team-store-startup-rollback.md) | F | 团队共享库启动成功后再发布连接和工作线程 | mingo007 | [D-20261229-2336-team-store-startup-rollback](../designs/active/D-20261229-2336-team-store-startup-rollback/design.md) |
 | [F_20261229_2354_team-store-call-deadline](F_20261229_2354_team-store-call-deadline.md) | F | 团队共享库按跨线程等待结果决定取消与重连 | mingo007 | [D-20261229-2350-team-store-call-deadline](../designs/active/D-20261229-2350-team-store-call-deadline/design.md) |
 | [F_20261230_0002_team-store-reconnect-owner](F_20261230_0002_team-store-reconnect-owner.md) | F | 共享团队库按原连接身份登记唯一重连任务 | mingo007 | [D-20261229-2359-team-store-reconnect-owner](../designs/active/D-20261229-2359-team-store-reconnect-owner/design.md) |
@@ -688,6 +700,7 @@ generated: true
 |---|---|---|---|---|
 | [F_20261218_1202_section-write-snapshot](F_20261218_1202_section-write-snapshot.md) | F | 配置段写入复用同一次读取的正文、主键和版本 | mingo007 | 无独立 D：配置仓储内部读写路径优化，并为无主键 YAML 替换补充存储层快照条件删除；无独立设计。 |
 | [F_20261225_1311_storage-scheduled-awaitable-ownership](F_20261225_1311_storage-scheduled-awaitable-ownership.md) | F | 存储桥接调度任务所有权 | mingo007 | 无独立 D：单个共享桥接入口的引用生命周期修复，不改变线程模型、调用接口或持久化格式，因此无需独立设计。 |
+| [F_20261229_0950_enterprise-storage-rollback](F_20261229_0950_enterprise-storage-rollback.md) | F | 企业存储装配按资源归属回滚 | mingo007 | [D-20261229-0928-enterprise-storage-rollback](../designs/active/D-20261229-0928-enterprise-storage-rollback/design.md) |
 
 <a id="module-storage-backends"></a>
 
@@ -714,6 +727,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261218_1455_ag-ui-shared-thread-store](F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+| [F_20261229_0950_enterprise-storage-rollback](F_20261229_0950_enterprise-storage-rollback.md) | F | 企业存储装配按资源归属回滚 | mingo007 | [D-20261229-0928-enterprise-storage-rollback](../designs/active/D-20261229-0928-enterprise-storage-rollback/design.md) |
 
 <a id="module-telemetry-py"></a>
 

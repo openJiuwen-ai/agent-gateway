@@ -375,12 +375,14 @@ async def gateway_database(tmp_path, monkeypatch):
     monkeypatch.setenv("GATEWAY_EPHEMERAL_BACKEND", "memory")
     handler = SQLiteHandler(str(tmp_path / "gateway.db"))
     await handler.connect()
-    database = SimpleNamespace(ensure_ready=AsyncMock(return_value=handler), close=AsyncMock())
+    database = Database()
+    database._handler = handler
+    database.tables_registered = True
     monkeypatch.setattr(Database, "_current", database)
     try:
         yield handler
     finally:
-        await handler.disconnect()
+        await database.close()
 
 
 @pytest.mark.parametrize("session_map_repository", [True, False])
@@ -407,6 +409,8 @@ async def test_enforced_startup_requires_database_binding_without_profile_marker
     context = await start_gateway_storage(config)
     assert context is not None
     await teardown_gateway_storage_repositories(context)
+    async with engine.connect() as connection:
+        assert (await connection.execute(table.select())).first() is not None
 
 
 async def test_enterprise_mtls_off_accepts_database_without_binding(gateway_database, monkeypatch):
@@ -415,3 +419,4 @@ async def test_enterprise_mtls_off_accepts_database_without_binding(gateway_data
     monkeypatch.setenv("JIUWENSWARM_LINK_MTLS_MODE", "off")
     connection = GatewayDbConnection()
     assert await connection.ensure_ready() is gateway_database
+    await connection.close()
