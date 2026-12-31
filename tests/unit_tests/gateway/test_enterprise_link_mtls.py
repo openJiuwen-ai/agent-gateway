@@ -49,8 +49,10 @@ def _client_profile(bundle, role, tmp_path):
 
 
 @asynccontextmanager
-async def _running_web_channel():
+async def _running_web_channel(monkeypatch):
     channel = WebChannel(WebChannelConfig(enabled=True, host=_HOST, port=0), RobotMessageRouter())
+    # Cold extension imports can block the listener's event loop during the first connection.
+    monkeypatch.setattr(channel, "ensure_extensions", AsyncMock(return_value=None))
     task = asyncio.create_task(channel.start())
     try:
         await asyncio.wait_for(channel.wait_ready(), 30)
@@ -61,6 +63,8 @@ async def _running_web_channel():
         await asyncio.wait_for(task, 10)
 
 
+@pytest.mark.integration
+@pytest.mark.slow
 async def test_enforced_web_channel_uses_mtls_on_the_shared_port(
     gateway_profile, link_bundle, tmp_path, monkeypatch,
 ):
@@ -89,7 +93,7 @@ async def test_enforced_web_channel_uses_mtls_on_the_shared_port(
     dispatch = AsyncMock(return_value=(outbound, "chat-request", "web_test"))
     monkeypatch.setattr(web_http_routes, "dispatch_http_request", dispatch)
 
-    async with _running_web_channel() as (authority, channel):
+    async with _running_web_channel(monkeypatch) as (authority, channel):
         assert _listener_ssl_context(channel) is None
         base_url = f"https://{authority}"
         async with httpx.AsyncClient(
@@ -341,7 +345,7 @@ async def test_web_channel_keeps_http_and_websocket_without_mtls(
     monkeypatch.setenv("JIUWENSWARM_LINK_MTLS_PROFILE", "/unused-gateway-profile")
     monkeypatch.setattr("agent_gateway.auth.remote_config.warm_up_in_background", lambda: None)
     monkeypatch.setattr(web_channel_app, "_serve_channel_websocket", websocket_probe)
-    async with _running_web_channel() as (authority, _):
+    async with _running_web_channel(monkeypatch) as (authority, _):
         async with httpx.AsyncClient(trust_env=False) as client:
             assert (await client.get(f"http://{authority}{path}")).status_code == status
             if edition == "enterprise":
