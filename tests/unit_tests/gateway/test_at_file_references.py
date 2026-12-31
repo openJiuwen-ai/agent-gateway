@@ -54,7 +54,9 @@ class TestResolveAtFileReferences:
             f.write("abs content")
             fname = f.name
         try:
-            result = MessageHandler.resolve_at_file_references(f"check @{fname}", cwd="/tmp")
+            result = MessageHandler.resolve_at_file_references(
+                f"check @{fname}", cwd=os.path.dirname(fname)
+            )
             assert "<file-content" in result
             assert "abs content" in result
             assert f'path="{fname}"' in result
@@ -71,7 +73,7 @@ class TestResolveAtFileReferences:
             with open(abs_path, "w") as f:
                 f.write("home content")
             result = MessageHandler.resolve_at_file_references(
-                f"check @~/{rel_path}", cwd="/tmp"
+                f"check @~/{rel_path}", cwd=home
             )
             assert "<file-content" in result
             assert "home content" in result
@@ -225,7 +227,9 @@ class TestStructuredAttachmentsIntegration:
             fname = f.name
         try:
             content = f'@"{fname}" please review this code'
-            result = MessageHandler.resolve_at_file_references(content)
+            result = MessageHandler.resolve_at_file_references(
+                content, cwd=os.path.dirname(fname)
+            )
             assert "<file-content" in result
             assert "structured content" in result
             assert "please review this code" in result
@@ -246,7 +250,9 @@ class TestStructuredAttachmentsIntegration:
             fname = f.name
         try:
             content = f'@"{fname}" review @"{fname}" this'
-            result = MessageHandler.resolve_at_file_references(content)
+            result = MessageHandler.resolve_at_file_references(
+                content, cwd=os.path.dirname(fname)
+            )
             assert result.count("<file-content") == 1
             assert "dedup" in result
         finally:
@@ -261,7 +267,9 @@ class TestStructuredAttachmentsIntegration:
             fname = f.name
         try:
             content = f"plain message with @{fname} embedded"
-            result = MessageHandler.resolve_at_file_references(content)
+            result = MessageHandler.resolve_at_file_references(
+                content, cwd=os.path.dirname(fname)
+            )
             assert "<file-content" in result
             assert "plain text content" in result
             assert "plain message with" in result
