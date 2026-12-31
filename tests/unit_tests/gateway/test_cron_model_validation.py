@@ -423,6 +423,27 @@ def test_cron_job_without_mcp_round_trip_keeps_none() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_enterprise_cron_model_id_survives_alias_collision(
+    monkeypatch: pytest.MonkeyPatch, reverse: bool
+) -> None:
+    """A model name returned by the catalog must resolve to itself in any order."""
+    from agent_gateway.cron import enterprise_model
+
+    async def _models(**kwargs):
+        rows = [
+            {"model_name": "model-a", "alias": "model-b"},
+            {"model_name": "model-b", "alias": "Research"},
+        ]
+        return rows[::-1] if reverse else rows
+
+    monkeypatch.setattr(enterprise_model, "list_enterprise_default_models", _models)
+    selected = await enterprise_model.resolve_enterprise_cron_model("Research")
+    assert selected == "model-b"
+    assert await enterprise_model.resolve_enterprise_cron_model(selected) == selected
+
+
+@pytest.mark.asyncio
 async def test_enterprise_cron_model_accepts_library_model_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
