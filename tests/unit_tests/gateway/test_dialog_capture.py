@@ -85,6 +85,57 @@ def test_picker_tkinter_wrappers_use_shared_capture(monkeypatch):
         assert kwargs["env"]["PYTHONIOENCODING"] == "utf-8"
 
 
+@pytest.mark.parametrize("extensions", [[".CSV", "xlsx", ".CustomData", "csv"], None])
+def test_macos_file_picker_retries_without_default_folder(monkeypatch, tmp_path, extensions):
+    from agent_gateway.channel_manager.web import directory_picker
+
+    selected = tmp_path / ("sample.CustomData" if extensions else "executable")
+    capture = Mock(side_effect=[
+        subprocess.CompletedProcess(["osascript"], 1, stderr="invalid default location"),
+        subprocess.CompletedProcess(["osascript"], 0, stdout=f"{selected}\n"),
+    ])
+    monkeypatch.setattr(directory_picker, "sys", Mock(platform="darwin"))
+    monkeypatch.setattr(dialog_capture.subprocess, "run", capture)
+    result = directory_picker.select_file_from_request(
+        initial_path=str(tmp_path), initial_dir=None, title='Choose "data"', extensions=extensions,
+    )
+    assert result == str(selected.resolve())
+    scripts = [call.args[0][-1] for call in capture.call_args_list]
+    assert len(scripts) == 2
+    assert "default location" in scripts[0]
+    assert "default location" not in scripts[1]
+    for script in scripts:
+        assert r'with prompt "Choose \"data\""' in script
+        if extensions:
+            assert 'of type {"csv", "xlsx", "customdata"}' in script
+        else:
+            assert "of type" not in script
+
+
+@pytest.mark.parametrize(("extensions", "patterns"), [(("csv", "xlsx"), "*.csv *.CSV *.xlsx *.XLSX"), ((), "")])
+def test_linux_file_picker_keeps_filter_on_backend_fallback(monkeypatch, extensions, patterns):
+    from agent_gateway.channel_manager.web import directory_picker
+
+    commands = []
+
+    def capture(command, **kwargs):
+        commands.append(command)
+        if command[0] == sys.executable:
+            assert kwargs["env"]["JIUWEN_FILE_PICKER_PATTERNS"] == patterns
+            return subprocess.CompletedProcess(command, 1)
+        return subprocess.CompletedProcess(command, 2)
+
+    monkeypatch.setattr(directory_picker, "sys", Mock(platform="linux", executable=sys.executable))
+    monkeypatch.setattr(directory_picker.shutil, "which", lambda name: name)
+    monkeypatch.setattr(directory_picker, "run_dialog_capture", capture)
+    assert directory_picker.select_file_native(extensions=extensions) is None
+    assert [command[0] for command in commands] == ["zenity", "kdialog", "yad", sys.executable]
+    expected = [f"--file-filter=Supported files | {patterns}"] if patterns else []
+    for command in (commands[0], commands[2]):
+        assert [arg for arg in command if arg.startswith("--file-filter")] == expected
+    assert commands[1][3:-2] == ([patterns] if patterns else [])
+
+
 def test_decode_dialog_stdout_handles_ok_cancel_and_error():
     ok_proc = subprocess.CompletedProcess(["zenity"], 0, stdout="/tmp/demo\n")
     assert dialog_capture.decode_dialog_stdout(ok_proc, failure_label="zenity failed") == "/tmp/demo\n"
