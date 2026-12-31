@@ -56,6 +56,7 @@ generated: true
 | [extensions_v2/handler_ops](#module-extensions_v2-handler_ops) |
 | [extensions_v2/management](#module-extensions_v2-management) |
 | [extensions_v2/webui](#module-extensions_v2-webui) |
+| [gateway_lock.py](#module-gateway_lock-py) |
 | [heartbeat](#module-heartbeat) |
 | [hooks](#module-hooks) |
 | [message_handler](#module-message_handler) |
@@ -714,6 +715,15 @@ generated: true
 |---|---|---|---|---|
 | [F_20261229_2208_upload-preparation-owner](features/F_20261229_2208_upload-preparation-owner.md) | F | 由上传准备请求负责签发前的目录清理 | mingo007 | 无独立 D：TransferManager 的单模块资源归属修复，沿用既有上传协议及 S_10 不变量。 |
 | [B_20261229_2208_upload-preparation-owner](bugfix/extensions_v2/B_20261229_2208_upload-preparation-owner.md) | B | 上传准备与后台撤销重复删除同一目录 | mingo007 | 无独立 D：落实 S_10 第 6 节既有错误码、并发限额与目录清理职责，单模块修复。 |
+
+<a id="module-gateway_lock-py"></a>
+
+## gateway_lock.py
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261230_2023_windows-holder-probe](features/F_20261230_2023_windows-holder-probe.md) | F | Windows 工作区锁预检直接查询 PID | mingo007 | 无独立 D：沿用现有 PID 存活与系统锁双重判定，仅替换 Windows 的内部探测实现。 |
+| [B_20261230_2023_windows-holder-probe](bugfix/startup/B_20261230_2023_windows-holder-probe.md) | B | Windows 进程查询失败时漏报存活的工作区锁持有者 | mingo007 | 无独立 D：仅修复 Windows 上已有持锁诊断的进程检查，系统锁与标记契约不变。 |
 
 <a id="module-heartbeat"></a>
 

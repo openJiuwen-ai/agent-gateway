@@ -13,8 +13,6 @@ import json
 import logging
 import os
 import platform
-import shutil
-import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -31,50 +29,18 @@ GATEWAY_LOCK_FILENAME = ".gateway.lock"
 GATEWAY_LOCK_ACQUIRE_TIMEOUT = 30.0
 
 
-def _system_executable(name: str) -> str:
-    """Resolve a system tool the same way instance PID checks do on Windows."""
-    if platform.system().lower() == "windows":
-        system32 = os.path.join(
-            os.environ.get("SystemRoot", r"C:\Windows"), "System32"
-        )
-        exe_path = os.path.join(system32, f"{name}.exe")
-        if os.path.exists(exe_path):
-            return exe_path
-    return shutil.which(name) or name
-
-
 def _is_process_alive(pid: int) -> bool:
     """Return whether ``pid`` is a running process."""
     if pid <= 0:
         return False
     if platform.system().lower() == "windows":
+        import psutil
+
+        # A failed tasklist query can produce empty output even for a live PID.
         try:
-            result = subprocess.run(
-                [_system_executable("tasklist"), "/FI", f"PID eq {pid}", "/NH"],
-                capture_output=True,
-                text=True,
-                # Pin the codec: with ``text=True`` alone the child's output is
-                # decoded with ``io.text_encoding(None)`` -- the locale codec
-                # until Python runs in UTF-8 mode, ``utf-8`` after. ``uv run``
-                # sets PYTHONUTF8=1, while ``tasklist`` keeps emitting ANSI/OEM
-                # bytes on a localized console. The decode then failed inside
-                # subprocess' reader thread, the UnicodeDecodeError never
-                # reached this caller, and ``stdout`` came back ``None``. So
-                # ``str(pid) in None`` raised TypeError, the bare ``except``
-                # swallowed it, and a live lock holder was reported as dead.
-                # Only the ASCII pid token and the "INFO:" marker are parsed
-                # below, so a tolerant handler is safe.
-                encoding="utf-8",
-                errors="replace",
-                timeout=5,
-            )
-            return str(pid) in result.stdout and "INFO:" not in result.stdout
-        except Exception:
-            # Never let an inconclusive probe masquerade as "process is dead"
-            # without leaving a trace: a timeout, a missing ``tasklist`` or a
-            # decode failure all land here, and the caller then treats the lock
-            # as free. The return value stays a plain bool.
-            logger.warning("tasklist probe failed for pid=%d", pid, exc_info=True)
+            return psutil.pid_exists(pid)
+        except (OSError, OverflowError, psutil.Error):
+            logger.warning("Gateway holder PID probe failed for pid=%d", pid, exc_info=True)
             return False
     try:
         os.kill(pid, 0)
