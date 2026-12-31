@@ -69,6 +69,7 @@ generated: true
 | [S_02_channel-config-rollback](channel_manager/S_02_channel-config-rollback.md) | S | 渠道内存配置写入与回滚规约 | mingo007 | — |
 | [S_03_persistent-output-io](channel_manager/S_03_persistent-output-io.md) | S | 持久投递本地附件校验规约 | mingo007 | — |
 | [S_03_web_tls_listeners](agentos/S_03_web_tls_listeners.md) | S | AgentOS Web TLS 监听规约 | gcw_3GcDk5mt | — |
+| [S_05_web-proxy-release-binding](channel_manager/S_05_web-proxy-release-binding.md) | S | Web 代理实例引用的归还规约 | mingo007 | — |
 
 <a id="module-channel_manager-im_platforms-dingtalk"></a>
 

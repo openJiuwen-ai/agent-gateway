@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Exercise Gateway Web proxy startup and listener reconciliation."""
-from asyncio import Event
+from asyncio import CancelledError, Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -91,3 +91,51 @@ async def test_web_proxy_starts_registry_driven_listeners(monkeypatch, router, e
         assert channel.web_registry_watcher is watchers[0]
         await watchers[0].on_desired({})
         assert managers[0].desired == {}
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_control_reply_keeps_release_binding_when_proxy_disabled(monkeypatch, cancel):
+    from agent_gateway.application.web_proxy_mount import WebProxyMount
+
+    async def listen(channel, agent_type, port, host):
+        listener = SimpleNamespace(bound_addresses=(), stop=AsyncMock())
+        return web_proxy_listen._PortBinding(agent_type, port, listener)
+
+    monkeypatch.setattr(web_proxy_listen, "_start_listener", listen)
+    monkeypatch.setattr(config, "get_config", lambda: {})
+    monkeypatch.setattr(factory, "load_cron_store_settings", lambda _: SimpleNamespace(endpoints=[]))
+    extension = SimpleNamespace(
+        resolve_web_endpoint=AsyncMock(return_value="http://upstream/"),
+        release_web_endpoint=AsyncMock(),
+    )
+    methods = {}
+    channel = SimpleNamespace(register_method=methods.__setitem__)
+    mount = WebProxyMount(
+        web_channel=channel, agent_server_ext=extension,
+        deployment_profile=SimpleNamespace(agent_client_type="agentos_router"),
+    )
+
+    async def reply(ws, req_id, *, ok, payload):
+        assert ok and payload["port"] == 19107
+        extension.release_web_endpoint.assert_not_awaited()
+        await mount.reconcile({"enabled": False})
+        assert channel.web_runtime_release is None
+        if cancel:
+            raise CancelledError
+
+    channel.send_response = reply
+    web_proxy_listen.register_3rdagent_web_method(channel)
+    try:
+        await mount.reconcile({"enabled": True, "advertise_host": "localhost"})
+        await channel.web_port_manager.reconcile({"openclaw": 19107})
+        ws = SimpleNamespace(path="/ws?token=test")
+        request = methods["3rdagent.web"](ws, "1", {"agent_type": "openclaw"}, "s", user_id="alice")
+        if cancel:
+            with pytest.raises(CancelledError):
+                await request
+        else:
+            await request
+        extension.resolve_web_endpoint.assert_awaited_once_with("alice", "openclaw", "http", acquire=True)
+        extension.release_web_endpoint.assert_awaited_once_with("alice", "openclaw")
+    finally:
+        await mount.reconcile({"enabled": False})

@@ -8,10 +8,9 @@ The listen port per ``agent_type`` is decided by the registry and applied by
 ``http://host:port/?user_id=&token=``. Every user of the same ``agent_type``
 shares that port; the query (then Cookie) selects the sandbox.
 
-The resolver returns a URL string (``http://...`` or ``ws://...``); this
-module is protocol-agnostic and contains no backend-specific
-(e.g. ADX) logic. Each proxied request acquires and releases the
-sandbox hold. The listen port does not hold a sandbox.
+The resolver returns a URL alone or paired with a release callback.
+Each proxied request owns its sandbox hold, not the listen port.
+This module contains no backend-specific (e.g. ADX) logic.
 """
 
 from __future__ import annotations
@@ -53,9 +52,8 @@ from agent_gateway.trace_context import normalize_outbound_trace_flags
 
 logger = logging.getLogger(__name__)
 
-WebResolver = Callable[[str, str, str], Awaitable[str | None]]
-# (user_id, agent_type, protocol) → upstream_url | None
-# protocol is "ws" or "http".
+_ReleaseHold = Callable[[], Awaitable[None]]
+WebResolver = Callable[[str, str, str], Awaitable[str | tuple[str, _ReleaseHold | None] | None]]
 
 _HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -764,16 +762,27 @@ async def _ensure_http_proxy_session(channel: Any) -> aiohttp.ClientSession:
     return await channel.ensure_web_proxy_http_session()
 
 
-async def _release_web_runtime(channel: Any, user_id: str, agent_type: str, hold: Any = None) -> None:
-    """Drop the sandbox hold taken by a successful web_resolver call."""
-    releaser = hold if hold is not None else getattr(channel, "web_runtime_release", None)
-    if not callable(releaser):
-        return
+@dataclass(frozen=True, slots=True)
+class _WebRuntimeBinding:
+    """Keep the resolver and its fallback together across proxy reconfiguration."""
+
+    web_resolver: WebResolver | None
+    web_runtime_release: Callable[[str, str], Awaitable[None]] | None
+
+    @classmethod
+    def capture(cls, channel: Any) -> _WebRuntimeBinding:
+        return cls(getattr(channel, "web_resolver", None), getattr(channel, "web_runtime_release", None))
+
+
+async def _release_web_runtime(
+    binding: _WebRuntimeBinding, user_id: str, agent_type: str, hold: _ReleaseHold | None = None,
+) -> None:
+    """Prefer the instance-specific callback over the original resolver's fallback."""
     try:
-        if hold is not None:
-            await releaser()
-        else:
-            await releaser(user_id, agent_type)
+        if callable(hold):
+            await hold()
+        elif hold is None and callable(binding.web_runtime_release):
+            await binding.web_runtime_release(user_id, agent_type)
     except Exception:
         logger.exception(
             "[WebProxy] release web runtime failed: user=%s agent=%s",
