@@ -35,6 +35,7 @@ generated: true
 | [enterprise/config/manager_config](#module-enterprise-config-manager_config) |
 | [enterprise/db](#module-enterprise-db) |
 | [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
+| [extensions/adx](#module-extensions-adx) |
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions/agentos/agentos_router](#module-extensions-agentos-agentos_router) |
 | [extensions/redis](#module-extensions-redis) |
@@ -284,6 +285,14 @@ generated: true
 |---|---|---|---|---|
 | [B_20261209_1710_user-plane-no-organization-admission](enterprise/user_plane_auth/B_20261209_1710_user-plane-no-organization-admission.md) | B | 不属于任何组织的用户被 Gateway 的组织归属核对拒绝 | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
 
+<a id="module-extensions-adx"></a>
+
+## extensions/adx
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261230_1252_managed-client-shutdown](southbound/B_20261230_1252_managed-client-shutdown.md) | B | 托管客户端关停等待被取消后遗留连接 | mingo007 | [D-20261230-1247-managed-client-shutdown](../designs/active/D-20261230-1247-managed-client-shutdown/design.md) |
+
 <a id="module-extensions-agentos"></a>
 
 ## extensions/agentos
@@ -303,6 +312,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261230_1242_agentos-iam-transport-close](agentos/B_20261230_1242_agentos-iam-transport-close.md) | B | AgentOS 扩展正常关停遗留 IAM 长连接 | mingo007 | [D-20261230-1236-agentos-iam-transport-close](../designs/active/D-20261230-1236-agentos-iam-transport-close/design.md) |
+| [B_20261230_1252_managed-client-shutdown](southbound/B_20261230_1252_managed-client-shutdown.md) | B | 托管客户端关停等待被取消后遗留连接 | mingo007 | [D-20261230-1247-managed-client-shutdown](../designs/active/D-20261230-1247-managed-client-shutdown/design.md) |
 
 <a id="module-extensions-redis"></a>
 
@@ -450,6 +460,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [B_20261230_1252_managed-client-shutdown](southbound/B_20261230_1252_managed-client-shutdown.md) | B | 托管客户端关停等待被取消后遗留连接 | mingo007 | [D-20261230-1247-managed-client-shutdown](../designs/active/D-20261230-1247-managed-client-shutdown/design.md) |
 | [B_20261230_1300_managed-ws-retry-guard](southbound/B_20261230_1300_managed-ws-retry-guard.md) | B | 托管 WebSocket 退役后仍向旧目标重试握手 | mingo007 | [D-20261230-1257-managed-ws-retry-guard](../designs/active/D-20261230-1257-managed-ws-retry-guard/design.md) |
 
 <a id="module-startup"></a>

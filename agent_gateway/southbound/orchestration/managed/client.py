@@ -801,6 +801,9 @@ class ManagedAgentClient(SouthboundAgentClient):
         self._server_ready = False
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
+        self._connecting = 0
+        self._disconnect_task: asyncio.Task[None] | None = None
+        self._shutdown_task: asyncio.Task[None] | None = None
         # 用户当前 agent_type（3rdagent.switch 成功后更新）；SSH 接入跟随此值。
         self._current_agent_types: dict[str, str] = {}
         self._inflight_switches: set[asyncio.Task[Any]] = set()
@@ -1546,7 +1549,20 @@ class ManagedAgentClient(SouthboundAgentClient):
         return self._server_ready and self._managed_control.server_ready
 
     async def connect(self, uri: str) -> None:
-        await self._managed_control.connect(uri)
+        previous = self._disconnect_task
+        if self._shutdown_task is not None:
+            raise RuntimeError("Managed client is closed")
+        if previous is not None and not previous.done():
+            raise RuntimeError("Managed client is closing")
+        # ADX starts closed, as does any client reconnecting after disconnect.
+        self._connecting += 1
+        try:
+            await self._managed_control.connect(uri)
+        finally:
+            if self._disconnect_task is previous:
+                self._connecting -= 1
+        if self._shutdown_task is not None or self._disconnect_task is not previous:
+            raise RuntimeError("Managed client closed during connect")
         self._closed = False
         self._server_ready = True
         self._ensure_idle_reaper_task()
@@ -1556,11 +1572,33 @@ class ManagedAgentClient(SouthboundAgentClient):
         for name, lifecycle in self._sandbox_lifecycles.items():
             self._schedule_retired_sandbox_cleanup(name, lifecycle)
 
-    async def disconnect(self) -> None:
-        if self._closed:
-            return
+    @staticmethod
+    def _start_cleanup(coro: Coroutine[Any, Any, None], name: str) -> asyncio.Task[None]:
+        # Cleanup outlives a cancelled waiter and must not join the tasks it drains.
+        def observe(task: asyncio.Task[None]) -> None:
+            if not task.cancelled() and (error := task.exception()) is not None:
+                logger.warning("Managed cleanup %s failed: %s", name, type(error).__name__)
+
+        task = asyncio.create_task(coro, name=name)
+        task.add_done_callback(observe)
+        return task
+
+    def _begin_disconnect(self) -> asyncio.Task[None] | None:
+        if self._closed and not self._connecting:
+            task = self._disconnect_task
+            return task if task is not None and not task.done() else None
+        self._connecting = 0
         self._closed = True
         self._server_ready = False
+        self._disconnect_task = self._start_cleanup(self._disconnect(), "managed-disconnect")
+        return self._disconnect_task
+
+    async def disconnect(self) -> None:
+        task = self._begin_disconnect()
+        if task is not None and task is not asyncio.current_task():
+            await asyncio.shield(task)
+
+    async def _disconnect(self) -> None:
         await self._stop_idle_reaper_task()
         await self._stop_stale_cleanup_task()
         await self._stop_sandbox_probe_task()
@@ -2784,13 +2822,23 @@ class ManagedAgentClient(SouthboundAgentClient):
         return {"ssh_private_key": private_key}
 
     async def shutdown(self) -> None:
+        if self._shutdown_task is None:
+            disconnect = self._begin_disconnect()
+            self._shutdown_task = self._start_cleanup(self._shutdown(disconnect), "managed-shutdown")
+        if asyncio.current_task() not in (self._disconnect_task, self._shutdown_task):
+            await asyncio.shield(self._shutdown_task)
+
+    async def _shutdown(self, disconnect: asyncio.Task[None] | None) -> None:
         try:
-            await self.disconnect()
+            if disconnect is not None:
+                await disconnect
         finally:
-            auth_client = self._auth_client
-            close = getattr(auth_client, "aclose", None)
-            if callable(close):
-                await close()
+            await self._close_resources()
+
+    async def _close_resources(self) -> None:
+        close = getattr(self._auth_client, "aclose", None)
+        if callable(close):
+            await close()
 
     # ---------- SSH relay (northbound SshChannel -> Environment instance) ----------
 

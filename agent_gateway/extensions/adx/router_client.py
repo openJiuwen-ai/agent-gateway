@@ -128,9 +128,9 @@ class AdxRouterClient(AdxFileMixin, ManagedAgentClient):
             failure = replace(classify_failure(exc, stage="network_update"), code="NETWORK_UPDATE_FAILED")
             raise AgentCreateFailed(format_failure(failure), failure=failure) from exc
 
-    async def shutdown(self) -> None:
+    async def _close_resources(self) -> None:
         try:
-            await super().shutdown()
+            await super()._close_resources()
         finally:
             # The ADX control client also owns resources before the first connect.
             await self._control.close()
