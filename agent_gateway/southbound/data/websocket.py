@@ -31,7 +31,7 @@ from agent_gateway.common.ws_diagnostics import (
     describe_ws_peer,
     format_ws_diagnostics,
 )
-from agent_gateway.common.ws_limits import AGENT_WS_MAX_MESSAGE_BYTES as AGENT_WS_MAX_MESSAGE_BYTES
+from agent_gateway.common import ws_limits
 from agent_gateway.config.websocket import websocket_limits
 from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES, is_failed_agent_chunk
 from agent_gateway.southbound.data.constants import AGENT_REQUEST_TIMEOUT_SECONDS, CANCELLED_RID_TTL_SECONDS
@@ -46,6 +46,8 @@ from agent_gateway.telemetry import (
     trace_operation,
 )
 
+# Preserve the legacy agent_client export; connection limits come from configuration.
+AGENT_WS_MAX_MESSAGE_BYTES = ws_limits.AGENT_WS_MAX_MESSAGE_BYTES
 logger = logging.getLogger(__name__)
 _STREAM_TRAILING_MESSAGE_GRACE_SECONDS = 0.7
 _UNARY_REQUEST_TIMEOUT_SECONDS = AGENT_REQUEST_TIMEOUT_SECONDS

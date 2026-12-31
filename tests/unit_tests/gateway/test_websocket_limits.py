@@ -4,7 +4,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from agent_gateway.config.websocket import WebSocketLimits, configure_websocket_limits, websocket_limits
+from agent_gateway.config.websocket import (
+    WebSocketLimits,
+    configure_websocket_limits,
+    websocket_limits,
+)
 from agent_gateway.routing.ws_outbound_buffer import AdmitResult, OutboundBudget
 from agent_gateway.southbound.data.websocket import WebSocketConnection
 from agent_gateway.transport.uvicorn_listener import UvicornListener
@@ -20,6 +24,11 @@ def reset_limits():
 
 def configure(**kwargs):
     configure_websocket_limits({"gateway": {"websocket": kwargs}})
+
+
+def test_invalid_websocket_section():
+    with pytest.raises(TypeError, match=r"gateway\.websocket must be a mapping"):
+        configure_websocket_limits({"gateway": {"websocket": []}})
 
 
 def test_defaults_and_restart():

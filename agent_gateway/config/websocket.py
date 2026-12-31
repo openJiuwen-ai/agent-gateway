@@ -4,7 +4,10 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 
-from agent_gateway.common.ws_limits import AGENT_WS_MAX_MESSAGE_BYTES, WEB_WS_MAX_MESSAGE_BYTES
+from agent_gateway.common.ws_limits import (
+    AGENT_WS_MAX_MESSAGE_BYTES,
+    WEB_WS_MAX_MESSAGE_BYTES,
+)
 
 
 @dataclass(frozen=True)
@@ -24,7 +27,7 @@ def configure_websocket_limits(config: Mapping) -> None:
     gateway = config.get("gateway")
     section = gateway.get("websocket", {}) if isinstance(gateway, Mapping) else {}
     if not isinstance(section, Mapping):
-        raise ValueError("gateway.websocket must be a mapping")
+        raise TypeError("gateway.websocket must be a mapping")
     values = {}
     for field in fields(WebSocketLimits):
         value = section.get(field.name, field.default)
