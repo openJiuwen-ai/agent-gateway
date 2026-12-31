@@ -347,6 +347,7 @@ generated: true
 | [F_20261230_1002_web-registration-lifetime](features/F_20261230_1002_web-registration-lifetime.md) | F | Web 主连接从注册成功起统一收尾 | mingo007 | [D-20261230-0956-web-registration-lifetime](designs/active/D-20261230-0956-web-registration-lifetime/design.md) |
 | [F_20261230_1110_workspace-error-isolation](features/F_20261230_1110_workspace-error-isolation.md) | F | Web 工作区异常匹配复用本地能力探测 | mingo007 | 无独立 D：限定既有个人版宿主探测的使用范围，不改变本地或转发路径选择、请求格式与错误契约。 |
 | [F_20261230_1116_workspace-refresh-expiry](features/F_20261230_1116_workspace-refresh-expiry.md) | F | 工作区用量刷新按完成时间清理过期尝试 | mingo007 | 无独立 D：只优化单模块内部重试时间索引，既有退避、缓存和转发契约不变。 |
+| [F_20261230_1931_web-registration-order](features/F_20261230_1931_web-registration-order.md) | F | Web 重连按物理连接首次注册顺序认领在途回复 | mingo007 | 无独立 D：仅修正 Web 通道内部的连接先后判定，沿用既有续投契约。 |
 | [F_20261230_2247_listener-extension-isolation](features/F_20261230_2247_listener-extension-isolation.md) | F | 共享端口监听测试隔离进程级扩展启动 | mingo007 | 无独立 D：单文件测试夹具修复，不改变生产代码、配置或通信契约。 |
 | [B_20261202_1401_standalone-enable-result](bugfix/extensions_v2/B_20261202_1401_standalone-enable-result.md) | B | 独立 Gateway 扩展重新启用的加载回执 | Song Haoran | 无独立 D：修复既有启用操作的回执与实际激活语义。 |
 | [B_20261203_0953_execution-completion-marker](bugfix/message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
@@ -366,6 +367,7 @@ generated: true
 | [B_20261230_0946_web-outbound-send-sync](bugfix/channel_manager/web/B_20261230_0946_web-outbound-send-sync.md) | B | 出站隔离用例在快连接记录最终帧前误报丢帧 | mingo007 | 无独立 D：测试等待开始信号却断言完成状态，不涉及生产契约。 |
 | [B_20261230_1002_web-registration-lifetime](bugfix/channel_manager/web/B_20261230_1002_web-registration-lifetime.md) | B | Web 消息循环前中断遗留路由和写任务 | mingo007 | [D-20261230-0956-web-registration-lifetime](designs/active/D-20261230-0956-web-registration-lifetime/design.md) |
 | [B_20261230_1110_workspace-error-isolation](bugfix/channel_manager/web/B_20261230_1110_workspace-error-isolation.md) | B | 工作区转发异常和取消会触发个人版宿主导入 | mingo007 | 无独立 D：修复单模块异常分支绕过现有版本和宿主能力判断的问题，不改变公开接口。 |
+| [B_20261230_1931_web-registration-order](bugfix/channel_manager/web/B_20261230_1931_web-registration-order.md) | B | 同一时钟刻度内的 Web 重连无法接收在途回复 | mingo007 | 无独立 D：修复连接注册顺序误判，不改变 Web 协议或消息归属。 |
 | [B_20261230_2247_listener-extension-isolation](bugfix/channel_manager/web/B_20261230_2247_listener-extension-isolation.md) | B | 共享端口测试首个连接在扩展冷启动时超时 | mingo007 | 无独立 D：只隔离本地监听测试不需要的扩展启动，不改企业鉴权、监听或扩展生命周期。 |
 | [B_20261231_1135_web-file-picker](bugfix/channel_manager/web/B_20261231_1135_web-file-picker.md) | B | 单文件选择器误开父目录且无法按扩展名筛选 | lizhiyuan | 无独立 D：修复现有本地单文件选择器，新增可选筛选参数，沿用原有返回格式，无独立设计文档。 |
 | [S_01_user_plane_auth](specs/enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
