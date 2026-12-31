@@ -359,10 +359,12 @@ generated: true
 | [F_20261223_1658_model-default-inference](features/F_20261223_1658_model-default-inference.md) | F | 在已隔离的模型条目上推断默认项 | mingo007 | 无独立 D：仅调整私有推断函数的副本所有权，不改变模型配置契约。 |
 | [F_20261224_2158_user-plane-expert-http](features/F_20261224_2158_user-plane-expert-http.md) | F | 企业版用户面专家包路由与上传门禁 | whds5279 | 无独立 D：无独立 D：在既有统一 HTTP 面与专家包白名单契约上新增企业版用户面专家包写接口和上传门禁，不改管理面同步契约；当前契约见 S_02_user_plane_expert_http。 |
 | [F_20261228_2205_cli-control-drain](features/F_20261228_2205_cli-control-drain.md) | F | 本机扩展管理入口先排空连接再等待关服 | mingo007 | 无独立 D：恢复 LocalControl 既有的关停宽限期，不改变命令、协议或配置。 |
+| [F_20261230_2002_shared-profile-fixtures](features/F_20261230_2002_shared-profile-fixtures.md) | F | 共享 profile 测试先准备卷再验证挂载 | mingo007 | 无独立 D：单文件测试夹具修复，沿用现有业务目录共享和日志本地隔离行为。 |
 | [B_20261215_1553_parallel-swarmflow-round](bugfix/cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
 | [B_20261217_0823_duplicate-processing-status](bugfix/message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [B_20261222_1718_harmonyos-startup](bugfix/startup/B_20261222_1718_harmonyos-startup.md) | B | 鸿蒙沙箱中 Gateway 配置初始化失败和单实例锁超时 | zhuyutong | 无独立 D：修复 #471 的启动故障，沿用原有配置和锁标记格式。 |
 | [B_20261228_2205_cli-control-drain](bugfix/common/B_20261228_2205_cli-control-drain.md) | B | 本机管理关停等待连接导致排空超时失效 | mingo007 | 无独立 D：修复内部监听与连接清理顺序，保留现有宽限期和授权边界。 |
+| [B_20261230_2002_shared-profile-fixtures](bugfix/common/B_20261230_2002_shared-profile-fixtures.md) | B | Windows 默认临时目录中经共享 profile 联接建目录失败 | mingo007 | 无独立 D：只调整共享目录测试数据的准备顺序，不改变迁移、兼容链接或日志契约。 |
 | [S_01_harmonyos-compatibility](specs/common/S_01_harmonyos-compatibility.md) | S | Gateway 鸿蒙沙箱启动兼容性规约 | zhuyutong | — |
 | [S_01_processing-status-dedup](specs/message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
 | [S_02_user_plane_expert_http](specs/enterprise/S_02_user_plane_expert_http.md) | S | 企业版用户面专家包 HTTP 路径规约 | whds5279 | — |
