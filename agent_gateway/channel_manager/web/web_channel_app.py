@@ -22,6 +22,7 @@ from agent_gateway.extensions.application_host import (
     iter_websocket_routes,
     mount_application_plugin_http_routes,
 )
+from agent_gateway.extensions.auth.identity import AuthMethod, IdentitySource
 
 if TYPE_CHECKING:
     from agent_gateway.channel_manager.web.web_connect import WebChannel
@@ -85,6 +86,30 @@ def build_web_channel_app(channel: WebChannel) -> FastAPI:
             async def _plugin_endpoint(websocket: WebSocket) -> None:
                 if route_contribution.check_origin and await _reject_disallowed_origin(websocket):
                     return
+                if user_plane_enabled():
+                    rejection, identity = await _decide_user_plane_handshake(websocket)
+                    if rejection is not None:
+                        await websocket.send_denial_response(rejection)
+                        return
+                    if (
+                        identity.auth_method == AuthMethod.PLATFORM_SESSION
+                        and identity.identity_source == IdentitySource.VERIFIED
+                    ):
+                        websocket.enterprise_plugin_scope = dict(
+                            identity.scope, user_id=identity.user_id,
+                        )
+                    original_receive = websocket.receive
+
+                    async def receive_checked():
+                        frame = await original_receive()
+                        if (
+                            frame["type"] == "websocket.receive"
+                            and not await channel._recheck_user_plane(websocket, identity)
+                        ):
+                            return {"type": "websocket.disconnect", "code": 1008}
+                        return frame
+
+                    websocket.receive = receive_checked
                 plugin = (
                     plugin_registry.get_application_plugin(plugin_identifier)
                     if plugin_registry is not None

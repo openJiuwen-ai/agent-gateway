@@ -34,7 +34,11 @@ from agent_gateway.common.request_method import ASSET_PUBLISH_CONTEXT_FIELDS, AS
 from agent_gateway.enterprise import is_enterprise
 from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled, user_plane_gates_method
 from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
-from agent_gateway.extensions.auth.identity import AuthMethod, IdentityContract
+from agent_gateway.extensions.auth.identity import (
+    AuthMethod,
+    IdentityContract,
+    IdentitySource,
+)
 from agent_gateway.extensions_v2.business_models import (
     AdmissionInput,
     AnonymousPrincipal,
@@ -465,6 +469,18 @@ async def dispatch_http_request(
     )
 
     channel.register_request_outbound(outbound)
+    if (
+        native_identity_contract is not None
+        and native_identity_contract.auth_method == AuthMethod.PLATFORM_SESSION
+        and native_identity_contract.identity_source == IdentitySource.VERIFIED
+        and identity.auth_method == AuthMethod.PLATFORM_SESSION
+        and identity.user_id == native_identity_contract.user_id
+    ):
+        setattr(
+            outbound,
+            "enterprise_plugin_scope",
+            dict(native_identity_contract.scope, user_id=native_identity_contract.user_id),
+        )
     _routing = dict(identity.scope)
     _routing.pop("user_id", None)
     if user_id:
