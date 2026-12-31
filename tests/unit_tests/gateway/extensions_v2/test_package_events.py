@@ -480,19 +480,25 @@ def test_pending_gateway_work_reads_one_snapshot_per_poll(tmp_path: Path, monkey
     assert reads == len(snapshots)
 
 
-@pytest.mark.asyncio
-async def test_runtime_schedules_a_retry_for_pending_bundle_members(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _runtime_with_pending_member(tmp_path: Path) -> GatewayRuntime:
     runtime = GatewayRuntime(
         channel=SimpleNamespace(agent_client=None, channel_id="web"),
         config=GatewayExtensionConfig(
             install_dir=tmp_path / "extension_pkgs",
+            data_dir=tmp_path / "data",
             recovery_data_dir=tmp_path / "extension",
         ),
     )
     store = ExtensionInstallState.for_install_dir(runtime.config.install_dir)
     _bundle_member(store, runtime.config.install_dir, "demo.gw", status="pending", active=False)
+    return runtime
+
+
+@pytest.mark.asyncio
+async def test_runtime_schedules_a_retry_for_pending_bundle_members(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = _runtime_with_pending_member(tmp_path)
 
     async def fake_sync(manager, store, trigger):
         del manager, store, trigger
@@ -504,9 +510,102 @@ async def test_runtime_schedules_a_retry_for_pending_bundle_members(
 
     task = runtime._package_retry_task  # noqa: SLF001 - tests inspect the scheduled task
     assert task is not None
-    task.cancel()
-    await asyncio.gather(task, return_exceptions=True)
-    runtime._package_retry_task = None  # noqa: SLF001
+    await runtime.shutdown()
+    assert task.cancelled()
+    assert runtime._package_retry_task is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_shutdown_waits_for_the_current_member_sync_but_rejects_queued_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool,
+) -> None:
+    runtime = _runtime_with_pending_member(tmp_path)
+    entered, release, finish_request = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def sync(manager, store, trigger):
+        calls.append(manager)
+        entered.set()
+        await release.wait()
+        return ["finished"]
+
+    async def request():
+        result = await runtime.sync_container_members()
+        # Check before shutdown can clear the reference to a newly spawned retry.
+        assert runtime._package_retry_task is None
+        await finish_request.wait()
+        return result
+
+    monkeypatch.setattr(containers, "sync_members", sync)
+    foreground = asyncio.create_task(request())
+    await asyncio.wait_for(entered.wait(), 2)
+    queued = asyncio.create_task(runtime.sync_container_members())
+    closing = asyncio.create_task(runtime.shutdown())
+    try:
+        await asyncio.sleep(0)  # Let the second caller queue and shutdown reach its first wait.
+        assert not closing.done()
+        assert not foreground.done()
+        if cancel:
+            foreground.cancel()
+        release.set()
+        assert await asyncio.wait_for(queued, 2) == []
+        await asyncio.wait_for(closing, 2)
+        if cancel:
+            with pytest.raises(asyncio.CancelledError):
+                await foreground
+        else:
+            assert not foreground.done()
+            finish_request.set()
+            assert await foreground == ["finished"]
+        assert await runtime.sync_container_members() == []
+        assert len(calls) == 1
+        assert runtime._package_retry_task is None
+    finally:
+        release.set()
+        finish_request.set()
+        await asyncio.gather(foreground, queued, closing, return_exceptions=True)
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_stops_member_requests_before_waiting_for_background_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = _runtime_with_pending_member(tmp_path)
+    entered, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def sync(manager, store, trigger):
+        entered.set()
+        try:
+            await release.wait()
+        finally:
+            cancelling.set()
+            await release.wait()
+        return []
+
+    monkeypatch.setattr(containers, "sync_members", sync)
+    original = runtime.request_member_sync()
+    await asyncio.wait_for(entered.wait(), 2)
+    closing = asyncio.create_task(runtime.shutdown())
+    try:
+        await asyncio.wait_for(cancelling.wait(), 2)
+        late = runtime.request_member_sync()
+        await asyncio.sleep(0)
+        assert late.cancelled()
+        assert not closing.done()
+        assert await asyncio.wait_for(runtime.sync_container_members(), 2) == []
+        release.set()
+        await asyncio.wait_for(closing, 2)
+        assert original.cancelled()
+        with pytest.raises(asyncio.CancelledError):
+            await runtime.request_member_sync()
+        assert not runtime._member_sync_tasks
+        assert runtime._package_retry_task is None
+    finally:
+        release.set()
+        await asyncio.gather(closing, return_exceptions=True)
+        await runtime.shutdown()
 
 
 @pytest.mark.asyncio
