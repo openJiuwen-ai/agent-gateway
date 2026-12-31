@@ -28,20 +28,20 @@ lock.release()
 """
 
 _LOCK_HOLDER_SCRIPT = """
+import os
 import sys
 from pathlib import Path
 
 from agent_gateway.gateway_lock import GatewayLock
 
 lock = GatewayLock(Path(sys.argv[1]))
-if not lock.acquire(timeout=0):
-    ready_path = Path(sys.argv[2])
-    ready_path.parent.mkdir(parents=True, exist_ok=True)
-    ready_path.write_text("busy", encoding="utf-8")
-    raise SystemExit(1)
+acquired = lock.acquire(timeout=0)
 ready_path = Path(sys.argv[2])
-ready_path.parent.mkdir(parents=True, exist_ok=True)
-ready_path.write_text("acquired", encoding="utf-8")
+pending = ready_path.with_suffix(".tmp")
+pending.write_text(str(os.getpid()) if acquired else "busy", encoding="utf-8")
+pending.replace(ready_path)
+if not acquired:
+    raise SystemExit(1)
 sys.stdin.readline()
 lock.release()
 """
@@ -392,7 +392,10 @@ def test_main_rejects_a_lock_held_by_another_process_without_releasing_it(
         env=_isolated_python_env(tmp_path),
     )
     try:
-        assert _wait_for_ready_file(tmp_path / "holder.ready") == "acquired"
+        # On Windows, Popen.pid may identify the venv launcher, not the Python process holding the lock.
+        ready = _wait_for_ready_file(tmp_path / "holder.ready")
+        assert ready.isdecimal(), ready
+        holder_pid = int(ready)
         assert holder.poll() is None
         try:
             with pytest.raises(SystemExit) as excinfo:
@@ -403,7 +406,7 @@ def test_main_rejects_a_lock_held_by_another_process_without_releasing_it(
             assert holder.poll() is None
             holder_info = GatewayLock.find_holder(tmp_path)
             assert holder_info is not None
-            assert holder_info["pid"] == holder.pid
+            assert holder_info["pid"] == holder_pid
         finally:
             _stop_lock_holder(holder)
     finally:
