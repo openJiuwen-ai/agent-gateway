@@ -32,6 +32,7 @@ generated: true
 | [extensions](#module-extensions) |
 | [extensions/adx](#module-extensions-adx) |
 | [extensions/agentos](#module-extensions-agentos) |
+| [extensions/agentos/agentos_router](#module-extensions-agentos-agentos_router) |
 | [extensions/redis](#module-extensions-redis) |
 | [extensions_v2](#module-extensions_v2) |
 | [message_handler](#module-message_handler) |
@@ -243,6 +244,16 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261210-1341-agentos-auth-revocation](active/D-20261210-1341-agentos-auth-revocation/design.md) | AgentOS 账户吊销订阅设计方案 | in-development | yechenzhen | security | 2026-12-22 |
+
+<a id="module-extensions-agentos-agentos_router"></a>
+
+## extensions/agentos/agentos_router
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261230-1236-agentos-iam-transport-close](active/D-20261230-1236-agentos-iam-transport-close/design.md) | AgentOS 认证器接入托管客户端关停 | in-development | mingo007 | extensions | 2026-12-30 |
 
 <a id="module-extensions-redis"></a>
 

@@ -35,6 +35,7 @@ generated: true
 | [enterprise/db](#module-enterprise-db) |
 | [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
 | [extensions/agentos](#module-extensions-agentos) |
+| [extensions/agentos/agentos_router](#module-extensions-agentos-agentos_router) |
 | [extensions/redis](#module-extensions-redis) |
 | [extensions_v2](#module-extensions_v2) |
 | [extensions_v2/management](#module-extensions_v2-management) |
@@ -273,6 +274,14 @@ generated: true
 | [B_20261229_1050_revocation-task-finalization](agentos/B_20261229_1050_revocation-task-finalization.md) | B | 吊销订阅任务收尾阻断 Python 3.14 严格导入 | mingo007 | [D-20261210-1341-agentos-auth-revocation](../designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
 | [B_20261229_1057_revocation-job-drain](agentos/B_20261229_1057_revocation-job-drain.md) | B | 吊销清理等待已完成任务时占住事件循环 | mingo007 | [D-20261210-1341-agentos-auth-revocation](../designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
 | [B_20261229_1442_revocation-reconnect-step](agentos/B_20261229_1442_revocation-reconnect-step.md) | B | AgentOS 吊销订阅就绪后断流误选末档重连间隔 | mingo007 | [D-20261210-1341-agentos-auth-revocation](../designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
+
+<a id="module-extensions-agentos-agentos_router"></a>
+
+## extensions/agentos/agentos_router
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261230_1242_agentos-iam-transport-close](agentos/B_20261230_1242_agentos-iam-transport-close.md) | B | AgentOS 扩展正常关停遗留 IAM 长连接 | mingo007 | [D-20261230-1236-agentos-iam-transport-close](../designs/active/D-20261230-1236-agentos-iam-transport-close/design.md) |
 
 <a id="module-extensions-redis"></a>
 
