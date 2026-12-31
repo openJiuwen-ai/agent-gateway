@@ -28,6 +28,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from typing import Any
 
 from e2a.gateway_normalize import e2a_from_agent_fields
@@ -142,6 +143,182 @@ def _bind_proxy_request_trace(
                 operation.complete()
 
 
+@dataclass(frozen=True, slots=True)
+class UnaryProxyResult:
+    """一次 unary 代理请求的结构化结果，不携带通道发送行为。"""
+
+    ok: bool
+    payload: Any = None
+    error: str | None = None
+    code: str | None = None
+
+
+async def _execute_unary_request(
+    *,
+    channel: Any,
+    agent_client: Any,
+    ws: Any,
+    req_id: str,
+    params: dict[str, Any] | None,
+    session_id: str | None,
+    user_id: str | None,
+    req_method: ReqMethod,
+    label: str,
+    timeout_seconds: float | None,
+    extra_params: dict[str, Any] | None,
+    drop_params: tuple[str, ...],
+    on_done: Callable[[bool, dict[str, Any]], Awaitable[None] | None] | None = None,
+    default_error_code: str = "BAD_REQUEST",
+    metadata: dict[str, Any] | None = None,
+    transform_payload: Callable[[dict[str, Any]], dict[str, Any] | Awaitable[dict[str, Any]]] | None = None,
+    operation: Any = None,
+) -> UnaryProxyResult:
+    if _agent_unavailable(agent_client):
+        if operation is not None:
+            operation.record_outcome("failed", reason="agent_unavailable")
+        return UnaryProxyResult(
+            ok=False,
+            error="AgentServer is unavailable",
+            code=SERVICE_UNAVAILABLE_CODE,
+        )
+
+    proxy_params = dict(params or {})
+    for key in drop_params:
+        proxy_params.pop(key, None)
+    if extra_params:
+        proxy_params.update(extra_params)
+    # user_id 以独立参数为准（经 envelope.user_id 承载，路由/观测唯一权威）；
+    # 独立 user_id 非空时移除 extra_params 中重复的 user_id，避免 params 双份
+    # 导致后续适配器遍历 params 时意外吸入用户身份字段。
+    if user_id:
+        proxy_params.pop("user_id", None)
+
+    # An empty app_id from a hand-crafted connection URL must resolve the
+    # same way as cron creation and execution (app_web_handlers), so the
+    # restore request matches the session's actual execution identity.
+    ws_app_id = getattr(ws, "_jiuwen_app_id", None)
+    if req_method == ReqMethod.SESSION_GET_METADATA and ws_app_id is not None:
+        metadata = {**(metadata or {}), "app_id": str(ws_app_id) or "default"}
+    env = e2a_from_agent_fields(
+        request_id=req_id,
+        channel_id=channel.channel_id,
+        session_id=session_id,
+        req_method=req_method,
+        params=proxy_params,
+        is_stream=False,
+        timestamp=time.time(),
+        user_id=user_id or None,
+        metadata=apply_routing_metadata(
+            metadata,
+            getattr(ws, "_web_routing", None),
+        ),
+    )
+    try:
+        response = await send_agent_request_with_timeout(
+            agent_client,
+            env,
+            label=f"{label} {req_method.value}",
+            timeout_seconds=timeout_seconds,
+        )
+    except AgentRequestTimeoutError:
+        if operation is not None:
+            operation.record_outcome("timeout", reason="agent_timeout")
+        return UnaryProxyResult(
+            ok=False,
+            error=AGENT_SERVER_TIMEOUT_ERROR,
+            code=AGENT_SERVER_TIMEOUT_CODE,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if operation is not None:
+            operation.record_outcome("failed", reason="agent_request_failed")
+        logger.warning(
+            "[%s] %s 转发失败: request_id=%s error=%s",
+            label,
+            req_method.value,
+            req_id,
+            exc,
+        )
+        return UnaryProxyResult(
+            ok=False,
+            error=str(exc),
+            code=SERVICE_UNAVAILABLE_CODE,
+        )
+
+    if operation is not None and not response.ok:
+        operation.record_outcome("failed", reason="agent_response")
+    payload = (
+        dict(response.payload)
+        if isinstance(response.payload, dict)
+        else (response.payload if response.payload is not None else {})
+    )
+    if on_done is not None:
+        try:
+            callback_result = on_done(bool(response.ok), payload)
+            if callback_result is not None:
+                await callback_result
+        except Exception as exc:  # noqa: BLE001 - maintenance must not fail the RPC
+            logger.warning("[%s] %s done callback failed: %s", label, req_method.value, exc)
+    if response.ok and transform_payload is not None:
+        transformed = transform_payload(payload)
+        payload = await transformed if isinstance(transformed, Awaitable) else transformed
+    if response.ok:
+        return UnaryProxyResult(ok=True, payload=payload)
+    return UnaryProxyResult(
+        ok=False,
+        payload=payload,
+        error=str(payload.get("error") or f"{req_method.value} failed"),
+        code=str(payload.get("code") or default_error_code),
+    )
+
+
+async def execute_unary_request(
+    *,
+    channel: Any,
+    agent_client: Any,
+    ws: Any,
+    req_id: str,
+    params: dict[str, Any] | None,
+    session_id: str | None,
+    user_id: str | None,
+    req_method: ReqMethod,
+    label: str = DEFAULT_PROXY_LABEL,
+    timeout_seconds: float | None = None,
+    extra_params: dict[str, Any] | None = None,
+    drop_params: tuple[str, ...] = (),
+    on_done: Callable[[bool, dict[str, Any]], Awaitable[None] | None] | None = None,
+    default_error_code: str = "BAD_REQUEST",
+    metadata: dict[str, Any] | None = None,
+    transform_payload: Callable[[dict[str, Any]], dict[str, Any] | Awaitable[dict[str, Any]]] | None = None,
+) -> UnaryProxyResult:
+    """向目标 AgentServer 发起一次 unary E2A 请求并返回结构化结果。
+
+    本函数不回写通道响应，供需要消费结果后自行决策或统一发送的调用方使用；
+    请求 ID、trace、超时和错误映射与 ``proxy_unary_request`` 保持一致。
+    """
+    with _bind_proxy_request_trace(
+        channel, ws, req_id, req_method.value, session_id, user_id, params=params,
+    ) as operation:
+        return await _execute_unary_request(
+            channel=channel,
+            agent_client=agent_client,
+            ws=ws,
+            req_id=req_id,
+            params=params,
+            session_id=session_id,
+            user_id=user_id,
+            req_method=req_method,
+            label=label,
+            timeout_seconds=timeout_seconds,
+            extra_params=extra_params,
+            drop_params=drop_params,
+            on_done=on_done,
+            default_error_code=default_error_code,
+            metadata=metadata,
+            transform_payload=transform_payload,
+            operation=operation,
+        )
+
+
 async def proxy_unary_request(
     *,
     channel: Any,
@@ -190,110 +367,32 @@ async def proxy_unary_request(
     with _bind_proxy_request_trace(
         channel, ws, req_id, req_method.value, session_id, user_id, params=params,
     ) as operation:
-        if _agent_unavailable(agent_client):
-            if operation is not None:
-                operation.record_outcome("failed", reason="agent_unavailable")
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="AgentServer is unavailable",
-                code=SERVICE_UNAVAILABLE_CODE,
-            )
-            return True
-
-        proxy_params = dict(params or {})
-        for key in drop_params:
-            proxy_params.pop(key, None)
-        if extra_params:
-            proxy_params.update(extra_params)
-        # user_id 以独立参数为准（经 envelope.user_id 承载，路由/观测唯一权威）；
-        # 独立 user_id 非空时移除 extra_params 中重复的 user_id，避免 params 双份
-        # 导致后续适配器遍历 params 时意外吸入用户身份字段。
-        if user_id:
-            proxy_params.pop("user_id", None)
-
-        # An empty app_id from a hand-crafted connection URL must resolve the
-        # same way as cron creation and execution (app_web_handlers), so the
-        # restore request matches the session's actual execution identity.
-        ws_app_id = getattr(ws, "_jiuwen_app_id", None)
-        if req_method == ReqMethod.SESSION_GET_METADATA and ws_app_id is not None:
-            metadata = {**(metadata or {}), "app_id": str(ws_app_id) or "default"}
-        env = e2a_from_agent_fields(
-            request_id=req_id,
-            channel_id=channel.channel_id,
+        result = await _execute_unary_request(
+            channel=channel,
+            agent_client=agent_client,
+            ws=ws,
+            req_id=req_id,
+            params=params,
             session_id=session_id,
+            user_id=user_id,
             req_method=req_method,
-            params=proxy_params,
-            is_stream=False,
-            timestamp=time.time(),
-            user_id=user_id or None,
-            metadata=apply_routing_metadata(
-                metadata,
-                getattr(ws, "_web_routing", None),
-            ),
+            label=label,
+            timeout_seconds=timeout_seconds,
+            extra_params=extra_params,
+            drop_params=drop_params,
+            on_done=on_done,
+            default_error_code=default_error_code,
+            metadata=metadata,
+            transform_payload=transform_payload,
+            operation=operation,
         )
-        try:
-            response = await send_agent_request_with_timeout(
-                agent_client,
-                env,
-                label=f"{label} {req_method.value}",
-                timeout_seconds=timeout_seconds,
-            )
-        except AgentRequestTimeoutError:
-            if operation is not None:
-                operation.record_outcome("timeout", reason="agent_timeout")
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error=AGENT_SERVER_TIMEOUT_ERROR,
-                code=AGENT_SERVER_TIMEOUT_CODE,
-            )
-            return True
-        except Exception as exc:  # noqa: BLE001
-            if operation is not None:
-                operation.record_outcome("failed", reason="agent_request_failed")
-            logger.warning(
-                "[%s] %s 转发失败: request_id=%s error=%s",
-                label,
-                req_method.value,
-                req_id,
-                exc,
-            )
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error=str(exc),
-                code=SERVICE_UNAVAILABLE_CODE,
-            )
-            return True
-
-        if operation is not None and not response.ok:
-            operation.record_outcome("failed", reason="agent_response")
-        payload = (
-            dict(response.payload)
-            if isinstance(response.payload, dict)
-            else (response.payload if response.payload is not None else {})
-        )
-        if on_done is not None:
-            try:
-                callback_result = on_done(bool(response.ok), payload)
-                if callback_result is not None:
-                    await callback_result
-            except Exception as exc:  # noqa: BLE001 - maintenance must not fail the RPC
-                logger.warning("[%s] %s done callback failed: %s", label, req_method.value, exc)
-        if response.ok and transform_payload is not None:
-            transformed = transform_payload(payload)
-            payload = await transformed if isinstance(transformed, Awaitable) else transformed
         await channel.send_response(
             ws,
             req_id,
-            ok=bool(response.ok),
-            payload=payload if response.ok or preserve_error_payload else None,
-            error=None if response.ok else str(payload.get("error") or f"{req_method.value} failed"),
-            code=None if response.ok else str(payload.get("code") or default_error_code),
+            ok=result.ok,
+            payload=result.payload if result.ok or preserve_error_payload else None,
+            error=result.error,
+            code=result.code,
         )
         return True
 

@@ -22,6 +22,16 @@ class TransportKind(str, Enum):
     WEBSOCKET_PROXY = "websocket_proxy"
 
 
+class FileOperation(str, Enum):
+    STAT = "stat"
+    LIST = "list"
+    UPLOAD = "upload"
+    DOWNLOAD = "download"
+    READ = "read"
+    WRITE = "write"
+    DELETE = "delete"
+
+
 @dataclass(frozen=True)
 class ConnectionTarget:
     """Resolved, immutable connection snapshot, never a live AgentRuntime.
