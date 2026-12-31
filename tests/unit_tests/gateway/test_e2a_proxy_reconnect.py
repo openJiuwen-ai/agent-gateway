@@ -9,9 +9,10 @@ import pytest
 from websockets.exceptions import ConnectionClosedError
 
 from e2a.agent_models import AgentResponse
+from e2a.models import E2AEnvelope
 from e2a.wire_codec import encode_agent_response_for_wire
 from e2a.message import ReqMethod
-from agent_gateway.southbound.data.websocket import WebSocketConnection
+from agent_gateway.southbound.data.websocket import RequestNotSentError, WebSocketConnection
 from agent_gateway.routing.e2a_proxy import fetch_agent_unary, proxy_unary_request
 
 
@@ -229,6 +230,185 @@ async def test_explicit_disconnect_after_transport_loss_disables_reconnect(trans
     assert not ok and payload["code"] == "SERVICE_UNAVAILABLE"
     assert len(transport.calls) == 1
     assert not client.can_reconnect
+
+
+@pytest.mark.parametrize("refused", [False, True])
+async def test_disconnect_retires_pending_dial_without_restoring_headers(transport, monkeypatch, refused):
+    client = WebSocketConnection()
+    await client.connect("ws://old", extra_headers={"Authorization": "Bearer old"})
+    await drop(client, transport.sockets[0])
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def dial(uri, **kwargs):
+        started.set()
+        await release.wait()
+        if refused:
+            raise ConnectionRefusedError("unavailable")
+        return await transport.connect(uri, **kwargs)
+
+    monkeypatch.setattr("websockets.legacy.client.connect", dial)
+    request = asyncio.create_task(invoke(client, "proxy", "old"))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        await asyncio.wait_for(client.disconnect(), 1)
+        release.set()
+        ok, payload = await asyncio.wait_for(request, 2)
+        assert not ok and payload["code"] == "SERVICE_UNAVAILABLE"
+        assert not client.can_reconnect and not client.server_ready and not client.socket_connected
+        assert not client._extra_headers
+        if not refused:
+            assert transport.sockets[-1].closed and not transport.sockets[-1].sent
+    finally:
+        release.set()
+        await asyncio.gather(request, return_exceptions=True)
+        await client.disconnect()
+
+
+@pytest.mark.parametrize("stage", ["dial", "ack"])
+async def test_transport_loss_during_reconnect_keeps_next_request_recoverable(transport, monkeypatch, stage):
+    client = WebSocketConnection()
+    await client.connect("ws://old", extra_headers={"Authorization": "Bearer old"})
+    await drop(client, transport.sockets[0])
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def dial(uri, **kwargs):
+        if stage == "dial":
+            started.set()
+            await release.wait()
+        return await transport.connect(uri, **kwargs)
+
+    if stage == "ack":
+        transport.ack_gate = release
+    monkeypatch.setattr("websockets.legacy.client.connect", dial)
+    request = asyncio.create_task(invoke(client, "proxy", "retired"))
+    try:
+        async with asyncio.timeout(3):
+            if stage == "dial":
+                await started.wait()
+            else:
+                while len(transport.sockets) < 2:
+                    await asyncio.sleep(0)
+                await transport.sockets[1].reading_ack.wait()
+            await client._stop_receiver_after_fatal_error(ConnectionClosedError(None, None))
+            release.set()
+            assert not (await request)[0]
+            assert transport.sockets[1].closed and not transport.sockets[1].sent
+            assert client.can_reconnect
+            assert (await invoke(client, "proxy", "retry"))[0]
+            assert _connection_identity(transport.calls[0]) == _connection_identity(transport.calls[-1])
+    finally:
+        release.set()
+        await asyncio.gather(request, return_exceptions=True)
+        await client.disconnect()
+
+
+async def test_retired_ack_and_waiter_cannot_use_replacement_connection(transport):
+    client = WebSocketConnection()
+    await client.connect("ws://old")
+    await drop(client, transport.sockets[0])
+    gate = transport.ack_gate = asyncio.Event()
+    waiting = asyncio.Event()
+    snapshots = []
+    client.runtime_state_handler = lambda payload, snapshot: snapshots.append(snapshot)
+
+    async def send(rid):
+        if rid == "waiter":
+            waiting.set()
+        await client.send_request(E2AEnvelope(request_id=rid, channel="web", method="session.list"), timeout=1)
+
+    tasks = [asyncio.create_task(send("leader"))]
+    replacement_receiver = None
+    try:
+        async with asyncio.timeout(2):
+            while len(transport.sockets) < 2:
+                await asyncio.sleep(0)
+            old = transport.sockets[-1]
+            await old.reading_ack.wait()
+            tasks.append(asyncio.create_task(send("waiter")))
+            await waiting.wait()
+            await client.disconnect()
+            transport.ack_gate = None
+            await client.connect("ws://new")
+            replacement = transport.sockets[-1]
+            replacement_receiver = client._receiver_task
+            gate.set()
+            outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+            assert all(isinstance(exc, RequestNotSentError) for exc in outcomes)
+            assert old.closed and not old.sent and not replacement.sent
+            assert snapshots == [True]
+            assert client._receiver_task is replacement_receiver
+            assert (await invoke(client, "proxy", "new"))[0]
+            assert [item["request_id"] for item in replacement.sent] == ["new"]
+    finally:
+        gate.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await client.disconnect()
+        if replacement_receiver is not None:
+            replacement_receiver.cancel()
+            await asyncio.gather(replacement_receiver, return_exceptions=True)
+
+
+async def test_waiter_can_retry_cancelled_handshake_in_same_generation(transport):
+    client = WebSocketConnection()
+    await client.connect("ws://agent", extra_headers={"Authorization": "Bearer current"})
+    await drop(client, transport.sockets[0])
+    transport.ack_gate = asyncio.Event()
+    leader = asyncio.create_task(invoke(client, "proxy", "leader", timeout=None))
+    try:
+        async with asyncio.timeout(2):
+            while len(transport.sockets) < 2:
+                await asyncio.sleep(0)
+            partial = transport.sockets[-1]
+            await partial.reading_ack.wait()
+            transport.ack_gate = None
+            asyncio.get_running_loop().call_soon(leader.cancel)
+            response = await client.send_request(E2AEnvelope(
+                request_id="waiter", channel="web", method="session.list",
+            ), timeout=1)
+            assert response.ok and partial.closed and not partial.sent
+            assert len(transport.calls) == 3
+            assert _connection_identity(transport.calls[0]) == _connection_identity(transport.calls[2])
+            assert [item["request_id"] for item in transport.sockets[-1].sent] == ["waiter"]
+    finally:
+        leader.cancel()
+        await asyncio.gather(leader, return_exceptions=True)
+        await client.disconnect()
+
+
+async def test_explicit_disconnect_during_cancel_cleanup_keeps_reconnect_disabled(transport):
+    client = WebSocketConnection()
+    await client.connect("ws://old", extra_headers={"Authorization": "Bearer old"})
+    await drop(client, transport.sockets[0])
+    transport.ack_gate = asyncio.Event()
+    closing, release = asyncio.Event(), asyncio.Event()
+
+    async def close():
+        closing.set()
+        await release.wait()
+
+    request = asyncio.create_task(invoke(client, "proxy", timeout=None))
+    try:
+        async with asyncio.timeout(2):
+            while len(transport.sockets) < 2:
+                await asyncio.sleep(0)
+            partial = transport.sockets[-1]
+            await partial.reading_ack.wait()
+            partial.close = close
+            request.cancel()
+            await closing.wait()
+            await client.disconnect()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+            assert not client.can_reconnect and not client._extra_headers
+            assert not partial.sent
+    finally:
+        release.set()
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+        await client.disconnect()
 
 
 async def test_concurrent_proxy_requests_wait_for_one_reconnect_handshake(transport):

@@ -43,6 +43,8 @@ with the startup flow; the proxy does not initiate a concurrent connection. Conc
 Connection failures and request timeouts return the existing errors, and later
 requests can retry. A request timeout during the handshake closes the partial
 connection. Explicit `disconnect()` clears the reconnect configuration.
+Requests still reconnecting or waiting for that handshake will not be sent on
+a late or replacement connection. The old handshake cannot restore the cleared configuration.
 Business requests already sent are never replayed automatically, avoiding side
 effects such as duplicate session creation. This is Gateway transport behavior;
 it changes neither the E2A wire protocol nor Agent Runtime readiness semantics.

@@ -12,6 +12,16 @@ files: [agent_gateway/southbound/data/websocket.py]
 
 最近一次修订日期：2026-12-30。
 
+## 握手与重连
+
+- 显式 `disconnect()` 推进连接代次。等待重连锁、拨号及首帧处理均受代次约束。过期的成功握手和旧等待者以
+  `RequestNotSentError` 结束，不能在新连接上发送。原拨号失败或取消仍向调用方传播。
+- 拨号返回时如已断开，拨号方关闭未发布的套接字。已发布的套接字由断开路径关闭。
+  过期首帧不得更新就绪状态、触发运行时通知或启动接收任务。
+- 传输故障只退役当次握手，握手方回收被移除的套接字。没有显式断开且没有替换连接时，
+  保留原地址、请求头和重连能力，允许下一请求重试；已退役的排队请求不能复用新连接。
+  见[实施记录](../../features/F_20261230_1312_websocket-handshake-retirement.md)。
+
 ## 任务与退出
 
 - `WebSocketConnection` 持有接收、推送和断连通知任务及取消标记的到期计时器，不把最终收尾留给调用方。
@@ -25,6 +35,7 @@ files: [agent_gateway/southbound/data/websocket.py]
 
 ## 验证入口
 
+- `tests/unit_tests/gateway/test_e2a_proxy_reconnect.py` 覆盖迟到握手、重连排队、取消清理和同代重试，见[故障记录](../../bugfix/southbound/B_20261230_1312_websocket-handshake-retirement.md)。
 - `tests/unit_tests/gateway/test_agent_client.py` 覆盖断开等待通知、通知内重入断开以及取消外层等待。
 - 同一测试文件覆盖正常复用、连续超时和断开后的迟到帧过滤，见 [重复弃单回归](../../bugfix/southbound/B_20261228_2050_websocket-cancel-expiry.md)。
 - 同一测试文件覆盖同轮推送排序、尾帧尚未启动时收尾、处理器自行退订和同键恢复，见 [推送任务收尾回归](../../bugfix/southbound/B_20261226_1931_websocket-push-task-owner.md)。
