@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 from functools import partial
 from importlib import import_module
 from collections.abc import Awaitable, Callable
@@ -426,6 +427,14 @@ async def _create_dingtalk_channel(settings: dict):
     return DingTalkChannel(config, _DummyBus())
 
 
+@dataclass
+class _PendingChannelApply:
+    """一次配置变更及其同值重试共享的进度，成功后由装配方移除。"""
+
+    revision: int | None
+    finished: asyncio.Event = field(default_factory=asyncio.Event)
+
+
 class OptionalChannels:
     """Own channel runtime records, config reconcile and deferred mount retries.
 
@@ -516,6 +525,7 @@ class OptionalChannels:
             ChannelType.SSH.value: self._cleanup_runtime_ssh,
         }
         self._last_channels_conf: dict = {}
+        self._pending_channel_applies: dict[str, _PendingChannelApply] = {}
 
     def install(self) -> None:
         """Install at the original single-host configuration callback boundary."""
@@ -748,6 +758,12 @@ class OptionalChannels:
         rt.adapter = adapter
         try:
             channel = await spec.factory()
+        except asyncio.CancelledError:
+            if self._runtimes.get(key) is rt:
+                del self._runtimes[key]
+                rt.state = LifecycleState.STOPPED
+                self._cleanup_runtime(rt)
+            raise
         except Exception as exc:
             # factory 内可能已注册数字分身 adapter 等族级资源，构造失败也要清理。
             rt.state = LifecycleState.FAILED
@@ -1209,13 +1225,62 @@ class OptionalChannels:
         restart_pending = self._channel_manager.pop_channel_restart_pending()
         changed_channels = self._collect_changed_channels(conf, restart_pending)
         self._last_channels_conf = dict(conf or {})
-        for family, applier in self._family_appliers.items():
-            if family in changed_channels:
+        # 快照只表示已发布。首个等待前登记整批，等值重写也能接手尚未完成的族。
+        pending = {
+            name: _PendingChannelApply(self._channel_manager.get_conf_revision(name))
+            for name in changed_channels
+        }
+        self._pending_channel_applies.update(pending)
+        retries = self._collect_channel_retries()
+        try:
+            for family, applier in self._family_appliers.items():
+                if family in retries:
+                    # 等值写入只接手未成功的装配；重复执行 Web Proxy 等专用分支会断开已有连接。
+                    previous, _, _ = retries.pop(family)
+                    while not previous.finished.is_set():
+                        await previous.finished.wait()
+                    if self._pending_channel_applies.get(family) is not previous:
+                        continue
+                    previous.finished.clear()
+                    previous.revision = self._channel_manager.get_conf_revision(family)
+                    pending[family] = previous
+                if family not in pending:
+                    continue
                 await applier(force=family in restart_pending)
+                applied = pending.pop(family)
+                if self._pending_channel_applies.get(family) is applied:
+                    del self._pending_channel_applies[family]
+                applied.finished.set()
+        except asyncio.CancelledError:
+            for family in restart_pending.intersection(pending):
+                self._channel_manager.mark_channel_restart_pending(family)
+            raise
+        finally:
+            # A preceding family may have aborted before these retries got their turn.
+            for family, (previous, original, reserved) in retries.items():
+                if self._pending_channel_applies.get(family) is previous and previous.revision == reserved:
+                    previous.revision = original
+            for family, unfinished in pending.items():
+                # 已删除的段再次被省略时版本不递增，下一次回调仍须核对。
+                if family not in conf:
+                    unfinished.revision = None
+                unfinished.finished.set()
         self._schedule_agent_prewarm_sync(
             "agent-prewarm-sync-after-channel-change",
             delay_seconds=1.0,
         )
+
+    def _collect_channel_retries(self) -> dict[str, tuple[_PendingChannelApply, int | None, int]]:
+        retries = {}
+        for family, pending in self._pending_channel_applies.items():
+            revision = self._channel_manager.get_conf_revision(family)
+            if pending.revision == revision:
+                continue
+            # 同值写入先预留，避免无关保存等待慢工厂。未轮到的族在退出时归还预留。
+            retries[family] = (pending, pending.revision, revision)
+            if pending.revision is not None:
+                pending.revision = revision
+        return retries
 
     def _collect_changed_channels(self, conf: Any, restart_pending: set[str]) -> list[str]:
         """返回本次需要重建的族；检测顺序与 reconcile 执行顺序不同，两者都是契约。"""

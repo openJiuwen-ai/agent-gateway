@@ -72,6 +72,7 @@ generated: true
 | [D-20261229-1014-application-shutdown](active/D-20261229-1014-application-shutdown/design.md) | 单进程 Gateway 停机故障隔离设计方案 | in-development | mingo007 | core | 2026-12-29 |
 | [D-20261229-2247-redis-service-lifetime](active/D-20261229-2247-redis-service-lifetime/design.md) | 企业服务图的 Redis 生命周期设计方案 | in-development | mingo007 | storage | 2026-12-29 |
 | [D-20261230-1346-persistent-output-io](active/D-20261230-1346-persistent-output-io/design.md) | 持久投递本地附件异步校验设计方案 | in-development | mingo007 | channel | 2026-12-30 |
+| [D-20261231-0806-channel-resave-after-cancel](active/D-20261231-0806-channel-resave-after-cancel/design.md) | 可选渠道保存取消后按实例补齐装配 | in-development | mingo007 | channel | 2026-12-31 |
 
 <a id="module-channel_manager"></a>
 

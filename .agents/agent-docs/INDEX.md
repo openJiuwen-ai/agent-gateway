@@ -106,6 +106,7 @@ generated: true
 | [D-20261229-1014-application-shutdown](designs/active/D-20261229-1014-application-shutdown/design.md) | D | 单进程 Gateway 停机故障隔离设计方案 | mingo007 | — |
 | [D-20261229-2247-redis-service-lifetime](designs/active/D-20261229-2247-redis-service-lifetime/design.md) | D | 企业服务图的 Redis 生命周期设计方案 | mingo007 | — |
 | [D-20261230-1346-persistent-output-io](designs/active/D-20261230-1346-persistent-output-io/design.md) | D | 持久投递本地附件异步校验设计方案 | mingo007 | — |
+| [D-20261231-0806-channel-resave-after-cancel](designs/active/D-20261231-0806-channel-resave-after-cancel/design.md) | D | 可选渠道保存取消后按实例补齐装配 | mingo007 | — |
 | [F_20261208_1020_remove_message_forward_wrapper](features/F_20261208_1020_remove_message_forward_wrapper.md) | F | 移除冗余消息转发包装器 | Yoggaboomin | 无独立 D：本次仅移除生产路径未使用的私有包装器，无行为或契约变化。 |
 | [F_20261210_1525_unify_inbound_model_auth_preprocessing](features/F_20261210_1525_unify_inbound_model_auth_preprocessing.md) | F | 收敛入站消息 E2A_MODEL_AUTH_PARAM_KEY 剥离与预处理器成员结构 | mingo007 | 无独立 D：局部重构入站归一化与 MessagePreprocessor 成员结构，保持外部协议与 CredentialAccess 注入契约不变。 |
 | [F_20261218_2012_web_plaintext_compat](features/F_20261218_2012_web_plaintext_compat.md) | F | WebChannel 在同一端口兼容旧客户端 | zhuyutong | 无独立 D：沿用 #276 的 TLS 配置，移植 release/0.1.1 的双监听实现。 |
@@ -122,6 +123,7 @@ generated: true
 | [F_20261229_2254_redis-service-lifetime](features/F_20261229_2254_redis-service-lifetime.md) | F | 企业服务图接管 Redis 运行时的回滚与停止 | mingo007 | [D-20261229-2247-redis-service-lifetime](designs/active/D-20261229-2247-redis-service-lifetime/design.md) |
 | [F_20261230_1352_persistent-output-io](features/F_20261230_1352_persistent-output-io.md) | F | 将持久投递内置附件校验移出事件循环 | mingo007 | [D-20261230-1346-persistent-output-io](designs/active/D-20261230-1346-persistent-output-io/design.md) |
 | [F_20261231_0704_optional-import-join](features/F_20261231_0704_optional-import-join.md) | F | 可选渠道配置等待同一次模块导入结束后再传递取消 | mingo007 | 无独立 D：仅修正 application 内私有导入等待的取消隔离，不改变渠道接口、停机顺序或已发布配置的归属。 |
+| [F_20261231_0817_channel-resave-after-cancel](features/F_20261231_0817_channel-resave-after-cancel.md) | F | 可选渠道区分配置发布与装配完成 | mingo007 | [D-20261231-0806-channel-resave-after-cancel](designs/active/D-20261231-0806-channel-resave-after-cancel/design.md) |
 | [B_20261226_1845_channel-start-state](bugfix/application/B_20261226_1845_channel-start-state.md) | B | 可选渠道启动任务完成时运行记录仍显示运行中，或迟到回调覆盖停止状态 | mingo007 | 无独立 D：修正 application 内自监听渠道启动任务的状态写入时点，沿用现有生命周期状态、停机流程和异常通知。 |
 | [B_20261228_1651_agentos_web_tls](bugfix/channel_manager/B_20261228_1651_agentos_web_tls.md) | B | AgentOS Web TLS 仍对外提供明文入口 | gcw_3GcDk5mt | [D-20261228-1631-agentos-northbound-tls](designs/active/D-20261228-1631-agentos-northbound-tls/design.md) |
 | [B_20261228_2033_startup-tcp-probe](bugfix/application/B_20261228_2033_startup-tcp-probe.md) | B | 首连探测占用事件循环使启动取消晚于握手 | mingo007 | 无独立 D：落实已有异步 I/O 规则，不改变首连策略。 |
@@ -133,10 +135,12 @@ generated: true
 | [B_20261230_0929_agentos-ssh-default-off](bugfix/application/B_20261230_0929_agentos-ssh-default-off.md) | B | AgentOS 模板开启 SSH，省略开关时端口配置也会触发监听 | gcw_3GcDk5mt | 无独立 D：修正现有 SSH 布尔开关的模板和缺省行为，沿用原有渠道生命周期。 |
 | [B_20261230_1352_persistent-output-io](bugfix/channel_manager/B_20261230_1352_persistent-output-io.md) | B | 后台投递任务同步校验文件阻塞同一事件循环 | mingo007 | [D-20261230-1346-persistent-output-io](designs/active/D-20261230-1346-persistent-output-io/design.md) |
 | [B_20261231_0704_optional-import-join](bugfix/application/B_20261231_0704_optional-import-join.md) | B | 可选渠道导入期间重复取消会提前放行配置清理 | mingo007 | 无独立 D：恢复私有导入函数等待线程结束的既有约定，不修改配置回滚或停机规约。 |
+| [B_20261231_0817_channel-resave-after-cancel](bugfix/application/B_20261231_0817_channel-resave-after-cancel.md) | B | 渠道工厂取消后原值保存未补建实例 | mingo007 | [D-20261231-0806-channel-resave-after-cancel](designs/active/D-20261231-0806-channel-resave-after-cancel/design.md) |
 | [B_20261231_0854_web-start-rollback](bugfix/application/B_20261231_0854_web-start-rollback.md) | B | Web 启动回滚中断后残留注册或丢失启动错误 | mingo007 | [D-20261229-1014-application-shutdown](designs/active/D-20261229-1014-application-shutdown/design.md) |
 | [S_01_application-shutdown](specs/application/S_01_application-shutdown.md) | S | 单进程应用停机规约 | mingo007 | — |
 | [S_01_cron-store-capabilities](specs/runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移判定 | mingo007 | — |
 | [S_01_redis-service-lifetime](specs/application/S_01_redis-service-lifetime.md) | S | 服务图 Redis 生命周期规约 | mingo007 | — |
+| [S_02_channel-config-apply](specs/application/S_02_channel-config-apply.md) | S | 可选渠道配置回调与重试规约 | mingo007 | — |
 | [S_03_persistent-output-io](specs/channel_manager/S_03_persistent-output-io.md) | S | 持久投递本地附件校验规约 | mingo007 | — |
 
 <a id="module-auth"></a>
