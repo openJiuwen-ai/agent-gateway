@@ -1201,76 +1201,59 @@ async def handle_3rdagent_web(
         )
         return
 
-    manager = _manager_for(channel)
-    desired_port = manager.desired_port(agent_type)
-    if desired_port is None:
-        logger.debug("[WebProxy] no web endpoint registered for agent=%s", agent_type)
-        await channel.send_response(
-            ws,
-            req_id,
-            ok=False,
-            error="agent has no http web endpoint",
-            code="NO_WEB_ENDPOINT",
-        )
-        return
-    bound_port = manager.port_for(agent_type)
-    if bound_port is None:
-        await channel.send_response(
-            ws,
-            req_id,
-            ok=False,
-            error="agent web port is not listening yet",
-            code="PORT_NOT_LISTENING",
-            payload={"agent_type": agent_type, "port": desired_port},
-        )
-        return
-
+    manager = getattr(channel, "web_port_manager", None)
     resolver = getattr(channel, "web_resolver", None)
+    retry_after = None
     held = False
     hold = None
     try:
         if callable(resolver):
+            if await _live_web_port(channel, ws, req_id, agent_type, manager) is None:
+                return
             try:
                 endpoint = await resolver(uid, agent_type, "http")
             except Exception as exc:
-                seconds = _retry_after_seconds(exc)
-                if seconds is not None:
+                retry_after = _retry_after_seconds(exc)
+                if retry_after is None:
+                    logger.exception(
+                        "[WebProxy] 3rdagent.web resolve failed: agent=%s", agent_type
+                    )
                     await channel.send_response(
                         ws,
                         req_id,
                         ok=False,
-                        error="agent sandbox is creating",
-                        code="AGENT_CREATING",
-                        payload={
-                            "agent_type": agent_type,
-                            "port": bound_port,
-                            "retry_after_sec": seconds,
-                        },
+                        error="web endpoint resolve failed",
+                        code="NO_WEB_ENDPOINT",
                     )
                     return
-                logger.exception(
-                    "[WebProxy] 3rdagent.web resolve failed: agent=%s", agent_type
-                )
-                await channel.send_response(
-                    ws,
-                    req_id,
-                    ok=False,
-                    error="web endpoint resolve failed",
-                    code="NO_WEB_ENDPOINT",
-                )
-                return
-            if isinstance(endpoint, tuple):
-                endpoint, hold = endpoint
-            if not endpoint:
-                await channel.send_response(
-                    ws,
-                    req_id,
-                    ok=False,
-                    error="agent has no http web endpoint",
-                    code="NO_WEB_ENDPOINT",
-                )
-                return
-            held = True
+            else:
+                if isinstance(endpoint, tuple):
+                    endpoint, hold = endpoint
+                if not endpoint:
+                    await channel.send_response(
+                        ws,
+                        req_id,
+                        ok=False,
+                        error="agent has no http web endpoint",
+                        code="NO_WEB_ENDPOINT",
+                    )
+                    return
+                held = True
+
+        # Warmup can outlive a registry update or even the whole proxy mount.
+        bound_port = await _live_web_port(channel, ws, req_id, agent_type, manager)
+        if bound_port is None:
+            return
+        if retry_after is not None:
+            await channel.send_response(
+                ws,
+                req_id,
+                ok=False,
+                error="agent sandbox is creating",
+                code="AGENT_CREATING",
+                payload={"agent_type": agent_type, "port": bound_port, "retry_after_sec": retry_after},
+            )
+            return
 
         host = resolve_advertise_host(channel)
         url = build_web_url(
@@ -1294,11 +1277,36 @@ async def handle_3rdagent_web(
             await _release_web_runtime(channel, uid, agent_type, hold)
 
 
-def _manager_for(channel: Any) -> WebPortManager:
-    manager = getattr(channel, "web_port_manager", None)
-    if isinstance(manager, WebPortManager) and not manager.closed:
-        return manager
-    created = WebPortManager(channel, _proxy_config(channel))
-    channel.web_port_manager = created
-    created.start()
-    return created
+async def _live_web_port(
+    channel: Any, ws: Any, req_id: str, agent_type: str, manager: WebPortManager | None,
+) -> int | None:
+    """Read this mount's current port without yielding, or send one error reply."""
+    if not getattr(channel, "web_proxy_enabled", False):
+        await channel.send_response(
+            ws, req_id, ok=False, error="web proxy is disabled", code="WEB_PROXY_DISABLED",
+        )
+        return None
+
+    if (
+        not isinstance(manager, WebPortManager)
+        or manager is not getattr(channel, "web_port_manager", None)
+        or manager.closed
+        or (desired_port := manager.desired_port(agent_type)) is None
+    ):
+        logger.debug("[WebProxy] no live web endpoint for agent=%s", agent_type)
+        await channel.send_response(
+            ws, req_id, ok=False, error="agent has no http web endpoint", code="NO_WEB_ENDPOINT",
+        )
+        return None
+
+    bound_port = manager.port_for(agent_type)
+    if bound_port is None:
+        await channel.send_response(
+            ws,
+            req_id,
+            ok=False,
+            error="agent web port is not listening yet",
+            code="PORT_NOT_LISTENING",
+            payload={"agent_type": agent_type, "port": desired_port},
+        )
+    return bound_port
