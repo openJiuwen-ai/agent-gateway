@@ -1782,6 +1782,7 @@ class ManagedAgentClient(SouthboundAgentClient):
         session_id: str = "",
         agent_type: str = "",
         trace_id: str = "",
+        validate_retry: Callable[[], Awaitable[None]] | None = None,
     ) -> WebSocketConnection:
         uri = self._agent_ws_url(instance_id, agent_port)
         headers = self._managed_control.ws_headers(trace_id or None)
@@ -1790,6 +1791,7 @@ class ManagedAgentClient(SouthboundAgentClient):
             timeout=ws_connect_ready_timeout_seconds(),
             interval=ws_connect_retry_interval_seconds(),
             retryable=_is_ws_connect_retryable,
+            validate_retry=validate_retry,
             on_connected=lambda client: self._register_ws_disconnect_handler(
                 client, user_id=user_id, session_id=session_id,
                 agent_type=agent_type, instance_id=instance_id,
@@ -1887,6 +1889,7 @@ class ManagedAgentClient(SouthboundAgentClient):
                 return await self._connect_ws_until_ready(
                     instance_id=instance_id,
                     agent_port=agent_port,
+                    validate_retry=validate_attempt,
                     user_id=str(info.user_id or ""),
                     session_id=str(info.metadata.get("session_id") or ""),
                     agent_type=str(info.agent_type or ""),
