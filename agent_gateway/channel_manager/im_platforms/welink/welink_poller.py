@@ -7,6 +7,8 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Callable
+from enum import Enum, auto
 from pathlib import Path
 from typing import Protocol
 
@@ -35,6 +37,14 @@ _DELIVER_LIMIT = 5
 # so the catch-up lands on the latest messages instead of the page after a stale cursor.
 _CATCHUP_LIMIT = 20
 MEMBERSHIP_TTL_SECONDS = 300
+
+
+class HistoryMode(Enum):
+    """A shared reader's decision for one selected group and one attempt."""
+
+    SKIP = auto()
+    INCREMENTAL = auto()
+    CATCH_UP = auto()
 
 
 class WelinkRunner(Protocol):
@@ -138,11 +148,11 @@ class WelinkPoller:
         membership: MembershipStore | None = None,
         registered_groups=None,
         revoke_group=None,
-        needs_catchup=None,
+        history_mode: Callable[[str], HistoryMode] | None = None,
     ) -> None:
         self._registered_groups = registered_groups
         self._revoke_group = revoke_group
-        self._needs_catchup = needs_catchup
+        self._history_mode = history_mode
         self._group_holds: dict[str, float] = {}
         self._last_group = ""
         self.last_page = None
@@ -180,10 +190,11 @@ class WelinkPoller:
             for group in groups:
                 if self._group_holds.get(group, 0) <= now:
                     self._last_group = group
-                    if self._needs_catchup is not None and self._needs_catchup(group):
-                        self._latest_catchup.add(group)
+                    mode = self._history_mode(group) if self._history_mode is not None else HistoryMode.INCREMENTAL
+                    if mode is HistoryMode.SKIP:
+                        return []
                     try:
-                        return self._read_history(group, now)
+                        return self._read_history(group, now, catch_up=mode is HistoryMode.CATCH_UP)
                     except Exception:
                         self._group_holds[group] = time.monotonic() + self._rate_limit_backoff_seconds
                         logger.warning("[Welink] subscribed history unavailable group_id=%s", group)
@@ -373,11 +384,15 @@ class WelinkPoller:
             self._member_recheck_after[group_id] = now + self._membership_recheck_seconds
             logger.info("[Welink] skip group without this assistant group_id=%s", group_id)
 
-    def _read_history(self, group_id: str, now: float) -> list[WelinkHistoryMessage]:
+    def _read_history(
+        self, group_id: str, now: float, *, catch_up: bool | None = None,
+    ) -> list[WelinkHistoryMessage]:
         record = self._membership.get(group_id)
         assistants = set(record[1]) if record else set()
         cursor = self._cursors.get(group_id)
-        catch_up = group_id in self._latest_catchup
+        if catch_up is None:
+            # Only member discovery carries a group's catch-up across retries.
+            catch_up = group_id in self._latest_catchup
         if catch_up:
             logger.info("[Welink] catch up latest history group_id=%s", group_id)
         history = self._runner.query_history(group_id, None if catch_up else cursor)
