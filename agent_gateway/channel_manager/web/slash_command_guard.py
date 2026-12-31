@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""企业版 Web 斜杠命令门禁：按 Agent 模板勾选配置放行 command.compact* 与 command.mcp。
+"""企业版 Web 斜杠命令门禁：按 Agent 模板勾选配置放行 command.compact*、command.mcp 与 plan 模式。
 
 只在企业版 Web 入口（invoke.dispatch_web_request，HTTP/WS 共用）生效；个人版、
 TUI/ACP 与 Gateway 内部调用不受影响。身份只读进站 metadata 投影中的路由身份，
@@ -25,9 +25,28 @@ _GUARDED_METHOD_COMMANDS = {
     "command.mcp": "mcp",
 }
 
+# 携带 plan wire mode 的 Web 入口方法：plan 没有独立 RPC，模板未勾选 plan 时
+# 必须在服务端按 chat.send / session.create 携带的 mode 拒绝，不能只靠前端目录隐藏。
+_PLAN_MODE_METHODS = frozenset({"chat.send", "session.create"})
+
+
+def _is_plan_mode_request(value: Any) -> bool:
+    """判断请求 mode 是否指向 plan（兼容新三段命名与历史别名）。"""
+    from agent_gateway.common.mode_matrix import DEPRECATION_MAP, MODE_ALIASES, PLAN_CANONICAL_MODES
+
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return False
+    canonical = MODE_ALIASES.get(raw, raw)
+    canonical = DEPRECATION_MAP.get(canonical, canonical)
+    return canonical in PLAN_CANONICAL_MODES
+
+
 # 有 Web 执行入口定义的命令及其可勾选参数。
 # 命令目录过滤与执行门禁共用这一份定义，配置里多出的命令/参数忽略。
-WEB_COMMAND_ARGS: dict[str, tuple[str, ...]] = {"compact": (), "mcp": ("list", "show")}
+# plan 无参数：前端本地翻转计划开关后经 chat.send / session.create 携带 plan mode，
+# 目录按模板勾选过滤，执行门禁在同一模板配置上校验 plan 是否勾选。
+WEB_COMMAND_ARGS: dict[str, tuple[str, ...]] = {"compact": (), "mcp": ("list", "show"), "plan": ()}
 
 
 def _parse_slash_commands(data: Any) -> dict[str, list[str]]:
@@ -145,11 +164,22 @@ async def enterprise_slash_command_denial(
     """返回 ``(message, code)`` 表示拒绝；``None`` 放行。Web 入口转发前调用。
 
     compact 按命令是否勾选判断；mcp 按 ``params.action`` 逐个判断（缺省 list，
-    list_tools 跟随 show 勾选），未勾选的 action 一律 MCP_FORBIDDEN_ACTION。
+    list_tools 跟随 show 勾选），未勾选的 action 一律 MCP_FORBIDDEN_ACTION；
+    chat.send / session.create 携带 plan wire mode 时按模板 ``plan`` 勾选拒绝。
     """
     from agent_gateway.enterprise import is_enterprise
 
     if not is_enterprise():
+        return None
+    if method in _PLAN_MODE_METHODS:
+        mode = params.get("mode") if isinstance(params, Mapping) else None
+        if _is_plan_mode_request(mode):
+            config = await _read_config_from_metadata(metadata)
+            if config is None or "plan" not in config:
+                return (
+                    "plan mode is not enabled for this Agent template",
+                    "FORBIDDEN",
+                )
         return None
     command = _GUARDED_METHOD_COMMANDS.get(method)
     if command is None:
@@ -206,7 +236,7 @@ async def filter_commands_for_enterprise(
         entry_args = WEB_COMMAND_ARGS[name]
         allowed_args = [arg for arg in config[name] if arg in entry_args]
         # 按参数授权的命令（mcp）交集为空时不可执行，目录也不返回；命令级授权
-        # （compact，entry_args 为空）仍按命令勾选展示且 allowed_args 恒为 []。
+        # （compact、plan，entry_args 为空）仍按命令勾选展示且 allowed_args 恒为 []。
         if entry_args and not allowed_args:
             continue
         allowed.append({**cmd, "allowed_args": allowed_args})
