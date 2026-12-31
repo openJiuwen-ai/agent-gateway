@@ -540,14 +540,14 @@ async def _assemble_services(
     # Start with no applied integration config, then install each entry
     # independently below.  This prevents one bad optional channel from
     # suppressing every later channel or terminating the Gateway.
-    from agent_gateway.channel_manager.persistent_output import resolve_output_file
+    from agent_gateway.channel_manager.persistent_output import resolve_output_file_async
 
     from agent_gateway.application.client_policies import select_im_attachment_guard
 
     channel_manager = ChannelManager(
         message_handler, config={}, im_attachment_guard=select_im_attachment_guard(profile)
     )
-    channel_manager.set_persistent_output_file_resolver(resolve_output_file)
+    channel_manager.set_persistent_output_file_resolver(resolve_output_file_async)
     # 回填引用：MessageHandler 实例化早于 ChannelManager，广播全局事件时需经它取 web channel。
     message_handler.set_channel_manager(channel_manager)
 
