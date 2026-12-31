@@ -3,6 +3,7 @@
 """Message queue ownership and delivery failure regression coverage."""
 
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -23,11 +24,11 @@ def message(request_id="request", channel="web", kind="event"):
                    params={}, timestamp=0, ok=True, payload={})
 
 
-def operation(monkeypatch):
+def operation(monkeypatch, channel="web"):
     monkeypatch.setattr(telemetry, "_runtime", None)
     monkeypatch.delenv("OTEL_ENABLED", raising=False)
     telemetry.configure_gateway_telemetry({"telemetry": {"enabled": True, "exporter": "none"}})
-    return telemetry.start_request_trace("request", "chat.send", channel="web", connection_id="connection")
+    return telemetry.start_request_trace("request", "chat.send", channel=channel, connection_id="connection")
 
 
 @pytest.mark.asyncio
@@ -107,8 +108,16 @@ async def test_non_web_queue_does_not_start_unrelated_or_disabled_trace(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_response_queue_holds_operation_until_dispatch_drops_missing_channel(monkeypatch):
-    op = operation(monkeypatch)
+@pytest.mark.parametrize("channel, level", [
+    ("web", logging.WARNING),
+    ("__cron__", logging.DEBUG),
+    ("__cron__extra", logging.WARNING),
+])
+async def test_response_queue_holds_operation_until_dispatch_drops_missing_channel(
+    monkeypatch, caplog, channel, level,
+):
+    caplog.set_level(logging.DEBUG, logger=ChannelManager.__module__)
+    op = operation(monkeypatch, channel)
     handler = SimpleNamespace(resolve_app_id=lambda msg: "")
     queue = asyncio.Queue()
     async def consume(timeout):
@@ -118,7 +127,7 @@ async def test_response_queue_holds_operation_until_dispatch_drops_missing_chann
     manager._running = True
     manager._inject_file_delivery_fanout = AsyncMock()
     with telemetry.bind_request_trace(op):
-        queued = telemetry.queue_response_trace(message())
+        queued = telemetry.queue_response_trace(message(channel=channel))
     await queue.put(queued)
     op.complete("success")
     assert not op.finished
@@ -130,6 +139,8 @@ async def test_response_queue_holds_operation_until_dispatch_drops_missing_chann
         assert op.finished
         assert op.outcome == "incomplete"
         assert op.reason == "no_channel"
+        drops = [record for record in caplog.records if "丢弃 robot_messages" in record.getMessage()]
+        assert [record.levelno for record in drops] == [level]
     finally:
         manager._running = False
         task.cancel()

@@ -1307,7 +1307,10 @@ class ChannelManager(ABC):
                             await self._notify_cron_delivery_error(msg, e)
                 else:
                     delivery_reason = "no_channel"
-                    logger.warning(
+                    # Internal cron runs have no registered channel; the scheduler handles delivery.
+                    level = logging.DEBUG if msg.channel_id == "__cron__" else logging.WARNING
+                    logger.log(
+                        level,
                         "[ChannelManager] 未找到 Channel，丢弃 robot_messages: channel_id=%s id=%s",
                         msg.channel_id, msg.id,
                     )
