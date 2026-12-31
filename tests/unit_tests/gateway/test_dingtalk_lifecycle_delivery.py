@@ -87,6 +87,37 @@ async def test_missing_lifecycle_callback_is_not_acknowledged_as_success():
     assert (await DingTalkGroupEventHandler(channel).process(_sdk_lifecycle_message()))[0] == 500
 
 
+@pytest.mark.asyncio
+async def test_retired_lifecycle_handler_rejects_new_work_but_preserves_inflight_ack():
+    channel = _channel()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def callback(event):
+        entered.set()
+        await release.wait()
+        return InboundDisposition.HANDLED
+
+    host = AsyncMock(side_effect=callback)
+    channel.set_persistent_inbound_callback(host)
+    channel._initialize_stream_client()
+    old = channel._client.event_handler
+    pending = asyncio.create_task(old.process(_sdk_lifecycle_message()))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        await channel.stop()
+        channel._initialize_stream_client()
+    finally:
+        release.set()
+        await asyncio.gather(pending)
+    assert pending.result()[0] == 200
+    assert (await old.process(_sdk_lifecycle_message()))[0] == 500
+    assert (await old.process(_sdk_lifecycle_message("user_add_org")))[0] == 200
+    host.assert_awaited_once()
+    assert (await channel._client.event_handler.process(_sdk_lifecycle_message()))[0] == 200
+    assert host.await_count == 2
+    await channel.stop()
+
+
 @pytest.mark.parametrize("field", [
     "receiving_app_id", "expected_agent_id", "event_type", "event_id",
     "conversation_id", "changed_at", "received_at", "corp_id",

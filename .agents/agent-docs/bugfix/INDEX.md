@@ -104,6 +104,7 @@ generated: true
 |---|---|---|---|---|
 | [B_20261219_1541_dingtalk-file-delivery](channel_manager/B_20261219_1541_dingtalk-file-delivery.md) | B | 钉钉兜底文件复用原消息的投递上下文 | mingo007 | 无独立 D：在钉钉渠道内部恢复已有的兜底发送流程，沿用原有文件消息协议和上传开关。 |
 | [B_20261230_1400_dingtalk-upload-io](channel_manager/B_20261230_1400_dingtalk-upload-io.md) | B | 钉钉文件上传阻塞事件循环并在等待 HTTP 时持有媒体文件 | mingo007 | [D-20261230-1357-dingtalk-upload-io](../designs/active/D-20261230-1357-dingtalk-upload-io/design.md) |
+| [B_20261230_1409_dingtalk-callback-retirement](channel_manager/B_20261230_1409_dingtalk-callback-retirement.md) | B | 钉钉任务排空后旧 SDK 处理器仍能发起宿主投递 | mingo007 | [D-20261230-1406-dingtalk-callback-retirement](../designs/active/D-20261230-1406-dingtalk-callback-retirement/design.md) |
 
 <a id="module-channel_manager-im_platforms-feishu"></a>
 
