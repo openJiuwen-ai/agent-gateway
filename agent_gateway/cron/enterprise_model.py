@@ -87,13 +87,15 @@ async def resolve_enterprise_cron_model(
         bot_id=bot_id,
         user_id=user_id,
     )
-    for row in rows:
-        model_name = row["model_name"]
-        alias = row.get("alias") or ""
-        if value in {model_name, alias} or bare == model_name:
-            return model_name
-
+    # A saved catalog ID must survive a round trip even if another template
+    # uses that ID as its display name.
     available = [row["model_name"] for row in rows]
+    if value in available:
+        return value
+    for row in rows:
+        if value == row.get("alias") or bare == row["model_name"]:
+            return row["model_name"]
+
     hint = ", ".join(available[:20]) if available else "(no models configured)"
     if len(available) > 20:
         hint += f" ... and {len(available) - 20} more"
