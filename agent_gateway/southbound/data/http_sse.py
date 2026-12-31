@@ -45,6 +45,8 @@ logger = logging.getLogger(__name__)
 
 # 主机名 → IP；进程内缓存，避免每次 http_agent_send 都同步 DNS。
 _AUDIT_PEER_IP_CACHE: dict[str, str] = {}
+# 本端 Pod IP；进程内只读一次 POD_IP。
+_AUDIT_SRCIP: str | None = None
 
 
 def _audit_peer_resolution_enabled() -> bool:
@@ -97,6 +99,24 @@ async def _audit_peer_ip_async(url: str) -> str:
     if not _audit_peer_resolution_enabled():
         return "-"
     return await asyncio.to_thread(_audit_peer_ip, url)
+
+
+def _audit_srcip() -> str:
+    """本端地址。优先读 ``POD_IP``，进程内只解析一次；缺失记 ``-``。"""
+    global _AUDIT_SRCIP
+    cached = _AUDIT_SRCIP
+    if cached is not None:
+        return cached
+    env_ip = str(os.environ.get("POD_IP") or "").strip()
+    _AUDIT_SRCIP = env_ip or "-"
+    return _AUDIT_SRCIP
+
+
+def _audit_local_srcip() -> str:
+    """跨组件打点用的本端 SRCIP：未开审计直接 ``-``。"""
+    if not _audit_peer_resolution_enabled():
+        return "-"
+    return _audit_srcip()
 
 
 def _env_int(name: str, default: int) -> int:
@@ -486,6 +506,7 @@ class HttpSseConnection:
             **({"session_id": sid} if sid else {}),
         }
         peer_ip = await _audit_peer_ip_async(assembled.url)
+        src_ip = _audit_local_srcip()
         method = str(envelope.method or "")
         timer = AuditTimer()
         timer.__enter__()
@@ -517,6 +538,7 @@ class HttpSseConnection:
                 request_id=rid,
                 method=method,
                 DSTIP=peer_ip,
+                SRCIP=src_ip,
                 **identity,
             )
             raise
@@ -528,6 +550,7 @@ class HttpSseConnection:
             request_id=rid,
             method=method,
             DSTIP=peer_ip,
+            SRCIP=src_ip,
             **identity,
         )
         return result
