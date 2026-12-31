@@ -42,3 +42,23 @@ design_note: 单组件内的生命周期归属修复，沿用现有断连通知�
 - 已证明：正常断开等待已派发通知，回调执行结束前外部断开保持未完成；通知重入断开不会自等待；取消外层等待不会取消通知；既有连接与托管路由回归没有新增失败。
 - 未覆盖：没有真实 AgentServer 网络故障端到端复现；没有为单个通知设置执行时限。
 - 已知遗留：业务通知若永久阻塞，`disconnect()` 也会保持等待。这是所有权收归后的明确边界，具体通知负责方必须约束自己的异步工作。
+
+## 2026-12-30 修订：区分通知完成与登记移除
+
+Refs #121。同一组件落实原有退出契约，沿用本记录和无独立设计的判断。`_drain_disconnect_tasks`
+只等待其他未结束的任务，不再把完成回调尚未移除的任务当作运行中。没有清空登记集合或增加固定等待：
+前者会漏掉仍需等待的通知，后者依赖调度顺序。仍由原回调移除登记，慢通知、重入和取消保护不变。
+仅在断开时多检查一次每个候选任务的终态，正常转发无额外操作。
+触发时序、同条件对照和重验要求见[故障记录](../bugfix/southbound/B_20261230_1329_websocket-callback-drain.md)。
+
+Windows、Python 3.14.0、pytest 9.1.1，基线 `77a34a4bd` 305 项、候选 306 项全部通过。
+执行 `python -m pytest --no-cov -q -o log_cli=false --tb=short --show-capture=no -rsf --durations=3`，
+以下文件名均带 `test_` 前缀与 `.py` 后缀：
+
+- `tests/unit_tests/gateway/`：`agent_client`、`agent_client_reconnect_headers`、`e2a_proxy_reconnect`、
+  `e2a_proxy`、`e2a_proxy_trace`、`static_southbound_client`、`enterprise_static_dispatch`、
+  `southbound_transport`、`managed_websocket_pool`、`gateway_transport_trace`、`agent_cleanup_trace`、`agent_preparation_trace`。
+- `tests/unit_tests/extensions/`：`adx_router_network`。
+- `tests/integration/gateway/`：`enterprise_static_network`、`link_tls_clients`、`gateway_message_trace`。
+
+含测试的反向依赖守卫新增 0 处。未跑全仓或真实 AgentServer 联调。
