@@ -19,6 +19,7 @@ generated: true
 | [channel_manager](#module-channel_manager) |
 | [channel_manager/im_platforms/dingtalk](#module-channel_manager-im_platforms-dingtalk) |
 | [channel_manager/im_platforms/feishu](#module-channel_manager-im_platforms-feishu) |
+| [channel_manager/im_platforms/xiaoyi](#module-channel_manager-im_platforms-xiaoyi) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
@@ -109,6 +110,16 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261230-1139-feishu-card-finalization](active/D-20261230-1139-feishu-card-finalization/design.md) | 飞书流式卡片收尾归属设计方案 | in-development | mingo007 | channel | 2026-12-30 |
+
+<a id="module-channel_manager-im_platforms-xiaoyi"></a>
+
+## channel_manager/im_platforms/xiaoyi
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261230-1659-xiaoyi-connection-lifetime](active/D-20261230-1659-xiaoyi-connection-lifetime/design.md) | 小艺双通道连接归属设计方案 | in-development | mingo007 | channel | 2026-12-30 |
 
 <a id="module-channel_manager-protocol-ag_ui"></a>
 
