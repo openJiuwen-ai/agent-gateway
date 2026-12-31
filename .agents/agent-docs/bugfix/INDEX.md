@@ -43,6 +43,7 @@ generated: true
 | [extensions_v2/management](#module-extensions_v2-management) |
 | [extensions_v2/webui](#module-extensions_v2-webui) |
 | [gateway_lock.py](#module-gateway_lock-py) |
+| [health_check](#module-health_check) |
 | [hooks](#module-hooks) |
 | [message_handler](#module-message_handler) |
 | [resources](#module-resources) |
@@ -367,6 +368,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261230_2023_windows-holder-probe](startup/B_20261230_2023_windows-holder-probe.md) | B | Windows 进程查询失败时漏报存活的工作区锁持有者 | mingo007 | 无独立 D：仅修复 Windows 上已有持锁诊断的进程检查，系统锁与标记契约不变。 |
+
+<a id="module-health_check"></a>
+
+## health_check
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261228_2314_health-check-lifecycle](health_check/B_20261228_2314_health-check-lifecycle.md) | B | 探活热更新与启停交错后丢失任务句柄 | mingo007 | 无独立 D：修复探活服务实例内部的任务归属和配置切换时序。 |
 
 <a id="module-hooks"></a>
 

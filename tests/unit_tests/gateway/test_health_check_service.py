@@ -131,3 +131,119 @@ async def test_rejected_interval_preserves_configuration_and_last_result(probe):
     assert service.last_tick_ok is True
     send.assert_awaited_once()
     publish.assert_awaited_once()
+
+
+@pytest.fixture
+async def updating_probe(probe):
+    service, send, publish = probe
+    entered = asyncio.Event()
+    draining = asyncio.Event()
+    release = asyncio.Event()
+    requests = []
+
+    async def stalled_request(envelope):
+        requests.append(asyncio.current_task())
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            if len(requests) == 1:
+                draining.set()
+                await release.wait()
+
+    async def update():
+        await service.set_health_check_conf(target="first")
+        return service.get_health_check_conf()["target"]
+
+    send.side_effect = stalled_request
+    await service.set_health_check_conf(every=0.001)
+    await service.start()
+    updating = None
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=3)
+        entered.clear()
+        updating = asyncio.create_task(update())
+        await asyncio.wait_for(draining.wait(), timeout=3)
+        yield service, updating, release, entered, requests
+    finally:
+        release.set()
+        if updating is not None:
+            await asyncio.gather(updating, return_exceptions=True)
+        await service.stop()
+        for task in requests:
+            task.cancel()
+        await asyncio.gather(*requests, return_exceptions=True)
+    publish.assert_not_awaited()
+
+
+async def test_stop_during_reload_leaves_no_running_probe(updating_probe):
+    service, updating, release, _, requests = updating_probe
+    asyncio.get_running_loop().call_soon(release.set)
+    async with asyncio.timeout(3):
+        await service.stop()
+        await updating
+    assert not service.is_running()
+    assert len(requests) == 1
+    assert requests[0].done()
+
+
+async def test_start_during_reload_keeps_the_replacement_stoppable(updating_probe):
+    service, updating, release, entered, requests = updating_probe
+    asyncio.get_running_loop().call_soon(release.set)
+    async with asyncio.timeout(3):
+        await service.start()
+        await updating
+        await entered.wait()
+        assert service.is_running()
+        await service.stop()
+    assert len(requests) == 2
+    assert all(task.done() for task in requests)
+
+
+async def test_overlapping_updates_return_their_own_target(updating_probe):
+    service, updating, release, _, _ = updating_probe
+    asyncio.get_running_loop().call_soon(release.set)
+    async with asyncio.timeout(3):
+        await service.set_health_check_conf(target="second")
+        assert await updating == "first"
+    assert service.get_health_check_conf()["target"] == "second"
+    assert service.is_running()
+
+
+async def test_cancelled_reload_keeps_the_previous_configuration_running(updating_probe):
+    service, updating, _, entered, requests = updating_probe
+    updating.cancel()
+    async with asyncio.timeout(3):
+        with pytest.raises(asyncio.CancelledError):
+            await updating
+        assert service.get_health_check_conf()["target"] == "web"
+        await entered.wait()
+        await service.stop()
+    assert all(task.done() for task in requests)
+
+
+async def test_late_result_uses_the_target_of_the_original_request(probe):
+    service, send, publish = probe
+    entered = asyncio.Event()
+
+    async def finish_during_cancellation(envelope):
+        entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            return SimpleNamespace(payload={"content": "late"})
+
+    send.side_effect = finish_during_cancellation
+    await service.set_health_check_conf(every=0.001)
+    await service.start()
+    try:
+        async with asyncio.timeout(3):
+            await entered.wait()
+            await service.set_health_check_conf(target="next", every=60)
+        publish.assert_awaited_once()
+        assert publish.await_args.args[0].channel_id == "web"
+        assert service.get_health_check_conf()["target"] == "next"
+        assert service.last_tick_ok is None
+        assert service.last_tick_at is None
+    finally:
+        await service.stop()

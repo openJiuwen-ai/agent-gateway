@@ -57,6 +57,7 @@ generated: true
 | [extensions_v2/management](#module-extensions_v2-management) |
 | [extensions_v2/webui](#module-extensions_v2-webui) |
 | [gateway_lock.py](#module-gateway_lock-py) |
+| [health_check](#module-health_check) |
 | [heartbeat](#module-heartbeat) |
 | [hooks](#module-hooks) |
 | [message_handler](#module-message_handler) |
@@ -742,6 +743,15 @@ generated: true
 |---|---|---|---|---|
 | [F_20261230_2023_windows-holder-probe](features/F_20261230_2023_windows-holder-probe.md) | F | Windows 工作区锁预检直接查询 PID | mingo007 | 无独立 D：沿用现有 PID 存活与系统锁双重判定，仅替换 Windows 的内部探测实现。 |
 | [B_20261230_2023_windows-holder-probe](bugfix/startup/B_20261230_2023_windows-holder-probe.md) | B | Windows 进程查询失败时漏报存活的工作区锁持有者 | mingo007 | 无独立 D：仅修复 Windows 上已有持锁诊断的进程检查，系统锁与标记契约不变。 |
+
+<a id="module-health_check"></a>
+
+## health_check
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261228_2314_health-check-lifecycle](features/F_20261228_2314_health-check-lifecycle.md) | F | 探活服务统一管理启停和热更新 | mingo007 | 无独立 D：在单个服务实例内落实已有启停和配置重启约定，不改 Web API、配置格式和探活协议。 |
+| [B_20261228_2314_health-check-lifecycle](bugfix/health_check/B_20261228_2314_health-check-lifecycle.md) | B | 探活热更新与启停交错后丢失任务句柄 | mingo007 | 无独立 D：修复探活服务实例内部的任务归属和配置切换时序。 |
 
 <a id="module-heartbeat"></a>
 
