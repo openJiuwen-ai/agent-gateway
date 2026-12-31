@@ -78,11 +78,19 @@ def _a2a_request_timeout(default: float = 600.0) -> float:
 async def _prepare_channel_module(name: str):
     """Import declarations off-loop and join non-preemptible imports on shutdown."""
     task = asyncio.create_task(asyncio.to_thread(import_module, name), name="optional-channel-import")
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        await asyncio.gather(task, return_exceptions=True)
-        raise
+    cancelled = None
+    while not task.done():
+        try:
+            # Cancelling the wait must not detach the thread or release the family lock.
+            await asyncio.wait({task})
+        except asyncio.CancelledError as exc:
+            if cancelled is None:
+                cancelled = exc
+    if cancelled is not None:
+        if not task.cancelled():
+            task.exception()  # Consume a late failure without replacing the caller's cancellation.
+        raise cancelled
+    return task.result()
 
 
 def _is_channel_enabled(conf: dict | None, required_fields: list[str]) -> tuple[bool, str]:
