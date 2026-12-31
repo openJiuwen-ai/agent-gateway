@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import TYPE_CHECKING
+
+from agent_gateway.cron.domain.cron_expr import cron_wake_datetime
 
 if TYPE_CHECKING:
     from agent_gateway.cron.domain.models import CronJob
@@ -16,9 +18,9 @@ def scheduled_times(job: CronJob, push: datetime) -> tuple[datetime, datetime, s
     offset = (
         0
         if getattr(job, "mode", "") == "proactive.tick"
-        else max(0, int(job.wake_offset_seconds or 0))
+        else job.wake_offset_seconds
     )
-    return push, push - timedelta(seconds=offset), f"{job.id}:{int(push.timestamp())}"
+    return push, cron_wake_datetime(push, offset), f"{job.id}:{int(push.timestamp())}"
 
 
 def keep_due(

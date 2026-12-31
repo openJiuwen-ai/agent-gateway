@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -40,6 +40,15 @@ def clamp_wake_offset_for_delay_seconds(
         requested = 0
     max_allowed = max(0, math.floor(delay))
     return min(requested, max_allowed)
+
+
+def cron_wake_datetime(push_dt: datetime, wake_offset_seconds: int | None) -> datetime:
+    """Subtract elapsed seconds in UTC so clock changes cannot shift the wake time."""
+    offset = max(0, int(wake_offset_seconds or 0))
+    if not offset:
+        return push_dt
+    wake_utc = push_dt.astimezone(UTC) - timedelta(seconds=offset)
+    return wake_utc.astimezone(push_dt.tzinfo)
 
 
 def normalize_cron_expr(raw: str) -> str:
