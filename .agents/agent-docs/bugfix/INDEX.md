@@ -307,6 +307,7 @@ generated: true
 | [B_20261229_1057_revocation-job-drain](agentos/B_20261229_1057_revocation-job-drain.md) | B | 吊销清理等待已完成任务时占住事件循环 | mingo007 | [D-20261210-1341-agentos-auth-revocation](../designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
 | [B_20261229_1435_revocation-round-isolation](agentos/B_20261229_1435_revocation-round-isolation.md) | B | 吊销订阅旧轮回调迟到后继续处理过期记录 | mingo007 | [D-20261229-1429-revocation-round-isolation](../designs/active/D-20261229-1429-revocation-round-isolation/design.md) |
 | [B_20261229_1442_revocation-reconnect-step](agentos/B_20261229_1442_revocation-reconnect-step.md) | B | AgentOS 吊销订阅就绪后断流误选末档重连间隔 | mingo007 | [D-20261210-1341-agentos-auth-revocation](../designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
+| [B_20261229_1810_revocation-store-lifecycle](agentos/B_20261229_1810_revocation-store-lifecycle.md) | B | AgentOS 吊销订阅停止后快照客户端未关闭 | mingo007 | [D-20261229-1759-revocation-store-lifecycle](../designs/active/D-20261229-1759-revocation-store-lifecycle/design.md) |
 
 <a id="module-extensions-agentos-agentos_router"></a>
 

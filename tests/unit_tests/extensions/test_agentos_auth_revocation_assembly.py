@@ -23,13 +23,14 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import fields
 from types import SimpleNamespace
 from typing import Any, Self
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 from agent_gateway.application.services import GatewayServices
-from agent_gateway.common.etcd.client import EtcdError, EtcdRangeResult
-from agent_gateway.extensions.agentos.auth_revocation import assembly
+from agent_gateway.common.etcd.client import EtcdError, EtcdJsonClient, EtcdRangeResult
+from agent_gateway.extensions.agentos.auth_revocation import assembly, service
 from agent_gateway.extensions.agentos.auth_revocation.assembly import (
     RevocationRuntime,
     assemble_revocation,
@@ -116,6 +117,12 @@ class _UnreachableStore(_Store):
 
     async def snapshot(self, prefix: bytes) -> EtcdRangeResult:
         raise EtcdError("etcd is unreachable")
+
+
+class _ClosableStore(_Store):
+    def __init__(self) -> None:
+        super().__init__()
+        self.aclose = AsyncMock()
 
 
 class _CronController:
@@ -330,6 +337,220 @@ async def test_a_new_round_has_the_cron_cleaner_go_over_its_accounts_again(
 
 
 # ── Startup and shutdown ─────────────────────────────────────────────────────
+
+
+def _assembled(config: dict[str, Any]) -> RevocationRuntime:
+    runtime = assemble_revocation(config=config, agent_client=_Router(), cron_controller=_CronController())
+    assert runtime is not None
+    return runtime
+
+
+@pytest.mark.parametrize("recovers", [True, False], ids=["reconnect", "startup-timeout"])
+async def test_owned_store_releases_the_snapshot_client_only_at_shutdown(
+    agentos_appliance: dict[str, Any], monkeypatch: pytest.MonkeyPatch, recovers: bool,
+) -> None:
+    requests: list[str] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        if len(requests) == 1 or not recovers:
+            return httpx.Response(503, json={"error": "unavailable"})
+        return httpx.Response(200, json={"header": {"revision": "5"}, "kvs": []})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(reply))
+    close = AsyncMock(wraps=client.aclose)
+    factory = Mock(return_value=client)
+    monkeypatch.setattr(client, "aclose", close)
+    monkeypatch.setattr(httpx, "AsyncClient", factory)
+    monkeypatch.setattr(assembly.EtcdRevocationStore, "open_watch", lambda *a, **kw: _Stream(5))
+    monkeypatch.setattr(assembly, "STARTUP_READY_TIMEOUT_SECONDS", 1 if recovers else 0.05)
+    if recovers:
+        monkeypatch.setattr(service.RevocationSubscription, "_reconnect_delay", lambda *_: 0)
+    runtime = _assembled(agentos_appliance)
+    try:
+        if recovers:
+            await runtime.start()
+            assert requests == ["/v3/kv/range"] * 2
+            assert not client.is_closed
+            await runtime.stop()
+        else:
+            with pytest.raises(RuntimeError, match="revocation subscription is not ready"):
+                await runtime.start()
+            assert requests == ["/v3/kv/range"]
+        assert client.is_closed
+        await runtime.stop()
+        factory.assert_called_once()
+        close.assert_awaited_once()
+    finally:
+        if not client.is_closed:
+            await client.aclose()
+
+
+async def test_an_injected_etcd_store_keeps_its_shared_kv_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kv = EtcdJsonClient(["http://127.0.0.1:2379"])
+    read = AsyncMock(return_value=EtcdRangeResult(kvs=[], revision=5))
+    close = AsyncMock()
+    monkeypatch.setattr(kv, "range", read)
+    monkeypatch.setattr(kv, "aclose", close)
+    store = assembly.EtcdRevocationStore(kv.endpoints, kv_client=kv)
+    monkeypatch.setattr(store, "open_watch", lambda *a, **kw: _Stream(5))
+    runtime = RevocationRuntime(store=store, agent_client=_Router(), cron_controller=_CronController())
+    await runtime.start()
+    await runtime.stop()
+    read.assert_awaited_once()
+    close.assert_not_awaited()
+    await store.aclose()
+    close.assert_awaited_once()
+
+
+async def test_owned_store_rollback_before_start_never_opens_http(
+    agentos_appliance: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = Mock()
+    monkeypatch.setattr(httpx, "AsyncClient", factory)
+    await _assembled(agentos_appliance).stop()
+    factory.assert_not_called()
+
+
+async def test_owned_store_cannot_reopen_after_terminal_stop(
+    agentos_appliance: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _ClosableStore()
+    monkeypatch.setattr(assembly, "EtcdRevocationStore", lambda **kw: store)
+    runtime = _assembled(agentos_appliance)
+    await runtime.start()
+    await runtime.stop()
+    with pytest.raises(asyncio.InvalidStateError, match="stopped"):
+        await runtime.start()
+    assert len(store.streams) == 1
+    store.aclose.assert_awaited_once()
+
+
+async def test_owned_store_close_failure_does_not_hide_failed_start(
+    agentos_appliance: dict[str, Any], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = _ClosableStore()
+    monkeypatch.setattr(store, "snapshot", AsyncMock(side_effect=EtcdError("unreachable")))
+    store.aclose.side_effect = OSError("close failed")
+    monkeypatch.setattr(assembly, "EtcdRevocationStore", lambda **kw: store)
+    monkeypatch.setattr(assembly, "STARTUP_READY_TIMEOUT_SECONDS", 0.05)
+    runtime = _assembled(agentos_appliance)
+    with pytest.raises(RuntimeError, match="revocation subscription is not ready"):
+        await runtime.start()
+    await runtime.stop()
+    store.aclose.assert_awaited_once()
+    assert "revocation.store_close_failed" in caplog.text
+
+
+async def test_owned_store_is_released_even_if_executor_stop_fails(
+    agentos_appliance: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _ClosableStore()
+    monkeypatch.setattr(assembly, "EtcdRevocationStore", lambda **kw: store)
+    runtime = _assembled(agentos_appliance)
+    await runtime.start()
+    monkeypatch.setattr(assembly.InstanceStopDispatcher, "stop", AsyncMock(side_effect=OSError("executor")))
+    with pytest.raises(OSError, match="executor"):
+        await runtime.stop()
+    store.aclose.assert_awaited_once()
+
+
+async def test_owned_store_rollback_preserves_start_error_when_executor_stop_fails(
+    agentos_appliance: dict[str, Any], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = _ClosableStore()
+    monkeypatch.setattr(assembly, "EtcdRevocationStore", lambda **kw: store)
+    runtime = _assembled(agentos_appliance)
+    monkeypatch.setattr(runtime.subscription, "wait_until_ready", AsyncMock(side_effect=ValueError("startup")))
+    monkeypatch.setattr(assembly.InstanceStopDispatcher, "stop", AsyncMock(side_effect=OSError("executor")))
+    with pytest.raises(ValueError, match="startup"):
+        await runtime.start()
+    store.aclose.assert_awaited_once()
+    assert "startup rollback failed" in caplog.text
+
+
+async def test_injected_store_timeout_keeps_the_original_stop_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _ClosableStore()
+    runtime = _runtime(store)
+    monkeypatch.setattr(runtime.subscription, "wait_until_ready", AsyncMock(return_value=False))
+    monkeypatch.setattr(assembly.InstanceStopDispatcher, "stop", AsyncMock(side_effect=OSError("executor")))
+    with pytest.raises(OSError, match="executor"):
+        await runtime.start()
+    store.aclose.assert_not_awaited()
+
+
+async def test_owned_store_close_survives_cancelled_waiter_and_timeout(
+    agentos_appliance: dict[str, Any], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def close() -> None:
+        entered.set()
+        await release.wait()
+        finished.set()
+
+    store = _ClosableStore()
+    store.aclose.side_effect = close
+    monkeypatch.setattr(assembly, "EtcdRevocationStore", lambda **kw: store)
+    runtime = _assembled(agentos_appliance)
+    await runtime.start()
+    first = asyncio.create_task(runtime.stop())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        monkeypatch.setattr(assembly, "SHUTDOWN_DRAIN_TIMEOUT_SECONDS", 0.05)
+        await asyncio.wait_for(runtime.stop(), timeout=1)
+        assert "revocation.store_close_timeout" in caplog.text
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+    finally:
+        release.set()
+        await asyncio.gather(first, return_exceptions=True)
+    await runtime.stop()
+    assert finished.is_set()
+    store.aclose.assert_awaited_once()
+
+
+async def test_owned_store_rejects_late_snapshot_after_cancelled_start(
+    agentos_appliance: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class LateStore(_ClosableStore):
+        reader: asyncio.Task[Any] | None = None
+
+        async def snapshot(self, prefix: bytes) -> EtcdRangeResult:
+            self.reader = asyncio.current_task()
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                await release.wait()
+            return await super().snapshot(prefix)
+
+    store = LateStore()
+    monkeypatch.setattr(assembly, "EtcdRevocationStore", lambda **kw: store)
+    monkeypatch.setattr(service, "_STOP_TIMEOUT_SECONDS", 0.05)
+    runtime = _assembled(agentos_appliance)
+    starting = asyncio.create_task(runtime.start())
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    try:
+        starting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await starting
+        store.aclose.assert_awaited_once()
+        release.set()
+        assert store.reader is not None
+        done, _ = await asyncio.wait({store.reader}, timeout=1)
+        assert done and store.reader.cancelled()
+        assert not store.streams and not runtime.subscription.is_ready
+    finally:
+        release.set()
+        await runtime.stop()
 
 
 async def test_startup_waits_for_the_first_complete_view() -> None:
