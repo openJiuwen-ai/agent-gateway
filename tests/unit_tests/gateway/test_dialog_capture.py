@@ -130,6 +130,42 @@ tk.filedialog.askopenfilename = open_file
         assert selected == str(Path("已选文件").resolve())
 
 
+def test_filtered_macos_file_picker_keeps_filter_without_default_folder(monkeypatch):
+    from agent_gateway.channel_manager.web import directory_picker
+
+    capture = Mock(return_value=None)
+    monkeypatch.setattr(directory_picker, "sys", Mock(platform="darwin"))
+    monkeypatch.setattr(directory_picker, "run_osascript_dialog", capture)
+    assert directory_picker.select_file_native(title='Choose "data"', extensions=("csv", "xlsx")) is None
+    scripts, = capture.call_args.args
+    assert len(scripts) == 2
+    for script in scripts:
+        assert 'of type {"csv", "xlsx"}' in script
+        assert r'with prompt "Choose \"data\""' in script
+
+
+def test_filtered_linux_file_picker_keeps_filter_on_backend_fallback(monkeypatch):
+    from agent_gateway.channel_manager.web import directory_picker
+
+    commands = []
+
+    def capture(command, **kwargs):
+        commands.append(command)
+        if command[0] == sys.executable:
+            assert kwargs["env"]["JIUWEN_FILE_PICKER_PATTERNS"] == "*.csv *.CSV *.xlsx *.XLSX"
+            return subprocess.CompletedProcess(command, 1)
+        return subprocess.CompletedProcess(command, 2)
+
+    monkeypatch.setattr(directory_picker, "sys", Mock(platform="linux", executable=sys.executable))
+    monkeypatch.setattr(directory_picker.shutil, "which", lambda name: name)
+    monkeypatch.setattr(directory_picker, "run_dialog_capture", capture)
+    assert directory_picker.select_file_native(extensions=("csv", "xlsx")) is None
+    assert [command[0] for command in commands] == ["zenity", "kdialog", "yad", sys.executable]
+    assert "--file-filter=*.csv *.CSV *.xlsx *.XLSX" in commands[0]
+    assert commands[1][3] == "*.csv *.CSV *.xlsx *.XLSX"
+    assert "--file-filter=*.csv *.CSV *.xlsx *.XLSX" in commands[2]
+
+
 def test_decode_dialog_stdout_handles_ok_cancel_and_error():
     ok_proc = subprocess.CompletedProcess(["zenity"], 0, stdout="/tmp/demo\n")
     assert dialog_capture.decode_dialog_stdout(ok_proc, failure_label="zenity failed") == "/tmp/demo\n"

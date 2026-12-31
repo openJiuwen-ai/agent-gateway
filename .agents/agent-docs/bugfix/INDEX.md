@@ -161,6 +161,7 @@ generated: true
 | [B_20261230_1002_web-registration-lifetime](channel_manager/web/B_20261230_1002_web-registration-lifetime.md) | B | Web 消息循环前中断遗留路由和写任务 | mingo007 | [D-20261230-0956-web-registration-lifetime](../designs/active/D-20261230-0956-web-registration-lifetime/design.md) |
 | [B_20261230_1110_workspace-error-isolation](channel_manager/web/B_20261230_1110_workspace-error-isolation.md) | B | 工作区转发异常和取消会触发个人版宿主导入 | mingo007 | 无独立 D：修复单模块异常分支绕过现有版本和宿主能力判断的问题，不改变公开接口。 |
 | [B_20261230_2247_listener-extension-isolation](channel_manager/web/B_20261230_2247_listener-extension-isolation.md) | B | 共享端口测试首个连接在扩展冷启动时超时 | mingo007 | 无独立 D：只隔离本地监听测试不需要的扩展启动，不改企业鉴权、监听或扩展生命周期。 |
+| [B_20261231_1135_web-file-picker](channel_manager/web/B_20261231_1135_web-file-picker.md) | B | 单文件选择器误开父目录且无法按扩展名筛选 | lizhiyuan | 无独立 D：修复现有本地单文件选择器，新增可选筛选参数，沿用原有返回格式，无独立设计文档。 |
 
 <a id="module-common"></a>
 
