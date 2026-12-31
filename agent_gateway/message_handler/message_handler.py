@@ -11,7 +11,7 @@ import re
 import secrets
 import time
 from abc import ABC
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -7326,6 +7326,27 @@ class MessageHandler(ABC):
             async for chunk in stream:
                 yield chunk
 
+    async def _close_interrupted_stream(self, stream: AsyncIterator[AgentResponseChunk], rid: str) -> None:
+        """Release a suspended producer without replacing the consumer's failure."""
+        async def close_stream() -> None:
+            try:
+                close = getattr(stream, "aclose", None)
+                if close is not None:
+                    await close()
+            except Exception:
+                logger.warning("[MessageHandler] Failed to close stream: request_id=%s", rid, exc_info=True)
+
+        # wait_for would keep waiting if an extension suppressed cancellation.
+        task = asyncio.create_task(close_stream(), name="gateway-stream-close")
+        try:
+            _, pending = await asyncio.wait([task], timeout=_BACKGROUND_TASK_DRAIN_TIMEOUT_SECONDS)
+            if pending:
+                logger.warning("[MessageHandler] Timed out closing stream: request_id=%s", rid)
+        finally:
+            if not task.done():
+                self._track_background_task(task)
+                task.cancel()
+
     async def process_stream(
         self, env: "E2AEnvelope", session_id: str | None,
         request_metadata: dict[str, Any] | None, *, emit_processing_status: bool = True,
@@ -7382,10 +7403,12 @@ class MessageHandler(ABC):
         tracked_session = session_id if agent_session_status and emit_processing_status else None
         if tracked_session:
             self._web_status.active[rid] = WebChatStatus(tracked_session, stream_app_id)
+        stream = None
         try:
             with trace_stage("preprocess.login_owner"):
                 await self._apply_session_login_owner(env)
-            async for chunk in self.agent_client.send_request_stream(env):
+            stream = self.agent_client.send_request_stream(env)
+            async for chunk in stream:
                 _proc_count += 1
                 operation = getattr(env, "_gateway_trace_operation", None)
                 if operation is not None and is_failed_agent_chunk(chunk):
@@ -7504,6 +7527,7 @@ class MessageHandler(ABC):
                     payload.get("event_type") if isinstance(payload, dict) else None,
                     _has_fanout,
                 )
+            stream = None  # Normal exhaustion already ran the producer's finalizers.
             # An empty upstream response leaves the HTTP reply waiting forever.
             # End this request with chat.error without declaring the session idle.
             if (
@@ -7561,6 +7585,12 @@ class MessageHandler(ABC):
                     env, session_id, request_metadata, exc,
                 )
         finally:
+            if stream is not None:
+                try:
+                    await self._close_interrupted_stream(stream, rid)
+                except asyncio.CancelledError:
+                    # Cancellation during close must not skip the tracking cleanup below.
+                    cancelled = True
             if tracked_session:
                 self._web_status.finish(self, env, request_metadata)
             if self._cron_permission_resume_settled(
