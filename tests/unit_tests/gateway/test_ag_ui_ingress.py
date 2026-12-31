@@ -105,7 +105,7 @@ async def test_session_cookie_and_verified_business_context(entry, sources, monk
         "gateway.identity_resolve", "gateway.admission_decide",
         "gateway.session_bind_decide", "gateway.message_normalize",
     ]
-    assert {ctx.phase for ctx in contexts} == {"http", "run", "message_normalize", "event_project"}
+    assert {ctx.phase for ctx in contexts} == {"http", "run", "message_normalize", "delivery_decide", "event_project"}
     for ctx in contexts:
         assert (ctx.principal_id, ctx.tenant_id, ctx.provenance) == ("user", "org", "authenticated")
         assert ctx.attributes == {"bot_id": "bot"}
