@@ -203,10 +203,12 @@ class WelinkReader:
                 job['canonical_message_id'] = canonical
                 write_checkpoint(self._pending_path, self._pending)
             message = replace(original, message_id=canonical)
-            eligible = self._eligible(original.group_id)
+            subscriptions = self._subscriptions.targets(original.group_id)
             for credential in list(job['targets']):
-                channel = eligible.get(credential)
-                if channel is None or job['target_agents'].get(credential) != channel.config.agent_id:
+                # A preceding delivery can yield to a binding reload. Resolve the instance now.
+                agent = job['target_agents'].get(credential)
+                channel = self.channels.get(credential)
+                if channel is None or channel.config.agent_id != agent or (credential, agent) not in subscriptions:
                     job['targets'].remove(credential)
                     write_checkpoint(self._pending_path, self._pending)
                     continue

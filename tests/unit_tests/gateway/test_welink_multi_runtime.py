@@ -1,4 +1,5 @@
 """Multi-assistant channel identity and lifecycle boundaries."""
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -77,6 +78,75 @@ async def test_shared_reader_keeps_stable_view_across_binding_changes(tmp_path, 
     finally:
         await runtime.stop()
     assert task.done()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['removed', 'reassigned', 'rotated', 'rotated_then_revoked'])
+async def test_fanout_resolves_next_channel_after_binding_reload(tmp_path, change):
+    from agent_gateway.channel_manager.im_platforms.welink.welink_reader import WelinkReader
+    from agent_gateway.channel_manager.im_platforms.welink.welink_runtime import WelinkRuntime
+    from agent_gateway.channel_manager.persistent_events import InboundDisposition
+
+    runtime = WelinkRuntime()
+    delivered = []
+    replies = iter([InboundDisposition.RETRYABLE, InboundDisposition.HANDLED])
+
+    def channel(credential, agent, label):
+        item = WelinkChannel(WelinkConfig(
+            account='reader', agent_id=agent, assistant_credential_id=credential,
+            credential_dir=str(tmp_path / label), reader_credential_dir=str(tmp_path), shared_reader=True,
+        ), object())
+
+        async def accept(event):
+            delivered.append((label, event['expected_agent_id'], event['message_id']))
+            if label == 'first':
+                # A partial reload can finish while the first recipient handles this message.
+                channels = {'ak-a': first}
+                if change != 'removed':
+                    channels['ak-b'] = replacement
+                runtime.replace_channels(channels)
+            if label == 'replacement':
+                return next(replies)
+            return InboundDisposition.HANDLED
+
+        item.set_inbound_handler(accept)
+        return item
+
+    first = channel('ak-a', 'a', 'first')
+    retired = channel('ak-b', 'b', 'retired')
+    replacement = channel('ak-b', 'c' if change == 'reassigned' else 'b', 'replacement')
+    runtime.replace_channels({'ak-a': first, 'ak-b': retired})
+    history = SimpleNamespace(returncode=0, stdout=json.dumps({
+        'messages': [{'messageId': '10', 'senderAccount': 'human', 'text': 'hi'}],
+    }))
+    cli = SimpleNamespace(query_history=lambda group, cursor: history)
+    reader = WelinkReader(cli, 'reader', str(tmp_path), 4, runtime.channel_view)
+    for key, agent in [('ak-a', 'a'), ('ak-b', 'b')]:
+        reader._subscriptions.register(key, agent, 'g')
+        reader._seen.add(reader._key(key, 'g'))
+    # Even an independently subscribed successor must not inherit the old job.
+    reader._subscriptions.register('ak-b', 'c', 'g')
+    reader._poller.commit('g', '9')
+
+    await reader.scan()
+    expected = [('first', 'a', '10')]
+    pending = tmp_path / 'fanout-pending.json'
+    cursors = tmp_path / 'cursors.json'
+    if change in ('rotated', 'rotated_then_revoked'):
+        expected.append(('replacement', 'b', '10'))
+        assert delivered == expected
+        assert json.loads(pending.read_text(encoding='utf-8'))[0]['targets'] == ['ak-b']
+        assert json.loads(cursors.read_text(encoding='utf-8')) == {'g': '9'}
+        if change == 'rotated_then_revoked':
+            reader._subscriptions.revoke('g')
+            reader._subscriptions.register('ak-b', 'c', 'g')
+        else:
+            expected.append(('replacement', 'b', '10'))
+        restarted = WelinkReader(object(), 'reader', str(tmp_path), 4, runtime.channel_view)
+        await restarted.scan()
+    assert delivered == expected
+    assert json.loads(pending.read_text(encoding='utf-8')) == []
+    assert json.loads(cursors.read_text(encoding='utf-8')) == {'g': '10'}
 
 
 @pytest.mark.asyncio
