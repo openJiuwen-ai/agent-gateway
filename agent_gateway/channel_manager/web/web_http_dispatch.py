@@ -643,6 +643,25 @@ async def dispatch_http_request(
     }
     if isinstance(_groups, dict) and _groups:
         _extra[USER_GROUPS_METADATA_KEY] = dict(_groups)
+    if user_id:
+        try:
+            if identity.scope or is_enterprise():
+                from agent_gateway.enterprise.user_plane_auth.identity_center import platform_credential
+                from agent_gateway.enterprise.user_plane_auth.sts_principal import get_principal_client
+
+                _http_auth = platform_credential(hdrs) if hdrs is not None else ""
+                _http_group = str(_routing.get("group_id") or "").strip()
+                if _http_auth:
+                    _principal_jwt = await get_principal_client().mint_principal(
+                        user_id=str(user_id),
+                        org_id=_http_group,
+                        tenant_id=_http_group,
+                        authorization=_http_auth,
+                    )
+                    if _principal_jwt:
+                        _extra["principal_token"] = _principal_jwt
+        except Exception as _exc:  # noqa: BLE001
+            logger.warning("[WebHTTP] STS principal mint skipped for http message: %s", _exc)
     _meta = build_message_metadata(
         user_id=user_id,
         routing=_routing,

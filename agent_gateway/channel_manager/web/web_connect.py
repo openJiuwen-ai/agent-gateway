@@ -3958,6 +3958,29 @@ class WebChannel(BaseWsChannel):
         }
         if isinstance(_plane_groups, dict) and _plane_groups:
             _extra[USER_GROUPS_METADATA_KEY] = dict(_plane_groups)
+        _bound_identity = getattr(ws, "user_plane_identity", None)
+        if req_user_id:
+            try:
+                from agent_gateway.enterprise.edition import is_enterprise
+
+                if _bound_identity is not None or is_enterprise():
+                    from agent_gateway.enterprise.user_plane_auth.identity_center import platform_credential
+                    from agent_gateway.enterprise.user_plane_auth.sts_principal import get_principal_client
+
+                    _ws_hdrs = _trusted.ws_header_source(ws)
+                    _ws_auth = platform_credential(_ws_hdrs) if _ws_hdrs is not None else ""
+                    _ws_group = str(_routing.get("group_id") or "").strip()
+                    if _ws_auth:
+                        _principal_jwt = await get_principal_client().mint_principal(
+                            user_id=str(req_user_id),
+                            org_id=_ws_group,
+                            tenant_id=_ws_group,
+                            authorization=_ws_auth,
+                        )
+                        if _principal_jwt:
+                            _extra["principal_token"] = _principal_jwt
+            except Exception as _exc:  # noqa: BLE001
+                logger.warning("[WebChannel] STS principal mint skipped for ws message: %s", _exc)
         _meta = build_message_metadata(
             user_id=req_user_id,
             routing=_routing,
