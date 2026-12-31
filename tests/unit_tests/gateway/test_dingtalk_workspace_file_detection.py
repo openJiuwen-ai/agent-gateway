@@ -16,8 +16,8 @@ from agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect import
 )
 
 
-def _detect(text: str, workspace_dir: str) -> list[str]:
-    return object.__new__(DingTalkChannel)._detect_workspace_files(text, workspace_dir)
+async def _detect(text: str, workspace_dir: str) -> list[str]:
+    return await object.__new__(DingTalkChannel)._detect_workspace_files(text, workspace_dir)
 
 
 def test_workspace_path_pattern_is_cached_per_directory(tmp_path):
@@ -30,13 +30,13 @@ def test_workspace_path_pattern_is_cached_per_directory(tmp_path):
     )
 
 
-def test_workspace_file_detection_accepts_absolute_and_quoted_filename(tmp_path):
+async def test_workspace_file_detection_accepts_absolute_and_quoted_filename(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     report = workspace / "report.pdf"
     report.write_text("report", encoding="utf-8")
 
-    assert _detect(f'Located {report} and "report.pdf".', str(workspace)) == [
+    assert await _detect(f'Located {report} and "report.pdf".', str(workspace)) == [
         str(report.resolve())
     ]
 
@@ -50,26 +50,26 @@ def test_workspace_file_detection_accepts_absolute_and_quoted_filename(tmp_path)
         r"nested\report.pdf",
     ],
 )
-def test_workspace_file_detection_rejects_non_bare_filename_candidates(
+async def test_workspace_file_detection_rejects_non_bare_filename_candidates(
     tmp_path, candidate
 ):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     (workspace / "report.pdf").write_text("report", encoding="utf-8")
 
-    assert _detect(f'"{candidate}"', str(workspace)) == []
+    assert await _detect(f'"{candidate}"', str(workspace)) == []
 
 
-def test_workspace_file_detection_rejects_absolute_path_outside_workspace(tmp_path):
+async def test_workspace_file_detection_rejects_absolute_path_outside_workspace(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     outside = tmp_path / "outside.env"
     outside.write_text("secret", encoding="utf-8")
 
-    assert _detect(f'"{outside}"', str(workspace)) == []
+    assert await _detect(f'"{outside}"', str(workspace)) == []
 
 
-def test_workspace_file_detection_rejects_same_prefix_sibling_directory(tmp_path):
+async def test_workspace_file_detection_rejects_same_prefix_sibling_directory(tmp_path):
     workspace = tmp_path / "workspace"
     sibling = tmp_path / "workspace-private"
     workspace.mkdir()
@@ -77,22 +77,22 @@ def test_workspace_file_detection_rejects_same_prefix_sibling_directory(tmp_path
     outside = sibling / "report.pdf"
     outside.write_text("secret", encoding="utf-8")
 
-    assert _detect(f"Located {outside}", str(workspace)) == []
+    assert await _detect(f"Located {outside}", str(workspace)) == []
 
 
 @pytest.mark.skipif(
     os.name == "nt", reason="Windows does not allow colons in filenames"
 )
-def test_workspace_file_detection_accepts_colon_in_bare_filename(tmp_path):
+async def test_workspace_file_detection_accepts_colon_in_bare_filename(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     report = workspace / "a:report.pdf"
     report.write_text("report", encoding="utf-8")
 
-    assert _detect('"a:report.pdf"', str(workspace)) == [str(report.resolve())]
+    assert await _detect('"a:report.pdf"', str(workspace)) == [str(report.resolve())]
 
 
-def test_workspace_file_detection_rejects_symlink_outside_workspace(tmp_path):
+async def test_workspace_file_detection_rejects_symlink_outside_workspace(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     outside = tmp_path / "outside.pdf"
@@ -105,8 +105,8 @@ def test_workspace_file_detection_rejects_symlink_outside_workspace(tmp_path):
             pytest.skip("Creating symlinks requires Windows privileges")
         raise
 
-    assert _detect('"report.pdf"', str(workspace)) == []
-    assert _detect(f'"{link}"', str(workspace)) == []
+    assert await _detect('"report.pdf"', str(workspace)) == []
+    assert await _detect(f'"{link}"', str(workspace)) == []
 
 
 @pytest.mark.asyncio
@@ -122,13 +122,14 @@ async def test_fallback_file_deduplication_uses_normalized_path_key(
     alias = nested / ".." / "report.pdf"
 
     channel = object.__new__(DingTalkChannel)
+    channel._running = True
     channel.config = DingTalkConfig(
         send_file_allowed=True, workspace_dir=str(workspace)
     )
     channel._file_service = object()
     channel._sent_file_paths_by_req = {"request-1": {_file_path_key(str(report))}}
     channel._get_access_token = AsyncMock()
-    monkeypatch.setattr(channel, "_detect_workspace_files", lambda *_args: [str(alias)])
+    monkeypatch.setattr(channel, "_detect_workspace_files", AsyncMock(return_value=[str(alias)]))
 
     await channel._send_fallback_files(SimpleNamespace(id="request-1", metadata={}), "report")
 

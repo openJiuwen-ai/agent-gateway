@@ -17,6 +17,7 @@ generated: true
 | [agentos](#module-agentos) |
 | [application](#module-application) |
 | [channel_manager](#module-channel_manager) |
+| [channel_manager/im_platforms](#module-channel_manager-im_platforms) |
 | [channel_manager/im_platforms/dingtalk](#module-channel_manager-im_platforms-dingtalk) |
 | [channel_manager/im_platforms/feishu](#module-channel_manager-im_platforms-feishu) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
@@ -94,6 +95,16 @@ generated: true
 | [D-20261229-1840-channel-config-rollback](active/D-20261229-1840-channel-config-rollback/design.md) | 渠道配置回调失败时按写入范围回滚设计方案 | in-development | mingo007 | channel | 2026-12-29 |
 | [D-20261230-1346-persistent-output-io](active/D-20261230-1346-persistent-output-io/design.md) | 持久投递本地附件异步校验设计方案 | in-development | mingo007 | channel | 2026-12-30 |
 
+<a id="module-channel_manager-im_platforms"></a>
+
+## channel_manager/im_platforms
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261230-1531-im-workspace-probes](active/D-20261230-1531-im-workspace-probes/design.md) | IM 最终回复的工作区附件探测设计方案 | in-development | mingo007 | channel | 2026-12-30 |
+
 <a id="module-channel_manager-im_platforms-dingtalk"></a>
 
 ## channel_manager/im_platforms/dingtalk
@@ -104,6 +115,7 @@ generated: true
 |---|---|---|---|---|---|
 | [D-20261230-1357-dingtalk-upload-io](active/D-20261230-1357-dingtalk-upload-io/design.md) | 钉钉上传的本地文件准备与请求调度设计方案 | in-development | mingo007 | channel | 2026-12-30 |
 | [D-20261230-1406-dingtalk-callback-retirement](active/D-20261230-1406-dingtalk-callback-retirement/design.md) | 钉钉 SDK 回调停机准入设计方案 | in-development | mingo007 | channel | 2026-12-30 |
+| [D-20261230-1531-im-workspace-probes](active/D-20261230-1531-im-workspace-probes/design.md) | IM 最终回复的工作区附件探测设计方案 | in-development | mingo007 | channel | 2026-12-30 |
 
 <a id="module-channel_manager-im_platforms-feishu"></a>
 
@@ -115,6 +127,7 @@ generated: true
 |---|---|---|---|---|---|
 | [D-20261230-1139-feishu-card-finalization](active/D-20261230-1139-feishu-card-finalization/design.md) | 飞书流式卡片收尾归属设计方案 | in-development | mingo007 | channel | 2026-12-30 |
 | [D-20261230-1442-feishu-upload-receipt](active/D-20261230-1442-feishu-upload-receipt/design.md) | 飞书附件上传回执与文件句柄绑定设计方案 | in-development | mingo007 | channel | 2026-12-30 |
+| [D-20261230-1531-im-workspace-probes](active/D-20261230-1531-im-workspace-probes/design.md) | IM 最终回复的工作区附件探测设计方案 | in-development | mingo007 | channel | 2026-12-30 |
 
 <a id="module-channel_manager-protocol-ag_ui"></a>
 

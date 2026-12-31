@@ -75,7 +75,7 @@ def _make_file_message(file_paths: list[str]) -> Message:
     )
 
 
-def test_dingtalk_detection_resolves_each_candidate_once(tmp_path, monkeypatch):
+async def test_dingtalk_detection_resolves_each_candidate_once(tmp_path, monkeypatch):
     report = tmp_path / "report.pdf"
     report.touch()
     text = f'"{report}" and {report} and "report.pdf"'
@@ -88,7 +88,7 @@ def test_dingtalk_detection_resolves_each_candidate_once(tmp_path, monkeypatch):
 
     channel = _make_channel()
     monkeypatch.setattr(os.path, "realpath", count_probes)
-    assert channel._detect_workspace_files(text, str(tmp_path)) == [str(report)]
+    assert await channel._detect_workspace_files(text, str(tmp_path)) == [str(report)]
     assert probes[str(report)] == 1
 
 
