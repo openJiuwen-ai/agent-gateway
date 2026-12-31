@@ -6,6 +6,7 @@ author: mingo007
 author_email: maoqiming1@huawei.com
 modules: [agent_gateway/channel_manager/web]
 files:
+  - tests/auth/test_enterprise_identity_characterization.py
   - tests/conftest.py
   - tests/integration/gateway/test_listener_tls.py
   - tests/unit_tests/channel/test_asset_publish_auth.py
@@ -187,3 +188,18 @@ Windows / Python 3.11.18，在 `8b1b408d1` 上单跑 `test_credential_network_co
 3.11 首次装配用了 13.075 秒，发起连接时装配已完成，握手再次调用同一入口直接返回。
 逐项检查装配和 CLI 均已释放。3.11 在握手后注入断言，原断言可见，通道和本地服务仍被回收。
 这些结果只验证测试时序和资源归属，不代表生产握手提速。
+
+## 2026-12-31：企业 HTTP 身份测试影响后续凭据网络测试
+
+`develop@fae11801c`，Windows / Python 3.14.0，同一进程依次运行：
+
+1. `tests/auth/test_enterprise_identity_characterization.py::test_http_dispatch_identity_follows_the_trust_switch[full-remote-enterprise-trust_on]`
+2. `tests/unit_tests/gateway/test_credential_network_contract.py`
+
+第一项通过，第二项在建连前发现装配不为空。第一项的 `dispatch_http_request` 经
+`intercept_gateway_http` 调用 `start_extensions()`，注销请求的 outbound 不会关闭进程级宿主。
+只隔离负责原生身份投影的 36 个参数场景，保持第二项的入口、退出断言和真实扩展启动不变。
+
+修复后上述两项通过。先跑 `tests/auth`，再跑网关的鉴权注入、凭据网络、定时任务绑定、
+Harmony 运行时、本地凭据、登录模型、模型目录、会话绑定和 Web 鉴权路由 9 个文件，
+Python 3.11.18 和 3.14.0 各 725 项通过。3.11 逐项检查结束状态，装配和本机 CLI 均无残留。

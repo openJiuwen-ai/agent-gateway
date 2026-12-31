@@ -130,6 +130,7 @@ def _capture_dispatch(monkeypatch) -> dict[str, Any]:
 # ------------------------------------------------------------------ HTTP ----
 
 
+@pytest.mark.usefixtures("native_web_transport")
 @pytest.mark.parametrize(
     "trust_env", ["1", "0", None], ids=["trust_on", "trust_off", "trust_default"]
 )

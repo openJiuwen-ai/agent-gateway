@@ -6,6 +6,7 @@ author: mingo007
 author_email: maoqiming1@huawei.com
 modules: [agent_gateway/channel_manager/web]
 files:
+  - tests/auth/test_enterprise_identity_characterization.py
   - tests/conftest.py
   - tests/integration/gateway/test_listener_tls.py
   - tests/unit_tests/channel/test_asset_publish_auth.py
@@ -103,3 +104,10 @@ E2A 回放只直接送入 `chat.send` 帧，三个 `app_id` 场景复用 `native
 它只装配宿主，不提前发送首帧的连接通知。真实握手仍执行扩展鉴权和原生校验，沿用 10 秒超时。
 本用例验证凭据传递和注销，不测冷启动耗时；禁用扩展会失去宿主生命周期覆盖，延长超时仍依赖运行环境。
 握手超时对照和退出检查见[故障记录](../bugfix/channel_manager/web/B_20261228_2243_web-test-runtime-isolation.md)。
+
+## 2026-12-31：企业 HTTP 身份投影测试隔离扩展宿主
+
+只给 `test_http_dispatch_identity_follows_the_trust_switch` 选用 `native_web_transport`。
+这组用例直接分发 HTTP 请求，验证受信任头、路由和模板引用，不管理通道启停。
+沿用原生 HTTP 回退路径和全部身份断言。扩展返回已验证身份的用例、WebSocket 用例和真实凭据网络
+测试不使用这项新增标记，后者仍负责创建和释放自己的扩展宿主。顺序回归见同一故障记录。
