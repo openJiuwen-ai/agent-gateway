@@ -178,6 +178,35 @@ async def test_disconnect_waits_for_owned_disconnect_callback() -> None:
 
 
 @pytest.mark.asyncio
+async def test_disconnect_skips_finished_callback_before_its_done_callback_runs(monkeypatch):
+    from unittest.mock import Mock
+    from agent_gateway.southbound.data import websocket
+
+    client = AgentClientHarness()
+    client.set_ws_for_test(PushFramesWebSocket())
+    finished = asyncio.Event()
+
+    async def notify(_exc):
+        finished.set()
+
+    client.set_disconnect_handler(notify)
+    await client.stop_receiver_after_fatal_error_for_test(ConnectionClosedError(None, None))
+    await finished.wait()
+    callback = next(iter(client.get_disconnect_tasks_for_test()))
+    assert callback.done()
+
+    # An eager gather over finished tasks can spin without yielding to discard().
+    def gather(*tasks, **kwargs):
+        assert callback not in tasks
+        return asyncio.gather(*tasks, **kwargs)
+
+    monkeypatch.setattr(websocket, "asyncio", Mock(wraps=asyncio, gather=gather))
+    await client.disconnect()
+    await asyncio.sleep(0)
+    assert not client.get_disconnect_tasks_for_test()
+
+
+@pytest.mark.asyncio
 async def test_disconnect_handler_can_disconnect_without_waiting_for_itself() -> None:
     client = AgentClientHarness()
     client.set_ws_for_test(PushFramesWebSocket())

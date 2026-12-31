@@ -10,6 +10,8 @@ files: [agent_gateway/southbound/data/websocket.py]
 
 # 南向 WebSocket 连接规约
 
+最近一次修订日期：2026-12-30。
+
 ## 任务与退出
 
 - `WebSocketConnection` 持有接收、推送和断连通知任务及取消标记的到期计时器，不把最终收尾留给调用方。
@@ -17,6 +19,7 @@ files: [agent_gateway/southbound/data/websocket.py]
   窗口内重复弃单不延长窗口，也不得提前结束后续窗口。显式 `disconnect()` 撤销计时并清空标记。
 - 致命接收或发送错误触发断连通知，正常 `disconnect()` 不触发。没有运行中的事件循环时允许放弃通知并记录告警。
 - `disconnect()` 等待已派发的断连通知完成后再返回；等待期间新派发的通知也纳入同一轮收尾。通知任务本身可以调用 `disconnect()`，不得等待自己造成死锁。
+- 断连通知任务已结束即视为完成，不等待完成回调将其移出登记集合。否则立即完成的重复等待可能阻塞事件循环，见[退出回归](../../bugfix/southbound/B_20261230_1329_websocket-callback-drain.md)。
 - 取消等待回调的 `disconnect()` 不取消已派发的通知任务；外层取消只终止这次等待。
 - 断连通知抛出的普通异常由连接记录，不改变接收、发送或断开路径的异常结果。
 
