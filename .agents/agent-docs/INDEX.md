@@ -160,6 +160,7 @@ generated: true
 | [D-20261228-1631-agentos-northbound-tls](designs/active/D-20261228-1631-agentos-northbound-tls/design.md) | D | AgentOS 证书模式下 Gateway 北向明文监听退场方案 | gcw_3GcDk5mt | — |
 | [D-20261229-1840-channel-config-rollback](designs/active/D-20261229-1840-channel-config-rollback/design.md) | D | 渠道配置回调失败时按写入范围回滚设计方案 | mingo007 | — |
 | [D-20261230-1346-persistent-output-io](designs/active/D-20261230-1346-persistent-output-io/design.md) | D | 持久投递本地附件异步校验设计方案 | mingo007 | — |
+| [D-20261231-0442-web-proxy-stop-drain](designs/active/D-20261231-0442-web-proxy-stop-drain/design.md) | D | Web 代理端口与会话的取消收尾设计方案 | mingo007 | — |
 | [F_20261217_1211_gateway_web_outbound_flow_control](features/F_20261217_1211_gateway_web_outbound_flow_control.md) | F | Gateway WebSocket 出站流控第一阶段实施记录 | yechenzhen | D-20261217-0919-gateway-web-outbound-flow-control（非本仓或待定位） |
 | [F_20261221_1052_channel-mount-declarations](features/F_20261221_1052_channel-mount-declarations.md) | F | 统一启动期通道挂载模型 | d-0771 | 无独立 D：方案二（统一启动期通道挂载模型）实施记录；前置方案一（部署 profile 与 StartupContext）已随 MR !1191 合入 upstream/develop。无独立设计文档入库。 |
 | [F_20261222_2005_heartbeat-job-rpc-share](features/F_20261222_2005_heartbeat-job-rpc-share.md) | F | TUI 与 Web 共用 heartbeat.job.* RPC 适配 | mingo007 | 无独立 D：两侧同构处理器去重，不改公开契约、错误码、payload 与异常语义；渠道差异按参数显式保留。 |
@@ -171,6 +172,7 @@ generated: true
 | [F_20261229_2131_web-proxy-pump-drain](features/F_20261229_2131_web-proxy-pump-drain.md) | F | Web 代理隧道统一回收双向转发任务 | mingo007 | 无独立 D：局部修复既有任务生命周期，不改变握手、协议或吊销规则。 |
 | [F_20261230_1343_persistent-output-fixtures](features/F_20261230_1343_persistent-output-fixtures.md) | F | 分离会话附件内容校验和目录重定向测试 | mingo007 | 无独立 D：单个测试文件内隔离夹具和平台依赖，无生产改动。 |
 | [F_20261230_1352_persistent-output-io](features/F_20261230_1352_persistent-output-io.md) | F | 将持久投递内置附件校验移出事件循环 | mingo007 | [D-20261230-1346-persistent-output-io](designs/active/D-20261230-1346-persistent-output-io/design.md) |
+| [F_20261231_0452_web-proxy-stop-drain](features/F_20261231_0452_web-proxy-stop-drain.md) | F | Web 代理撤销与停机等待被摘除的资源 | mingo007 | [D-20261231-0442-web-proxy-stop-drain](designs/active/D-20261231-0442-web-proxy-stop-drain/design.md) |
 | [B_20261208_2134_enterprise-models-catalog](bugfix/channel_manager/B_20261208_2134_enterprise-models-catalog.md) | B | 企业版 web models.list 下发幽灵模型条目 | zmingh | 无独立 D：无独立 D，方案取舍浓缩于修复与遗留节；服务端另一半修复见 jiuwenswarm 仓 B_20261208_2127。 |
 | [B_20261217_0823_duplicate-processing-status](bugfix/message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [B_20261228_1651_agentos_web_tls](bugfix/channel_manager/B_20261228_1651_agentos_web_tls.md) | B | AgentOS Web TLS 仍对外提供明文入口 | gcw_3GcDk5mt | [D-20261228-1631-agentos-northbound-tls](designs/active/D-20261228-1631-agentos-northbound-tls/design.md) |
@@ -178,6 +180,7 @@ generated: true
 | [B_20261229_2131_web-proxy-pump-drain](bugfix/channel_manager/B_20261229_2131_web-proxy-pump-drain.md) | B | Web 代理隧道取消时转发任务仍占用连接 | mingo007 | 无独立 D：修复单个隧道的退出路径，落实已有双向转发终止约定。 |
 | [B_20261230_1343_persistent-output-fixtures](bugfix/channel_manager/B_20261230_1343_persistent-output-fixtures.md) | B | 会话附件测试因目录符号链接权限而中断 | mingo007 | 无独立 D：只修正本地文件测试的前置条件，不改变附件投递契约。 |
 | [B_20261230_1352_persistent-output-io](bugfix/channel_manager/B_20261230_1352_persistent-output-io.md) | B | 后台投递任务同步校验文件阻塞同一事件循环 | mingo007 | [D-20261230-1346-persistent-output-io](designs/active/D-20261230-1346-persistent-output-io/design.md) |
+| [B_20261231_0452_web-proxy-stop-drain](bugfix/channel_manager/B_20261231_0452_web-proxy-stop-drain.md) | B | Web 代理停机取消后残留会话或提前返回占用中的端口 | mingo007 | [D-20261231-0442-web-proxy-stop-drain](designs/active/D-20261231-0442-web-proxy-stop-drain/design.md) |
 | [S_01_processing-status-dedup](specs/message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
 | [S_02_channel-config-rollback](specs/channel_manager/S_02_channel-config-rollback.md) | S | 渠道内存配置写入与回滚规约 | mingo007 | — |
 | [S_03_persistent-output-io](specs/channel_manager/S_03_persistent-output-io.md) | S | 持久投递本地附件校验规约 | mingo007 | — |
