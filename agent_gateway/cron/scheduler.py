@@ -1420,9 +1420,46 @@ class CronSchedulerService:
                     "job=%s run_id=%s wake_dt=%s",
                     job.id, run_id, wake_dt.isoformat(),
                 )
+                if not use_db_schedule:
+                    self._schedule_after_crash_recovery_skip(job, now=now)
 
         await self._sync_store_revision()
         self._reload_event.set()
+
+    def _schedule_after_crash_recovery_skip(self, job: CronJob, *, now: float) -> bool:
+        """跳过崩溃残留那一趟后，排上第一趟唤醒时刻还在未来的运行。
+
+        被跳过的那一趟可能在崩溃前已经触发、AgentServer 上也许还在跑，所以不重排它。
+        但周期任务后面还有下一趟：不排上的话，事件堆里就再也没有这个任务的任何
+        事件，而 reload 只在 store 变化时才发生，任务会一直停摆到有人改动任务。
+        一次性任务没有下一趟，维持"宁可丢结果也不重复触发"的原行为。
+        """
+        if getattr(job, "mode", "") == "proactive.tick":
+            offset = 0
+        else:
+            offset = max(0, int(job.wake_offset_seconds or 0))
+        # 唤醒 = push - offset；从 now + offset 起算，下一趟的唤醒必然落在未来，
+        # 唤醒时刻早于进程启动的那几趟都按崩溃残留处理，不再补排。
+        base = datetime.fromtimestamp(now + offset, tz=ZoneInfo(job.timezone))
+        try:
+            push_dt = _cron_next_push_dt(job.cron_expr, base)
+        except Exception as exc:  # noqa: BLE001
+            if not self._is_croniter_no_next_date(exc):
+                logger.warning(
+                    "[Cron] compute next run after crash-recovery skip failed job=%s: %s",
+                    job.id, exc,
+                )
+            return False
+        wake_dt = push_dt - timedelta(seconds=offset)
+        next_run_id = f"{job.id}:{int(push_dt.timestamp())}"
+        self._schedule_event(wake_dt, "wake", job.id, next_run_id)
+        self._schedule_event(push_dt, "push", job.id, next_run_id)
+        logger.info(
+            "[Cron] scheduled next run after crash-recovery skip "
+            "job=%s run_id=%s wake_dt=%s",
+            job.id, next_run_id, wake_dt.isoformat(),
+        )
+        return True
 
     def remember_lifecycle_owner(self, user_id: str | None) -> None:
         owner = str(user_id or "")
