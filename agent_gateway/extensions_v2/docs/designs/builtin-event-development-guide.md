@@ -8,7 +8,7 @@
 | 适用对象 | 在 Gateway 侧新增事件类型、CORE Handler、BUILTIN Handler 或 Ops 能力的开发者 |
 | 所属模块 | `jiuwenswarm/gateway/extensions_v2/` |
 | 关联文档 | [详细架构](extensions-v2-architecture.md)、AgentServer 内置事件开发模板（jiuwenswarm 仓 `jiuwenswarm/extensions_v2/docs/designs/builtin-event-development-guide.md`） |
-| 最近一次修订日期 | 2026-11-04 |
+| 最近一次修订日期 | 2026-12-29 |
 
 本文按顺序说明一次完整的接入：定义输入输出 → 写 CORE Handler → 注册事件类型 → 按需加 BUILTIN → 开放 Ops → 接触发点 → 补测试与文档。示例中的代码是示意，落地时以实际实现为准。
 
@@ -111,7 +111,8 @@ def build_note_guard() -> EventHandler:
     return note_guard
 ```
 
-在 `bootstrap.register_handlers` 中登记并返回 handler id，供 `runtime.shutdown()` 注销。注意 BUILTIN 不计入 `runtime.active`：新增 BUILTIN 不会破坏零扩展快路径。
+普通请求处理器在 `bootstrap.register_request_handlers` 中登记，每次注册后立即 `yield` 对应 ID，供 `runtime.shutdown()` 注销。
+BUILTIN 不计入 `runtime.active`，新增 BUILTIN 不会破坏零扩展快路径。
 
 ## 7. 开放 Ops 能力
 
@@ -139,7 +140,8 @@ def build_note_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
 - 同一命名空间只 `add_namespace` 一次；重复注册会触发 `EVENTS_OPS_INVALID`；
 - Ops 方法用调用方的 `session_context` 触发新链，不推进当前链；
 - Ops 方法内不要直接发帧，交给 CORE 统一处理；
-- `ops.build` 之后能力目录冻结，运行时不再增删方法。
+- 构建处理器在 `bootstrap.register_build_handlers` 中登记并逐项 `yield` ID，仅构建成功前允许回滚。
+  `ops.build` 成功后能力目录冻结，不再增删方法或注销构建处理器。
 
 ## 8. 接入触发点
 
@@ -165,7 +167,7 @@ def build_note_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
 | BUILTIN 拦截 | 规则命中时 CORE 未执行，返回约定错误码 |
 | Ops 调用 | `ops.build` 后方法存在，调用能到达 CORE |
 | 异常与超时 | 帧仍走原生路径 |
-| 停机 | handler 已注销，再次触发不执行 |
+| 停机 | 普通处理器已注销；不再尝试注销已冻结的构建处理器 |
 
 测试文件位于 `tests/unit_tests/gateway/extensions_v2/`，命名 `test_gateway_<能力>.py`。
 

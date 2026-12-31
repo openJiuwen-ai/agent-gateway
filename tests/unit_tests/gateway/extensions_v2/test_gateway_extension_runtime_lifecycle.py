@@ -10,11 +10,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from openjiuwen.core.events import OPS_BUILD_EVENT_TYPE
 
-from agent_gateway.extensions_v2 import assembly, init_gateway_extensions
+from agent_gateway.extensions_v2 import assembly, bootstrap, init_gateway_extensions
 from agent_gateway.extensions_v2.config import GatewayExtensionConfig
 from agent_gateway.extensions_v2.loader import LoadedPackage
 from agent_gateway.extensions_v2.management import local_cli
+from agent_gateway.extensions_v2.models import EVENT_GATEWAY_REQUEST
 from agent_gateway.extensions_v2.registry import HandlerDeclaration
 from agent_gateway.extensions_v2.runtime import GatewayRuntime
 
@@ -63,13 +65,41 @@ def _package(root: Path) -> LoadedPackage:
     )
 
 
-async def test_start_then_shutdown_releases_every_handler(tmp_path):
+def _trace_handlers(bus, monkeypatch):
+    registered, attempts, removed = {}, [], []
+    register, unregister = bus.register_event_handler, bus.unregister_event_handler
+
+    def add(event_type, *args, **kwargs):
+        handler_id = register(event_type, *args, **kwargs)
+        registered[handler_id] = event_type
+        return handler_id
+
+    def remove(handler_id):
+        attempts.append(handler_id)
+        unregister(handler_id)
+        removed.append(handler_id)
+
+    monkeypatch.setattr(bus, "register_event_handler", add)
+    monkeypatch.setattr(bus, "unregister_event_handler", remove)
+    return registered, attempts, removed
+
+
+async def test_shutdown_removes_user_and_request_handlers_without_touching_frozen_build(tmp_path, monkeypatch):
     runtime = _runtime(tmp_path)
+    registered, attempts, removed = _trace_handlers(runtime.bus, monkeypatch)
     await runtime.start()
     runtime.publish(_package(tmp_path))
 
     assert runtime.user_handler_count == 1
+    assert {OPS_BUILD_EVENT_TYPE, EVENT_GATEWAY_REQUEST, "ui.ready"} <= set(registered.values())
+    # Package preparation already removed its temporary handler.
+    expected = {key for key, event in registered.items() if event != OPS_BUILD_EVENT_TYPE} - set(removed)
+    assert {registered[key] for key in expected} == {EVENT_GATEWAY_REQUEST, "ui.ready"}
+    attempts.clear()
+    removed.clear()
     await runtime.shutdown()
+    await runtime.shutdown()
+    assert attempts == removed and len(removed) == len(expected) and set(removed) == expected
     assert runtime.user_handler_count == 0
 
 
@@ -203,6 +233,53 @@ async def test_shutdown_cancelled_before_lock_leaves_resources_owned(monkeypatch
     await assembly.shutdown_gateway_extensions()
     cli.close.assert_awaited_once()
     current.runtime.shutdown.assert_awaited_once()
+
+
+@pytest.mark.parametrize("phase", ["register_build", "register_request", "build", "after_build"])
+async def test_failed_install_rolls_back_only_mutable_handlers(tmp_path, monkeypatch, isolated_assembly, phase):
+    runtime = _runtime(tmp_path)
+    registered, attempts, removed = _trace_handlers(runtime.bus, monkeypatch)
+    candidate = assembly.GatewayAssembly(runtime.bus, runtime, runtime.store)
+    monkeypatch.setattr(assembly, "_build_assembly", lambda *_: candidate)
+
+    def fail(*args):
+        raise RuntimeError(phase)
+
+    if phase == "register_build":
+        monkeypatch.setattr(runtime.webui, "register_handlers", fail)
+    elif phase == "register_request":
+        monkeypatch.setattr(bootstrap, "build_host_request_handler", fail)
+    elif phase == "build":
+        monkeypatch.setattr(runtime.bus, "trigger", AsyncMock(side_effect=fail))
+    else:
+        monkeypatch.setattr(runtime.browser.transfers, "purge", AsyncMock(side_effect=fail))
+
+    assert await init_gateway_extensions(runtime.channel, runtime.config) is None
+    assert OPS_BUILD_EVENT_TYPE in registered.values()
+    if phase != "register_build":
+        assert EVENT_GATEWAY_REQUEST in registered.values()
+    expected = [key for key, event in registered.items() if phase != "after_build" or event != OPS_BUILD_EVENT_TYPE]
+    assert attempts == removed == expected
+    assert runtime._closed and not runtime._data_store_bound
+
+
+async def test_request_handler_removal_failure_is_reported_and_does_not_stop_cleanup(tmp_path, monkeypatch, caplog):
+    runtime = _runtime(tmp_path)
+    registered, _, removed = _trace_handlers(runtime.bus, monkeypatch)
+    await runtime.start()
+    first, *remaining = [key for key, event in registered.items() if event == EVENT_GATEWAY_REQUEST]
+    unregister = runtime.bus.unregister_event_handler
+
+    def fail_first(handler_id):
+        if handler_id == first:
+            raise OSError("unavailable")
+        unregister(handler_id)
+
+    monkeypatch.setattr(runtime.bus, "unregister_event_handler", fail_first)
+    await runtime.shutdown()
+    assert f"failed to unregister {first}" in caplog.text
+    assert remaining and removed == remaining
+    assert not runtime._data_store_bound
 
 
 @pytest.mark.parametrize("phase", ["runtime", "cli"])

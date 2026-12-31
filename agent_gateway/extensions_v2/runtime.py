@@ -158,6 +158,7 @@ class GatewayRuntime:
                 package_id, generation)),
             caller_for=self.caller_for,
         )
+        self._pending_build_ids: list[str] = []
         self._builtin_ids: list[str] = []
         # The published activation of each package, in publication order: the one record of what runs,
         # its handlers and its identity (S_01 invariant 13). Packages and handler counts derive from it.
@@ -204,11 +205,14 @@ class GatewayRuntime:
                 exc_info=True,
             )
         bootstrap.register_event_types(self.bus, self)
-        self._builtin_ids.extend(bootstrap.register_handlers(self.bus, self))
+        self._pending_build_ids.extend(bootstrap.register_build_handlers(self.bus, self))
+        self._builtin_ids.extend(bootstrap.register_request_handlers(self.bus, self))
         self._bind_package_data()
         self.browser.splash_preferences.load()
         self.browser.appearance_order.load()
         await self.bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+        # The bus freezes build handlers here, even if a later startup step fails.
+        self._pending_build_ids.clear()
         if self.config.report_path is not None or self.packages.prepared_packages.prepared:
             await self.packages.init(host_version=_host_version())
             from agent_gateway.extensions_v2.management import containers
@@ -246,7 +250,7 @@ class GatewayRuntime:
         )
 
     async def shutdown(self) -> None:
-        """Unregister every handler and drop in-process state."""
+        """Unregister mutable handlers and drop in-process state."""
 
         tasks = list(self._member_sync_tasks)
         if self._package_retry_task is not None:
@@ -267,11 +271,12 @@ class GatewayRuntime:
             prepared.activation.release()
         self._prepared.clear()
         user_ids = [handler_id for activation in self._activations.values() for handler_id in activation.registered]
-        for handler_id in (*user_ids, *self._builtin_ids):
+        for handler_id in (*user_ids, *self._pending_build_ids, *self._builtin_ids):
             try:
                 self.bus.unregister_event_handler(handler_id)
             except Exception as exc:  # noqa: BLE001 - shutdown must keep going
                 logger.warning("[GatewayExtensions] failed to unregister %s: %s", handler_id, exc)
+        self._pending_build_ids.clear()
         self._builtin_ids.clear()
         for activation in self._activations.values():
             activation.release()
