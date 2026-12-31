@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from contextlib import AsyncExitStack
 from typing import Any
 
 import httpx
@@ -48,6 +49,15 @@ async def _wait_for_uvicorn(server: uvicorn.Server) -> int:
     return int(sockets[0].getsockname()[1])
 
 
+async def _stop_uvicorn(server: uvicorn.Server, task: asyncio.Task[None]) -> None:
+    server.should_exit = True
+    try:
+        await asyncio.wait_for(task, timeout=5.0)
+    except asyncio.TimeoutError:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def _receive_terminal_event(ws) -> dict[str, Any]:
     deadline = time.monotonic() + 15.0
     while True:
@@ -64,6 +74,8 @@ def _request_by_method(stub: StubAgentServer, method: str) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.integration
+@pytest.mark.slow
 async def test_web_ws_and_http_use_explicit_credentials_over_real_as_network(
     tmp_path,
     monkeypatch,
@@ -76,9 +88,11 @@ async def test_web_ws_and_http_use_explicit_credentials_over_real_as_network(
     from agent_gateway.channel_manager.channel_manager import ChannelManager
     from agent_gateway.channel_manager.web.web_channel_app import build_web_channel_app
     from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+    from agent_gateway.extensions_v2.assembly import get_gateway_assembly
     from agent_gateway.message_handler.message_handler import MessageHandler
     from agent_gateway.southbound.orchestration.static.client import build_static_client
 
+    assert get_gateway_assembly() is None
     auth_dir = tmp_path / "auth"
     auth_dir.mkdir()
     monkeypatch.setattr(store_mod, "auth_dir", lambda: auth_dir)
@@ -127,14 +141,15 @@ async def test_web_ws_and_http_use_explicit_credentials_over_real_as_network(
 
     model_catalog.clear_cache()
     session_owners.reset_for_test()
-    stub = StubAgentServer().start()
-    server: uvicorn.Server | None = None
-    server_task: asyncio.Task[None] | None = None
-    handler: MessageHandler | None = None
-    manager: ChannelManager | None = None
-    client = build_static_client(stub.url, shared_directory_layout=True)
+    async with AsyncExitStack() as cleanup:
+        cleanup.callback(remote_config.set_config_for_test, None)
+        cleanup.callback(session_owners.reset_for_test)
+        cleanup.callback(model_catalog.clear_cache)
+        stub = StubAgentServer().start()
+        cleanup.callback(stub.stop)
+        client = build_static_client(stub.url, shared_directory_layout=True)
+        cleanup.push_async_callback(client.disconnect)
 
-    try:
         store = store_mod.AuthSessionStore()
         session = store.create(
             LoginOutcome(
@@ -166,8 +181,10 @@ async def test_web_ws_and_http_use_explicit_credentials_over_real_as_network(
 
         bindings = LocalSessionLoginBindings(auth_service_provider)
         handler = MessageHandler(client, session_login_bindings=bindings)
+        cleanup.push_async_callback(handler.stop_forwarding)
         handler.set_credential_access(credential_access)
         manager = ChannelManager(handler)
+        cleanup.push_async_callback(manager.stop_dispatch)
         handler.set_channel_manager(manager)
         sink = MessageHandlerCredentialUpdateSink(handler)
 
@@ -178,6 +195,7 @@ async def test_web_ws_and_http_use_explicit_credentials_over_real_as_network(
             auth_service_provider=auth_service_provider,
             credential_update_sink=sink,
         )
+        cleanup.push_async_callback(web_channel.stop)
         preprocessor = MessagePreprocessor().with_credential_access(credential_access)
         manager.register_channel_with_inbound(
             web_channel,
@@ -186,6 +204,8 @@ async def test_web_ws_and_http_use_explicit_credentials_over_real_as_network(
             ),
         )
 
+        # Keep extension cold start outside the handshake timeout without announcing a connection.
+        await web_channel.start_extensions()
         await client.connect(stub.url)
         await handler.start_forwarding()
         await manager.start_dispatch()
@@ -201,6 +221,7 @@ async def test_web_ws_and_http_use_explicit_credentials_over_real_as_network(
             )
         )
         server_task = asyncio.create_task(server.serve(), name="credential-network-web")
+        cleanup.push_async_callback(_stop_uvicorn, server, server_task)
         web_port = await _wait_for_uvicorn(server)
         web_base_url = f"http://127.0.0.1:{web_port}"
 
@@ -302,20 +323,5 @@ async def test_web_ws_and_http_use_explicit_credentials_over_real_as_network(
             "credential_ref": expected_ref,
             "revoked": True,
         }
-    finally:
-        if server is not None and server_task is not None:
-            server.should_exit = True
-            try:
-                await asyncio.wait_for(server_task, timeout=5.0)
-            except asyncio.TimeoutError:
-                server_task.cancel()
-                await asyncio.gather(server_task, return_exceptions=True)
-        if manager is not None:
-            await manager.stop_dispatch()
-        if handler is not None:
-            await handler.stop_forwarding()
-        await client.disconnect()
-        stub.stop()
-        model_catalog.clear_cache()
-        session_owners.reset_for_test()
-        remote_config.set_config_for_test(None)
+
+    assert get_gateway_assembly() is None
