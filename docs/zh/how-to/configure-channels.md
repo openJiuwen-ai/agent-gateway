@@ -65,6 +65,8 @@ channels:
 | `wechat` | `base_url`、`bot_token`、`ilink_bot_id`、`ilink_user_id`、`allow_from`、`auto_login` |
 | `whatsapp` | `bridge_ws_url`、`allow_from`、`default_jid`、`enable_streaming`、`auto_start_bridge` |
 
+钉钉机器人直接发送多个附件时，若某个文件和对应的失败通知都未能发送，Gateway 仍会尝试发送后续附件，最后报告通知错误。重试前请先核对会话中已收到的文件，避免重复发送。
+
 ## 平台凭据获取
 
 各平台的应用创建、权限申请与凭据获取步骤较长，统一维护在外部平台接入文档中：

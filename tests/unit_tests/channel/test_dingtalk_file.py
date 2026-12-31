@@ -194,6 +194,90 @@ async def test_fallback_retries_failed_file_but_not_its_successful_sibling(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", ["chat.file", "chat.media", "chat.final"])
+async def test_notification_failure_allows_later_files_and_retry_of_only_failed_file(tmp_path, event_type):
+    channel = _make_channel()
+    channel.config.workspace_dir = str(tmp_path)
+    channel._get_access_token = AsyncMock(return_value="test_token")
+    first, second = tmp_path / "first.pdf", tmp_path / "second.png"
+    first.touch()
+    second.touch()
+    msg = _make_file_message([str(first), str(second)])
+    msg.payload["event_type"] = event_type
+    ok = httpx.Response(200)
+    responses = [httpx.Response(503, text="notice unavailable"), ok, ok]
+    if event_type == "chat.final":
+        msg.metadata["conversation_type"] = "2"
+        msg.payload = {"event_type": event_type, "content": 'See "first.pdf" and "second.png"'}
+        responses.insert(0, ok)
+    upload = channel._file_service.upload_media = AsyncMock(side_effect=[None, "picture", "retry"])
+    channel._http.post = AsyncMock(side_effect=responses)
+
+    with pytest.raises(Exception, match="notice unavailable"):
+        await channel.send(msg)
+
+    assert [call.args for call in upload.await_args_list] == [(str(first), "file"), (str(second), "image")]
+    requests = [call.kwargs["json"] for call in channel._http.post.await_args_list]
+    if event_type == "chat.final":
+        assert all(data["openConversationId"] == "test_conv" for data in requests)
+        assert json.loads(requests.pop(0)["msgParam"])["text"] == msg.payload["content"]
+    else:
+        assert all(data["userIds"] == ["test_user"] for data in requests)
+    assert [data["msgKey"] for data in requests] == ["sampleMarkdown", "sampleImageMsg"]
+    assert "first.pdf" in json.loads(requests[0]["msgParam"])["text"]
+    assert json.loads(requests[1]["msgParam"]) == {"photoURL": "picture"}
+
+    retry = _make_file_message([str(first), str(second)])
+    retry.metadata = msg.metadata
+    await channel.send(retry)
+    assert [call.args for call in upload.await_args_list[2:]] == [(str(first), "file")]
+    assert channel._http.post.await_args.kwargs["json"]["msgKey"] == "sampleFile"
+
+
+@pytest.mark.asyncio
+async def test_notification_failure_preserves_first_error_after_batch_cleanup(tmp_path):
+    channel = _make_channel()
+    channel._get_access_token = AsyncMock(return_value="test_token")
+    channel._sent_file_paths_by_req = {str(i): {"old"} for i in range(100)}
+    files = [tmp_path / name for name in ("one.pdf", "two.pdf", "three.pdf")]
+    for file in files:
+        file.touch()
+    msg = _make_file_message([str(file) for file in files])
+    channel._file_service.upload_media = AsyncMock(side_effect=[None, None, "third"])
+    first_error = httpx.ReadTimeout("first notice")
+    channel._http.post = AsyncMock(side_effect=[first_error, httpx.ConnectError("second notice"), httpx.Response(200)])
+
+    with pytest.raises(httpx.ReadTimeout) as caught:
+        await channel.send(msg)
+
+    assert caught.value is first_error
+    assert [call.kwargs["json"]["msgKey"] for call in channel._http.post.await_args_list] == [
+        "sampleMarkdown", "sampleMarkdown", "sampleFile",
+    ]
+    assert len(channel._sent_file_paths_by_req) == 51
+    assert channel._sent_file_paths_by_req[msg.id] == {_file_path_key(str(files[2]))}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior_failure", [False, True])
+async def test_notification_failure_never_masks_cancellation(tmp_path, prior_failure):
+    channel = _make_channel()
+    channel._get_access_token = AsyncMock(return_value="test_token")
+    files = [tmp_path / name for name in ("one.pdf", "two.pdf", "three.pdf")]
+    for file in files:
+        file.touch()
+    upload = channel._file_service.upload_media = AsyncMock(return_value=None)
+    errors = [httpx.ConnectError("first notice")] if prior_failure else []
+    channel._http.post = AsyncMock(side_effect=[*errors, asyncio.CancelledError()])
+
+    with pytest.raises(asyncio.CancelledError):
+        await channel.send(_make_file_message([str(file) for file in files]))
+
+    assert upload.await_count == channel._http.post.await_count == len(errors) + 1
+    assert not channel._sent_file_paths_by_req
+
+
+@pytest.mark.asyncio
 async def test_file_delivered_during_token_refresh_is_not_sent_twice(tmp_path):
     channel = _make_channel()
     report = tmp_path / "report.pdf"
