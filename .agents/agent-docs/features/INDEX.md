@@ -424,6 +424,7 @@ generated: true
 | [F_20261204_0931_agentos_workspace_affinity](F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
 | [F_20261210_1341_agentos_auth_revocation_subscription](F_20261210_1341_agentos_auth_revocation_subscription.md) | F | AgentOS 账户吊销订阅实施与决策归档 | yechenzhen | [D-20261210-1341-agentos-auth-revocation](../designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
 | [F_20261225_1631_southbound-readability](F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
+| [F_20261229_1435_revocation-round-isolation](F_20261229_1435_revocation-round-isolation.md) | F | AgentOS 吊销订阅轮次隔离实施与决策归档 | mingo007 | [D-20261229-1429-revocation-round-isolation](../designs/active/D-20261229-1429-revocation-round-isolation/design.md) |
 
 <a id="module-extensions-agentos-agentos_router"></a>
 

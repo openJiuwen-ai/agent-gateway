@@ -244,6 +244,7 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261210-1341-agentos-auth-revocation](active/D-20261210-1341-agentos-auth-revocation/design.md) | AgentOS 账户吊销订阅设计方案 | in-development | yechenzhen | security | 2026-12-22 |
+| [D-20261229-1429-revocation-round-isolation](active/D-20261229-1429-revocation-round-isolation/design.md) | AgentOS 吊销订阅轮次隔离设计方案 | in-development | mingo007 | extensions | 2026-12-29 |
 
 <a id="module-extensions-agentos-agentos_router"></a>
 
