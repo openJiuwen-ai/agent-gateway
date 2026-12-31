@@ -2,9 +2,9 @@
 
 """Shared WebSocket payload limits for Gateway and AgentServer links."""
 
-# Gateway ↔ AgentServer internal link (streaming events, no large file base64).
+# Gateway ↔ AgentServer internal link, including base64-encoded static WebUI assets.
 AGENT_WS_MAX_MESSAGE_BYTES = 8 * 2**20
-AGENT_WS_SEND_BUDGET_BYTES = 6 * 2**20
+AGENT_WS_SEND_BUDGET_BYTES = 7 * 2**20
 
 # Browser ↔ WebChannel: document.persist may carry large base64 payloads.
 # A 100 MiB document takes about 133.3 MiB in base64, plus JSON overhead.

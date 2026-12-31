@@ -6023,12 +6023,17 @@ async def test_retired_sandbox_exhausts_after_age_budget(recovery_router):
             sandbox_name("user", "jiuwenswarm"),
         ) as lifecycle:
             router._fence_retired_instance(lifecycle, "old-sbx")
-            lifecycle.retired_started_at -= _RETIRED_SANDBOX_BUDGET_SECONDS + 1
-            lifecycle.delete_retry_at = asyncio.get_running_loop().time() + 999
-            assert await router._observe_retired_sandbox(
-                lifecycle, allow_retry=False,
-            ) is False
-            assert lifecycle.retired_exhausted
+            loop = asyncio.get_running_loop()
+            original_time = loop.time
+            elapsed = _RETIRED_SANDBOX_BUDGET_SECONDS + 1
+            lifecycle.delete_retry_at = original_time() + elapsed + 999
+            # Advance time forward rather than moving the start backwards:
+            # shortly after boot, a negative start is treated as unset.
+            with patch.object(loop, "time", side_effect=lambda: original_time() + elapsed):
+                assert await router._observe_retired_sandbox(
+                    lifecycle, allow_retry=False,
+                ) is False
+                assert lifecycle.retired_exhausted
             router._clear_retired_instance(lifecycle)
     finally:
         await router.shutdown()

@@ -71,6 +71,12 @@ RUNTIME_WORKSPACE_READY = EnvVar(
     "AGENT_GATEWAY_RUNTIME_WORKSPACE_READY",
     ("JIUWENSWARM_RUNTIME_WORKSPACE_READY",),
 )
+# Shared with the JiuwenSwarm AgentServer, which reads the same legacy name to
+# size packaged static WebUI JS/CSS assets; both sides clamp it to [1 MiB, 5 MiB].
+WEBUI_MAX_STATIC_RESOURCE_BYTES = EnvVar(
+    "AGENT_GATEWAY_WEBUI_MAX_STATIC_RESOURCE_BYTES",
+    ("JIUWENSWARM_WEBUI_MAX_STATIC_RESOURCE_BYTES",),
+)
 
 ALL: tuple[EnvVar, ...] = (
     HOME,
@@ -83,6 +89,7 @@ ALL: tuple[EnvVar, ...] = (
     REQUEST_EXT_FORWARD_HEADERS,
     SUPERVISOR_PID,
     RUNTIME_WORKSPACE_READY,
+    WEBUI_MAX_STATIC_RESOURCE_BYTES,
 )
 
 _warned_conflicts: set[str] = set()
