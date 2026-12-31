@@ -6,10 +6,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import mimetypes
+import re
+from collections.abc import Mapping
 from typing import Any
 from urllib.parse import quote
 
+import anyio
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
@@ -17,6 +21,7 @@ from agent_gateway.channel_manager.web.container_file_http import (
     _DOCUMENT_INLINE_CSP,
     _VERIFIED_ASSET_TOKEN_KIND,
     _decode_download_token_payload,
+    _status_for_transfer_code,
     serve_verified_download,
 )
 from agent_gateway.common.attachment_safety import safe_upload_filename
@@ -28,6 +33,51 @@ from agent_gateway.common.obs_files import (
 )
 from agent_gateway.common.tenant_key import build_tenant_key
 from agent_gateway.common.request_identity import normalize_routing_identity
+from agent_gateway.extensions_v2.business_models import (
+    BusinessContext,
+    FileInput,
+    FileOperation,
+    FileRead,
+    Rejected,
+)
+from agent_gateway.extensions_v2.business_runtime import invoke_business
+from agent_gateway.extensions_v2.business_streams import ManagedStream, wrap_stream
+
+logger = logging.getLogger(__name__)
+
+_READ_OPTION_KEYS = frozenset({"range"})
+_ALLOWED_RESULT_HEADERS = frozenset({
+    "accept-ranges", "content-disposition", "content-length", "content-range",
+    "content-security-policy", "content-type",
+})
+_CONTENT_RANGE_RE = re.compile(r"^bytes (?:(?P<start>\d+)-(?P<end>\d+)|\*)/(?:\d+|\*)$")
+
+
+def _file_options_error(options: Any, allowed: frozenset[str]) -> str | None:
+    if not isinstance(options, Mapping):
+        return "options must be a mapping"
+    if any(not isinstance(key, str) or key not in allowed for key in options):
+        return "unsupported file option"
+    return None
+
+
+def _valid_http_text(value: str) -> bool:
+    return not any(ord(char) < 0x20 or ord(char) == 0x7F for char in value)
+
+
+def _valid_content_range(value: str) -> bool:
+    match = _CONTENT_RANGE_RE.fullmatch(value)
+    if match is None:
+        return False
+    start, end = match.group("start"), match.group("end")
+    return start is None or int(start) <= int(end)
+
+
+def _content_length_header(external_length: str | None, content: bytes) -> str:
+    expected = str(len(content))
+    if external_length is not None and external_length != expected:
+        raise ValueError("content length mismatch")
+    return expected
 
 
 def _audit_file_upload(
@@ -118,6 +168,153 @@ async def require_user_plane(request: Request) -> None:
     verdict = await guard_user_plane_request(request)
     if verdict is not None and not verdict.allowed:
         raise UserPlaneRejected(verdict)
+
+
+class _EnterpriseFileResponse(StreamingResponse):
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                with anyio.CancelScope(shield=True):
+                    await self.body_iterator.aclose()
+            except Exception:
+                logger.warning("Failed to close enterprise file response stream", exc_info=True)
+
+
+async def _enterprise_read_content(
+    request: Request, result, *, trusted_stream_length: str | None = None,
+) -> Response:
+    if not isinstance(result, FileRead) or not isinstance(result.content, (bytes, ManagedStream)):
+        return JSONResponse({"error": "invalid file result", "code": "INTERNAL_ERROR"}, status_code=502)
+    content = result.content
+    streaming = False
+    try:
+        try:
+            metadata = result.metadata
+            if not isinstance(metadata, Mapping):
+                raise ValueError("invalid metadata")
+            raw_headers = metadata.get("headers", {})
+            if not isinstance(raw_headers, Mapping):
+                raise ValueError("invalid headers")
+            status = metadata.get("status_code", 200)
+            if isinstance(status, bool) or not isinstance(status, int):
+                raise ValueError("invalid status")
+            # The result becomes the final HTTP response: a 1xx status would let
+            # the ASGI server emit an incomplete or protocol-invalid response.
+            if status < 200 or status > 599:
+                raise ValueError("invalid status")
+            media_type = metadata.get("media_type", "application/octet-stream")
+            if not isinstance(media_type, str) or not media_type or not _valid_http_text(media_type):
+                raise ValueError("invalid media type")
+            headers: dict[str, str] = {}
+            for name, value in raw_headers.items():
+                if not isinstance(name, str):
+                    raise ValueError("invalid header name")
+                key = name.lower()
+                if key not in _ALLOWED_RESULT_HEADERS:
+                    continue
+                if not isinstance(value, str) or not _valid_http_text(value):
+                    raise ValueError("invalid header value")
+                headers[key] = value
+            if "content-range" in headers and not _valid_content_range(headers["content-range"]):
+                raise ValueError("invalid content range")
+            headers["cache-control"] = "no-store"
+            headers["x-content-type-options"] = "nosniff"
+            # Only the known-safe policies may come from an extension result; any
+            # other value falls back to the strict sandbox policy.
+            if headers.get("content-security-policy") not in ("sandbox", _DOCUMENT_INLINE_CSP):
+                headers["content-security-policy"] = "sandbox"
+            if status in (204, 304):
+                headers.pop("content-length", None)
+                return Response(status_code=status, headers=headers, media_type=media_type)
+            external_length = headers.pop("content-length", None)
+            if external_length is not None and (
+                not external_length.isascii() or not external_length.isdigit()
+            ):
+                raise ValueError("invalid content length")
+            if request.method == "HEAD":
+                if isinstance(content, bytes):
+                    if content:
+                        headers["content-length"] = _content_length_header(external_length, content)
+                    else:
+                        headers["content-length"] = external_length if external_length is not None else "0"
+                    return Response(status_code=status, headers=headers, media_type=media_type)
+                if trusted_stream_length is not None:
+                    if (
+                        not trusted_stream_length.isascii()
+                        or not trusted_stream_length.isdigit()
+                        or (external_length is not None and external_length != trusted_stream_length)
+                    ):
+                        raise ValueError("invalid content length")
+                    headers["content-length"] = trusted_stream_length
+                response = Response(status_code=status, headers=headers, media_type=media_type)
+                if "content-length" not in headers:
+                    del response.headers["content-length"]
+                return response
+            if status == 416:
+                if isinstance(content, bytes):
+                    headers["content-length"] = _content_length_header(external_length, content)
+                    return Response(content, status_code=status, headers=headers, media_type=media_type)
+                headers["content-length"] = "0"
+                return Response(status_code=status, headers=headers, media_type=media_type)
+            if isinstance(content, bytes):
+                headers["content-length"] = _content_length_header(external_length, content)
+                return Response(content, status_code=status, headers=headers, media_type=media_type)
+            if trusted_stream_length is not None:
+                if (
+                    not trusted_stream_length.isascii()
+                    or not trusted_stream_length.isdigit()
+                    or (external_length is not None and external_length != trusted_stream_length)
+                ):
+                    raise ValueError("invalid content length")
+                headers["content-length"] = trusted_stream_length
+            # Extension-provided stream lengths cannot be verified without
+            # buffering, so they are omitted and the response stays chunked.
+            response = _EnterpriseFileResponse(content, status_code=status, headers=headers, media_type=media_type)
+            streaming = True
+            return response
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            logger.warning("Invalid enterprise file result", exc_info=True)
+            return JSONResponse({"error": "invalid file result", "code": "INTERNAL_ERROR"}, status_code=502)
+    finally:
+        if isinstance(content, ManagedStream) and not streaming:
+            try:
+                with anyio.CancelScope(shield=True):
+                    await content.aclose()
+            except Exception:
+                logger.warning("Failed to close enterprise file result stream", exc_info=True)
+
+
+async def _enterprise_read_result(
+    request: Request, result, *, trusted_stream_length: str | None = None,
+) -> Response:
+    if isinstance(result, Rejected):
+        status_code = 503 if result.code == "SERVICE_UNAVAILABLE" else _status_for_transfer_code(result.code)
+        return JSONResponse(
+            {"error": "file_read_rejected", "code": result.code},
+            status_code=status_code,
+        )
+    return await _enterprise_read_content(request, result, trusted_stream_length=trusted_stream_length)
+
+
+async def _observed_file_stream(response: StreamingResponse):
+    try:
+        async for chunk in response.body_iterator:
+            yield chunk
+    except BaseException as exc:
+        operation = getattr(response, "_transfer_trace", None)
+        if operation is not None and operation.channel == "file-api":
+            from agent_gateway.channel_manager.web.container_file_http import _file_exception_outcome
+
+            outcome = _file_exception_outcome(exc)
+            operation.record_outcome(outcome, reason="file_stream_interrupted")
+            operation.event("file.stream.interrupted", {"outcome": outcome})
+        raise
+    finally:
+        close = getattr(response.body_iterator, "aclose", None)
+        if close is not None:
+            await close()
 
 
 async def serve_presigned_download(request: Request, url: str, identity: dict) -> Response:
@@ -259,31 +456,108 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
         if not all(identity.get(key) for key in ("group_id", "bot_id", "user_id")) or not session_id or not path:
             return JSONResponse({"error": "upload_identity_session_path_required"}, status_code=400)
 
-        async def read_chunk(offset: int, limit: int):
-            ok, result = await fetch_agent_unary(
-                agent_client=getattr(channel, "agent_client", None),
-                req_method=ReqMethod.FILE_READ_UPLOAD_CHUNK,
-                params={"path": path, "offset": offset, "limit": limit},
-                metadata=apply_routing_metadata(None, identity),
-                session_id=session_id, user_id=identity["user_id"],
-                channel_id=channel.channel_id, label="file.read_upload_chunk",
-            )
-            if not ok:
-                code = str(result.get("code") or "SERVICE_UNAVAILABLE")
-                return _error_json(
-                    error="upload read failed", code=code,
-                    status_code=503 if code == "SERVICE_UNAVAILABLE" else None,
-                )
-            decoded = _decode_verified_chunk(
-                result, expected_offset=offset, expected_limit=limit
-            )
-            if decoded is not None:
-                return decoded
-            return JSONResponse(
-                {"error": "invalid_upload_response"}, status_code=502
-            )
+        native_called = False
+        native_error: BaseException | None = None
+        native_result: FileRead | None = None
+        native_stream_length: str | None = None
 
-        return await serve_file_chunks(request, read_chunk, inline_media_by_default=True)
+        async def execute_native(value):
+            nonlocal native_result, native_stream_length
+            if value.operation not in {FileOperation.READ, FileOperation.DOWNLOAD} or value.target is not None or value.content is not None:
+                return Rejected("INVALID_ARGUMENT")
+            if not isinstance(value.path, str) or not value.path or "\x00" in value.path:
+                return Rejected("INVALID_ARGUMENT")
+            if _file_options_error(value.options, _READ_OPTION_KEYS) is not None:
+                return Rejected("INVALID_ARGUMENT")
+            range_header = value.options.get("range", "")
+            if not isinstance(range_header, str):
+                return Rejected("INVALID_ARGUMENT")
+            try:
+                range_header.encode("latin-1")
+            except UnicodeEncodeError:
+                return Rejected("INVALID_ARGUMENT")
+
+            async def read_chunk(offset: int, limit: int):
+                ok, result = await fetch_agent_unary(
+                    agent_client=getattr(channel, "agent_client", None),
+                    req_method=ReqMethod.FILE_READ_UPLOAD_CHUNK,
+                    params={"path": value.path, "offset": offset, "limit": limit},
+                    metadata=apply_routing_metadata(None, identity),
+                    session_id=session_id, user_id=identity["user_id"],
+                    channel_id=channel.channel_id, label="file.read_upload_chunk",
+                )
+                if not ok:
+                    code = str(result.get("code") or "SERVICE_UNAVAILABLE")
+                    return _error_json(error="upload read failed", code=code,
+                                       status_code=503 if code == "SERVICE_UNAVAILABLE" else None)
+                decoded = _decode_verified_chunk(result, expected_offset=offset, expected_limit=limit)
+                if decoded is not None:
+                    return decoded
+                return JSONResponse({"error": "invalid_upload_response"}, status_code=502)
+
+            scope = dict(request.scope)
+            scope["headers"] = [(name, content) for name, content in request.scope["headers"] if name.lower() != b"range"]
+            if range_header:
+                scope["headers"].append((b"range", range_header.encode("latin-1")))
+            response = await serve_file_chunks(Request(scope), read_chunk, inline_media_by_default=True)
+            if isinstance(response, JSONResponse):
+                payload = json.loads(response.body)
+                code = payload.get("code")
+                return Rejected(str(code) if code else "", str(payload.get("error") or "upload read failed"))
+            content = (
+                wrap_stream(_observed_file_stream(response))
+                if isinstance(response, StreamingResponse) else response.body
+            )
+            response_headers = dict(response.headers)
+            native_result = FileRead(content, {"status_code": response.status_code, "headers": response_headers,
+                                               "media_type": response.media_type or "application/octet-stream"})
+            if isinstance(content, ManagedStream):
+                length = {str(name).lower(): value for name, value in response_headers.items()}.get("content-length")
+                native_stream_length = length if isinstance(length, str) else None
+            return native_result
+
+        async def native(value):
+            nonlocal native_called, native_error
+            if native_called:
+                # ``ops.gateway.file`` bypasses the runtime result cache, so a second
+                # native call would pull a second chunk stream from AgentServer and
+                # hand the same single-consumer stream to a second consumer.
+                if native_error is not None:
+                    raise native_error
+                return Rejected("FORBIDDEN", "file read already executed in this scope")
+            native_called = True
+            try:
+                result = await execute_native(value)
+            except BaseException as exc:
+                native_error = exc
+                raise
+            native_error = None
+            return result
+
+        result = await invoke_business(
+            "gateway.southbound_file",
+            FileInput(BusinessContext(protocol="http", phase="southbound_file", principal_id=identity["user_id"],
+                                      tenant_id=build_tenant_key(identity["group_id"], identity["bot_id"], identity["user_id"]),
+                                      session_id=session_id),
+                      FileOperation.READ, path, options={"range": request.headers.get("range", "")}),
+            native,
+        )
+        if isinstance(result, Rejected):
+            if not result.code:
+                error = (
+                    "invalid_upload_response"
+                    if result.message == "invalid_upload_response"
+                    else "upload read failed"
+                )
+                return JSONResponse({"error": error}, status_code=502)
+            return _error_json(
+                error="upload read failed", code=result.code,
+                status_code=503 if result.code == "SERVICE_UNAVAILABLE" else None,
+            )
+        return await _enterprise_read_result(
+            request, result,
+            trusted_stream_length=native_stream_length if result is native_result else None,
+        )
 
     @router.post("/file-api/upload-obs")
     async def upload(request: Request) -> JSONResponse:
