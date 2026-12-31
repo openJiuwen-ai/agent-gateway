@@ -53,6 +53,7 @@ This documentation covers installation, usage, reference, and design for Agent G
 - [日志参考](zh/reference/logging.md)
 - [E2A 协议](zh/reference/e2a-protocol.md)
 - [Gateway Web API（中文权威）](zh/reference/gateway-web-api.md)
+  - `path.select_file` opens a file picker on the Gateway host. Set `initial_path` to a directory or file and use `extensions` (e.g. `[".xlsx", "CSV"]`) to filter this selection. Omit `extensions` or pass `null` or `[]` to keep the platform defaults.
 - [架构说明](zh/explanation/architecture.md)
 - [认证与鉴权说明](zh/explanation/authentication.md)
 
