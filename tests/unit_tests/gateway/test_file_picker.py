@@ -102,3 +102,112 @@ def test_tk_filetypes_omit_all_files_mask():
     assert "*.*" not in filetypes[0][1]
     assert "*.txt" in filetypes[0][1]
     assert "*.exe" not in filetypes[0][1]
+
+
+def test_explicit_state_path_isolated_from_workspace_default(tmp_path: Path, monkeypatch):
+    gift = tmp_path / "explicit" / "last_file_picker_dir.txt"
+    target = tmp_path / "uploads"
+    target.mkdir()
+    nested = target / "notes.txt"
+    nested.write_text("x", encoding="utf-8")
+
+    def forbidden_default():
+        raise AssertionError("explicit state_path must not touch gateway workspace default")
+
+    monkeypatch.setattr(file_picker, "_last_dir_state_path", forbidden_default)
+    file_picker.remember_file_picker_dir(nested, state_path=gift)
+    assert file_picker.get_last_file_picker_dir(state_path=gift) == str(target.resolve())
+    assert file_picker.resolve_file_picker_initial_dir(None, state_path=gift) == str(target.resolve())
+
+
+def test_remember_dir_debug_log_hides_exception_path(monkeypatch, caplog, tmp_path):
+    import logging
+
+    monkeypatch.setattr(
+        file_picker, "_last_dir_state_path",
+        lambda: tmp_path / "secret-dir" / "last_file_picker_dir.txt",
+    )
+
+    def fail_write(*_args, **_kwargs):
+        raise OSError("denied at /home/secret-user/private-dir")
+
+    monkeypatch.setattr(Path, "write_text", fail_write)
+    with caplog.at_level(logging.DEBUG, logger=file_picker.__name__):
+        file_picker.remember_file_picker_dir(str(tmp_path / "a.txt"))
+    assert "secret-user" not in caplog.text
+
+
+def test_describe_local_files_unbounded_by_default(tmp_path: Path):
+    import json
+
+    first = tmp_path / "first.png"
+    second = tmp_path / "second.png"
+    first.write_bytes(b"\x89PNG" + b"a" * 512)
+    second.write_bytes(b"\x89PNG" + b"b" * 512)
+
+    items = file_picker.describe_local_files([str(first), str(second)])
+
+    assert len(items) == 2
+    assert all(item.get("base64") for item in items)
+    assert len(json.dumps({"files": items, "cancelled": False}, ensure_ascii=False).encode("utf-8")) > 0
+
+
+def test_describe_local_files_marks_budget_excess_without_reading(tmp_path: Path, monkeypatch):
+    import json
+
+    first = tmp_path / "first.png"
+    second = tmp_path / "second.png"
+    first.write_bytes(b"\x89PNG" + b"a" * 512)
+    second.write_bytes(b"\x89PNG" + b"b" * 512)
+    one_item = file_picker.describe_local_file(first)
+    one_bytes = len(
+        json.dumps({"files": [one_item], "cancelled": False}, ensure_ascii=False).encode("utf-8")
+    )
+    second_meta = file_picker.describe_local_file(second)
+    second_meta.pop("base64", None)
+    second_meta["error"] = "image_too_large"
+    budget = (
+        one_bytes
+        + 2
+        + len(json.dumps(second_meta, ensure_ascii=False).encode("utf-8"))
+    )
+
+    read_paths: list[str] = []
+    original_read_bytes = Path.read_bytes
+
+    def tracking_read(self: Path):
+        read_paths.append(str(self))
+        return original_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", tracking_read)
+    items = file_picker.describe_local_files([str(first), str(second)], budget_bytes=budget)
+
+    assert items[0].get("base64") == one_item["base64"]
+    assert "base64" not in items[1]
+    assert items[1]["error"] == "image_too_large"
+    assert read_paths == [str(first.resolve())]
+    assert len(json.dumps({"files": items, "cancelled": False}, ensure_ascii=False).encode("utf-8")) <= budget
+
+
+def test_describe_local_files_oversize_image_skips_read(tmp_path: Path, monkeypatch):
+    big = tmp_path / "big.png"
+    with big.open("wb") as handle:
+        handle.seek(file_picker.MAX_IMAGE_BYTES)
+        handle.write(b"x")
+
+    def forbidden_read(self: Path):
+        raise AssertionError("oversize image must not be read")
+
+    monkeypatch.setattr(Path, "read_bytes", forbidden_read)
+    item = file_picker.describe_local_files([str(big)])[0]
+    assert item["error"] == "image_too_large"
+    assert "base64" not in item
+
+
+def test_describe_local_files_metadata_over_budget_fails_closed(tmp_path: Path):
+    import pytest
+
+    doc = tmp_path / "note.txt"
+    doc.write_text("hello", encoding="utf-8")
+    with pytest.raises(file_picker.PickerBudgetExceededError):
+        file_picker.describe_local_files([str(doc)], budget_bytes=32)

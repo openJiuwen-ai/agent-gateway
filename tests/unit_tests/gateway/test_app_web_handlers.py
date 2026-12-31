@@ -1292,22 +1292,23 @@ async def test_path_select_file_scopes_filters_to_one_dialog(monkeypatch, tmp_pa
 
     channel = _bind()
     selected = tmp_path / "report.CsV"
-    dialog = Mock(side_effect=[str(selected), str(tmp_path / "claude.cmd")])
+    picks = [str(selected), str(tmp_path / "claude.cmd")]
+    dialog = Mock(side_effect=lambda **kwargs: [picks.pop(0)])
     monkeypatch.setattr(directory_picker, "sys", SimpleNamespace(platform="win32"))
-    filedialog = SimpleNamespace(askopenfilename=dialog)
-    monkeypatch.setattr(directory_picker, "run_tk_dialog", lambda **kw: kw["ask_fn"](None, filedialog))
+    monkeypatch.setattr(directory_picker, "run_tk_picker_subprocess", dialog)
     selected.touch()
     await channel.methods["path.select_file"](
         object(), "filtered", {"initial_path": str(tmp_path), "extensions": [".XLSX", " csv ", ".Csv"]}, "s",
     )
     assert channel.responses[-1]["payload"] == {"path": str(selected.resolve()), "cancelled": False}
-    assert dialog.call_args.kwargs["initialdir"] == str(tmp_path.resolve())
+    assert dialog.call_args.kwargs["mode"] == "single_path"
+    assert dialog.call_args.kwargs["initial_dir"] == str(tmp_path.resolve())
     assert dialog.call_args.kwargs["filetypes"] == [("Supported files", ("*.xlsx", "*.csv"))]
 
     cli = {"cli_agent": "claude", "initial_path": str(selected), "title": "Choose Claude"}
     await channel.methods["path.select_file"](object(), "cli", cli, "s")
     assert channel.responses[-1]["payload"]["path"] == str((tmp_path / "claude.cmd").resolve())
-    assert dialog.call_args.kwargs["initialdir"] == str(tmp_path.resolve())
+    assert dialog.call_args.kwargs["initial_dir"] == str(tmp_path.resolve())
     assert dialog.call_args.kwargs["title"] == "Choose Claude"
     assert dialog.call_args.kwargs["filetypes"] == [("Executable files", "*.exe"), ("All files", "*.*")]
 

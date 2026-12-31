@@ -4,13 +4,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from agent_gateway.channel_manager.web import file_picker
+from agent_gateway.channel_manager.web import dialog_capture, file_picker, tk_dialog
 
 
 def _completed(returncode: int, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
@@ -23,10 +24,12 @@ def _capture(monkeypatch: pytest.MonkeyPatch, completed: subprocess.CompletedPro
     calls: list = []
 
     def _run(command, **kwargs):
-        calls.append((list(command), kwargs))
+        normalized = {k: v for k, v in kwargs.items() if not (k == "deadline" and v is None)}
+        calls.append((list(command), normalized))
         return completed
 
     monkeypatch.setattr(file_picker, "run_dialog_capture", _run)
+    monkeypatch.setattr(dialog_capture, "run_dialog_capture", _run)
     return calls
 
 
@@ -83,7 +86,6 @@ def test_zenity_selection_is_normalized_and_blank_lines_are_dropped(monkeypatch,
 @pytest.mark.parametrize("func_name", [
     "_try_zenity_files",
     "_try_yad_files",
-    "_try_tkinter_subprocess_files",
 ])
 def test_empty_stdout_is_treated_as_no_selection(monkeypatch, func_name: str) -> None:
     _capture(monkeypatch, _completed(0, stdout="\n \n"))
@@ -92,11 +94,18 @@ def test_empty_stdout_is_treated_as_no_selection(monkeypatch, func_name: str) ->
     assert func(initial_dir=os.getcwd(), allow_multiple=False) is None
 
 
+def test_tkinter_subprocess_empty_json_selection_returns_none(monkeypatch) -> None:
+    _capture(monkeypatch, _completed(0, stdout='{"cancelled": true, "paths": []}'))
+
+    assert file_picker._try_tkinter_subprocess_files(
+        initial_dir=os.getcwd(), allow_multiple=False,
+    ) is None
+
+
 @pytest.mark.parametrize("func_name", [
     "_try_zenity_files",
     "_try_kdialog_files",
     "_try_yad_files",
-    "_try_tkinter_subprocess_files",
 ])
 def test_cancel_returns_none(monkeypatch, func_name: str) -> None:
     _capture(monkeypatch, _completed(1, stdout="ignored"))
@@ -109,7 +118,7 @@ def test_cancel_returns_none(monkeypatch, func_name: str) -> None:
     ("_try_zenity_files", "zenity failed"),
     ("_try_kdialog_files", "kdialog failed"),
     ("_try_yad_files", "yad failed"),
-    ("_try_tkinter_subprocess_files", "tkinter subprocess failed"),
+    ("_try_tkinter_subprocess_files", "tkinter subprocess unavailable"),
 ])
 def test_backend_failure_raises_its_own_label(monkeypatch, func_name: str, label: str) -> None:
     _capture(monkeypatch, _completed(2, stderr=""))
@@ -170,7 +179,7 @@ def test_macos_stdout_is_normalized(monkeypatch, tmp_path: Path) -> None:
     target.write_text("x", encoding="utf-8")
     calls: list = []
 
-    def _osascript(scripts, *, picker_label):
+    def _osascript(scripts, *, picker_label, **kwargs):
         calls.append((scripts, picker_label))
         return f"{target}\n\n"
 
@@ -184,15 +193,51 @@ def test_macos_stdout_is_normalized(monkeypatch, tmp_path: Path) -> None:
 
 
 def test_macos_cancel_returns_none(monkeypatch) -> None:
-    monkeypatch.setattr(file_picker, "run_osascript_dialog", lambda scripts, *, picker_label: None)
+    monkeypatch.setattr(
+        file_picker, "run_osascript_dialog",
+        lambda scripts, *, picker_label, **kwargs: None,
+    )
 
     assert file_picker._select_files_macos(initial_dir=os.getcwd(), allow_multiple=False) is None
+
+
+def test_macos_scripts_escape_title_and_initial_dir(monkeypatch) -> None:
+    from agent_gateway.channel_manager.web import directory_picker
+
+    captured: list[tuple[str, ...]] = []
+
+    def _fake_osascript(scripts, *, picker_label, **kwargs):
+        captured.append(tuple(scripts))
+        return None
+
+    monkeypatch.setattr(directory_picker, "run_osascript_dialog", _fake_osascript)
+    monkeypatch.setattr(file_picker, "run_osascript_dialog", _fake_osascript)
+    raw_dir = '/tmp/a"b\\c'
+    escaped_dir = 'POSIX file "/tmp/a\\"b\\\\c"'
+    raw_title = 'x" & (do shell script "id") & "'
+    escaped_prompt = 'with prompt "x\\" & (do shell script \\"id\\") & \\""'
+
+    directory_picker._select_file_macos(raw_dir, raw_title)
+    directory_picker._select_directory_macos(raw_dir)
+    file_picker._select_files_macos(initial_dir=raw_dir, allow_multiple=False)
+
+    assert len(captured) == 3
+    for script_with_default, script_plain in captured:
+        assert escaped_dir in script_with_default
+        assert "POSIX file" not in script_plain
+        assert raw_dir not in script_with_default
+    for script in captured[0]:
+        assert escaped_prompt in script
+        assert raw_title not in script
 
 
 def test_tkinter_subprocess_forwards_env_and_normalizes(monkeypatch, tmp_path: Path) -> None:
     target = tmp_path / "picked.txt"
     target.write_text("x", encoding="utf-8")
-    calls = _capture(monkeypatch, _completed(0, stdout=f"{target}\n"))
+    calls = _capture(
+        monkeypatch,
+        _completed(0, stdout=json.dumps({"cancelled": False, "paths": [str(target)]})),
+    )
 
     selected = file_picker._try_tkinter_subprocess_files(
         initial_dir=str(tmp_path), allow_multiple=True,
@@ -200,10 +245,25 @@ def test_tkinter_subprocess_forwards_env_and_normalizes(monkeypatch, tmp_path: P
 
     assert selected == [str(target.resolve())]
     command, kwargs = calls[0]
-    assert command[:2] == [file_picker.sys.executable, "-c"]
-    assert kwargs["env"]["JIUWEN_FILE_PICKER_INITIAL"] == str(tmp_path)
-    assert kwargs["env"]["JIUWEN_FILE_PICKER_MULTIPLE"] == "1"
+    assert command[:3] == [
+        file_picker.sys.executable, "-m", "agent_gateway.channel_manager.web.tk_dialog",
+    ]
+    payload = json.loads(kwargs["env"][tk_dialog.REQUEST_ENV_KEY])
+    assert payload["mode"] == "attachments"
+    assert payload["initial_dir"] == str(tmp_path)
+    assert payload["allow_multiple"] is True
     assert kwargs["env"]["PYTHONIOENCODING"] == "utf-8"
+
+
+def test_tkinter_subprocess_uses_shared_deadline(monkeypatch) -> None:
+    deadline = file_picker.DialogDeadline(10.0)
+    calls = _capture(monkeypatch, _completed(0, stdout='{"cancelled": true, "paths": []}'))
+
+    file_picker._try_tkinter_subprocess_files(
+        initial_dir=os.getcwd(), allow_multiple=False, deadline=deadline,
+    )
+
+    assert calls[0][1]["deadline"] is deadline
 
 
 def test_capture_errors_propagate(monkeypatch) -> None:
@@ -231,13 +291,18 @@ def test_linux_chain_uses_the_first_available_backend(monkeypatch) -> None:
 
 
 def test_linux_chain_falls_back_to_the_tkinter_subprocess(monkeypatch) -> None:
-    calls = _capture(monkeypatch, _completed(1))
+    calls = _capture(
+        monkeypatch,
+        _completed(0, stdout='{"cancelled": true, "paths": []}'),
+    )
     monkeypatch.setattr(file_picker.shutil, "which", lambda binary: None)
 
     selected = file_picker._select_files_linux(initial_dir=f"{os.sep}work", allow_multiple=False)
 
     assert selected is None
-    assert calls[0][0][:2] == [file_picker.sys.executable, "-c"]
+    assert calls[0][0][:3] == [
+        file_picker.sys.executable, "-m", "agent_gateway.channel_manager.web.tk_dialog",
+    ]
 
 
 def test_linux_chain_reports_the_failing_backends(monkeypatch) -> None:
@@ -245,6 +310,7 @@ def test_linux_chain_reports_the_failing_backends(monkeypatch) -> None:
         raise RuntimeError("display missing")
 
     monkeypatch.setattr(file_picker, "run_dialog_capture", _run)
+    monkeypatch.setattr(dialog_capture, "run_dialog_capture", _run)
     monkeypatch.setattr(file_picker.shutil, "which", lambda binary: f"/usr/bin/{binary}")
 
     with pytest.raises(RuntimeError, match="file picker unavailable on Linux"):

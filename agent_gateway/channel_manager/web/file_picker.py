@@ -1,9 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """浏览器 / Web 通道使用的本机文件选择器（非 pywebview）。
 
-对齐 ``directory_picker.py``（commit 87cdbaf3）：
-- Windows：进程内 tkinter 文件对话框（与选目录一致；不可用 ``sys.executable -c``，
-  冻结 exe 下 ``sys.executable`` 不是 Python 解释器）
+对齐 ``directory_picker.py``：
+- Windows：独立 Tk 子进程（经 ``-m`` 模块入口，兼容冻结 exe）
 - macOS：osascript（独立进程）
 - Linux：zenity → kdialog → yad → tkinter 子进程
 - 均不可用时抛出 ``RuntimeError``
@@ -15,20 +14,26 @@
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import mimetypes
 import os
 import shutil
 import sys
+import threading
+from collections.abc import Callable, MutableMapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from agent_gateway.channel_manager.web.dialog_capture import (
+    NATIVE_PICKER_BUDGET_SECONDS,
+    DialogDeadline,
+    applescript_literal,
     decode_dialog_stdout,
     run_dialog_capture,
     run_linux_dialog_backends,
     run_osascript_dialog,
-    run_tk_dialog,
+    run_tk_picker_subprocess,
 )
 from agent_gateway.common.attachment_safety import FORBIDDEN_DOCUMENT_EXTENSIONS
 
@@ -125,6 +130,8 @@ ATTACHMENT_DIALOG_EXTENSIONS: tuple[str, ...] = (
     ".flv",
 )
 
+CommandResolver = Callable[[Sequence[str], MutableMapping[str, str]], list[str]]
+
 
 def _last_dir_state_path() -> Path:
     try:
@@ -136,10 +143,16 @@ def _last_dir_state_path() -> Path:
     return base / _LAST_DIR_FILENAME
 
 
-def get_last_file_picker_dir() -> str | None:
+def _state_path(state_path: str | Path | None) -> Path:
+    if state_path is not None:
+        return Path(state_path)
+    return _last_dir_state_path()
+
+
+def get_last_file_picker_dir(*, state_path: str | Path | None = None) -> str | None:
     """Return the last remembered picker directory if it still exists."""
     try:
-        raw = _last_dir_state_path().read_text(encoding="utf-8").strip()
+        raw = _state_path(state_path).read_text(encoding="utf-8").strip()
     except OSError:
         return None
     if not raw:
@@ -153,7 +166,9 @@ def get_last_file_picker_dir() -> str | None:
         return str(candidate)
 
 
-def remember_file_picker_dir(path: str | Path | None) -> None:
+def remember_file_picker_dir(
+    path: str | Path | None, *, state_path: str | Path | None = None,
+) -> None:
     """Remember a directory (or the parent of a selected file) for the next open."""
     if path is None:
         return
@@ -166,16 +181,21 @@ def remember_file_picker_dir(path: str | Path | None) -> None:
             stored = str(directory.resolve())
         except Exception:  # noqa: BLE001
             stored = str(directory)
-        state_path = _last_dir_state_path()
-        state_path.parent.mkdir(parents=True, exist_ok=True)
-        state_path.write_text(stored + "\n", encoding="utf-8")
+        target = _state_path(state_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(stored + "\n", encoding="utf-8")
     except Exception as exc:  # noqa: BLE001
-        logger.debug("[file_picker] failed to remember directory: %s", exc)
+        logger.debug(
+            "[file_picker] failed to remember directory: error_type=%s",
+            type(exc).__name__,
+        )
 
 
-def resolve_file_picker_initial_dir(initial_dir: str | None = None) -> str:
+def resolve_file_picker_initial_dir(
+    initial_dir: str | None = None, *, state_path: str | Path | None = None,
+) -> str:
     """Resolve dialog start directory: explicit → last remembered → home."""
-    for raw in (initial_dir, get_last_file_picker_dir()):
+    for raw in (initial_dir, get_last_file_picker_dir(state_path=state_path)):
         if not raw:
             continue
         candidate = Path(raw).expanduser()
@@ -185,10 +205,6 @@ def resolve_file_picker_initial_dir(initial_dir: str | None = None) -> str:
             except Exception:  # noqa: BLE001
                 return str(candidate)
     return str(Path.home())
-
-
-def _resolve_initial_dir(initial_dir: str | None) -> str:
-    return resolve_file_picker_initial_dir(initial_dir)
 
 
 def _normalize_selected_path(selected: str | None) -> str | None:
@@ -250,101 +266,142 @@ def attachment_mime_type(filename: str) -> str:
     return guessed or "application/octet-stream"
 
 
-def describe_local_file(raw_path: str | Path) -> dict[str, Any] | None:
-    """把本机路径描述成前端 ``LocalFilePick`` 同形字典。"""
+def _describe_metadata(raw_path: str | Path) -> tuple[dict[str, Any], int] | None:
+    """Build metadata without reading image bytes; return item and byte size."""
     try:
         path = Path(raw_path).expanduser().resolve()
     except Exception:  # noqa: BLE001
         path = Path(raw_path).expanduser()
 
     if not path.is_file():
-        logger.warning("[file_picker] selected path is not a file: %s", path)
+        logger.warning("[file_picker] selected path is not a regular file")
+        return None
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        logger.warning("[file_picker] failed to stat selected file: %s", type(exc).__name__)
         return None
 
     filename = path.name
     ext = path.suffix.lower()
-    try:
-        size = path.stat().st_size
-    except OSError as exc:
-        logger.warning("[file_picker] failed to stat selected file %s: %s", path, exc)
-        return None
-
-    mime_type = attachment_mime_type(filename)
-    absolute = str(path)
-    if ext in IMAGE_EXTENSIONS:
-        if size > MAX_IMAGE_BYTES:
-            return {
-                "path": absolute,
-                "filename": filename,
-                "size": size,
-                "mime_type": mime_type,
-                "kind": "image",
-                "error": "image_too_large",
-            }
-        try:
-            payload = base64.b64encode(path.read_bytes()).decode("ascii")
-        except OSError as exc:
-            logger.warning("[file_picker] failed to read image %s: %s", path, exc)
-            return {
-                "path": absolute,
-                "filename": filename,
-                "size": size,
-                "mime_type": mime_type,
-                "kind": "image",
-                "error": "read_failed",
-            }
-        return {
-            "path": absolute,
-            "filename": filename,
-            "size": size,
-            "mime_type": mime_type,
-            "kind": "image",
-            "base64": payload,
-        }
-
-    if ext in FORBIDDEN_DOCUMENT_EXTENSIONS:
-        return {
-            "path": absolute,
-            "filename": filename,
-            "size": size,
-            "mime_type": mime_type,
-            "kind": "document",
-            "error": "forbidden",
-        }
-
-    return {
-        "path": absolute,
+    item: dict[str, Any] = {
+        "path": str(path),
         "filename": filename,
         "size": size,
-        "mime_type": mime_type,
-        "kind": "document",
+        "mime_type": attachment_mime_type(filename),
+        "kind": "image" if ext in IMAGE_EXTENSIONS else "document",
     }
+    if item["kind"] == "image" and size > MAX_IMAGE_BYTES:
+        item["error"] = "image_too_large"
+    elif item["kind"] == "document" and ext in FORBIDDEN_DOCUMENT_EXTENSIONS:
+        item["error"] = "forbidden"
+    return item, size
 
 
-def describe_local_files(paths: list[str]) -> list[dict[str, Any]]:
-    results: list[dict[str, Any]] = []
+def _wire_item_bytes(item: dict[str, Any], *, first: bool) -> int:
+    size = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
+    return size + (0 if first else 2)
+
+
+def _read_image_base64(item: dict[str, Any]) -> None:
+    try:
+        item["base64"] = base64.b64encode(
+            Path(str(item["path"])).read_bytes()
+        ).decode("ascii")
+    except OSError:
+        item["error"] = "read_failed"
+
+
+class PickerBudgetExceededError(RuntimeError):
+    """Raised when selected-file metadata alone exceeds the wire budget."""
+
+
+class PickerUnexpectedSelectionError(RuntimeError):
+    """Raised when a single-selection dialog returns multiple paths."""
+
+
+def describe_local_file(raw_path: str | Path) -> dict[str, Any] | None:
+    """Describe one selected file with the original per-file error markers."""
+    built = _describe_metadata(raw_path)
+    if built is None:
+        return None
+    item, _size = built
+    if item["kind"] == "image" and "error" not in item:
+        _read_image_base64(item)
+    return item
+
+
+def describe_local_files(
+    paths: list[str], *, budget_bytes: int | None = None
+) -> list[dict[str, Any]]:
+    """Describe selected files; budget_bytes=None keeps the original unbounded behavior.
+
+    When a budget is supplied, image base64 length is estimated before reading
+    bytes. Images exceeding either MAX_IMAGE_BYTES or the remaining budget carry
+    ``image_too_large``; metadata alone exceeding the budget fails closed.
+    """
+    if budget_bytes is None:
+        results: list[dict[str, Any]] = []
+        for raw in paths:
+            item = describe_local_file(raw)
+            if item is not None:
+                results.append(item)
+        return results
+
+    envelope_bytes = len(
+        json.dumps({"files": [], "cancelled": False}, ensure_ascii=False).encode("utf-8")
+    )
+    items_bytes = 0
+    results = []
     for raw in paths:
-        item = describe_local_file(raw)
-        if item is not None:
-            results.append(item)
+        built = _describe_metadata(raw)
+        if built is None:
+            continue
+        item, size = built
+        if item["kind"] == "image" and "error" not in item:
+            encoded_size = 4 * ((size + 2) // 3)
+            estimate = _wire_item_bytes(
+                {**item, "base64": ""}, first=not results
+            ) + encoded_size
+            if envelope_bytes + items_bytes + estimate <= budget_bytes:
+                _read_image_base64(item)
+            else:
+                item["error"] = "image_too_large"
+        item_bytes = _wire_item_bytes(item, first=not results)
+        if envelope_bytes + items_bytes + item_bytes > budget_bytes:
+            raise PickerBudgetExceededError("picker metadata exceeds transfer budget")
+        items_bytes += item_bytes
+        results.append(item)
     return results
 
 
-def _select_files_windows_tk(*, initial_dir: str, allow_multiple: bool) -> list[str] | None:
-    def _ask(root: Any, filedialog: Any) -> Any:
-        kwargs = {"parent": root, "initialdir": initial_dir, "title": _DIALOG_TITLE, "filetypes": _tk_filetypes()}
-        if allow_multiple:
-            return filedialog.askopenfilenames(**kwargs)
-        return filedialog.askopenfilename(**kwargs)
-
-    selected = run_tk_dialog(picker_label="file picker", ask_fn=_ask)
+def _select_files_windows_tk(
+    *,
+    initial_dir: str,
+    allow_multiple: bool,
+    deadline: DialogDeadline | None = None,
+    command_resolver: CommandResolver | None = None,
+    picker_label: str = "file picker",
+) -> list[str] | None:
+    selected = run_tk_picker_subprocess(
+        mode="attachments",
+        initial_dir=initial_dir,
+        title=_DIALOG_TITLE,
+        picker_label=picker_label,
+        allow_multiple=allow_multiple,
+        filetypes=_tk_filetypes(),
+        deadline=deadline,
+        command_resolver=command_resolver,
+    )
     if not selected:
         return None
     paths = _normalize_selected_paths(selected)
     return paths or None
 
 
-def _select_files_macos(*, initial_dir: str, allow_multiple: bool) -> list[str] | None:
+def _select_files_macos(
+    *, initial_dir: str, allow_multiple: bool, deadline: DialogDeadline | None = None,
+) -> list[str] | None:
     multi = " with multiple selections allowed" if allow_multiple else ""
     # Handle both single alias and list return values from `choose file`.
     body = (
@@ -360,17 +417,19 @@ def _select_files_macos(*, initial_dir: str, allow_multiple: bool) -> list[str] 
         "return posixList as text"
     )
     script_with_default = (
-        f'set defaultFolder to POSIX file "{initial_dir}"\n'
-        f'set chosen to choose file with prompt "{_DIALOG_TITLE}" '
+        f'set defaultFolder to POSIX file "{applescript_literal(initial_dir)}"\n'
+        f'set chosen to choose file with prompt "{applescript_literal(_DIALOG_TITLE)}" '
         f"default location defaultFolder{multi}\n"
         f"{body}"
     )
     script_plain = (
-        f'set chosen to choose file with prompt "{_DIALOG_TITLE}"{multi}\n'
+        f'set chosen to choose file with prompt "{applescript_literal(_DIALOG_TITLE)}"{multi}\n'
         f"{body}"
     )
 
-    stdout = run_osascript_dialog((script_with_default, script_plain), picker_label="file picker")
+    stdout = run_osascript_dialog(
+        (script_with_default, script_plain), picker_label="file picker", deadline=deadline,
+    )
     return _selected_paths_from_stdout(stdout)
 
 
@@ -398,27 +457,31 @@ def _linux_files_command(
     return command
 
 
-def _try_zenity_files(*, initial_dir: str, allow_multiple: bool) -> list[str] | None:
+def _try_zenity_files(
+    *, initial_dir: str, allow_multiple: bool, deadline: DialogDeadline | None = None,
+) -> list[str] | None:
     command = _linux_files_command(
         "zenity",
         "--file-selection",
         initial_dir=initial_dir,
         multiple_args=("--multiple", "--separator=\n") if allow_multiple else (),
     )
-    completed = run_dialog_capture(command)
+    completed = run_dialog_capture(command, deadline=deadline)
     return _selected_paths_from_stdout(
         decode_dialog_stdout(completed, failure_label="zenity failed")
     )
 
 
-def _try_kdialog_files(*, initial_dir: str, allow_multiple: bool) -> list[str] | None:
+def _try_kdialog_files(
+    *, initial_dir: str, allow_multiple: bool, deadline: DialogDeadline | None = None,
+) -> list[str] | None:
     command = ["kdialog", "--getopenfilename", initial_dir, "--title", _DIALOG_TITLE]
     if allow_multiple:
         command.append("--multiple")
     # Filter string: '*.txt *.md|Allowed files'
     patterns = " ".join(f"*{ext}" for ext in ATTACHMENT_DIALOG_EXTENSIONS)
     command.append(f"{patterns}|Allowed files")
-    completed = run_dialog_capture(command)
+    completed = run_dialog_capture(command, deadline=deadline)
     stdout = decode_dialog_stdout(completed, failure_label="kdialog failed")
     if stdout is None:
         return None
@@ -432,14 +495,16 @@ def _try_kdialog_files(*, initial_dir: str, allow_multiple: bool) -> list[str] |
     return paths or None
 
 
-def _try_yad_files(*, initial_dir: str, allow_multiple: bool) -> list[str] | None:
+def _try_yad_files(
+    *, initial_dir: str, allow_multiple: bool, deadline: DialogDeadline | None = None,
+) -> list[str] | None:
     command = _linux_files_command(
         "yad",
         "--file",
         initial_dir=initial_dir,
         multiple_args=("--multiple",) if allow_multiple else (),
     )
-    completed = run_dialog_capture(command)
+    completed = run_dialog_capture(command, deadline=deadline)
     stdout = decode_dialog_stdout(completed, failure_label="yad failed")
     if stdout is None:
         return None
@@ -451,97 +516,46 @@ def _try_yad_files(*, initial_dir: str, allow_multiple: bool) -> list[str] | Non
     return paths or None
 
 
-def _try_tkinter_subprocess_files(*, initial_dir: str, allow_multiple: bool) -> list[str] | None:
-    # Frozen builds (PyInstaller etc.): sys.executable is the app binary, not CPython.
-    if getattr(sys, "frozen", False):
-        if sys.platform == "win32":
-            return _select_files_windows_tk(
-                initial_dir=initial_dir,
-                allow_multiple=allow_multiple,
-            )
-        raise RuntimeError(
-            "file picker subprocess unavailable in frozen build "
-            f"(sys.executable={sys.executable!r})"
-        )
-
-    env = os.environ.copy()
-    # The child writes the selected path(s) to stdout; pin its stream encoding
-    # so the parent can decode it deterministically (see the run() call below).
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["JIUWEN_FILE_PICKER_INITIAL"] = initial_dir
-    env["JIUWEN_FILE_PICKER_TITLE"] = _DIALOG_TITLE
-    env["JIUWEN_FILE_PICKER_MULTIPLE"] = "1" if allow_multiple else "0"
-    env["JIUWEN_FILE_PICKER_PATTERNS"] = " ".join(f"*{ext}" for ext in ATTACHMENT_DIALOG_EXTENSIONS)
-    script = r"""
-import os, sys
-try:
-    import tkinter as tk
-    from tkinter import filedialog
-except Exception as exc:
-    sys.stderr.write(f"tkinter unavailable: {exc}\n")
-    sys.exit(2)
-
-initial = os.environ.get("JIUWEN_FILE_PICKER_INITIAL") or str(os.path.expanduser("~"))
-title = os.environ.get("JIUWEN_FILE_PICKER_TITLE") or "Select File"
-multiple = os.environ.get("JIUWEN_FILE_PICKER_MULTIPLE") == "1"
-patterns = os.environ.get("JIUWEN_FILE_PICKER_PATTERNS") or "*.*"
-filetypes = [("Allowed files", patterns)]
-try:
-    root = tk.Tk()
-except Exception as exc:
-    sys.stderr.write(f"tkinter display unavailable: {exc}\n")
-    sys.exit(2)
-root.withdraw()
-try:
-    try:
-        root.attributes("-topmost", True)
-    except Exception:
-        pass
-    try:
-        root.lift()
-        root.focus_force()
-    except Exception:
-        pass
-    kwargs = dict(parent=root, initialdir=initial, title=title, filetypes=filetypes)
-    selected = filedialog.askopenfilenames(**kwargs) if multiple else filedialog.askopenfilename(**kwargs)
-finally:
-    try:
-        root.destroy()
-    except Exception:
-        pass
-
-if not selected:
-    sys.exit(1)
-if isinstance(selected, str):
-    sys.stdout.write(selected)
-else:
-    sys.stdout.write("\n".join(selected))
-sys.exit(0)
-"""
-    completed = run_dialog_capture(
-        [sys.executable, "-c", script],
-        # PYTHONIOENCODING above makes the child encode its stdout as UTF-8.
-        env=env,
+def _try_tkinter_subprocess_files(
+    *,
+    initial_dir: str,
+    allow_multiple: bool,
+    deadline: DialogDeadline | None = None,
+    command_resolver: CommandResolver | None = None,
+) -> list[str] | None:
+    return _select_files_windows_tk(
+        initial_dir=initial_dir,
+        allow_multiple=allow_multiple,
+        deadline=deadline,
+        command_resolver=command_resolver,
+        picker_label="tkinter subprocess",
     )
-    stdout = decode_dialog_stdout(completed, failure_label="tkinter subprocess failed")
-    return _selected_paths_from_stdout(stdout)
 
 
-def _select_files_linux(*, initial_dir: str, allow_multiple: bool) -> list[str] | None:
+def _select_files_linux(
+    *,
+    initial_dir: str,
+    allow_multiple: bool,
+    deadline: DialogDeadline | None = None,
+    command_resolver: CommandResolver | None = None,
+) -> list[str] | None:
     return run_linux_dialog_backends(
         candidates=(
-            ("zenity", "zenity", lambda: _try_zenity_files(initial_dir=initial_dir, allow_multiple=allow_multiple)),
+            ("zenity", "zenity", lambda: _try_zenity_files(initial_dir=initial_dir, allow_multiple=allow_multiple, deadline=deadline)),
             (
                 "kdialog",
                 "kdialog",
-                lambda: _try_kdialog_files(initial_dir=initial_dir, allow_multiple=allow_multiple),
+                lambda: _try_kdialog_files(initial_dir=initial_dir, allow_multiple=allow_multiple, deadline=deadline),
             ),
-            ("yad", "yad", lambda: _try_yad_files(initial_dir=initial_dir, allow_multiple=allow_multiple)),
+            ("yad", "yad", lambda: _try_yad_files(initial_dir=initial_dir, allow_multiple=allow_multiple, deadline=deadline)),
             (
                 "tkinter",
                 None,
                 lambda: _try_tkinter_subprocess_files(
-                    initial_dir=initial_dir, allow_multiple=allow_multiple
+                    initial_dir=initial_dir,
+                    allow_multiple=allow_multiple,
+                    deadline=deadline,
+                    command_resolver=command_resolver,
                 ),
             ),
         ),
@@ -550,6 +564,7 @@ def _select_files_linux(*, initial_dir: str, allow_multiple: bool) -> list[str] 
         log=logger,
         log_prefix="[file_picker] linux backend failed",
         which_fn=shutil.which,
+        deadline=deadline,
     )
 
 
@@ -557,25 +572,35 @@ def select_files_native(
     *,
     allow_multiple: bool = True,
     initial_dir: str | None = None,
+    timeout_seconds: float = NATIVE_PICKER_BUDGET_SECONDS,
+    command_resolver: CommandResolver | None = None,
+    state_path: str | Path | None = None,
 ) -> list[str] | None:
     """打开本机系统文件对话框，返回选中文件的绝对路径列表。
 
     用户取消时返回 ``None``。
     """
-    start_dir = _resolve_initial_dir(initial_dir)
+    start_dir = resolve_file_picker_initial_dir(initial_dir, state_path=state_path)
+    deadline = DialogDeadline(timeout_seconds)
 
     if sys.platform == "win32":
-        # 与 directory_picker 一致：Windows 上在 asyncio.to_thread 里用进程内 Tk。
-        # 旧实现用 subprocess([sys.executable, "-c", ...])，在 jiuwenswarm.exe
-        # 冻结包下会失败（executable 不是 Python），表现为浏览器「添加文件」无弹窗。
         return _select_files_windows_tk(
             initial_dir=start_dir,
             allow_multiple=allow_multiple,
+            deadline=deadline,
+            command_resolver=command_resolver,
         )
     if sys.platform == "darwin":
-        return _select_files_macos(initial_dir=start_dir, allow_multiple=allow_multiple)
+        return _select_files_macos(
+            initial_dir=start_dir, allow_multiple=allow_multiple, deadline=deadline,
+        )
     if sys.platform.startswith("linux"):
-        return _select_files_linux(initial_dir=start_dir, allow_multiple=allow_multiple)
+        return _select_files_linux(
+            initial_dir=start_dir,
+            allow_multiple=allow_multiple,
+            deadline=deadline,
+            command_resolver=command_resolver,
+        )
 
     raise RuntimeError(
         f"file picker unavailable on platform {sys.platform!r}; "
@@ -587,11 +612,33 @@ def select_and_describe_files(
     *,
     allow_multiple: bool = True,
     initial_dir: str | None = None,
+    timeout_seconds: float = NATIVE_PICKER_BUDGET_SECONDS,
+    command_resolver: CommandResolver | None = None,
+    state_path: str | Path | None = None,
+    budget_bytes: int | None = None,
+    cancelled: threading.Event | None = None,
 ) -> list[dict[str, Any]] | None:
     """弹窗选文件并返回前端可用的元数据列表；取消返回 ``None``。"""
-    selected = select_files_native(allow_multiple=allow_multiple, initial_dir=initial_dir)
-    if selected is None:
+    def is_cancelled() -> bool:
+        return cancelled is not None and cancelled.is_set()
+
+    if is_cancelled():
         return None
+    selected = select_files_native(
+        allow_multiple=allow_multiple,
+        initial_dir=initial_dir,
+        timeout_seconds=timeout_seconds,
+        command_resolver=command_resolver,
+        state_path=state_path,
+    )
+    if selected is None or is_cancelled():
+        return None
+    if not allow_multiple and len(selected) > 1:
+        raise PickerUnexpectedSelectionError("native picker returned multiple paths")
     if selected:
-        remember_file_picker_dir(selected[0])
-    return describe_local_files(selected)
+        if is_cancelled():
+            return None
+        remember_file_picker_dir(selected[0], state_path=state_path)
+    if is_cancelled():
+        return None
+    return describe_local_files(selected, budget_bytes=budget_bytes)
