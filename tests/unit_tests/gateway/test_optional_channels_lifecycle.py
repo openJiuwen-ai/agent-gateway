@@ -138,6 +138,64 @@ async def test_optional_import_keeps_loop_responsive_and_joins_on_cancel(monkeyp
         await task
 
 
+@pytest.mark.parametrize('late_error', [False, True])
+async def test_optional_import_repeated_cancel_waits_before_feishu_cleanup(monkeypatch, late_error):
+    import threading
+    from agent_gateway.application import optional_channels
+
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    events = []
+    loop_error = Mock(wraps=loop.call_exception_handler)
+    monkeypatch.setattr(loop, 'call_exception_handler', loop_error)
+
+    def load(name):
+        events.append('import')
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        events.append('finished')
+        if late_error:
+            raise ImportError('late failure')
+        return object()
+
+    monkeypatch.setattr(optional_channels, 'import_module', load)
+    owner, manager = _owner()
+    owner._im_inbound = SimpleNamespace(unregister_adapter=lambda family: events.append(family))
+    owner._im_outbound = SimpleNamespace(unregister_adapter=Mock())
+    app = {'enabled': True, 'app_id': 'app', 'app_secret': 'test-secret'}
+    save = asyncio.create_task(manager.set_conf('feishu', {'apps': [app]}))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        save.cancel('first')
+        await asyncio.sleep(0)
+        save.cancel('second')
+        done, _ = await asyncio.wait({save}, timeout=0.05)
+        assert not done
+        assert events == ['import']
+        release.set()
+        with pytest.raises(asyncio.CancelledError, match='first'):
+            await save
+        assert events == ['import', 'finished', 'feishu']
+        loop_error.assert_not_called()
+        saved, = manager.get_conf('feishu')['apps']
+        assert app.items() <= saved.items()
+        assert not manager.get_channels_by_id('feishu')
+    finally:
+        release.set()
+        await asyncio.gather(save, return_exceptions=True)
+        await _close(owner)
+
+
+async def test_optional_import_propagates_uncancelled_failure(monkeypatch):
+    from agent_gateway.application import optional_channels
+
+    error = ImportError('missing dependency')
+    monkeypatch.setattr(optional_channels, 'import_module', Mock(side_effect=error))
+    with pytest.raises(ImportError) as caught:
+        await optional_channels._prepare_channel_module('missing-fixture')
+    assert caught.value is error
+
+
 def test_import_keeps_optional_sdks_and_entrypoint_unloaded(tmp_path):
     env = os.environ.copy()
     for key in ('JIUWENSWARM_HOME', 'JIUWENSWARM_DATA_DIR', 'AGENTOS_GATEWAY_LOG_DIR'):
