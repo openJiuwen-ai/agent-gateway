@@ -636,6 +636,7 @@ generated: true
 | [F_20261230_1227_runtime-push-drain](F_20261230_1227_runtime-push-drain.md) | F | Runtime 订阅准备和流式续租按操作收尾 | mingo007 | [D-20261230-1219-runtime-push-drain](../designs/active/D-20261230-1219-runtime-push-drain/design.md) |
 | [F_20261230_1300_managed-ws-retry-guard](F_20261230_1300_managed-ws-retry-guard.md) | F | 托管连接池在冷启动重试前复查建连尝试 | mingo007 | [D-20261230-1257-managed-ws-retry-guard](../designs/active/D-20261230-1257-managed-ws-retry-guard/design.md) |
 | [F_20261230_1312_websocket-handshake-retirement](F_20261230_1312_websocket-handshake-retirement.md) | F | 南向 WebSocket 按连接代次管理在途握手和失败清理 | mingo007 | [D-20261230-1308-websocket-handshake-retirement](../designs/active/D-20261230-1308-websocket-handshake-retirement/design.md) |
+| [F_20261230_1333_websocket-failure-owner](F_20261230_1333_websocket-failure-owner.md) | F | 南向 WebSocket 按连接代次处理收发故障 | mingo007 | [D-20261230-1323-websocket-failure-owner](../designs/active/D-20261230-1323-websocket-failure-owner/design.md) |
 
 <a id="module-southbound-orchestration"></a>
 

@@ -206,7 +206,7 @@ class WebSocketConnection:
         """注册南向断连通知回调（参数为触发 ``_stop_receiver_after_fatal_error`` 的异常）。
 
         receiver 捕获 ConnectionClosed / PayloadTooBig，或发送路径捕获
-        ConnectionClosed / OSError 后触发；正常 ``disconnect()``（取消
+        ConnectionClosed / OSError 后每代只触发一次；正常 ``disconnect()``（取消
         receiver 任务）不触发。回调由连接持有，异常被吞掉记日志，不影响
         receiver / 发送路径；``disconnect()`` 返回前会等待已派发的回调完成。
         """
@@ -406,16 +406,15 @@ class WebSocketConnection:
                 raise RequestNotSentError("AgentServer WebSocket retired during handshake")
             self._running = True
             with (bind_request_trace(None) if current_request_trace() is not None else nullcontext()):
-                self._receiver_task = asyncio.create_task(self._message_receiver_loop())
+                self._receiver_task = asyncio.create_task(self._message_receiver_loop(self._connection_generation))
             self._reconnect_enabled = True
             logger.info("[WebSocketConnection] 消息接收任务已启动")
 
-    async def _message_receiver_loop(self) -> None:
+    async def _message_receiver_loop(self, generation: int) -> None:
         """后台任务：从 WebSocket 接收消息并根据 request_id 分发到对应队列."""
         try:
-            while self._running and self._ws is not None:
+            while self._running and self._ws is not None and generation == self._connection_generation:
                 try:
-                    generation = self._connection_generation
                     raw = await self._ws.recv()
                     if generation != self._connection_generation:
                         break
@@ -451,6 +450,8 @@ class WebSocketConnection:
 
                     # 使用锁保护队列访问，避免竞态条件
                     async with self._queue_lock:
+                        if generation != self._connection_generation:
+                            break
                         # 已取消请求的迟到帧：静默丢弃。
                         # 不放宽为"rid 已有新 queue 就放行"——弃单（超时/取消）后旧请求
                         # 的迟到响应可能晚于新请求注册到达，放行会串进新请求的 queue，
@@ -486,25 +487,15 @@ class WebSocketConnection:
                             )
                 except asyncio.CancelledError:
                     break
-                except PayloadTooBig as e:
-                    logger.error(
-                        "[WebSocketConnection] AgentServer 消息超过 WebSocket 限制: %s",
-                        format_ws_diagnostics(
-                            self._diagnostic_state(),
-                            describe_ws_exception(e),
-                        ),
-                    )
-                    await self._stop_receiver_after_fatal_error(e)
-                    break
-                except ConnectionClosed as e:
-                    logger.info(
-                        "[WebSocketConnection] AgentServer WebSocket 已关闭: %s",
-                        format_ws_diagnostics(
-                            self._diagnostic_state(),
-                            describe_ws_exception(e),
-                        ),
-                    )
-                    await self._stop_receiver_after_fatal_error(e)
+                except (PayloadTooBig, ConnectionClosed) as e:
+                    if generation != self._connection_generation:
+                        break
+                    detail = format_ws_diagnostics(self._diagnostic_state(), describe_ws_exception(e))
+                    if isinstance(e, PayloadTooBig):
+                        logger.error("[WebSocketConnection] AgentServer 消息超过 WebSocket 限制: %s", detail)
+                    else:
+                        logger.info("[WebSocketConnection] AgentServer WebSocket 已关闭: %s", detail)
+                    await self._stop_receiver_after_fatal_error(e, generation)
                     break
                 except Exception as e:
                     logger.exception(
@@ -559,19 +550,22 @@ class WebSocketConnection:
         self._server_push_tasks.add(task)
         task.add_done_callback(self._server_push_tasks.discard)
 
-    async def _stop_receiver_after_fatal_error(self, exc: BaseException) -> None:
-        detail = format_ws_diagnostics(
-            self._diagnostic_state(),
-            describe_ws_exception(exc),
-        )
-        self._running = False
-        self._connection_generation += 1
-        self._server_ready = False
-        self._agent_ready = False
-        self._readiness_state = None
-        self._ws = None
-        failure = _ReceiverFailure(exc)
+    async def _stop_receiver_after_fatal_error(self, exc: BaseException, generation: int) -> None:
         async with self._queue_lock:
+            # Both sides can observe the same loss, even after a new socket is ready.
+            if generation != self._connection_generation:
+                return
+            detail = format_ws_diagnostics(
+                self._diagnostic_state(),
+                describe_ws_exception(exc),
+            )
+            self._running = False
+            self._connection_generation += 1
+            self._server_ready = False
+            self._agent_ready = False
+            self._readiness_state = None
+            self._ws = None
+            failure = _ReceiverFailure(exc)
             for queue in self._message_queues.values():
                 queue.put_nowait(failure)
         logger.info("[WebSocketConnection] 接收任务已停止并通知等待队列: %s", detail)
@@ -731,13 +725,14 @@ class WebSocketConnection:
 
     async def _send_wire_payload(self, payload: dict[str, Any]) -> None:
         ws = self._ws
+        generation = self._connection_generation
         if ws is None:
             raise RuntimeError("未连接 AgentServer，请先调用 connect(uri)")
         try:
             await ws.send(json.dumps(payload, ensure_ascii=False))
         except (ConnectionClosed, OSError) as exc:
             logger.warning(
-                "[WebSocketConnection] AgentServer WebSocket 发送失败，连接将重置: %s",
+                "[WebSocketConnection] AgentServer WebSocket 发送失败: %s",
                 format_ws_diagnostics(
                     self._diagnostic_state(ws),
                     describe_ws_exception(exc),
@@ -746,7 +741,7 @@ class WebSocketConnection:
                     method=payload.get("method"),
                 ),
             )
-            await self._stop_receiver_after_fatal_error(exc)
+            await self._stop_receiver_after_fatal_error(exc, generation)
             raise RuntimeError("AgentServer WebSocket connection closed") from exc
 
     async def send_request(

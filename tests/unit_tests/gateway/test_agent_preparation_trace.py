@@ -636,7 +636,8 @@ async def test_ws_handshake_scope_is_not_inherited_by_receiver(monkeypatch):
     async def connect(uri, **kwargs):
         captured['headers'] = dict(kwargs['extra_headers'])
         return WS()
-    async def receiver(self):
+    async def receiver(self, generation):
+        assert generation == self._connection_generation
         captured['receiver'] = telemetry.current_request_trace()
         receiver_ran.set()
     monkeypatch.setattr('websockets.legacy.client.connect', connect)
@@ -709,7 +710,7 @@ async def test_ws_reconnect_does_not_reuse_router_sdk_headers(monkeypatch):
     async def connect(uri, **kwargs):
         calls.append(dict(kwargs.get('extra_headers', [])))
         return WS()
-    async def receiver(self):
+    async def receiver(self, generation):
         return None
     monkeypatch.setattr('websockets.legacy.client.connect', connect)
     monkeypatch.setattr(WebSocketConnection, '_message_receiver_loop', receiver)

@@ -52,6 +52,7 @@ class Socket:
         }))
         self.ack_gate = ack_gate
         self.reading_ack = asyncio.Event()
+        self.reading_data = asyncio.Event()
         self.sent = []
         self.closed = False
 
@@ -60,6 +61,8 @@ class Socket:
             self.reading_ack.set()
             if self.ack_gate is not None:
                 await self.ack_gate.wait()
+        else:
+            self.reading_data.set()
         frame = await self.frames.get()
         if isinstance(frame, Exception):
             raise frame
@@ -202,6 +205,85 @@ async def test_inflight_request_is_not_replayed_after_disconnect(transport):
         await client.disconnect()
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_late_send_failure_does_not_reset_replacement(transport, explicit):
+    client = WebSocketConnection()
+    notifications = asyncio.Queue()
+    client.set_disconnect_handler(notifications.put)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed_failure(raw):
+        started.set()
+        await release.wait()
+        raise OSError("old send failed")
+
+    await client.connect("ws://agent")
+    old = transport.sockets[0]
+    old.send = delayed_failure
+    request = asyncio.create_task(invoke(client, "proxy", "old", timeout=None))
+    try:
+        async with asyncio.timeout(2):
+            await started.wait()
+            if explicit:
+                await client.disconnect()
+            else:
+                await drop(client, old)
+                assert isinstance(await notifications.get(), ConnectionClosedError)
+            await client.connect("ws://agent")
+            release.set()
+            ok, payload = await request
+            assert not ok and payload["code"] == "SERVICE_UNAVAILABLE"
+            assert client.socket_connected and client.server_ready
+            assert (await invoke(client, "proxy", "new"))[0]
+            assert len(transport.calls) == 2
+            assert [item["request_id"] for item in transport.sockets[-1].sent] == ["new"]
+    finally:
+        release.set()
+        await asyncio.gather(request, return_exceptions=True)
+        await asyncio.wait_for(asyncio.create_task(client.disconnect()), 1)
+    assert notifications.empty()
+
+
+async def test_late_receive_failure_does_not_fail_reconnected_request(transport):
+    client = WebSocketConnection()
+    notifications = asyncio.Queue()
+    client.set_disconnect_handler(notifications.put)
+    await client.connect("ws://agent")
+    old = transport.sockets[0]
+    receiver = client._receiver_task
+    error = OSError("old send failed")
+
+    async def fail_send(raw):
+        raise error
+
+    async def send_with_late_close(raw):
+        old.frames.put_nowait(ConnectionClosedError(None, None))
+        await receiver
+        await send(raw)
+
+    try:
+        async with asyncio.timeout(2):
+            await old.reading_data.wait()
+            old.send = fail_send
+            ok, payload = await invoke(client, "proxy", "old")
+            assert not ok and payload["code"] == "SERVICE_UNAVAILABLE"
+            assert await notifications.get() is error
+            assert (await invoke(client, "proxy", "reconnect"))[0]
+            replacement = transport.sockets[-1]
+            send = replacement.send
+            replacement.send = send_with_late_close
+            assert (await invoke(client, "proxy", "new"))[0]
+            assert [item["request_id"] for item in replacement.sent] == ["reconnect", "new"]
+            assert len(transport.calls) == 2
+            await drop(client, replacement)
+            assert isinstance(await notifications.get(), ConnectionClosedError)
+    finally:
+        receiver.cancel()
+        await asyncio.gather(receiver, return_exceptions=True)
+        await asyncio.wait_for(asyncio.create_task(client.disconnect()), 1)
+    assert notifications.empty()
+
+
 @pytest.mark.parametrize("entry", ["proxy", "fetch"])
 async def test_proxy_retries_on_next_request_after_connection_refused(transport, entry):
     client = WebSocketConnection()
@@ -280,6 +362,7 @@ async def test_transport_loss_during_reconnect_keeps_next_request_recoverable(tr
     if stage == "ack":
         transport.ack_gate = release
     monkeypatch.setattr("websockets.legacy.client.connect", dial)
+    generation = client._connection_generation
     request = asyncio.create_task(invoke(client, "proxy", "retired"))
     try:
         async with asyncio.timeout(3):
@@ -289,7 +372,7 @@ async def test_transport_loss_during_reconnect_keeps_next_request_recoverable(tr
                 while len(transport.sockets) < 2:
                     await asyncio.sleep(0)
                 await transport.sockets[1].reading_ack.wait()
-            await client._stop_receiver_after_fatal_error(ConnectionClosedError(None, None))
+            await client._stop_receiver_after_fatal_error(ConnectionClosedError(None, None), generation)
             release.set()
             assert not (await request)[0]
             assert transport.sockets[1].closed and not transport.sockets[1].sent
