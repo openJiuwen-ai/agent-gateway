@@ -28,6 +28,10 @@ _EXPORTS = {
         _APPLICATION_PLUGIN_MODULE,
         "ManifestApplicationPlugin",
     ),
+    "PluginRpcError": (
+        _APPLICATION_PLUGIN_MODULE,
+        "PluginRpcError",
+    ),
     "WebSocketRouteContribution": (
         _APPLICATION_PLUGIN_MODULE,
         "WebSocketRouteContribution",
