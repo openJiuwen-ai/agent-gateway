@@ -2340,14 +2340,18 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 ← {"type": "res", "id": "req_x", "ok": true, "payload": {"files": [{"path": "/Users/me/project/a.py", "kind": "document"}], "cancelled": false}}
 ```
 
-| `path.select_file` **纯本地** | `initial_dir`/`initial_path`/`title`（均可选 string） | **纯本地**原生选择器（无 E2A 分支）；不可用 `UNSUPPORTED`；`{path, cancelled}` |
+| `path.select_file` **纯本地** | `initial_dir`、`initial_path`、`title`（可选 string），`extensions`（可选 string[]） | 在 Gateway 本机选择一个文件，返回 `{path, cancelled}`，不经过 E2A |
 
+- 如果 `initial_path` 是已有目录，直接打开该目录。如果它指向文件或尚不存在的路径，打开已存在的父目录。无法确定起始目录时，依次使用有效的 `initial_dir` 和当前用户的主目录。
+- 省略 `extensions`、传 `null` 或 `[]` 时，Windows 仍提供“可执行文件（`*.exe`）”和“所有文件”两项，macOS 和 Linux 不限制文件类型。未指定标题时默认显示 `Select executable file`。
+- 非空的 `extensions` 只对本次选择生效。每项去除首尾空白和至多一个前导点后，必须完整匹配 `[a-zA-Z0-9][a-zA-Z0-9_+-]*`。Gateway 将扩展名转为小写并去重，选定文件后再核对最后一个扩展名，忽略大小写。
+- 参数无效或所选文件的扩展名不匹配时返回 `BAD_REQUEST`。本机选择器不可用时返回 `UNSUPPORTED`。用户取消时仍返回 `ok: true` 和 `{"path": null, "cancelled": true}`。
 
-**请求/返回帧**：
+**请求/返回帧**
 
 ```jsonc
-→ {"type": "req", "id": "req_x", "method": "path.select_file", "params": {"initial_dir": "/Users/me/project"}}
-← {"type": "res", "id": "req_x", "ok": true, "payload": {"path": "/Users/me/project/main.py", "cancelled": false}}
+→ {"type": "req", "id": "req_x", "method": "path.select_file", "params": {"initial_path": "/Users/me/project", "title": "选择数据文件", "extensions": [".xlsx", "CSV"]}}
+← {"type": "res", "id": "req_x", "ok": true, "payload": {"path": "/Users/me/project/summary.csv", "cancelled": false}}
 ```
 
 
@@ -5730,7 +5734,7 @@ ws.addEventListener('open', async () => {
 ← {"type": "res", "id": "req_x", "ok": true, "payload": {"path": "/Users/me/project/src", "cancelled": false}}
 ```
 
-| `path.select_file` | 纯本地 | legacy 本地 / AgentOS 走 E2A 分流 |
+| `path.select_file` | 纯本地 | legacy 和 AgentOS 均在 Gateway 本机选择单个文件，可用 `extensions` 筛选文件类型 |
 
 
 **请求/返回帧**：
