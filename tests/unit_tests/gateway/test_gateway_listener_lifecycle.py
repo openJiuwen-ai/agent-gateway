@@ -86,8 +86,11 @@ async def test_listener_preserves_complete_trajectory_archive_over_http() -> Non
         await asyncio.wait_for(listener.stop(), 5)
 
 
+@pytest.mark.usefixtures("native_web_transport")
 async def test_web_start_waits_until_stop_and_preserves_connection_cleanup() -> None:
     channel = WebChannel(WebChannelConfig(enabled=True, host="127.0.0.1", port=0), RobotMessageRouter())
+    connected = asyncio.Event()
+    channel.on_connect(lambda _ws: connected.set())
     task = asyncio.create_task(channel.start())
     try:
         await asyncio.wait_for(channel.wait_ready(), 5)
@@ -95,7 +98,12 @@ async def test_web_start_waits_until_stop_and_preserves_connection_cleanup() -> 
         listener = channel._listener
         host, port = listener.bound_addresses[0]
         async with connect(f"ws://{host}:{port}/ws") as ws:
-            await asyncio.wait_for(ws.ping(), 5)
+            async with asyncio.timeout(5):
+                await connected.wait()
+                pong = await ws.ping()
+                await pong
+            assert len(channel.clients) == 1
+            assert channel._clients_by_key
             await asyncio.wait_for(channel.stop(), 5)
             await ws.wait_closed()
             assert ws.close_code == 1001
@@ -113,6 +121,7 @@ async def test_web_start_waits_until_stop_and_preserves_connection_cleanup() -> 
         await asyncio.gather(task, return_exceptions=True)
 
 
+@pytest.mark.usefixtures("native_web_transport")
 async def test_web_channel_can_start_again_with_new_listener() -> None:
     channel = WebChannel(WebChannelConfig(enabled=True, host="127.0.0.1", port=0), RobotMessageRouter())
     previous = None
@@ -174,6 +183,7 @@ async def test_web_stop_waits_for_lifecycle_watchers(monkeypatch) -> None:
     assert all(event.is_set() for event in cancelled.values())
 
 
+@pytest.mark.usefixtures("native_web_transport")
 async def test_cancelled_web_start_cleans_listener_and_port() -> None:
     channel = WebChannel(WebChannelConfig(enabled=True, host="127.0.0.1", port=0), RobotMessageRouter())
     task = asyncio.create_task(channel.start())
@@ -192,6 +202,7 @@ async def test_cancelled_web_start_cleans_listener_and_port() -> None:
         await asyncio.gather(task, return_exceptions=True)
 
 
+@pytest.mark.usefixtures("native_web_transport")
 async def test_web_app_construction_failure_wakes_ready_waiter() -> None:
     channel = WebChannel(WebChannelConfig(enabled=True, host="127.0.0.1", port=0), RobotMessageRouter())
     with patch("agent_gateway.channel_manager.web.web_channel_app.build_web_channel_app", side_effect=ValueError("app build probe")):

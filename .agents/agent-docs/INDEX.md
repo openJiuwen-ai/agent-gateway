@@ -316,7 +316,7 @@ generated: true
 | [F_20261228_2028_web-cron-request-checks](features/F_20261228_2028_web-cron-request-checks.md) | F | 统一 Web 定时任务的控制器和任务 ID 检查 | mingo007 | 无独立 D：Web 注册函数内部的单模块重构，沿用现有请求和响应契约。 |
 | [F_20261228_2225_git-watch-snapshot-sources](features/F_20261228_2225_git-watch-snapshot-sources.md) | F | Git 轮询按项目和会话组装差异快照 | mingo007 | 无独立 D：恢复项目级 current 与会话级 last_turn 的既有分工，不改变 E2A 请求或 Web 事件格式。 |
 | [F_20261228_2236_git-watch-project-wakeup](features/F_20261228_2236_git-watch-project-wakeup.md) | F | Git 差异轮询按项目持有唤醒事件 | mingo007 | 无独立 D：注册表内部对齐唤醒与轮询的生命周期，保留项目共享、周期、去抖和协议约定。 |
-| [F_20261228_2243_web-test-runtime-isolation](features/F_20261228_2243_web-test-runtime-isolation.md) | F | Web 原生传输与请求分发单测隔离进程级扩展装配 | mingo007 | 无独立 D：仅限定原生传输单测的运行环境，不改变生产路径或扩展契约。 |
+| [F_20261228_2243_web-test-runtime-isolation](features/F_20261228_2243_web-test-runtime-isolation.md) | F | Web 原生传输与请求分发单测隔离进程级扩展装配 | mingo007 | 无独立 D：仅限定原生传输测试的运行环境，不改变生产路径或扩展契约。 |
 | [F_20261228_2302_git-watch-snapshot-order](features/F_20261228_2302_git-watch-snapshot-order.md) | F | Git 订阅按首响完成顺序接收轮询结果 | mingo007 | 无独立 D：在注册表内维护既有先响应后推送的顺序，不改变 Web 事件、指纹格式或 E2A 契约。 |
 | [F_20261228_2321_web-config-finite-numbers](features/F_20261228_2321_web-config-finite-numbers.md) | F | Web 探活与微信配置共用有限数解析 | mingo007 | 无独立 D：Web 模块内落实既有数值输入和 BAD_REQUEST 约定，不改各字段范围和配置格式。 |
 | [F_20261229_2309_web-cron-live-response](features/F_20261229_2309_web-cron-live-response.md) | F | Web Cron 通知与会话直播共用响应级订阅 | mingo007 | [D-20261229-2304-web-cron-live-response](designs/active/D-20261229-2304-web-cron-live-response/design.md) |

@@ -19,6 +19,20 @@ def workspace_node_ips() -> dict[str, str]:
     return {"node_a": str(loopback), "node_b": str(loopback + 1)}
 
 
+@pytest.fixture
+def native_web_transport(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
+    """Exercise native Web behavior without starting or borrowing a process-wide host."""
+    from agent_gateway.extensions_v2 import assembly
+    from agent_gateway.extensions_v2.config import GatewayExtensionConfig
+
+    monkeypatch.setattr(assembly, "_ASSEMBLY", None)
+    monkeypatch.setattr(assembly, "_LOCAL_CLI", None)
+    monkeypatch.setattr(assembly, "load_gateway_config", lambda config=None: GatewayExtensionConfig(enabled=False))
+    yield
+    assert assembly.get_gateway_assembly() is None
+    assert assembly._LOCAL_CLI is None
+
+
 @pytest.fixture(autouse=True)
 def _isolate_agent_gateway_logger(
     request: pytest.FixtureRequest,
