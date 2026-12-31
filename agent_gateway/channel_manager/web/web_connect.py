@@ -84,11 +84,13 @@ from agent_gateway.routing.outbound_resolution import (
     TargetLevel,
     log_outbound_resolution,
 )
+from agent_gateway.config.websocket import websocket_limits
 from agent_gateway.routing.session_sharing import RoutingTarget
 from agent_gateway.routing.ws_outbound_buffer import (
     WS_OVERLOAD_CLOSE_CODE,
     WS_OVERLOAD_CLOSE_REASON,
     AdmitResult,
+    OutboundBudget,
     OutboundEncodeError,
     WsOutboundBuffer,
 )
@@ -770,7 +772,13 @@ class WebChannel(BaseWsChannel):
 
     def _new_send_queue(self, ws: Any) -> Any:
         if self._outbound_flow_control:
-            return WsOutboundBuffer(on_evicted=self._release_evicted_notice)
+            limits = websocket_limits()
+            budget = OutboundBudget(
+                normal_bytes=limits.outbound_queue_max_bytes,
+                normal_events=limits.outbound_queue_max_events,
+                message_bytes=limits.agent_max_message_bytes,
+            )
+            return WsOutboundBuffer(budget, on_evicted=self._release_evicted_notice)
         return super()._new_send_queue(ws)
 
     @staticmethod
