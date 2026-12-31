@@ -564,21 +564,19 @@ def test_http_sse_outbound_iter_ends_on_final():
     asyncio.run(_run())
 
 
+def _sse_delta(content: str, **payload: object) -> dict:
+    body = {"content": content, **payload}
+    return {"type": "event", "event": "chat.delta", "payload": body}
+
+
 def test_http_sse_outbound_overflow_ends_with_error():
     async def _run():
         peer = outbound_mod.HttpSseOutbound(maxsize=2, session_id="s-overflow")
-        assert peer.accept_frame({
-            "type": "event", "event": "chat.delta", "payload": {"content": "a"},
-        }) is True
-        assert peer.accept_frame({
-            "type": "event", "event": "chat.delta", "payload": {"content": "b"},
-        }) is True
-        assert peer.accept_frame({
-            "type": "event", "event": "chat.delta", "payload": {"content": "c"},
-        }) is True
-        assert peer.accept_frame({
-            "type": "event", "event": "chat.delta", "payload": {"content": "d"},
-        }) is False
+        # Distinct request_id keeps these deltas from merging, so the queue can still fill.
+        assert peer.accept_frame(_sse_delta("a", request_id="r-a")) is True
+        assert peer.accept_frame(_sse_delta("b", request_id="r-b")) is True
+        assert peer.accept_frame(_sse_delta("c", request_id="r-c")) is True
+        assert peer.accept_frame(_sse_delta("d", request_id="r-d")) is False
         assert peer.accept_frame({
             "type": "event", "event": "chat.final", "payload": {"content": "abc"},
         }) is False
@@ -587,13 +585,12 @@ def test_http_sse_outbound_overflow_ends_with_error():
             events.append(frame)
         event_frames = [frame for frame in events if frame.get("type") == "event"]
         assert [frame.get("event") for frame in event_frames] == [
-            "chat.delta", "chat.delta", "chat.delta", "chat.error", "chat.processing_status",
+            "chat.delta", "chat.delta", "chat.delta", "chat.error",
         ]
         assert event_frames[2]["payload"]["content"] == "c"
         assert event_frames[3]["payload"]["code"] == outbound_mod.SSE_OUTBOUND_OVERFLOW
         assert event_frames[3]["payload"]["session_id"] == "s-overflow"
-        assert event_frames[4]["payload"]["is_processing"] is False
-        assert event_frames[4]["payload"]["request_id"] == "r1"
+        assert all(frame.get("event") != "chat.processing_status" for frame in event_frames)
 
     asyncio.run(_run())
 
@@ -606,24 +603,19 @@ def test_http_sse_outbound_waiting_consumer_accepts_sync_burst():
         async def _consume() -> None:
             async for frame in peer.iter_open_frames(keepalive=1):
                 received.append(frame)
-                deltas = [item for item in received if item.get("event") == "chat.delta"]
-                if len(deltas) >= 3:
-                    return
 
         task = asyncio.create_task(_consume())
         await asyncio.sleep(0)
         for content in ("a", "b", "c"):
-            assert peer.accept_frame({
-                "type": "event", "event": "chat.delta", "payload": {"content": content},
-            }) is True
+            assert peer.accept_frame(_sse_delta(content, session_id="s-burst")) is True
+        await peer.close()
         await asyncio.wait_for(task, timeout=1)
-        assert [
+        assert "".join(
             frame["payload"]["content"]
             for frame in received
             if frame.get("event") == "chat.delta"
-        ] == ["a", "b", "c"]
+        ) == "abc"
         assert all(frame.get("event") != "chat.error" for frame in received)
-        await peer.close()
 
     asyncio.run(_run())
 
@@ -631,26 +623,122 @@ def test_http_sse_outbound_waiting_consumer_accepts_sync_burst():
 def test_http_sse_outbound_overflow_survives_close_while_queue_full():
     async def _run():
         peer = outbound_mod.HttpSseOutbound(maxsize=2, session_id="s-overflow-close")
-        for content in ("a", "b", "c"):
-            assert peer.accept_frame({
-                "type": "event", "event": "chat.delta", "payload": {"content": content},
-            }) is True
-        assert peer.accept_frame({
-            "type": "event", "event": "chat.delta", "payload": {"content": "d"},
-        }) is False
+        for index, content in enumerate(("a", "b", "c")):
+            assert peer.accept_frame(_sse_delta(content, request_id=f"r-{index}")) is True
+        assert peer.accept_frame(_sse_delta("d", request_id="r-3")) is False
         await peer.close()
         events = []
         async for frame in peer.iter_sse_frames("r1", timeout=2):
             events.append(frame)
         event_frames = [frame for frame in events if frame.get("type") == "event"]
         assert [frame.get("event") for frame in event_frames] == [
-            "chat.delta", "chat.delta", "chat.delta", "chat.error", "chat.processing_status",
+            "chat.delta", "chat.delta", "chat.delta", "chat.error",
         ]
         assert [frame["payload"]["content"] for frame in event_frames[:3]] == ["a", "b", "c"]
         assert event_frames[3]["payload"]["code"] == outbound_mod.SSE_OUTBOUND_OVERFLOW
         assert event_frames[3]["payload"]["session_id"] == "s-overflow-close"
-        assert event_frames[4]["payload"]["is_processing"] is False
-        assert event_frames[4]["payload"]["request_id"] == "r1"
+        assert all(frame.get("event") != "chat.processing_status" for frame in event_frames)
+
+    asyncio.run(_run())
+
+
+def test_http_sse_outbound_coalesces_contiguous_deltas_before_queue_fills():
+    async def _run():
+        peer = outbound_mod.HttpSseOutbound(maxsize=2, session_id="s-coalesce")
+        for index in range(40):
+            assert peer.accept_frame(_sse_delta("x", session_id="s-coalesce", request_id="r1")) is True
+        assert peer._frames.qsize() == 2
+        assert peer.accept_frame({
+            "type": "event",
+            "event": "chat.final",
+            "payload": {"content": "x" * 40, "session_id": "s-coalesce", "request_id": "r1"},
+        }) is True
+        events = []
+        async for frame in peer.iter_sse_frames("r1", timeout=2):
+            events.append(frame)
+        event_frames = [frame for frame in events if frame.get("type") == "event"]
+        assert [frame.get("event") for frame in event_frames] == [
+            "chat.delta", "chat.delta", "chat.final",
+        ]
+        assert event_frames[0]["payload"]["content"] == "x" * 32
+        assert event_frames[1]["payload"]["content"] == "x" * 8
+        assert event_frames[2]["payload"]["content"] == "x" * 40
+
+    asyncio.run(_run())
+
+
+def test_http_sse_outbound_coalesce_preserves_whitespace_and_stops_at_final():
+    async def _run():
+        peer = outbound_mod.HttpSseOutbound(session_id="s-space")
+        assert peer.accept_frame(_sse_delta("A", session_id="s-space")) is True
+        assert peer.accept_frame(_sse_delta(" ", session_id="s-space")) is True
+        assert peer.accept_frame(_sse_delta("\n", session_id="s-space")) is True
+        assert peer.accept_frame({
+            "type": "event", "event": "chat.final", "payload": {"content": "A \n", "session_id": "s-space"},
+        }) is True
+        events = []
+        async for frame in peer.iter_sse_frames("r1", timeout=2):
+            events.append(frame)
+        event_frames = [frame for frame in events if frame.get("type") == "event"]
+        assert event_frames[0]["payload"]["content"] == "A \n"
+        assert event_frames[1]["event"] == "chat.final"
+
+    asyncio.run(_run())
+
+
+def test_http_sse_outbound_full_queue_still_merges_tail_delta():
+    async def _run():
+        peer = outbound_mod.HttpSseOutbound(maxsize=2, session_id="s-full-merge")
+        assert peer.accept_frame(_sse_delta("a", request_id="r-a")) is True
+        assert peer.accept_frame(_sse_delta("b", request_id="r-b")) is True
+        assert peer.accept_frame(_sse_delta("c", request_id="r-c")) is True
+        assert peer._frames.qsize() == 3
+        assert peer.accept_frame(_sse_delta("d", request_id="r-c")) is True
+        events = []
+        await peer.close()
+        async for frame in peer.iter_sse_frames("r1", timeout=2):
+            events.append(frame)
+        contents = [
+            frame["payload"]["content"]
+            for frame in events
+            if frame.get("event") == "chat.delta"
+        ]
+        assert contents == ["a", "b", "cd"]
+
+    asyncio.run(_run())
+
+
+def test_http_sse_outbound_coalesce_does_not_mutate_shared_frame():
+    shared = _sse_delta("a", session_id="s-share", request_id="r1")
+    first = outbound_mod.HttpSseOutbound(maxsize=2, session_id="s-share")
+    second = outbound_mod.HttpSseOutbound(maxsize=2, session_id="s-share")
+    assert first.accept_frame(shared) is True
+    assert second.accept_frame(shared) is True
+    incoming = _sse_delta("b", session_id="s-share", request_id="r1")
+    assert first.accept_frame(incoming) is True
+    assert shared["payload"]["content"] == "a"
+    assert second._frames.peek_tail()["payload"]["content"] == "a"
+    assert first._frames.peek_tail()["payload"]["content"] == "ab"
+
+
+def test_http_sse_outbound_enterprise_overflow_ends_on_chat_error(monkeypatch):
+    monkeypatch.setattr(outbound_mod, "is_enterprise", lambda: True)
+
+    async def _run():
+        peer = outbound_mod.HttpSseOutbound(maxsize=2, session_id="s-overflow-ee")
+        assert peer.accept_frame(_sse_delta("a", request_id="r-a")) is True
+        assert peer.accept_frame(_sse_delta("b", request_id="r-b")) is True
+        assert peer.accept_frame(_sse_delta("c", request_id="r-c")) is True
+        assert peer.accept_frame(_sse_delta("d", request_id="r-d")) is False
+        events = []
+        async for frame in peer.iter_sse_frames("r1", timeout=2):
+            events.append(frame)
+        event_frames = [frame for frame in events if frame.get("type") == "event"]
+        assert [frame.get("event") for frame in event_frames] == [
+            "chat.delta", "chat.delta", "chat.delta", "chat.error",
+        ]
+        assert event_frames[-1]["payload"]["code"] == outbound_mod.SSE_OUTBOUND_OVERFLOW
+        assert all(frame.get("payload", {}).get("error") != "stream timeout" for frame in event_frames)
 
     asyncio.run(_run())
 
