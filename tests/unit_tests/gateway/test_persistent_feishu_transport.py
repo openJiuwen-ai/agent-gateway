@@ -347,6 +347,29 @@ async def test_persistent_text_normalizes_an_all_mention_without_a_mention_objec
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("allowed_ids,sender_id,accepted", [
+    ([], "ou_example", True),
+    ([" ", " ou_example "], "ou_example", True),
+    (["ou_example"], "ou_other", False),
+    (["ou_example"], "", False),
+])
+async def test_personal_allowlist_runs_before_attachment_processing(allowed_ids, sender_id, accepted):
+    channel = _feishu_channel()
+    channel.config.allow_from = allowed_ids
+    event = _raw_feishu_event()
+    event.event.sender.sender_id.open_id = sender_id
+    channel._parse_message_content_with_file.return_value = ("", None)
+
+    await channel._on_message(event)
+
+    if accepted:
+        channel._parse_message_content_with_file.assert_awaited_once()
+    else:
+        channel._parse_message_content_with_file.assert_not_awaited()
+        channel._add_reaction.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_unclaimed_human_continues_personal_path_and_keeps_local_dedup():
     channel = _feishu_channel()
     calls = []
