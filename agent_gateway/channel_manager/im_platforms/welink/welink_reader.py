@@ -83,8 +83,7 @@ class WelinkReader:
         self._subscriptions = MentionSubscriptions(self.directory / 'mention-subscriptions.sqlite3', account)
         self._poller = WelinkPoller(
             cli, account, CursorStore(self.directory / 'cursors.json'),
-            registered_groups=lambda: self._subscriptions.groups(self._target_agents(self.channels)),
-            revoke_group=self._subscriptions.revoke,
+            registered_groups=lambda: self._subscriptions.snapshot(self._target_agents(self.channels)),
             needs_catchup=lambda group: any(self._key(key, group) not in self._seen
                                            for key in self._eligible(group)),
         )

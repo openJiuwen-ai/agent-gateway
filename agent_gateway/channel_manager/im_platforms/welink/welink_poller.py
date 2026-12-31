@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
@@ -21,6 +22,7 @@ from agent_gateway.channel_manager.im_platforms.welink.welink_messages import (
     select_new_messages,
     shares_reader_assistant,
 )
+from agent_gateway.channel_manager.im_platforms.welink.welink_subscriptions import SubscriptionSnapshot
 
 
 def redact_cli_failure(text: str) -> str:
@@ -136,12 +138,10 @@ class WelinkPoller:
         membership_recheck_seconds: float = 60,
         membership_ttl_seconds: float = MEMBERSHIP_TTL_SECONDS,
         membership: MembershipStore | None = None,
-        registered_groups=None,
-        revoke_group=None,
+        registered_groups: Callable[[], SubscriptionSnapshot] | None = None,
         needs_catchup=None,
     ) -> None:
         self._registered_groups = registered_groups
-        self._revoke_group = revoke_group
         self._needs_catchup = needs_catchup
         self._group_holds: dict[str, float] = {}
         self._last_group = ""
@@ -172,8 +172,8 @@ class WelinkPoller:
         now = time.monotonic()
         if self._registered_groups is not None:
             self.last_page = None
-            self._snapshot = tuple(self._registered_groups())
-            groups = list(self._snapshot)
+            subscriptions = self._registered_groups()
+            groups = list(subscriptions)
             if self._last_group in groups:
                 index = groups.index(self._last_group) + 1
                 groups = groups[index:] + groups[:index]
@@ -183,7 +183,7 @@ class WelinkPoller:
                     if self._needs_catchup is not None and self._needs_catchup(group):
                         self._latest_catchup.add(group)
                     try:
-                        return self._read_history(group, now)
+                        return self._read_history(group, now, subscriptions=subscriptions)
                     except Exception:
                         self._group_holds[group] = time.monotonic() + self._rate_limit_backoff_seconds
                         logger.warning("[Welink] subscribed history unavailable group_id=%s", group)
@@ -373,7 +373,9 @@ class WelinkPoller:
             self._member_recheck_after[group_id] = now + self._membership_recheck_seconds
             logger.info("[Welink] skip group without this assistant group_id=%s", group_id)
 
-    def _read_history(self, group_id: str, now: float) -> list[WelinkHistoryMessage]:
+    def _read_history(
+        self, group_id: str, now: float, *, subscriptions: SubscriptionSnapshot | None = None,
+    ) -> list[WelinkHistoryMessage]:
         record = self._membership.get(group_id)
         assistants = set(record[1]) if record else set()
         cursor = self._cursors.get(group_id)
@@ -382,12 +384,11 @@ class WelinkPoller:
             logger.info("[Welink] catch up latest history group_id=%s", group_id)
         history = self._runner.query_history(group_id, None if catch_up else cursor)
         payload = parse_cli_json(getattr(history, "stdout", "") or "")
-        if self._registered_groups is not None:
+        if subscriptions is not None:
             code = payload.get("resultCode") if isinstance(payload, dict) else None
             returncode = getattr(history, "returncode", 0)
             if str(code) == "403":
-                if self._revoke_group is not None:
-                    self._revoke_group(group_id)
+                subscriptions.revoke(group_id)
                 return []
             if returncode not in (0, None) or code not in (None, 0, "0") or not isinstance(payload, (dict, list)):
                 self._group_holds[group_id] = time.monotonic() + self._rate_limit_backoff_seconds
@@ -401,7 +402,7 @@ class WelinkPoller:
             return []
         self._latest_catchup.discard(group_id)
         messages = parse_history_messages(payload, group_id=group_id)
-        if self._registered_groups is not None:
+        if subscriptions is not None:
             # Without member discovery, skip digital-assistant echoes by their
             # platform account shape. Human reader messages remain inbound.
             assistants.update(item.sender_id for item in messages if item.sender_id.startswith("dig_"))

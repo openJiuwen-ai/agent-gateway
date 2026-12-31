@@ -20,6 +20,7 @@ generated: true
 | [channel_manager/im_platforms/dingtalk](#module-channel_manager-im_platforms-dingtalk) |
 | [channel_manager/im_platforms/feishu](#module-channel_manager-im_platforms-feishu) |
 | [channel_manager/im_platforms/wecom](#module-channel_manager-im_platforms-wecom) |
+| [channel_manager/im_platforms/welink](#module-channel_manager-im_platforms-welink) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
@@ -94,6 +95,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_wecom-ack-lifecycle](channel_manager/S_01_wecom-ack-lifecycle.md) | S | WeCom 数字分身回执生命周期规约 | mingo007 | — |
+
+<a id="module-channel_manager-im_platforms-welink"></a>
+
+## channel_manager/im_platforms/welink
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_05_welink-subscription-revocation](channel_manager/S_05_welink-subscription-revocation.md) | S | WeLink 群提及订阅与撤销规约 | mingo007 | — |
 
 <a id="module-channel_manager-protocol-ag_ui"></a>
 
