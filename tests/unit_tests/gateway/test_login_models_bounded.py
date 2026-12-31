@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -573,7 +574,11 @@ def test_losing_the_refresh_race_to_another_process_is_not_an_expired_login(env,
     session_id = env.login(-10)
 
     def refresh(_credential):
+        # 两次原子替换可能落在文件系统的同一时间刻度内。
+        path = env.store._session_file()
+        before = path.stat()
         store_mod.AuthSessionStore().update_credential(session_id, Credential("id-other", "rt2", time.time() + 3600))
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
         return None
 
     monkeypatch.setattr(env.flow, "refresh", refresh)

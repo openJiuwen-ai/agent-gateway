@@ -41,7 +41,7 @@ from agent_gateway.auth.model_catalog import (
     get_models,
     model_whitelist,
 )
-from agent_gateway.auth.service import ModelAuthRequired, get_auth_service, resolve_id_token
+from agent_gateway.auth.service import AuthService, ModelAuthRequired, get_auth_service, resolve_id_token
 from agent_gateway.auth.session_store import AuthSession
 from agent_gateway.common.request_identity import AUTH_SESSION_COOKIE
 

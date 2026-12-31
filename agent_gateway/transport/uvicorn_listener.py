@@ -143,7 +143,7 @@ class UvicornListener:
             guarded_http_protocol,
             guarded_websockets_protocol,
         )
-        from agent_gateway.common.ws_limits import WEB_WS_MAX_MESSAGE_BYTES
+        from agent_gateway.config.websocket import websocket_limits
 
         return uvicorn.Config(
             self._app,
@@ -151,7 +151,7 @@ class UvicornListener:
             port=self._port,
             log_level="info",
             access_log=False,
-            ws_max_size=WEB_WS_MAX_MESSAGE_BYTES,
+            ws_max_size=websocket_limits().web_max_message_bytes,
             ws_ping_interval=20.0,
             ws_ping_timeout=60.0,
             timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,

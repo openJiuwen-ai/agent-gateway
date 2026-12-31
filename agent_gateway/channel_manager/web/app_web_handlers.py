@@ -28,6 +28,13 @@ from typing import Any, TYPE_CHECKING
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
+    from openjiuwen.extensions.external_provider.openai_auth.openai_account_auth import (
+        OpenAIAccountAuthError,
+        OpenAIAccountAuthManager,
+        OpenAIAccountDeviceCode,
+    )
+    from openjiuwen.extensions.external_provider.openai_auth.openai_account_models import OpenAIAccountModelCatalog
+
     from agent_gateway.application.client_policies import WebHandlerPolicies
 
 try:

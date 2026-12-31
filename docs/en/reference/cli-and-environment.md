@@ -122,6 +122,23 @@ health_check:
   target: web         # Channel that receives the result
 ```
 
+### WebSocket message and backlog limits
+
+Set these optional positive integers in `config-gateway.yaml` and restart Gateway. Defaults:
+
+```yaml
+gateway:
+  websocket:
+    web_max_message_bytes: 157286400
+    agent_max_message_bytes: 8388608
+    outbound_queue_max_bytes: 2097152
+    outbound_queue_max_events: 512
+```
+
+`web_max_message_bytes` limits incoming Web messages (150 MiB). `agent_max_message_bytes` limits incoming agent WS messages and individual outgoing Web messages under default flow control (8 MiB). It does not change peer limits.
+
+`outbound_queue_max_bytes` (2 MiB) and `outbound_queue_max_events` (512) bound ordinary queued and in-flight messages per Web connection, whichever limit is reached first. One non-replaceable message above the ordinary byte budget may use a separate slot, subject to the message limit. The critical reserve remains 512 KiB / 64 events. Consider memory usage across concurrent connections before raising limits.
+
 ## Runtime directories
 
 | Path | Content |
