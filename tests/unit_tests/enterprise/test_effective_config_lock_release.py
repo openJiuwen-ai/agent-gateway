@@ -3,6 +3,7 @@
 """Per-key single-flight locks end with their last user, never earlier."""
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -27,10 +28,18 @@ async def test_invalidate_key_releases_the_key_lock():
     assert "row-1" not in cache._locks
 
 
-async def test_purge_expired_releases_locks_without_entries():
+async def test_purge_expired_releases_locks_without_entries(monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(loader, "time", SimpleNamespace(monotonic=lambda: now))
     cache = _TtlSingleFlightCache(ttl_seconds=0.0)
     await cache.get_or_fetch("row-1", lambda: asyncio.sleep(0, result="value"))
 
+    # A zero TTL still includes the write instant; the lock already has no users.
+    cache._purge_expired()
+    assert "row-1" in cache._entries
+    assert cache._locks == {}
+
+    now = 1.0
     cache._purge_expired()
 
     assert cache._entries == {}
