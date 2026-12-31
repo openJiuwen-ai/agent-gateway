@@ -4,6 +4,12 @@
 
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock
+
+import pytest
+
 from agent_gateway.channel_manager.im_platforms.welink.welink_assistant_login import (
     AssistantLoginManager,
 )
@@ -23,6 +29,91 @@ def _fetch(script):
         return item
 
     return fetch
+
+
+_QR = (200, {"code": 200, "data": {"qrcode": "qr", "accessToken": "token", "weUrl": "welink://qr"}})
+_CONFIRMED = {"status": 2, "ak": "first-id", "sk": "first-secret"}
+
+
+class _BoundedLock:
+    """Fail a recursive acquisition instead of leaving a stuck pytest worker."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+
+    def __enter__(self):
+        assert self.lock.acquire(timeout=1), "recursive session lock acquisition"
+
+    def __exit__(self, *args):
+        self.lock.release()
+
+
+def test_assistant_poll_during_creation_reuses_only_the_matching_session(monkeypatch):
+    creating, release = threading.Event(), threading.Event()
+
+    def create(method, *_args):
+        assert method == "POST"
+        if not creating.is_set():
+            creating.set()
+            assert release.wait(5)
+        return _QR
+
+    manager = AssistantLoginManager(fetch=create)
+    with ThreadPoolExecutor(1) as pool:
+        first = pool.submit(manager.start, agent_id="mate", account="reader")
+        try:
+            assert creating.wait(5)
+            same = manager.start(agent_id="mate", account="reader")
+            monkeypatch.setattr(same, "_lock", _BoundedLock())
+            assert manager.start(agent_id="mate", account="other") is not same
+            pending = manager.refresh(same)
+            assert pending["status"] == "pending" and not pending["qr_payload"]
+        finally:
+            release.set()
+        assert first.result(5) is same
+    assert same.snapshot()["qr_payload"] == "welink://qr"
+
+
+@pytest.mark.parametrize("outcome", [_CONFIRMED, {"status": 3}], ids=["confirmed", "cancelled"])
+def test_assistant_poll_after_completion_returns_without_fetching_again(monkeypatch, outcome):
+    fetch = Mock(side_effect=[_QR, (200, {"code": 200, "data": outcome})])
+    manager = AssistantLoginManager(fetch=fetch)
+    session = manager.start(agent_id="mate", account="reader")
+    monkeypatch.setattr(session, "_lock", _BoundedLock())
+    terminal = manager.refresh(session)
+    assert manager.refresh(session) == terminal
+    assert fetch.call_count == 2
+
+
+@pytest.mark.parametrize(("first", "late"), [
+    (_CONFIRMED, {"status": 1}),
+    (_CONFIRMED, {"status": 3}),
+    (_CONFIRMED, {"status": 2, "ak": "other-id", "sk": "other-secret"}),
+    ({"status": 3}, _CONFIRMED),
+], ids=["waiting", "cancelled", "different-credentials", "already-cancelled"])
+def test_assistant_poll_keeps_the_first_terminal_result(first, late):
+    started, release = threading.Event(), threading.Event()
+
+    def fetch(method, *_args):
+        if method == "POST":
+            return _QR
+        if not started.is_set():
+            started.set()
+            assert release.wait(5)
+            return 200, {"code": 200, "data": late}
+        return 200, {"code": 200, "data": first}
+
+    manager = AssistantLoginManager(fetch=fetch)
+    session = manager.start(agent_id="mate", account="reader")
+    with ThreadPoolExecutor(1) as pool:
+        older = pool.submit(manager.refresh, session)
+        try:
+            assert started.wait(5)
+            terminal = manager.refresh(session)
+        finally:
+            release.set()
+        assert older.result(5) == terminal
+    assert session.credentials() == (first.get("ak", ""), first.get("sk", ""))
 
 
 def test_assistant_qr_then_confirm_hides_the_secret():
@@ -211,8 +302,6 @@ def test_cli_rescan_replaces_the_shared_reader_account():
 
 
 def test_another_reader_account_is_rejected_without_dropping_existing_binding():
-    import pytest
-
     with pytest.raises(ValueError, match="shared reader account"):
         apply_welink_authorization(
             {
@@ -228,8 +317,6 @@ def test_another_reader_account_is_rejected_without_dropping_existing_binding():
 
 
 def test_welink_save_keeps_another_channel_write_when_they_overlap(tmp_path, monkeypatch):
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
     from agent_gateway.common import config
     from agent_gateway.channel_manager.im_platforms.welink.welink_binding import save_welink_authorization
 

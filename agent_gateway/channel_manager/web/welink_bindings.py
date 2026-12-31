@@ -98,7 +98,7 @@ def register_welink_bindings(
         payload = await asyncio.to_thread(LOGIN_MANAGER.refresh, login_session, "welink-cli", "pro")
         if payload.get("status") == "success" and not login_session.saved:
             try:
-                payload = await _persist_welink_login_step(login_session, "cli")
+                payload = await _persist_welink_reader(login_session)
             except Exception as e:  # noqa: BLE001
                 logger.exception("[channel.welink.login_status] 保存绑定失败, req_id=%s: %s", req_id, e)
                 login_session.status = "failed"
@@ -173,37 +173,34 @@ def register_welink_bindings(
                     schedule_channel_config(client(), ChannelType.WELINK.value, stored)
                 return view
 
-    async def _persist_welink_login_step(login_session, kind: str) -> dict:
-        from agent_gateway.channel_manager.im_platforms.welink.welink_binding import reveal_new_assistant_credential
-
-        reveal: dict[str, str] = {}
-        credential_source = None
-        if kind == "assistant":
-            credential_id, secret = login_session.credentials()
-            if not credential_id or not secret:
-                login_session.status = "failed"
-                login_session.error = "扫码成功，但没有拿到助手凭证"
-                return login_session.snapshot()
-            account = login_session.account
-            reveal = reveal_new_assistant_credential(credential_id, secret)
-            patch = {"assistant_credential_id": credential_id, "assistant_secret": secret}
-        else:
-            account = login_session.resolved_account or login_session.account
-            credential_source = login_session.credential_dir
-            patch = {
-                "cli_path": login_session.cli_path or "welink-cli",
-                "env": login_session.env_name or "pro",
-                "poll_interval_seconds": 4,
-                "cli_authorized": True,
-            }
+    async def _persist_welink_reader(login_session) -> dict:
+        account = login_session.resolved_account or login_session.account
+        patch = {
+            "cli_path": login_session.cli_path or "welink-cli",
+            "env": login_session.env_name or "pro",
+            "poll_interval_seconds": 4,
+            "cli_authorized": True,
+        }
         view = await _save_welink_connection(
-            login_session.agent_id, account, patch, credential_source=credential_source,
+            login_session.agent_id, account, patch, credential_source=login_session.credential_dir,
         )
         login_session.saved = True
-        snapshot = login_session.snapshot()
-        snapshot.update(view)
-        snapshot.update(reveal)
-        return snapshot
+        return {**login_session.snapshot(), **view}
+
+    async def _persist_welink_assistant(login_session) -> dict:
+        from agent_gateway.channel_manager.im_platforms.welink.welink_binding import reveal_new_assistant_credential
+
+        try:
+            async with login_session.credentials_for_save() as credentials:
+                if credentials is None:
+                    return login_session.snapshot()
+                credential_id, secret = credentials
+                patch = {"assistant_credential_id": credential_id, "assistant_secret": secret}
+                view = await _save_welink_connection(login_session.agent_id, login_session.account, patch)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[channel.welink.assistant_login_status] 保存助手凭证失败: %s", type(exc).__name__)
+            return login_session.snapshot()
+        return {**login_session.snapshot(), **view, **reveal_new_assistant_credential(credential_id, secret)}
 
     async def _channel_welink_assistant_login_start(ws, req_id, params, session_id):
         if not isinstance(params, dict):
@@ -241,14 +238,8 @@ def register_welink_bindings(
             await channel.send_response(ws, req_id, ok=False, error="login session not found", code="NOT_FOUND")
             return
         payload = await asyncio.to_thread(ASSISTANT_LOGIN_MANAGER.refresh, login_session)
-        if payload.get("status") == "success" and not login_session.saved:
-            try:
-                payload = await _persist_welink_login_step(login_session, "assistant")
-            except Exception as e:  # noqa: BLE001
-                logger.exception("[channel.welink.assistant_login_status] 保存助手凭证失败, req_id=%s: %s", req_id, e)
-                login_session.status = "failed"
-                login_session.error = str(e)
-                payload = login_session.snapshot()
+        if payload.get("status") == "success":
+            payload = await _persist_welink_assistant(login_session)
         await channel.send_response(ws, req_id, ok=True, payload=payload)
 
     async def _channel_welink_assistant_credential_save(ws, req_id, params, session_id):
