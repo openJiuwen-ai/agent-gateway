@@ -268,6 +268,13 @@ class AuthSession:
         }
 
 
+def _file_stamp(info: os.stat_result) -> tuple[int, int, int, int] | None:
+    # 原子替换前后 mtime 可能相同；拿不到文件标识时不能据此复用旧会话。
+    if not info.st_ino:
+        return None
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
+
+
 class AuthSessionStore:
 
     def __init__(self, ttl_s: float = DEFAULT_SESSION_TTL_S, persist: bool = True) -> None:
@@ -276,8 +283,7 @@ class AuthSessionStore:
         self._lock = threading.RLock()
         self._by_session: dict[str, AuthSession] = {}
         self._by_user: dict[str, str] = {}
-        self._loaded = False
-        self._loaded_stamp: tuple[int, int, int] | None = None
+        self._loaded_stamp: tuple[int, int, int, int] | None = None
 
     def get(self, session_id: str) -> AuthSession | None:
         with self._lock:
@@ -375,38 +381,40 @@ class AuthSessionStore:
         return auth_dir() / _SESSION_FILE_NAME
 
     @staticmethod
-    def _archive_stamp(path: Path) -> tuple[int, int, int] | None:
-        # 原子替换可能保留相同的 mtime，文件标识仍会改变。
+    def _archive_stamp(path: Path) -> tuple[int, int, int, int] | None:
         try:
-            stat = path.stat()
+            return _file_stamp(path.stat())
         except OSError:
             return None
-        return stat.st_dev, stat.st_ino, stat.st_mtime_ns
 
     def _ensure_loaded(self, *, force: bool = False) -> None:
         """从存档同步会话。
 
         jiuwenswarm 是**多进程**的：Gateway 负责登录并写存档，AgentServer 另一个
-        进程要读到同一份登录态。所以这里不能只加载一次——按文件标识和 mtime 判断，
+        进程要读到同一份登录态。所以这里不能只加载一次——按存档标识、修改时间和大小判断，
         文件变了就重新加载，否则登录前启动的进程永远看不到登录。写操作前强制
         读取一次，避免文件系统时间戳粒度不足时用旧快照覆盖其他进程的更新。
         """
         if not self._persist:
-            self._loaded = True
             return
         path = self._session_file()
         if not path.exists():
-            self._loaded = True
             return
         stamp = self._archive_stamp(path)
-        if not force and self._loaded and stamp is not None and stamp == self._loaded_stamp:
+        if not force and stamp is not None and stamp == self._loaded_stamp:
             return
-        self._loaded = True
+        # 打不开时也记住本次尝试，避免每次查询都重复打开同一份不可用的存档。
         self._loaded_stamp = stamp
         self._by_session.clear()
         self._by_user.clear()
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            with path.open(encoding="utf-8") as stream:
+                # 查询路径后可能又发生替换，解析失败也要记住实际打开的文件。
+                try:
+                    self._loaded_stamp = _file_stamp(os.fstat(stream.fileno()))
+                except OSError:
+                    self._loaded_stamp = None
+                raw = json.load(stream)
             version = raw.get("v") if isinstance(raw, dict) else None
             if version != _ARCHIVE_VERSION:
                 logger.info("[Auth] 会话存档格式认不出（v=%s），按未登录处理", version)
