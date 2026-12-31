@@ -286,6 +286,214 @@ async def test_failed_channel_save_does_not_drop_another_active_channel(monkeypa
         await _close(owner)
 
 
+@pytest.mark.parametrize('mode', ['section', 'replacement', 'overlap', 'remove'])
+async def test_cancelled_config_save_reconciles_only_missing_apps(monkeypatch, mode):
+    from agent_gateway.application import optional_channels
+
+    owner, manager = _owner()
+    owner._im_inbound = Mock()
+    owner._im_outbound = Mock()
+    first, second = ChannelKey('feishu', 'a'), ChannelKey('feishu', 'b')
+    apps = [{'enabled': True, 'app_id': key.app_id, 'app_secret': 'test'} for key in (first, second)]
+    entered, retrying = asyncio.Event(), asyncio.Event()
+    attempts = []
+
+    async def create(app):
+        attempts.append(app['app_id'])
+        if len(attempts) == 2:
+            entered.set()
+            await asyncio.Event().wait()
+        return SimpleNamespace(
+            channel_id='feishu', app_id=app['app_id'], on_message=Mock(),
+            start=asyncio.Event().wait, stop=AsyncMock(),
+        )
+
+    async def save(*, retry=False):
+        if retry:
+            retrying.set()
+        if mode == 'replacement':
+            await manager.set_config({'feishu': {'apps': apps}})
+        else:
+            await manager.set_conf('feishu', {'apps': apps[:1] if retry and mode == 'remove' else apps})
+
+    monkeypatch.setattr(optional_channels, '_create_feishu', create)
+    saving = asyncio.create_task(save())
+    tasks = [saving]
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        original = manager.get_by_key(first)
+        assert original is not None and manager.get_by_key(second) is None
+        if mode == 'overlap':
+            tasks.append(asyncio.create_task(save(retry=True)))
+            await asyncio.wait_for(retrying.wait(), timeout=2)
+        saving.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await saving
+        assert len(manager.get_conf('feishu')['apps']) == 2
+        if mode == 'overlap':
+            await asyncio.wait_for(tasks[-1], timeout=2)
+        else:
+            await manager.set_conf('slack', {'enabled': False})
+            assert attempts == ['a', 'b']
+            await save(retry=True)
+        assert manager.get_by_key(first) is original
+        original.stop.assert_not_awaited()
+        assert (manager.get_by_key(second) is not None) == (mode != 'remove')
+        await save(retry=True)
+        assert attempts == (['a', 'b'] if mode == 'remove' else ['a', 'b', 'b'])
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await _close(owner)
+
+
+async def test_cancelled_factory_releases_unregistered_runtime(monkeypatch):
+    from agent_gateway.application import optional_channels
+
+    owner, manager = _owner()
+    cleanup = Mock()
+    owner._runtime_cleanup_hooks['discord'] = cleanup
+    monkeypatch.setattr(optional_channels, '_create_discord', AsyncMock(side_effect=asyncio.CancelledError))
+    key = ChannelKey('discord', 'default')
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await manager.set_conf('discord', {'enabled': True, 'bot_token': 'test'})
+        assert key not in owner._runtimes
+        assert manager.get_by_key(key) is None
+        owner._schedule_agent_prewarm_sync.assert_not_called()
+    finally:
+        await _close(owner)
+    cleanup.assert_called_once()
+    assert cleanup.call_args.args[0].key == key
+
+
+async def test_cancelled_replacement_resumes_pending_removal_and_force(monkeypatch):
+    instances = _telegram(monkeypatch)
+    owner, manager = _owner()
+    completed = AsyncMock()
+    interrupted = AsyncMock(side_effect=[asyncio.CancelledError(), asyncio.CancelledError(), None])
+    forced = AsyncMock()
+    owner._family_appliers.update(xiaoyi=completed, dingtalk=interrupted, wechat=forced)
+    replacement = {'xiaoyi': {'apps': []}, 'dingtalk': {'enabled': False}}
+    try:
+        await manager.set_conf('telegram', {'enabled': True, 'bot_token': 'test'})
+        manager.mark_channel_restart_pending('wechat')
+        for _ in range(2):
+            with pytest.raises(asyncio.CancelledError):
+                await manager.set_config(replacement)
+            assert manager.get_conf_section('telegram') is None
+            assert manager.get_channel('telegram') is instances[0]
+        await manager.set_config(replacement)
+        await manager.set_config(replacement)
+        assert manager.get_channel('telegram') is None
+        instances[0].stop.assert_awaited_once()
+        completed.assert_awaited_once_with(force=False)
+        assert interrupted.await_count == 3
+        forced.assert_awaited_once_with(force=True)
+    finally:
+        await _close(owner)
+
+
+async def test_cancelled_earlier_family_does_not_consume_a_pending_equal_save():
+    owner, manager = _owner()
+    earlier = AsyncMock(side_effect=asyncio.CancelledError)
+    later = AsyncMock(side_effect=[asyncio.CancelledError(), None])
+    owner._family_appliers.update(xiaoyi=earlier, dingtalk=later)
+    section = {'enabled': False}
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await manager.set_conf('dingtalk', section)
+        with pytest.raises(asyncio.CancelledError):
+            await manager.set_config({'xiaoyi': {'apps': []}, 'dingtalk': section})
+        earlier.assert_awaited_once()
+        later.assert_awaited_once()
+        await manager.set_conf('slack', {'enabled': False})
+        await manager.set_conf('slack', {'enabled': False})
+        assert later.await_count == 2
+        earlier.assert_awaited_once()
+    finally:
+        await _close(owner)
+
+
+async def test_cancelled_config_retry_passes_work_to_next_waiter():
+    owner, manager = _owner()
+    entered = asyncio.Queue()
+    queued = [asyncio.Event(), asyncio.Event()]
+    attempts = []
+
+    async def apply(*, force):
+        attempts.append(force)
+        if len(attempts) <= 2:
+            entered.put_nowait(asyncio.current_task())
+            await asyncio.Event().wait()
+
+    async def save(ready=None):
+        if ready is not None:
+            ready.set()
+        await manager.set_conf('telegram', {'enabled': False})
+
+    owner._family_appliers['telegram'] = apply
+    tasks = [asyncio.create_task(save())]
+    try:
+        first = await asyncio.wait_for(entered.get(), timeout=2)
+        for ready in queued:
+            tasks.append(asyncio.create_task(save(ready)))
+            await asyncio.wait_for(ready.wait(), timeout=2)
+        first.cancel()
+        second = await asyncio.wait_for(entered.get(), timeout=2)
+        second.cancel()
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=2)
+        assert first.cancelled() and second.cancelled()
+        remaining, = set(tasks) - {first, second}
+        assert remaining.result() is None
+        assert attempts == [False, False, False]
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await _close(owner)
+
+
+@pytest.mark.parametrize('cancel_waiter', [False, True])
+async def test_overlapping_equal_config_does_not_remount_web_proxy(cancel_waiter):
+    owner, manager = _owner()
+    entered, release, retrying = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    conf = {'enabled': True}
+
+    async def reconcile(section):
+        entered.set()
+        await release.wait()
+
+    async def resave():
+        retrying.set()
+        await manager.set_conf('web_proxy', conf)
+
+    owner._web_proxy_mount.reconcile = AsyncMock(side_effect=reconcile)
+    saving = asyncio.create_task(manager.set_conf('web_proxy', conf))
+    tasks = [saving]
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        tasks.append(asyncio.create_task(resave()))
+        await asyncio.wait_for(retrying.wait(), timeout=2)
+        if cancel_waiter:
+            tasks[-1].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await tasks[-1]
+        await asyncio.wait_for(manager.set_conf('slack', {'enabled': False}), timeout=2)
+        assert not saving.done()
+        release.set()
+        await saving
+        if not cancel_waiter:
+            await tasks[-1]
+        await manager.set_conf('web_proxy', conf)
+        owner._web_proxy_mount.reconcile.assert_awaited_once_with(conf)
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await _close(owner)
+
+
 async def test_initial_configuration_waits_for_homepage_and_preserves_delay(monkeypatch):
     from agent_gateway.application import optional_channels as module
 

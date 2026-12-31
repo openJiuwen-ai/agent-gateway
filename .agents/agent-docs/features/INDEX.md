@@ -99,6 +99,7 @@ generated: true
 | [F_20261229_2254_redis-service-lifetime](F_20261229_2254_redis-service-lifetime.md) | F | 企业服务图接管 Redis 运行时的回滚与停止 | mingo007 | [D-20261229-2247-redis-service-lifetime](../designs/active/D-20261229-2247-redis-service-lifetime/design.md) |
 | [F_20261230_1352_persistent-output-io](F_20261230_1352_persistent-output-io.md) | F | 将持久投递内置附件校验移出事件循环 | mingo007 | [D-20261230-1346-persistent-output-io](../designs/active/D-20261230-1346-persistent-output-io/design.md) |
 | [F_20261231_0704_optional-import-join](F_20261231_0704_optional-import-join.md) | F | 可选渠道配置等待同一次模块导入结束后再传递取消 | mingo007 | 无独立 D：仅修正 application 内私有导入等待的取消隔离，不改变渠道接口、停机顺序或已发布配置的归属。 |
+| [F_20261231_0817_channel-resave-after-cancel](F_20261231_0817_channel-resave-after-cancel.md) | F | 可选渠道区分配置发布与装配完成 | mingo007 | [D-20261231-0806-channel-resave-after-cancel](../designs/active/D-20261231-0806-channel-resave-after-cancel/design.md) |
 
 <a id="module-channel_manager"></a>
 

@@ -75,6 +75,7 @@ generated: true
 | [B_20261230_0929_agentos-ssh-default-off](application/B_20261230_0929_agentos-ssh-default-off.md) | B | AgentOS 模板开启 SSH，省略开关时端口配置也会触发监听 | gcw_3GcDk5mt | 无独立 D：修正现有 SSH 布尔开关的模板和缺省行为，沿用原有渠道生命周期。 |
 | [B_20261230_1352_persistent-output-io](channel_manager/B_20261230_1352_persistent-output-io.md) | B | 后台投递任务同步校验文件阻塞同一事件循环 | mingo007 | [D-20261230-1346-persistent-output-io](../designs/active/D-20261230-1346-persistent-output-io/design.md) |
 | [B_20261231_0704_optional-import-join](application/B_20261231_0704_optional-import-join.md) | B | 可选渠道导入期间重复取消会提前放行配置清理 | mingo007 | 无独立 D：恢复私有导入函数等待线程结束的既有约定，不修改配置回滚或停机规约。 |
+| [B_20261231_0817_channel-resave-after-cancel](application/B_20261231_0817_channel-resave-after-cancel.md) | B | 渠道工厂取消后原值保存未补建实例 | mingo007 | [D-20261231-0806-channel-resave-after-cancel](../designs/active/D-20261231-0806-channel-resave-after-cancel/design.md) |
 | [B_20261231_0854_web-start-rollback](application/B_20261231_0854_web-start-rollback.md) | B | Web 启动回滚中断后残留注册或丢失启动错误 | mingo007 | [D-20261229-1014-application-shutdown](../designs/active/D-20261229-1014-application-shutdown/design.md) |
 
 <a id="module-auth"></a>
