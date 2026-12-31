@@ -118,6 +118,7 @@ class EtcdWatcherServiceBase:
         self._ssl_context = etcd_ssl_context(self._endpoints)
         self._logger = logger
         self._task: asyncio.Task[None] | None = None
+        self._stopping = False
 
     @property
     def enabled(self) -> bool:
@@ -127,7 +128,7 @@ class EtcdWatcherServiceBase:
         raise NotImplementedError
 
     async def start(self) -> None:
-        if self._task is not None:
+        if self._task is not None and not self._task.done():
             return
         if not self._endpoints:
             self._logger.info(
@@ -135,27 +136,55 @@ class EtcdWatcherServiceBase:
             )
             return
 
+        self._stopping = False
         self._task = asyncio.create_task(
             self._build_watch_coro(),
             name=self._task_name,
         )
+        self._task.add_done_callback(self._watch_done)
         self._logger.info(
             "[%s] watcher started endpoints=%s", self._log_tag, self._endpoints
         )
 
-    async def stop(self) -> None:
+    def _request_stop(self) -> None:
         task = self._task
-        self._task = None
-        if task is not None:
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        if task is None or self._stopping:
+            return
+        self._stopping = True
+        if task is asyncio.current_task():
+            # Unwind now: scheduling cancellation could interrupt aclose() instead.
+            raise asyncio.CancelledError
+        task.cancel()
 
-    def _clear_current_task(self) -> None:
-        if self._task is asyncio.current_task():
+    async def stop(self) -> None:
+        """Cancel once, then join the watcher without interrupting its cleanup."""
+        task = self._task
+        self._request_stop()
+        if task is None or task is asyncio.current_task():
+            return
+
+        # wait() observes completion without passing the caller's cancellation
+        # to the watcher or raising for the watcher's own cancellation.
+        cancelled = None
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        if cancelled is not None:
+            raise cancelled
+        if not task.cancelled():
+            task.result()
+
+    def _begin_cleanup(self) -> None:
+        """Natural watch exits must also be protected from a late stop."""
+        self._stopping = True
+
+    def _watch_done(self, task: asyncio.Task[None]) -> None:
+        if self._task is task:
             self._task = None
+        if not task.cancelled() and (error := task.exception()) is not None:
+            self._logger.error("[%s] watcher failed during shutdown: %s", self._log_tag, type(error).__name__)
 
 
 __all__ = [

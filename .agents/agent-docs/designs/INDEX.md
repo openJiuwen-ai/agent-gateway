@@ -72,6 +72,7 @@ generated: true
 | [D-20261229-1014-application-shutdown](active/D-20261229-1014-application-shutdown/design.md) | 单进程 Gateway 停机故障隔离设计方案 | in-development | mingo007 | core | 2026-12-29 |
 | [D-20261229-2247-redis-service-lifetime](active/D-20261229-2247-redis-service-lifetime/design.md) | 企业服务图的 Redis 生命周期设计方案 | in-development | mingo007 | storage | 2026-12-29 |
 | [D-20261230-1346-persistent-output-io](active/D-20261230-1346-persistent-output-io/design.md) | 持久投递本地附件异步校验设计方案 | in-development | mingo007 | channel | 2026-12-30 |
+| [D-20261231-0536-agentos-watcher-stop](active/D-20261231-0536-agentos-watcher-stop/design.md) | AgentOS 监听停止与客户端关闭设计方案 | in-development | mingo007 | extensions | 2026-12-31 |
 
 <a id="module-channel_manager"></a>
 
@@ -138,6 +139,7 @@ generated: true
 | [D-20261218-1209-ag-ui-shared-thread-store](active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | in-development | Yukuan Jia | storage | 2026-12-22 |
 | [D-20261229-2304-web-cron-live-response](active/D-20261229-2304-web-cron-live-response/design.md) | Web Cron 直播响应持有订阅设计方案 | in-development | mingo007 | channel | 2026-12-29 |
 | [D-20261230-0956-web-registration-lifetime](active/D-20261230-0956-web-registration-lifetime/design.md) | Web 主连接注册与退出配对设计方案 | in-development | mingo007 | channel | 2026-12-30 |
+| [D-20261231-0536-agentos-watcher-stop](active/D-20261231-0536-agentos-watcher-stop/design.md) | AgentOS 监听停止与客户端关闭设计方案 | in-development | mingo007 | extensions | 2026-12-31 |
 
 <a id="module-common"></a>
 
@@ -252,6 +254,7 @@ generated: true
 |---|---|---|---|---|---|
 | [D-20261210-1341-agentos-auth-revocation](active/D-20261210-1341-agentos-auth-revocation/design.md) | AgentOS 账户吊销订阅设计方案 | in-development | yechenzhen | security | 2026-12-22 |
 | [D-20261229-1429-revocation-round-isolation](active/D-20261229-1429-revocation-round-isolation/design.md) | AgentOS 吊销订阅轮次隔离设计方案 | in-development | mingo007 | extensions | 2026-12-29 |
+| [D-20261231-0536-agentos-watcher-stop](active/D-20261231-0536-agentos-watcher-stop/design.md) | AgentOS 监听停止与客户端关闭设计方案 | in-development | mingo007 | extensions | 2026-12-31 |
 
 <a id="module-extensions-agentos-agentos_router"></a>
 

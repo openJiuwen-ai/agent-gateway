@@ -2771,6 +2771,36 @@ async def test_web_proxy_reconfiguration_closes_old_resources_and_preserves_web_
         await _close(owner)
 
 
+async def test_watcher_stop_cancelled_reload_retries_unchanged_web_proxy(monkeypatch):
+    from dataclasses import replace
+
+    from agent_gateway.application.channel_runtime import LifecycleState
+    from agent_gateway.common import config as config_module
+    from agent_gateway.cron import factory
+
+    monkeypatch.setattr(config_module, 'get_config', lambda: {})
+    monkeypatch.setattr(factory, 'load_cron_store_settings', lambda cfg: SimpleNamespace(endpoints=[]))
+    web = SimpleNamespace(web_registry_watcher=SimpleNamespace(stop=AsyncMock(side_effect=asyncio.CancelledError)))
+    owner, manager = _owner(web_channel=web)
+    mount = owner._web_proxy_mount
+    mount._deployment_profile = replace(mount._deployment_profile, agent_client_type='agentos_router')
+    mount._agent_server_ext.resolve_web_endpoint = AsyncMock()
+    desired = {'enabled': True}
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await manager.set_conf('web_proxy', desired)
+        assert manager.get_conf('web_proxy') == desired
+        assert mount.runtime.state is LifecycleState.FAILED and not web.web_proxy_enabled
+        await manager.set_conf('web_proxy', dict(desired))
+        assert mount.runtime.state is LifecycleState.RUNNING and web.web_proxy_enabled
+        ports = web.web_port_manager
+        await manager.set_conf('web_proxy', dict(desired))
+        assert web.web_port_manager is ports and not ports.closed
+    finally:
+        await mount._release()
+        await _close(owner)
+
+
 async def test_web_proxy_start_failure_cleans_partial_resources_after_rollback(monkeypatch):
     from dataclasses import replace
 

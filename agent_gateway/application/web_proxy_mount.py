@@ -4,11 +4,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 import logging
 import ssl
 from typing import Any
 
+from agent_gateway.application._shutdown import run_shutdown
 from agent_gateway.application.channel_runtime import ChannelRuntime, LifecycleState
 from agent_gateway.channel_manager.catalog import describe
 from agent_gateway.routing.keys import ChannelKey
@@ -63,6 +65,10 @@ class WebProxyMount:
         self.runtime.last_error = None
         try:
             started = await self._reconcile_section(section)
+        except asyncio.CancelledError:
+            self.runtime.state = LifecycleState.FAILED
+            self.runtime.last_error = "web proxy reconciliation cancelled"
+            raise
         except Exception as exc:
             self.runtime.state = LifecycleState.FAILED
             self.runtime.last_error = str(exc)
@@ -110,17 +116,28 @@ class WebProxyMount:
         self._web_channel.web_runtime_release = None
         self._web_channel.web_proxy_ssl_context = None
 
-    async def _release(self) -> None:
+    async def _release(self, *, primary: BaseException | None = None) -> None:
         """先复位 Web Proxy 状态，再拆旧 watcher/manager，避免拆除窗口内继续接流量。"""
         self._reset_web_proxy_state()
-        previous_watcher = getattr(self._web_channel, "web_registry_watcher", None)
-        if previous_watcher is not None:
-            await previous_watcher.stop()
-            self._web_channel.web_registry_watcher = None
-        # 旧 manager 不置空：最终 close_all 仍由 WebChannel.stop() 负责。
-        previous_manager = getattr(self._web_channel, "web_port_manager", None)
-        if previous_manager is not None:
-            await previous_manager.close_all()
+        watcher = getattr(self._web_channel, "web_registry_watcher", None)
+        manager = getattr(self._web_channel, "web_port_manager", None)
+        if watcher is None and manager is None:
+            return
+
+        async def stop_watcher() -> None:
+            if watcher is None:
+                return
+            try:
+                await watcher.stop()
+            finally:
+                if self._web_channel.web_registry_watcher is watcher:
+                    self._web_channel.web_registry_watcher = None
+
+        # 保留 manager 供 WebChannel.stop() 兜底，不让 watcher 失败跳过端口回收。
+        await run_shutdown((
+            ("web registry watcher", stop_watcher),
+            ("web proxy ports", lambda: manager.close_all() if manager is not None else None),
+        ), primary=primary)
 
     async def _start(self, wp_config: Any, full_cfg: Any, web_resolver: Any) -> None:
         """绑定 resolver/release/ssl 后先启 manager，再由 registry watcher 驱动监听。"""
@@ -142,7 +159,6 @@ class WebProxyMount:
         )
         manager = WebPortManager(self._web_channel, wp_config)
         self._web_channel.web_port_manager = manager
-        watcher = None
         try:
             manager.start()
             # 保持原有失败顺序：watcher/cron 依赖缺失时 manager 已启动，不得前移这两处导入。
@@ -160,8 +176,8 @@ class WebProxyMount:
             )
             self._web_channel.web_registry_watcher = watcher
             await watcher.start()
-        except Exception:
-            await self._cleanup_failed_start(manager, watcher)
+        except (Exception, asyncio.CancelledError) as exc:
+            await self._release(primary=exc)
             raise
         logger.info(
             "[App] 3rd-agent web proxy: listeners driven by registry_watcher "
@@ -170,18 +186,3 @@ class WebProxyMount:
             "on" if wp_config.auth_enabled else "off",
             "on" if watcher.enabled else "off",
         )
-
-    async def _cleanup_failed_start(self, manager: Any, watcher: Any) -> None:
-        """尽力回收本次半启动的新资源并复位开关，不掩盖原始启动异常。"""
-        if watcher is not None:
-            try:
-                await watcher.stop()
-            except Exception:  # noqa: BLE001 - cleanup must not mask start failure
-                logger.warning("[App] failed to stop partially started web proxy watcher", exc_info=True)
-            if getattr(self._web_channel, "web_registry_watcher", None) is watcher:
-                self._web_channel.web_registry_watcher = None
-        try:
-            await manager.close_all()
-        except Exception:  # noqa: BLE001 - cleanup must not mask start failure
-            logger.warning("[App] failed to close partially started web proxy manager", exc_info=True)
-        self._reset_web_proxy_state()

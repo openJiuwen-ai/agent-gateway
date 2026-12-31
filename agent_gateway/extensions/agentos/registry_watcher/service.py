@@ -56,8 +56,8 @@ class RegistryWatcherService(EtcdWatcherServiceBase):
         except Exception as exc:  # noqa: BLE001 - watcher must not crash the gateway
             logger.warning("[RegistryWatcher] watcher exited: %s", exc)
         finally:
+            self._begin_cleanup()
             await client.aclose()
-            self._clear_current_task()
 
 
 __all__ = ["ApplyHandler", "RegistryWatcherService"]

@@ -199,6 +199,14 @@ class ConfigUpdaterService(EtcdWatcherServiceBase):
         self._refresh_handler = refresh_handler
         self._overrides_handler = overrides_handler
         self._client = client
+        self._worker: asyncio.Task[None] | None = None
+
+    async def stop(self) -> None:
+        if self._worker is asyncio.current_task():
+            # The watcher joins this worker before it can close the client.
+            self._request_stop()
+            return
+        await super().stop()
 
     def _build_watch_coro(self) -> Awaitable[None]:
         client = self._client or ConfigUpdaterClient(
@@ -248,15 +256,17 @@ class ConfigUpdaterService(EtcdWatcherServiceBase):
                         break
 
         worker = asyncio.create_task(_apply_latest(), name="config-updater-applier")
+        self._worker = worker
         try:
             await client.watch_loop(_receive)
         except Exception as exc:  # noqa: BLE001 - never take the gateway down
             logger.warning("[ConfigUpdater] watcher exited: %s", exc)
         finally:
+            self._begin_cleanup()
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
+            self._worker = None
             await client.aclose()
-            self._clear_current_task()
 
 
 __all__ = [

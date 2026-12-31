@@ -106,6 +106,7 @@ generated: true
 | [D-20261229-1014-application-shutdown](designs/active/D-20261229-1014-application-shutdown/design.md) | D | 单进程 Gateway 停机故障隔离设计方案 | mingo007 | — |
 | [D-20261229-2247-redis-service-lifetime](designs/active/D-20261229-2247-redis-service-lifetime/design.md) | D | 企业服务图的 Redis 生命周期设计方案 | mingo007 | — |
 | [D-20261230-1346-persistent-output-io](designs/active/D-20261230-1346-persistent-output-io/design.md) | D | 持久投递本地附件异步校验设计方案 | mingo007 | — |
+| [D-20261231-0536-agentos-watcher-stop](designs/active/D-20261231-0536-agentos-watcher-stop/design.md) | D | AgentOS 监听停止与客户端关闭设计方案 | mingo007 | — |
 | [F_20261208_1020_remove_message_forward_wrapper](features/F_20261208_1020_remove_message_forward_wrapper.md) | F | 移除冗余消息转发包装器 | Yoggaboomin | 无独立 D：本次仅移除生产路径未使用的私有包装器，无行为或契约变化。 |
 | [F_20261210_1525_unify_inbound_model_auth_preprocessing](features/F_20261210_1525_unify_inbound_model_auth_preprocessing.md) | F | 收敛入站消息 E2A_MODEL_AUTH_PARAM_KEY 剥离与预处理器成员结构 | mingo007 | 无独立 D：局部重构入站归一化与 MessagePreprocessor 成员结构，保持外部协议与 CredentialAccess 注入契约不变。 |
 | [F_20261218_2012_web_plaintext_compat](features/F_20261218_2012_web_plaintext_compat.md) | F | WebChannel 在同一端口兼容旧客户端 | zhuyutong | 无独立 D：沿用 #276 的 TLS 配置，移植 release/0.1.1 的双监听实现。 |
@@ -121,6 +122,7 @@ generated: true
 | [F_20261229_1035_application-shutdown](features/F_20261229_1035_application-shutdown.md) | F | 单进程 Gateway 停机故障隔离 | mingo007 | [D-20261229-1014-application-shutdown](designs/active/D-20261229-1014-application-shutdown/design.md) |
 | [F_20261229_2254_redis-service-lifetime](features/F_20261229_2254_redis-service-lifetime.md) | F | 企业服务图接管 Redis 运行时的回滚与停止 | mingo007 | [D-20261229-2247-redis-service-lifetime](designs/active/D-20261229-2247-redis-service-lifetime/design.md) |
 | [F_20261230_1352_persistent-output-io](features/F_20261230_1352_persistent-output-io.md) | F | 将持久投递内置附件校验移出事件循环 | mingo007 | [D-20261230-1346-persistent-output-io](designs/active/D-20261230-1346-persistent-output-io/design.md) |
+| [F_20261231_0558_agentos-watcher-stop](features/F_20261231_0558_agentos-watcher-stop.md) | F | 两类 AgentOS 监听共享停止等待与 Web 回收 | mingo007 | [D-20261231-0536-agentos-watcher-stop](designs/active/D-20261231-0536-agentos-watcher-stop/design.md) |
 | [F_20261231_0704_optional-import-join](features/F_20261231_0704_optional-import-join.md) | F | 可选渠道配置等待同一次模块导入结束后再传递取消 | mingo007 | 无独立 D：仅修正 application 内私有导入等待的取消隔离，不改变渠道接口、停机顺序或已发布配置的归属。 |
 | [B_20261226_1845_channel-start-state](bugfix/application/B_20261226_1845_channel-start-state.md) | B | 可选渠道启动任务完成时运行记录仍显示运行中，或迟到回调覆盖停止状态 | mingo007 | 无独立 D：修正 application 内自监听渠道启动任务的状态写入时点，沿用现有生命周期状态、停机流程和异常通知。 |
 | [B_20261228_1651_agentos_web_tls](bugfix/channel_manager/B_20261228_1651_agentos_web_tls.md) | B | AgentOS Web TLS 仍对外提供明文入口 | gcw_3GcDk5mt | [D-20261228-1631-agentos-northbound-tls](designs/active/D-20261228-1631-agentos-northbound-tls/design.md) |
@@ -132,12 +134,14 @@ generated: true
 | [B_20261229_2254_redis-service-lifetime](bugfix/application/B_20261229_2254_redis-service-lifetime.md) | B | 企业服务图退出后仍保留 Redis 客户端和健康任务 | mingo007 | [D-20261229-2247-redis-service-lifetime](designs/active/D-20261229-2247-redis-service-lifetime/design.md) |
 | [B_20261230_0929_agentos-ssh-default-off](bugfix/application/B_20261230_0929_agentos-ssh-default-off.md) | B | AgentOS 模板开启 SSH，省略开关时端口配置也会触发监听 | gcw_3GcDk5mt | 无独立 D：修正现有 SSH 布尔开关的模板和缺省行为，沿用原有渠道生命周期。 |
 | [B_20261230_1352_persistent-output-io](bugfix/channel_manager/B_20261230_1352_persistent-output-io.md) | B | 后台投递任务同步校验文件阻塞同一事件循环 | mingo007 | [D-20261230-1346-persistent-output-io](designs/active/D-20261230-1346-persistent-output-io/design.md) |
+| [B_20261231_0558_agentos-watcher-stop](bugfix/agentos/B_20261231_0558_agentos-watcher-stop.md) | B | 并发停止提前返回与取消打断监听清理 | mingo007 | [D-20261231-0536-agentos-watcher-stop](designs/active/D-20261231-0536-agentos-watcher-stop/design.md) |
 | [B_20261231_0704_optional-import-join](bugfix/application/B_20261231_0704_optional-import-join.md) | B | 可选渠道导入期间重复取消会提前放行配置清理 | mingo007 | 无独立 D：恢复私有导入函数等待线程结束的既有约定，不修改配置回滚或停机规约。 |
 | [B_20261231_0854_web-start-rollback](bugfix/application/B_20261231_0854_web-start-rollback.md) | B | Web 启动回滚中断后残留注册或丢失启动错误 | mingo007 | [D-20261229-1014-application-shutdown](designs/active/D-20261229-1014-application-shutdown/design.md) |
 | [S_01_application-shutdown](specs/application/S_01_application-shutdown.md) | S | 单进程应用停机规约 | mingo007 | — |
 | [S_01_cron-store-capabilities](specs/runtime/S_01_cron-store-capabilities.md) | S | Cron 存储启动迁移判定 | mingo007 | — |
 | [S_01_redis-service-lifetime](specs/application/S_01_redis-service-lifetime.md) | S | 服务图 Redis 生命周期规约 | mingo007 | — |
 | [S_03_persistent-output-io](specs/channel_manager/S_03_persistent-output-io.md) | S | 持久投递本地附件校验规约 | mingo007 | — |
+| [S_04_agentos-watcher-stop](specs/agentos/S_04_agentos-watcher-stop.md) | S | AgentOS 监听停止与 Web 回收规约 | mingo007 | — |
 
 <a id="module-auth"></a>
 
@@ -313,6 +317,7 @@ generated: true
 | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | D | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | Yukuan Jia | — |
 | [D-20261229-2304-web-cron-live-response](designs/active/D-20261229-2304-web-cron-live-response/design.md) | D | Web Cron 直播响应持有订阅设计方案 | mingo007 | — |
 | [D-20261230-0956-web-registration-lifetime](designs/active/D-20261230-0956-web-registration-lifetime/design.md) | D | Web 主连接注册与退出配对设计方案 | mingo007 | — |
+| [D-20261231-0536-agentos-watcher-stop](designs/active/D-20261231-0536-agentos-watcher-stop/design.md) | D | AgentOS 监听停止与客户端关闭设计方案 | mingo007 | — |
 | [F_20261204_0931_agentos_workspace_affinity](features/F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
 | [F_20261205_1754_enterprise_user_plane_auth](features/F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
 | [F_20261215_2310_builtin_system_plugins](features/F_20261215_2310_builtin_system_plugins.md) | F | Gateway 如何加载内置系统插件和普通系统插件 | lizhiyuan | 无独立 D：沿用 Gateway 扩展运行时规约，在现有加载流程中读取应用准备的安装记录。 |
@@ -351,6 +356,7 @@ generated: true
 | [F_20261230_1116_workspace-refresh-expiry](features/F_20261230_1116_workspace-refresh-expiry.md) | F | 工作区用量刷新按完成时间清理过期尝试 | mingo007 | 无独立 D：只优化单模块内部重试时间索引，既有退避、缓存和转发契约不变。 |
 | [F_20261230_1931_web-registration-order](features/F_20261230_1931_web-registration-order.md) | F | Web 重连按物理连接首次注册顺序认领在途回复 | mingo007 | 无独立 D：仅修正 Web 通道内部的连接先后判定，沿用既有续投契约。 |
 | [F_20261230_2247_listener-extension-isolation](features/F_20261230_2247_listener-extension-isolation.md) | F | 共享端口监听测试隔离进程级扩展启动 | mingo007 | 无独立 D：单文件测试夹具修复，不改变生产代码、配置或通信契约。 |
+| [F_20261231_0558_agentos-watcher-stop](features/F_20261231_0558_agentos-watcher-stop.md) | F | 两类 AgentOS 监听共享停止等待与 Web 回收 | mingo007 | [D-20261231-0536-agentos-watcher-stop](designs/active/D-20261231-0536-agentos-watcher-stop/design.md) |
 | [B_20261202_1401_standalone-enable-result](bugfix/extensions_v2/B_20261202_1401_standalone-enable-result.md) | B | 独立 Gateway 扩展重新启用的加载回执 | Song Haoran | 无独立 D：修复既有启用操作的回执与实际激活语义。 |
 | [B_20261203_0953_execution-completion-marker](bugfix/message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
 | [B_20261207_1444_team-pause-stream-scope](bugfix/message_handler/B_20261207_1444_team-pause-stream-scope.md) | B | 团队暂停被拒或回包迟到时误撤接收流 | Yoggaboomin | 无独立 D：按任务中已确认的修复方案落实，沿用现有暂停事件与协议。 |
@@ -371,9 +377,11 @@ generated: true
 | [B_20261230_1110_workspace-error-isolation](bugfix/channel_manager/web/B_20261230_1110_workspace-error-isolation.md) | B | 工作区转发异常和取消会触发个人版宿主导入 | mingo007 | 无独立 D：修复单模块异常分支绕过现有版本和宿主能力判断的问题，不改变公开接口。 |
 | [B_20261230_1931_web-registration-order](bugfix/channel_manager/web/B_20261230_1931_web-registration-order.md) | B | 同一时钟刻度内的 Web 重连无法接收在途回复 | mingo007 | 无独立 D：修复连接注册顺序误判，不改变 Web 协议或消息归属。 |
 | [B_20261230_2247_listener-extension-isolation](bugfix/channel_manager/web/B_20261230_2247_listener-extension-isolation.md) | B | 共享端口测试首个连接在扩展冷启动时超时 | mingo007 | 无独立 D：只隔离本地监听测试不需要的扩展启动，不改企业鉴权、监听或扩展生命周期。 |
+| [B_20261231_0558_agentos-watcher-stop](bugfix/agentos/B_20261231_0558_agentos-watcher-stop.md) | B | 并发停止提前返回与取消打断监听清理 | mingo007 | [D-20261231-0536-agentos-watcher-stop](designs/active/D-20261231-0536-agentos-watcher-stop/design.md) |
 | [B_20261231_1135_web-file-picker](bugfix/channel_manager/web/B_20261231_1135_web-file-picker.md) | B | 单文件选择器误开父目录且无法按扩展名筛选 | lizhiyuan | 无独立 D：修复现有本地单文件选择器，新增可选筛选参数，沿用原有返回格式，无独立设计文档。 |
 | [S_01_user_plane_auth](specs/enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
 | [S_02_user_plane_expert_http](specs/enterprise/S_02_user_plane_expert_http.md) | S | 企业版用户面专家包 HTTP 路径规约 | whds5279 | — |
+| [S_04_agentos-watcher-stop](specs/agentos/S_04_agentos-watcher-stop.md) | S | AgentOS 监听停止与 Web 回收规约 | mingo007 | — |
 
 <a id="module-common"></a>
 
@@ -611,18 +619,22 @@ generated: true
 |---|---|---|---|---|
 | [D-20261210-1341-agentos-auth-revocation](designs/active/D-20261210-1341-agentos-auth-revocation/design.md) | D | AgentOS 账户吊销订阅设计方案 | yechenzhen | — |
 | [D-20261229-1429-revocation-round-isolation](designs/active/D-20261229-1429-revocation-round-isolation/design.md) | D | AgentOS 吊销订阅轮次隔离设计方案 | mingo007 | — |
+| [D-20261231-0536-agentos-watcher-stop](designs/active/D-20261231-0536-agentos-watcher-stop/design.md) | D | AgentOS 监听停止与客户端关闭设计方案 | mingo007 | — |
 | [F_20261204_0931_agentos_workspace_affinity](features/F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
 | [F_20261210_1341_agentos_auth_revocation_subscription](features/F_20261210_1341_agentos_auth_revocation_subscription.md) | F | AgentOS 账户吊销订阅实施与决策归档 | yechenzhen | [D-20261210-1341-agentos-auth-revocation](designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
 | [F_20261225_1631_southbound-readability](features/F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 | [F_20261229_1435_revocation-round-isolation](features/F_20261229_1435_revocation-round-isolation.md) | F | AgentOS 吊销订阅轮次隔离实施与决策归档 | mingo007 | [D-20261229-1429-revocation-round-isolation](designs/active/D-20261229-1429-revocation-round-isolation/design.md) |
+| [F_20261231_0558_agentos-watcher-stop](features/F_20261231_0558_agentos-watcher-stop.md) | F | 两类 AgentOS 监听共享停止等待与 Web 回收 | mingo007 | [D-20261231-0536-agentos-watcher-stop](designs/active/D-20261231-0536-agentos-watcher-stop/design.md) |
 | [B_20261218_1027_agent-image-not-found](bugfix/southbound/B_20261218_1027_agent-image-not-found.md) | B | 第三方 Agent 镜像缺失被标记为可重试 | zhuyutong | 无独立 D：修正创建前的错误分类，沿用现有运行时清理机制。 |
 | [B_20261229_1050_revocation-task-finalization](bugfix/agentos/B_20261229_1050_revocation-task-finalization.md) | B | 吊销订阅任务收尾阻断 Python 3.14 严格导入 | mingo007 | [D-20261210-1341-agentos-auth-revocation](designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
 | [B_20261229_1057_revocation-job-drain](bugfix/agentos/B_20261229_1057_revocation-job-drain.md) | B | 吊销清理等待已完成任务时占住事件循环 | mingo007 | [D-20261210-1341-agentos-auth-revocation](designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
 | [B_20261229_1435_revocation-round-isolation](bugfix/agentos/B_20261229_1435_revocation-round-isolation.md) | B | 吊销订阅旧轮回调迟到后继续处理过期记录 | mingo007 | [D-20261229-1429-revocation-round-isolation](designs/active/D-20261229-1429-revocation-round-isolation/design.md) |
 | [B_20261229_1442_revocation-reconnect-step](bugfix/agentos/B_20261229_1442_revocation-reconnect-step.md) | B | AgentOS 吊销订阅就绪后断流误选末档重连间隔 | mingo007 | [D-20261210-1341-agentos-auth-revocation](designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
+| [B_20261231_0558_agentos-watcher-stop](bugfix/agentos/B_20261231_0558_agentos-watcher-stop.md) | B | 并发停止提前返回与取消打断监听清理 | mingo007 | [D-20261231-0536-agentos-watcher-stop](designs/active/D-20261231-0536-agentos-watcher-stop/design.md) |
 | [S_01_workspace_placement](specs/agentos/S_01_workspace_placement.md) | S | 一体机 workspace 归属规约 | Yoggaboomin | — |
 | [S_02_adx-managed-client](specs/southbound/S_02_adx-managed-client.md) | S | 一体机 ADX 托管客户端规约 | zhuyutong | — |
 | [S_02_auth_revocation_subscription](specs/agentos/S_02_auth_revocation_subscription.md) | S | AgentOS 账户吊销订阅规约 | yechenzhen | — |
+| [S_04_agentos-watcher-stop](specs/agentos/S_04_agentos-watcher-stop.md) | S | AgentOS 监听停止与 Web 回收规约 | mingo007 | — |
 
 <a id="module-extensions-agentos-agentos_router"></a>
 
