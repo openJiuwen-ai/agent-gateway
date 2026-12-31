@@ -3,7 +3,9 @@ import asyncio
 import json
 from dataclasses import asdict
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
+
+import pytest
 
 from agent_gateway.channel_manager.im_platforms.welink.welink_connect import WelinkChannel, WelinkConfig
 from agent_gateway.channel_manager.im_platforms.welink.welink_reader import (
@@ -47,6 +49,105 @@ def test_only_registered_current_bindings_are_round_robin_polled(tmp_path):
     channel.config.agent_id = 'replacement'
     assert restarted._eligible('a-group') == {}
     assert restarted._poller.poll() == []
+
+
+@pytest.mark.parametrize('shared', [True, False], ids=['shared', 'standalone'])
+async def test_polling_checks_the_history_cli_and_retries_mismatched_accounts(tmp_path, monkeypatch, shared):
+    from agent_gateway.channel_manager.im_platforms.welink import welink_connect, welink_reader
+    from agent_gateway.channel_manager.im_platforms.welink.welink_cli import WelinkCliResult
+
+    def status(text, code=0):
+        return WelinkCliResult(returncode=code, stdout=text, stderr='')
+
+    cli = Cli()
+    matching = status('{"loggedIn":true,"account":"ReAdEr"}')
+    cli.auth_status = Mock(side_effect=[
+        status('User Token: present\nUID: other'),
+        status('{"loggedIn":true,"account":"reader"}', code=1),
+        OSError('unavailable'),
+        status('not logged in'),
+        matching,
+        status('{"loggedIn":true,"account":"other"}'),
+        status('logged in'),
+    ])
+    channel = WelinkChannel(WelinkConfig(
+        enabled=True, account='reader', agent_id='a', assistant_credential_id='ak',
+        credential_dir=str(tmp_path), shared_reader=shared,
+    ), None)
+    assistant_probe = Mock(return_value=matching)
+    if shared:
+        channel._cli.auth_status = assistant_probe
+        reader = WelinkReader(cli, 'reader', str(tmp_path), 4, {'ak': channel})
+        run = reader.run
+    else:
+        channel._cli = cli
+        run = channel.start
+    MentionSubscriptions(tmp_path / 'mention-subscriptions.sqlite3', 'reader').register('ak', 'a', 'g')
+
+    # The successful check at 116 is cached for 599 seconds, then expires.
+    ticks = iter([100, 104, 108, 112, 116, 715, 716, 720])
+    clock = SimpleNamespace(now=next(ticks), monotonic=lambda: clock.now)
+    observations = []
+
+    async def advance(delay):
+        observations.append((clock.now, cli.auth_status.call_count, len(cli.reads)))
+        clock.now = next(ticks, None)
+        if clock.now is None:
+            raise asyncio.CancelledError
+
+    loop = SimpleNamespace(sleep=advance, to_thread=asyncio.to_thread, CancelledError=asyncio.CancelledError)
+    monkeypatch.setattr(welink_connect, 'time', clock)
+    monkeypatch.setattr(welink_reader, 'time', clock)
+    monkeypatch.setattr(welink_reader if shared else welink_connect, 'asyncio', loop)
+    with pytest.raises(asyncio.CancelledError):
+        await run()
+
+    assert observations == [
+        (100, 1, 0), (104, 2, 0), (108, 3, 0), (112, 4, 0),
+        (116, 5, 1), (715, 5, 2), (716, 6, 2), (720, 7, 3),
+    ]
+    assert cli.reads == ['g', 'g', 'g']
+    assistant_probe.assert_not_called()
+
+
+async def test_shared_reader_keeps_pending_until_the_configured_account_returns(tmp_path, monkeypatch):
+    from agent_gateway.channel_manager.im_platforms.welink import welink_reader
+    from agent_gateway.channel_manager.im_platforms.welink.welink_cli import WelinkCliResult
+    from agent_gateway.channel_manager.im_platforms.welink.welink_messages import WelinkHistoryMessage
+
+    channel = WelinkChannel(WelinkConfig(account='reader', agent_id='a', credential_dir=str(tmp_path)), None)
+    channel._deliver = AsyncMock(return_value=True)
+    cli = Cli()
+    cli.auth_status = Mock(side_effect=[
+        WelinkCliResult(returncode=0, stdout=f'logged in\nUID: {account}', stderr='')
+        for account in ('other', 'reader')
+    ])
+    channel._cli = cli
+    message = WelinkHistoryMessage(message_id='10', group_id='g', sender_id='u', sender_name='U', text='hi')
+    pending = tmp_path / 'fanout-pending.json'
+    write_checkpoint(pending, [{'message': asdict(message), 'targets': ['ak'],
+                                'target_agents': {'ak': 'a'}, 'commit': True}])
+    reader = WelinkReader(cli, 'reader', str(tmp_path), 4, {'ak': channel})
+    reader._subscriptions.register('ak', 'a', 'g')
+    before = pending.read_bytes()
+    cursor = tmp_path / 'cursors.json'
+    snapshots = []
+
+    async def tick(delay):
+        snapshots.append((channel._deliver.await_count, pending.read_bytes(), cursor.exists()))
+        if len(snapshots) == 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(welink_reader, 'asyncio', SimpleNamespace(
+        sleep=tick, to_thread=asyncio.to_thread, CancelledError=asyncio.CancelledError,
+    ))
+    with pytest.raises(asyncio.CancelledError):
+        await reader.run()
+    assert snapshots[0] == (0, before, False)
+    channel._deliver.assert_awaited_once()
+    assert json.loads(pending.read_bytes()) == []
+    assert json.loads(cursor.read_bytes()) == {'g': '10'}
+    assert cli.reads == []
 
 
 def test_rate_limit_retains_subscription_and_other_group_progresses(tmp_path):
