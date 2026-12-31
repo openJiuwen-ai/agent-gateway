@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -125,6 +126,7 @@ async def test_web_listener_serves_mtls_on_one_socket_and_releases_it(pki: TlsPk
     socket.create_server((host, port)).close()
 
 
+@pytest.mark.usefixtures("native_web_transport")
 async def test_web_listener_enforces_handshake_auth_over_wss(pki: TlsPki) -> None:
     from agent_gateway.channel_manager.base import RobotMessageRouter
     from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
@@ -136,7 +138,8 @@ async def test_web_listener_enforces_handshake_auth_over_wss(pki: TlsPki) -> Non
         ssl_context=ServerTLS("web", server.cert, server.key).ssl_context(host=tls_host),
     )
     channel = WebChannel(config, RobotMessageRouter())
-    channel.set_handshake_auth(lambda **kwargs: SimpleNamespace(success=False))
+    reject = Mock(return_value=SimpleNamespace(success=False))
+    channel.set_handshake_auth(reject)
     task = asyncio.create_task(channel.start())
     try:
         await asyncio.wait_for(channel.wait_ready(), 15)
@@ -145,6 +148,7 @@ async def test_web_listener_enforces_handshake_auth_over_wss(pki: TlsPki) -> Non
             async with connect(f"wss://{tls_host}:{port}/ws", ssl=_trusting(pki), open_timeout=5):
                 pytest.fail("unauthorized connection upgraded")
         assert exc.value.status_code == 401
+        reject.assert_called_once()
     finally:
         await asyncio.wait_for(channel.stop(), 10)
         await asyncio.wait_for(task, 5)
@@ -297,7 +301,7 @@ async def test_web_proxy_ports_reuse_the_web_certificate(pki: TlsPki) -> None:
 async def test_listener_certificate_errors_stop_startup_before_any_connection(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    from unittest.mock import AsyncMock, Mock
+    from unittest.mock import AsyncMock
 
     from agent_gateway.application import single
     from agent_gateway.common.security.link_tls import LinkTLSError

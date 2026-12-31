@@ -232,7 +232,7 @@ generated: true
 | [F_20261228_2028_web-cron-request-checks](F_20261228_2028_web-cron-request-checks.md) | F | 统一 Web 定时任务的控制器和任务 ID 检查 | mingo007 | 无独立 D：Web 注册函数内部的单模块重构，沿用现有请求和响应契约。 |
 | [F_20261228_2225_git-watch-snapshot-sources](F_20261228_2225_git-watch-snapshot-sources.md) | F | Git 轮询按项目和会话组装差异快照 | mingo007 | 无独立 D：恢复项目级 current 与会话级 last_turn 的既有分工，不改变 E2A 请求或 Web 事件格式。 |
 | [F_20261228_2236_git-watch-project-wakeup](F_20261228_2236_git-watch-project-wakeup.md) | F | Git 差异轮询按项目持有唤醒事件 | mingo007 | 无独立 D：注册表内部对齐唤醒与轮询的生命周期，保留项目共享、周期、去抖和协议约定。 |
-| [F_20261228_2243_web-test-runtime-isolation](F_20261228_2243_web-test-runtime-isolation.md) | F | Web 原生传输与请求分发单测隔离进程级扩展装配 | mingo007 | 无独立 D：仅限定原生传输单测的运行环境，不改变生产路径或扩展契约。 |
+| [F_20261228_2243_web-test-runtime-isolation](F_20261228_2243_web-test-runtime-isolation.md) | F | Web 原生传输与请求分发单测隔离进程级扩展装配 | mingo007 | 无独立 D：仅限定原生传输测试的运行环境，不改变生产路径或扩展契约。 |
 | [F_20261228_2302_git-watch-snapshot-order](F_20261228_2302_git-watch-snapshot-order.md) | F | Git 订阅按首响完成顺序接收轮询结果 | mingo007 | 无独立 D：在注册表内维护既有先响应后推送的顺序，不改变 Web 事件、指纹格式或 E2A 契约。 |
 | [F_20261228_2321_web-config-finite-numbers](F_20261228_2321_web-config-finite-numbers.md) | F | Web 探活与微信配置共用有限数解析 | mingo007 | 无独立 D：Web 模块内落实既有数值输入和 BAD_REQUEST 约定，不改各字段范围和配置格式。 |
 | [F_20261229_2309_web-cron-live-response](F_20261229_2309_web-cron-live-response.md) | F | Web Cron 通知与会话直播共用响应级订阅 | mingo007 | [D-20261229-2304-web-cron-live-response](../designs/active/D-20261229-2304-web-cron-live-response/design.md) |
@@ -240,6 +240,7 @@ generated: true
 | [F_20261230_1002_web-registration-lifetime](F_20261230_1002_web-registration-lifetime.md) | F | Web 主连接从注册成功起统一收尾 | mingo007 | [D-20261230-0956-web-registration-lifetime](../designs/active/D-20261230-0956-web-registration-lifetime/design.md) |
 | [F_20261230_1110_workspace-error-isolation](F_20261230_1110_workspace-error-isolation.md) | F | Web 工作区异常匹配复用本地能力探测 | mingo007 | 无独立 D：限定既有个人版宿主探测的使用范围，不改变本地或转发路径选择、请求格式与错误契约。 |
 | [F_20261230_1116_workspace-refresh-expiry](F_20261230_1116_workspace-refresh-expiry.md) | F | 工作区用量刷新按完成时间清理过期尝试 | mingo007 | 无独立 D：只优化单模块内部重试时间索引，既有退避、缓存和转发契约不变。 |
+| [F_20261230_2247_listener-extension-isolation](F_20261230_2247_listener-extension-isolation.md) | F | 共享端口监听测试隔离进程级扩展启动 | mingo007 | 无独立 D：单文件测试夹具修复，不改变生产代码、配置或通信契约。 |
 
 <a id="module-common"></a>
 
@@ -254,6 +255,7 @@ generated: true
 | [F_20261223_1658_model-default-inference](F_20261223_1658_model-default-inference.md) | F | 在已隔离的模型条目上推断默认项 | mingo007 | 无独立 D：仅调整私有推断函数的副本所有权，不改变模型配置契约。 |
 | [F_20261224_2158_user-plane-expert-http](F_20261224_2158_user-plane-expert-http.md) | F | 企业版用户面专家包路由与上传门禁 | whds5279 | 无独立 D：无独立 D：在既有统一 HTTP 面与专家包白名单契约上新增企业版用户面专家包写接口和上传门禁，不改管理面同步契约；当前契约见 S_02_user_plane_expert_http。 |
 | [F_20261228_2205_cli-control-drain](F_20261228_2205_cli-control-drain.md) | F | 本机扩展管理入口先排空连接再等待关服 | mingo007 | 无独立 D：恢复 LocalControl 既有的关停宽限期，不改变命令、协议或配置。 |
+| [F_20261230_2002_shared-profile-fixtures](F_20261230_2002_shared-profile-fixtures.md) | F | 共享 profile 测试先准备卷再验证挂载 | mingo007 | 无独立 D：单文件测试夹具修复，沿用现有业务目录共享和日志本地隔离行为。 |
 
 <a id="module-config"></a>
 

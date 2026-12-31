@@ -158,6 +158,7 @@ generated: true
 | [B_20261230_0946_web-outbound-send-sync](channel_manager/web/B_20261230_0946_web-outbound-send-sync.md) | B | 出站隔离用例在快连接记录最终帧前误报丢帧 | mingo007 | 无独立 D：测试等待开始信号却断言完成状态，不涉及生产契约。 |
 | [B_20261230_1002_web-registration-lifetime](channel_manager/web/B_20261230_1002_web-registration-lifetime.md) | B | Web 消息循环前中断遗留路由和写任务 | mingo007 | [D-20261230-0956-web-registration-lifetime](../designs/active/D-20261230-0956-web-registration-lifetime/design.md) |
 | [B_20261230_1110_workspace-error-isolation](channel_manager/web/B_20261230_1110_workspace-error-isolation.md) | B | 工作区转发异常和取消会触发个人版宿主导入 | mingo007 | 无独立 D：修复单模块异常分支绕过现有版本和宿主能力判断的问题，不改变公开接口。 |
+| [B_20261230_2247_listener-extension-isolation](channel_manager/web/B_20261230_2247_listener-extension-isolation.md) | B | 共享端口测试首个连接在扩展冷启动时超时 | mingo007 | 无独立 D：只隔离本地监听测试不需要的扩展启动，不改企业鉴权、监听或扩展生命周期。 |
 
 <a id="module-common"></a>
 
@@ -169,6 +170,7 @@ generated: true
 | [B_20261217_0823_duplicate-processing-status](message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [B_20261222_1718_harmonyos-startup](startup/B_20261222_1718_harmonyos-startup.md) | B | 鸿蒙沙箱中 Gateway 配置初始化失败和单实例锁超时 | zhuyutong | 无独立 D：修复 #471 的启动故障，沿用原有配置和锁标记格式。 |
 | [B_20261228_2205_cli-control-drain](common/B_20261228_2205_cli-control-drain.md) | B | 本机管理关停等待连接导致排空超时失效 | mingo007 | 无独立 D：修复内部监听与连接清理顺序，保留现有宽限期和授权边界。 |
+| [B_20261230_2002_shared-profile-fixtures](common/B_20261230_2002_shared-profile-fixtures.md) | B | Windows 默认临时目录中经共享 profile 联接建目录失败 | mingo007 | 无独立 D：只调整共享目录测试数据的准备顺序，不改变迁移、兼容链接或日志契约。 |
 
 <a id="module-config"></a>
 
@@ -331,6 +333,7 @@ generated: true
 | [B_20261217_0823_duplicate-processing-status](message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [B_20261220_1152_persistent-round-terminal](message_handler/B_20261220_1152_persistent-round-terminal.md) | B | 持久团队流第二轮结束状态被上一轮去重记录拦截 | wangxiaolong100 | [D-20261217-0115-processing-status-dedup](../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [B_20261229_2115_enterprise-sse-final-before-status](channel_manager/web/B_20261229_2115_enterprise-sse-final-before-status.md) | B | 企业版聊天 SSE 在停止状态早到时丢失 chat.final | hanjiahui | 无独立 D：按问题日志中已确认的 9263 修改方案修复企业版 HTTP SSE 收束顺序，不新增独立设计编号。 |
+| [B_20261230_1829_inline-text-bytes](message_handler/B_20261230_1829_inline-text-bytes.md) | B | Windows 文本写入重复转换内联附件测试的 CRLF | mingo007 | 无独立 D：仅固定测试输入字节，不修改附件读取和转发契约。 |
 
 <a id="module-resources"></a>
 
@@ -377,6 +380,7 @@ generated: true
 | [B_20261226_1941_http-sse-cancellation-owner](southbound/B_20261226_1941_http-sse-cancellation-owner.md) | B | HTTP 流重试后旧清理任务提前解除迟到帧过滤 | mingo007 | 无独立 D：仅修正 HTTP 连接内取消标记与到期清理的归属，沿用原有重试条件、两秒窗口和帧格式。 |
 | [B_20261228_2050_websocket-cancel-expiry](southbound/B_20261228_2050_websocket-cancel-expiry.md) | B | WebSocket 连续超时后旧清理任务误删下一轮取消标记 | mingo007 | 无独立 D：恢复连接内已有的两秒迟到帧过滤，不改变请求 ID 复用策略。 |
 | [B_20261230_1201_southbound-pool-retirement](southbound/B_20261230_1201_southbound-pool-retirement.md) | B | 南向断开等待者取消后再次停机漏关连接 | mingo007 | [D-20261230-1155-southbound-pool-retirement](../designs/active/D-20261230-1155-southbound-pool-retirement/design.md) |
+| [B_20261230_1329_websocket-callback-drain](southbound/B_20261230_1329_websocket-callback-drain.md) | B | 断连通知已结束但登记未移除时网关退出忙等 | mingo007 | 无独立 D：落实已有断连通知等待契约，修正同一组件内的任务终态判断，无新增接口或方案变更。 |
 
 <a id="module-southbound-orchestration"></a>
 

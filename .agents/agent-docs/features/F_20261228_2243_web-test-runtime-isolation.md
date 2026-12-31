@@ -6,7 +6,8 @@ author: mingo007
 author_email: maoqiming1@huawei.com
 modules: [agent_gateway/channel_manager/web]
 files:
-  - tests/unit_tests/conftest.py
+  - tests/conftest.py
+  - tests/integration/gateway/test_listener_tls.py
   - tests/unit_tests/channel/test_asset_publish_auth.py
   - tests/unit_tests/channel/test_web_a4p_identity.py
   - tests/unit_tests/channel/test_web_channel_dual_protocol.py
@@ -19,6 +20,7 @@ files:
   - tests/unit_tests/extensions/test_agentos_handshake_identity.py
   - tests/unit_tests/extensions/test_agentos_workspace_chat_auth.py
   - tests/unit_tests/gateway/test_expert_upload_guard.py
+  - tests/unit_tests/gateway/test_gateway_listener_lifecycle.py
   - tests/unit_tests/gateway/test_inbound_identity_projection.py
   - tests/unit_tests/gateway/test_issue_5448_zombie_stream_terminal_frame.py
   - tests/unit_tests/gateway/test_multimodal_write_policy.py
@@ -30,7 +32,7 @@ files:
   - tests/unit_tests/gateway/test_web_trace.py
   - tests/unit_tests/test_web_http.py
 designs: []
-design_note: 仅限定原生传输单测的运行环境，不改变生产路径或扩展契约。
+design_note: 仅限定原生传输测试的运行环境，不改变生产路径或扩展契约。
 ---
 
 # Web 原生传输与请求分发单测隔离进程级扩展装配
@@ -68,3 +70,17 @@ HTTP 请求也可经 `intercept_gateway_http` 启动进程级宿主。将上述�
 不直接跳过 `ensure_extensions`，也不对全部渠道禁用扩展，以免掩盖真实接线回归。
 沿用 `S_01_gateway-extension-runtime.md` 第 1、2、6、9 节的禁用、握手回退和单例行为。
 不改变生产转发成本。顺序回归与状态恢复见同一故障记录。
+
+## 2026-12-31：原生监听器启停与 WSS 鉴权各自准备运行环境
+
+将 `native_web_transport` 扩展到四个启动 WebChannel 的监听器单测：停机清理、重复启动、
+取消启动、应用构造失败。它们验证真实监听器，不应构建或接管进程级扩展与 CLI。其他监听器
+和扩展测试不自动使用此夹具。停机清理场景在原 5 秒探测预算内等到 `on_connect` 和对应的
+Pong，确认连接与路由已登记，再检查关闭码 1001、索引清空与端口可重绑。
+
+首版在 WSS 握手前显式等待 `ensure_extensions()`，开启覆盖率后仍可能耗尽启动预算。
+该用例验证原生鉴权，而扩展可以独立拒绝握手并返回同样的 401。将夹具移到 `tests/conftest.py`，
+集成测试中仅此用例显式选用。仍走真实 TLS 和 WebSocket Upgrade，既检查 401，也检查原生
+拒绝回调恰好执行一次。保留 15 秒就绪、5 秒握手时限。启用扩展的握手和生命周期继续由
+`test_gateway_auth_points.py` 和 `test_gateway_extension_runtime_lifecycle.py` 验证。
+沿用扩展规约第 1、2、6、9 节，不改变生产启停或认证行为。见[故障记录](../bugfix/channel_manager/web/B_20261228_2243_web-test-runtime-isolation.md)。

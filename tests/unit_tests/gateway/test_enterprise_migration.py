@@ -207,12 +207,11 @@ def test_windows_missing_links_repair_uses_loaded_edition(
         create_junction = _winapi.CreateJunction
     else:
         create_junction = lambda src, dst: os.symlink(src, dst, target_is_directory=True)
+    data_dir = tmp_path / "shared-profile" if shared_profile else profile
+    state = _write_file(data_dir / "agent/.checkpoint/state", "retained")
     if shared_profile:
         root.mkdir(parents=True, exist_ok=True)
-        shared = tmp_path / "shared-profile"
-        shared.mkdir()
-        create_junction(str(shared), str(profile))
-    state = _write_file(profile / "agent/.checkpoint/state", "retained")
+        create_junction(str(data_dir), str(profile))
     env_file = _write_file(root / "config/.env", f"JIUWENSWARM_EDITION={edition}\n")
     monkeypatch.setattr(paths, "get_env_file", lambda: env_file)
     monkeypatch.delenv("JIUWENSWARM_EDITION", raising=False)
@@ -225,9 +224,12 @@ def test_windows_missing_links_repair_uses_loaded_edition(
     apply_group_environment(lambda _: None)
 
     assert os.environ["JIUWENSWARM_EDITION"] == edition
+    assert (profile / "agent/.checkpoint/state").read_text() == "retained"
     if should_repair:
         assert (root / "agent/.checkpoint/state").samefile(state)
     else:
+        if shared_profile:
+            assert profile.samefile(data_dir)
         assert not (root / "agent").exists()
         assert not (root / ".checkpoint").exists()
         assert not paths._is_directory_link(root / "agent")
@@ -299,12 +301,17 @@ assert ReqMethod.VIDEO_CONVERSATION_APPEND.value == "video.conversation.append"
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.parametrize("edition", ["personal", "enterprise"])
 def test_shared_profile_keeps_each_pods_context_usage_and_logs_private(tmp_path, edition):
     import os
 
     shared_profile = tmp_path / "shared-profile"
-    shared_profile.mkdir()
+    # Some Windows temp directories reject mkdir through a junction (WinError 183).
+    # Provision the volume first; both pods still write through their own mounts.
+    shared_workspace = shared_profile / "agent/workspace"
+    shared_workspace.mkdir(parents=True)
     roots = [tmp_path / "pod-a", tmp_path / "pod-b"]
     script = '''
 import sys
@@ -312,7 +319,6 @@ from agent_gateway.common import paths
 from agent_gateway.channel_manager.web.web_connect import WebChannel
 from agent_gateway.common.logging_setup import setup_gateway_logger
 workspace = paths.get_agent_workspace_dir()
-workspace.mkdir(parents=True, exist_ok=True)
 (workspace / sys.argv[1]).write_text("shared business data")
 WebChannel._write_frontend_context_usage(sys.argv[1])
 setup_gateway_logger().warning(sys.argv[1])
@@ -334,7 +340,9 @@ setup_gateway_logger().warning(sys.argv[1])
         log = (root / "logs/gateway/agent_gateway/gateway.log").read_text()
         assert f"pod-{index}" in log
         assert f"pod-{1 - index}" not in log
-        assert (root / "profile/agent/workspace/pod-0").is_file()
-        assert (root / "profile/agent/workspace/pod-1").is_file()
+        workspace = root / "profile/agent/workspace"
+        assert workspace.samefile(shared_workspace)
+        assert (workspace / "pod-0").read_text() == "shared business data"
+        assert (workspace / "pod-1").read_text() == "shared business data"
     assert not (shared_profile / "logs").exists()
     assert not paths._is_directory_link(shared_profile / "agent/.logs")

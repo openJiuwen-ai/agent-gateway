@@ -6,7 +6,8 @@ author: mingo007
 author_email: maoqiming1@huawei.com
 modules: [agent_gateway/channel_manager/web]
 files:
-  - tests/unit_tests/conftest.py
+  - tests/conftest.py
+  - tests/integration/gateway/test_listener_tls.py
   - tests/unit_tests/channel/test_asset_publish_auth.py
   - tests/unit_tests/channel/test_web_a4p_identity.py
   - tests/unit_tests/channel/test_web_channel_dual_protocol.py
@@ -19,6 +20,7 @@ files:
   - tests/unit_tests/extensions/test_agentos_handshake_identity.py
   - tests/unit_tests/extensions/test_agentos_workspace_chat_auth.py
   - tests/unit_tests/gateway/test_expert_upload_guard.py
+  - tests/unit_tests/gateway/test_gateway_listener_lifecycle.py
   - tests/unit_tests/gateway/test_inbound_identity_projection.py
   - tests/unit_tests/gateway/test_issue_5448_zombie_stream_terminal_frame.py
   - tests/unit_tests/gateway/test_multimodal_write_policy.py
@@ -107,3 +109,39 @@ provider。单跑 `test_agentos_workspace_chat_auth.py` 两条 Web 握手也都�
   和上述 TLS 文件，基线 317 通过、1 失败，候选 318 通过。
 - 在同一批单测中按夹具选出 152 项，`pytest.main` 预置装配与 CLI 哨兵并统计真实构建。
   152 项通过，构建 0 次，每次结束原装配、CLI 和配置函数均恢复。未跑全仓，未连接外部 IAM 或 AgentServer。
+
+## 2026-12-31：监听器单测也会接管其他事件循环的宿主
+
+Windows，Python 3.11.18、3.14.0，基线 `8b1b408d1`。新进程单跑
+`tests/unit_tests/gateway/test_gateway_listener_lifecycle.py::test_web_start_waits_until_stop_and_preserves_connection_cleanup`，
+两版均出现过 `wait_ready()` 在 5 秒处超时。启动时后台 `ensure_extensions` 与监听器共用事件循环，
+端口就绪和扩展装配完成是两个不同的条件。另在隔离进程先通过 `WebChannel.start_extensions()`
+启动真实宿主与本机 CLI，关闭原循环后再运行此用例，两版均在 `channel.stop()` 关闭旧 CLI 时
+报 `_stop_serving` 的 `AttributeError`。延长等待不能解决跨循环关闭。不能据此断定历史上每次抖动都来自同一原因。
+
+首版隔离四项单测、集成测试显式等待扩展时：
+
+- 两版单跑均通过。重复上述旧循环场景，四个启停用例各版均通过，宿主构建 0 次；逐项确认原装配与
+  CLI 引用恢复。3.14 保留旧循环时也验证了原 CLI 仍在监听，最后由原循环正常关闭。
+- 3.11 禁用扩展且让服务端丢弃一次 Pong，原用例只等待 Ping 写出，仍通过；改后在 `await pong`
+  超时。3.14 把服务端关闭码改成 1011，仍在客户端的 1001 断言处失败。两项仅为独立反例。
+- 仅隔离单测后，顺序运行上述监听器文件、`tests/integration/gateway/test_listener_tls.py`、
+  `test_extension_cli_lifecycle.py`，两版均 27 通过、WSS 鉴权首个握手超时。把扩展准备放回
+  集成测试的启动阶段后各 28 通过。3.11 另观察到发起 WSS 连接前运行时与 CLI 已发布，原生
+  鉴权拒绝、客户端收到 401，停机后两者均已释放。
+- `python -m pytest --no-cov -q -o log_cli=false`：监听器、生命周期、双协议、扩展装配与鉴权、
+  Runtime、登录和 AG-UI 共 11 份单测各版 323 项通过。含上述顺序回归去重后各 336 项。
+  四个启停用例和六个历史失败节点按十种顺序混排，各版 100 次通过。未连接外部 AgentServer。
+
+### 开启覆盖率时的 WSS 鉴权回归
+
+首版在 Python 3.11 开启覆盖率合跑时出现 119 通过、1 失败：`ensure_extensions()` 等待后台
+装配锁时触发 15 秒超时，尚未发起 WSS 握手。单跑通过。按[修订后的隔离决策](../../../features/F_20261228_2243_web-test-runtime-isolation.md)
+将原生鉴权用例纳入显式隔离，不再依赖扩展冷启动。独立反例让通道直接返回拒绝结果而不调用
+已注册的鉴权回调，客户端仍收到 401，但新断言因调用次数为零而失败。
+
+- 两版分别重跑全部使用夹具的单测文件和相邻回归，均 1,039 项通过。带覆盖率顺序运行
+  `test_gateway_listener_lifecycle.py`、`test_listener_tls.py`、`test_extension_cli_lifecycle.py`
+  及 Runtime、登录、AG-UI 三份单测，各 120 项通过（与前组重叠 107 项）。十种顺序混排各 100 次通过。
+- 预置另一循环的真实宿主和 CLI 后，四项单测及 WSS 鉴权均通过，无新宿主构建，原对象逐项恢复。
+  此验证不衡量生产环境的扩展启动耗时，未连接外部 AgentServer。

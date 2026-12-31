@@ -8,6 +8,7 @@ import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from queue import Queue
 from types import SimpleNamespace
 
 import pytest
@@ -58,12 +59,27 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(model_catalog, "_update_missed", False)
     monkeypatch.setattr(model_catalog, "_updated_listeners", [])
     monkeypatch.setattr(model_catalog, "login_model_settings", lambda config=None: {})
-    monkeypatch.setattr(remote_config, "config_url", lambda: "https://config.example.com")
-    remote_config.set_config_for_test(remote_config.parse_config({
+    config = remote_config.parse_config({
         "is_effective": True,
         "huaweiaccount_login": {},
         "gateway": {"base_url": "https://apig.example.com"},
-    }))
+    })
+    config_loaded = threading.Event()
+    config_loaded.set()
+    release_config = threading.Event()
+
+    def get_config(allow_refresh: bool = True) -> remote_config.RemoteConfig | None:
+        if not config_loaded.is_set():
+            if not allow_refresh:
+                return None
+            assert release_config.wait(WAIT_S)
+            config_loaded.set()
+        return config
+
+    # 其他用例的预热请求可能还在途中，不共享进程级配置缓存和失败冷却。
+    for consumer in (model_catalog, apig, account_kit):
+        monkeypatch.setattr(consumer, "get_remote_config", get_config)
+    monkeypatch.setattr(remote_config, "warm_up_in_background", lambda: None)
 
     fetches: list[str] = []
 
@@ -90,10 +106,11 @@ def env(tmp_path, monkeypatch):
     model_catalog.register_updated_listener(updated.set)
     yield SimpleNamespace(
         flow=flow, service=service, store=store, login=login, cache=cache, fetches=fetches, updated=updated,
+        config_loaded=config_loaded, release_config=release_config,
     )
+    release_config.set()
     flow.gate.set()
     _wait_idle()
-    remote_config.set_config_for_test(None)
 
 
 def _wait_idle() -> None:
@@ -144,20 +161,11 @@ def test_hanging_catalog_does_not_block_the_list(env, monkeypatch):
     assert _names(session_id) == ["glm-6"]
 
 
-def _cold_start(env, monkeypatch) -> threading.Event:
+def _cold_start(env) -> threading.Event:
     """进程刚启动：有登录会话和目录缓存，配置还没拉过。返回放行配置接口的开关。"""
     env.cache(60)
-    config = remote_config.get_config()
-    remote_config.set_config_for_test(None)
-    release = threading.Event()
-
-    def fetch(_url, _cached):
-        assert release.wait(WAIT_S)
-        remote_config.set_config_for_test(config)
-        return config
-
-    monkeypatch.setattr(remote_config, "_fetch", fetch)
-    return release
+    env.config_loaded.clear()
+    return env.release_config
 
 
 def test_first_login_lists_models_in_the_first_response(env):
@@ -166,27 +174,40 @@ def test_first_login_lists_models_in_the_first_response(env):
     assert env.fetches == ["id-old"]
 
 
-def test_cold_start_lists_models_in_the_first_response(env, monkeypatch):
+def test_cold_start_lists_models_in_the_first_response(env):
     """第一次就要列全：会话选的免费模型不在列表里，页面会换成别的模型并存下来。"""
     session_id = env.login(3600)
-    _cold_start(env, monkeypatch).set()
+    _cold_start(env).set()
     assert _names(session_id) == ["glm-5"]
 
 
 def test_concurrent_requests_wait_for_the_same_first_load(env, monkeypatch):
     session_id = env.login(3600)
-    release = _cold_start(env, monkeypatch)
+    release = _cold_start(env)
+    pending: Queue[threading.Event] = Queue()
+    sync = model_catalog._sync_in_background
+
+    def observe_sync(*args):
+        done = sync(*args)
+        pending.put(done)
+        return done
+
+    monkeypatch.setattr(model_catalog, "_sync_in_background", observe_sync)
     with ThreadPoolExecutor(2) as pool:
         lists = [pool.submit(_names, session_id) for _ in range(2)]
-        time.sleep(0.05)
-        release.set()
+        try:
+            first = pending.get(timeout=WAIT_S)
+            assert pending.get(timeout=WAIT_S) is first
+            assert not first.is_set()
+        finally:
+            release.set()
         assert [item.result(WAIT_S) for item in lists] == [["glm-5"]] * 2
 
 
 def test_hanging_first_load_returns_after_the_limit(env, monkeypatch):
     monkeypatch.setattr(model_catalog, "_FIRST_LOAD_WAIT_S", 0.05)
     session_id = env.login(3600)
-    release = _cold_start(env, monkeypatch)
+    release = _cold_start(env)
     assert _names(session_id) == []
     release.set()
     assert env.updated.wait(WAIT_S)
@@ -196,7 +217,7 @@ def test_hanging_first_load_returns_after_the_limit(env, monkeypatch):
 def test_cold_start_lists_the_local_catalog_when_only_the_refresh_hangs(env, monkeypatch):
     monkeypatch.setattr(model_catalog, "_FIRST_LOAD_WAIT_S", 0.3)
     session_id = env.login(-10)
-    _cold_start(env, monkeypatch).set()
+    _cold_start(env).set()
     env.flow.gate.clear()
     assert _names(session_id) == ["glm-5"]
 
