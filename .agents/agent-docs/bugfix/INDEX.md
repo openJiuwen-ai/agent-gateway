@@ -21,6 +21,7 @@ generated: true
 | [channel_manager/im_platforms/feishu](#module-channel_manager-im_platforms-feishu) |
 | [channel_manager/im_platforms/wechat](#module-channel_manager-im_platforms-wechat) |
 | [channel_manager/im_platforms/xiaoyi](#module-channel_manager-im_platforms-xiaoyi) |
+| [channel_manager/protocol/acp](#module-channel_manager-protocol-acp) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
@@ -126,6 +127,14 @@ generated: true
 |---|---|---|---|---|
 | [B_20261228_1546_xiaoyi-processing-final](channel_manager/B_20261228_1546_xiaoyi-processing-final.md) | B | 小艺处理中快照提前关闭 A2A 任务 | zhongxiaotian | 无独立 D：复用现有整轮结束判定，局部纠正事件分类。 |
 | [B_20261228_2117_xiaoyi-push-window-owner](channel_manager/B_20261228_2117_xiaoyi-push-window-owner.md) | B | 小艺团队推送在等待 webhook 时收到的新消息无人发送 | mingo007 | 无独立 D：沿用每用户一个推送任务的既有规则，修复任务提前退出与旧任务误清理。 |
+
+<a id="module-channel_manager-protocol-acp"></a>
+
+## channel_manager/protocol/acp
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261229_0801_acp-gateway-close](channel_manager/B_20261229_0801_acp-gateway-close.md) | B | ACP 会话退出时未向 Gateway 发送 WebSocket 关闭帧 | Beehtrix | 无独立 D：修复 ACP 渠道关闭 Gateway WebSocket 的收尾顺序，不改变消息帧、重连策略或外部接口。 |
 
 <a id="module-channel_manager-protocol-ag_ui"></a>
 
