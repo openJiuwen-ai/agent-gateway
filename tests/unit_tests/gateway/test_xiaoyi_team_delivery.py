@@ -7,12 +7,13 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from e2a.message import EventType, Message
 from agent_gateway.channel_manager.base import RobotMessageRouter
+from agent_gateway.channel_manager.im_platforms.xiaoyi import xiaoyi_connect
 from agent_gateway.channel_manager.im_platforms.xiaoyi.xiaoyi_connect import (
     XiaoYiPushService,
     XiaoyiChannel,
@@ -377,9 +378,9 @@ def _wire_event(kind: EventType, **payload: object) -> Message:
     return msg
 
 
-def _frames(channel: XiaoyiChannel) -> list[dict]:
+def _frames(channel: XiaoyiChannel, url_key: str = "primary") -> list[dict]:
     frames = []
-    for call in channel._ws_connections["primary"].send.await_args_list:
+    for call in channel._ws_connections[url_key].send.await_args_list:
         wrapper = json.loads(call.args[0])
         assert wrapper["msgType"] == "agent_response"
         assert wrapper["sessionId"] == _PHYSICAL_SESSION_ID
@@ -672,18 +673,88 @@ async def test_team_wire_only_round_terminal_closes_join() -> None:
 @pytest.mark.asyncio
 async def test_keepalive_cannot_restore_completed_team_route() -> None:
     channel = _channel()
+    channel._ws_connections["secondary"] = object()
     _active_route(channel)
     channel._running = True
     channel._team_ws_keepalive_interval = 0
 
-    async def complete_during_send(*args, **kwargs) -> None:
+    async def complete_during_send(*args, **kwargs) -> bool:
         channel._running = False
         await channel._release_team_task(_AGENT_ID, _PHYSICAL_SESSION_ID, _TASK_ID)
+        return True
 
     channel._send_status_update_with_state.side_effect = complete_during_send
     await channel._ws_keepalive_loop()
     channel._send_status_update_with_state.assert_awaited_once()
     assert _AGENT_ID not in channel._active_push_sessions
+
+
+@pytest.mark.parametrize("primary_ok", [False, True])
+@pytest.mark.parametrize("secondary_ok", [False, True])
+async def test_keepalive_write_result_controls_team_delivery(monkeypatch, primary_ok: bool, secondary_ok: bool) -> None:
+    channel = _channel(capture_wire=True)
+    channel.config.message_merge_window_ms = 1
+    channel._ws_connections["secondary"] = AsyncMock()
+    _active_route(channel, seen_at=100.0)
+    clock = Mock(wraps=time)
+    clock.time.return_value = 150.0
+    monkeypatch.setattr(xiaoyi_connect, "time", clock)
+    push = AsyncMock(return_value=True)
+    monkeypatch.setattr(XiaoYiPushService, "send_push", push)
+    channel._running = True
+    channel._team_ws_keepalive_interval = 0
+
+    def write(ok: bool) -> None:
+        channel._running = False
+        if not ok:
+            raise OSError("socket unavailable")
+
+    primary = channel._ws_connections["primary"].send
+    secondary = channel._ws_connections["secondary"].send
+    primary.side_effect = lambda data: write(primary_ok)
+    secondary.side_effect = lambda data: write(secondary_ok)
+    async with asyncio.timeout(2):
+        await channel._ws_keepalive_loop()
+        primary.assert_awaited_once()
+        secondary.assert_awaited_once()
+        (frame,) = _frames(channel)
+        assert frame["kind"] == "status-update" and frame["status"]["state"] == "working"
+        assert frame["final"] is False
+
+        clock.time.return_value = 161.0
+        await channel.send(_team_message(), routing_target=_routing_target())
+        if worker := channel._push_flush_tasks.get(_AGENT_ID):
+            await worker
+    if primary_ok or secondary_ok:
+        push.assert_not_awaited()
+        assert channel._active_push_sessions[_AGENT_ID][-1] == 150.0
+        assert primary.await_count == secondary.await_count == 2
+        live_key = "primary" if primary_ok else "secondary"
+        assert "#count-3 complete" in _frames(channel, live_key)[1]["artifact"]["parts"][0]["text"]
+    else:
+        push.assert_awaited_once()
+        assert "#count-3 complete" in push.await_args.args[-1]
+        assert channel._active_push_sessions[_AGENT_ID][-1] == 100.0
+        assert primary.await_count == secondary.await_count == 1
+
+
+async def test_successful_keepalive_does_not_refresh_replacement_route() -> None:
+    channel = _channel(capture_wire=True)
+    channel._ws_connections["secondary"] = AsyncMock()
+    _active_route(channel)
+    channel._running = True
+    channel._team_ws_keepalive_interval = 0
+    replacement = ("new-session", "new-task", "new-push", 123.0)
+
+    async def replace(data: str) -> None:
+        channel._running = False
+        channel._active_push_sessions[_AGENT_ID] = replacement
+
+    channel._ws_connections["primary"].send.side_effect = replace
+    async with asyncio.timeout(2):
+        await channel._ws_keepalive_loop()
+    assert channel._active_push_sessions[_AGENT_ID] is replacement
+    channel._ws_connections["secondary"].send.assert_not_awaited()
 
 
 @pytest.mark.parametrize("first_fails", [False, True])
