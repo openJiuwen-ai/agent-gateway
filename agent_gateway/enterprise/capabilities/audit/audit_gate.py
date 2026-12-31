@@ -8,6 +8,12 @@ from __future__ import annotations
 
 # 仅当 Gateway 本地库存在有效 audit_log_config 并完成 apply 后为 True。
 _audit_config_enabled = False
+_audit_config_generation = 0
+
+
+def audit_config_state() -> tuple[int, bool]:
+    """本机审计配置版本及是否有生效的库配置。"""
+    return _audit_config_generation, _audit_config_enabled
 
 
 def is_audit_config_enabled() -> bool:
@@ -17,11 +23,14 @@ def is_audit_config_enabled() -> bool:
 
 def set_audit_config_enabled(enabled: bool) -> None:
     """由 ``apply_audit_log_config_payload`` 在有/无库配置时切换写出闸门。"""
-    global _audit_config_enabled
+    global _audit_config_enabled, _audit_config_generation
     _audit_config_enabled = bool(enabled)
+    # 同为开启时，审计正文也可能已经替换。
+    _audit_config_generation += 1
 
 
 __all__ = [
+    "audit_config_state",
     "is_audit_config_enabled",
     "set_audit_config_enabled",
 ]

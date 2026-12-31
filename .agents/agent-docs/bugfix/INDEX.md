@@ -30,6 +30,7 @@ generated: true
 | [config_poll](#module-config_poll) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
+| [enterprise/capabilities/audit](#module-enterprise-capabilities-audit) |
 | [enterprise/config/effective](#module-enterprise-config-effective) |
 | [enterprise/config/manager_config](#module-enterprise-config-manager_config) |
 | [enterprise/db](#module-enterprise-db) |
@@ -155,6 +156,7 @@ generated: true
 | [B_20261228_2321_web-config-finite-numbers](channel_manager/web/B_20261228_2321_web-config-finite-numbers.md) | B | Web 配置转换接受非有限间隔或抛出溢出异常 | mingo007 | 无独立 D：修复现有 Web 配置入口的数值转换，不改变渠道业务规则。 |
 | [B_20261229_2115_enterprise-sse-final-before-status](channel_manager/web/B_20261229_2115_enterprise-sse-final-before-status.md) | B | 企业版聊天 SSE 在停止状态早到时丢失 chat.final | hanjiahui | 无独立 D：按问题日志中已确认的 9263 修改方案修复企业版 HTTP SSE 收束顺序，不新增独立设计编号。 |
 | [B_20261229_2309_web-cron-live-response](channel_manager/web/B_20261229_2309_web-cron-live-response.md) | B | Web Cron 直播发送中断后残留订阅和 Redis 桥接 | mingo007 | [D-20261229-2304-web-cron-live-response](../designs/active/D-20261229-2304-web-cron-live-response/design.md) |
+| [B_20261230_0929_poll-overlay-generation](config_poll/B_20261230_0929_poll-overlay-generation.md) | B | 空轮询漏掉冷加载后的删除且旧结果覆盖本机审计和脱敏配置 | mingo007 | [D-20261230-0919-poll-overlay-generation](../designs/active/D-20261230-0919-poll-overlay-generation/design.md) |
 | [B_20261230_0946_web-outbound-send-sync](channel_manager/web/B_20261230_0946_web-outbound-send-sync.md) | B | 出站隔离用例在快连接记录最终帧前误报丢帧 | mingo007 | 无独立 D：测试等待开始信号却断言完成状态，不涉及生产契约。 |
 | [B_20261230_1002_web-registration-lifetime](channel_manager/web/B_20261230_1002_web-registration-lifetime.md) | B | Web 消息循环前中断遗留路由和写任务 | mingo007 | [D-20261230-0956-web-registration-lifetime](../designs/active/D-20261230-0956-web-registration-lifetime/design.md) |
 | [B_20261230_1110_workspace-error-isolation](channel_manager/web/B_20261230_1110_workspace-error-isolation.md) | B | 工作区转发异常和取消会触发个人版宿主导入 | mingo007 | 无独立 D：修复单模块异常分支绕过现有版本和宿主能力判断的问题，不改变公开接口。 |
@@ -203,6 +205,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261230_0912_cluster-identity-publication](config/B_20261230_0912_cluster-identity-publication.md) | B | 迟到的集群身份读取覆盖本机已完成的变更 | mingo007 | [D-20261230-0907-cluster-identity-publication](../designs/active/D-20261230-0907-cluster-identity-publication/design.md) |
+| [B_20261230_0929_poll-overlay-generation](config_poll/B_20261230_0929_poll-overlay-generation.md) | B | 空轮询漏掉冷加载后的删除且旧结果覆盖本机审计和脱敏配置 | mingo007 | [D-20261230-0919-poll-overlay-generation](../designs/active/D-20261230-0919-poll-overlay-generation/design.md) |
 
 <a id="module-cron"></a>
 
@@ -227,6 +230,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261225_1743_team-quota-int32max](enterprise/B_20261225_1743_team-quota-int32max.md) | B | 团队配额三参数上限 1000 且 X/Y 无不限制表达 | zmingh | 无独立 D：范围/归一/兼容方案与用户逐项确认后直接实施；manager 侧与用户面配套改动分别在 agent-runtime、jiuwenswarm 仓，见各仓 INDEX 备注。 |
+
+<a id="module-enterprise-capabilities-audit"></a>
+
+## enterprise/capabilities/audit
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261230_0929_poll-overlay-generation](config_poll/B_20261230_0929_poll-overlay-generation.md) | B | 空轮询漏掉冷加载后的删除且旧结果覆盖本机审计和脱敏配置 | mingo007 | [D-20261230-0919-poll-overlay-generation](../designs/active/D-20261230-0919-poll-overlay-generation/design.md) |
 
 <a id="module-enterprise-config-effective"></a>
 
