@@ -107,6 +107,8 @@ _WEB_CONNECTION_USER_ID_ATTR = "_web_connection_user_id"
 # 吊销登记使用的 IAM UUID（握手认证值）：断连时凭它注销引用。
 _WEB_REVOKATION_UUID_ATTR = "_web_revocation_uuid"
 _WEB_REGISTRATION_ORDER_ATTR = "_web_registration_order"
+_USER_PLANE_RECHECK_STOPPED = object()
+_MESSAGE_HANDLER_GRACE_SECONDS = 5.0
 # 断连窗口的重连宽限期：断连后只有在宽限期内、同一主体同一会话的新连接才被认作
 # 原连接的后继并继承在途输出；已认领的后继在线期间续投不受该宽限限制，其他窗口
 # 仍不继承。与 TUI 共用同一取值。
@@ -390,6 +392,7 @@ class WebChannel(BaseWsChannel):
         self._disconnect_hooks: list[ConnectHook] = []
         # ws -> set[session_id]: 追踪每个连接上活跃的 session
         self._ws_sessions: dict[int, set[str]] = {}
+        self._retiring_rechecks: set[asyncio.Future] = set()
         # session_id -> is_processing: 由 chat.processing_status 事件维护,
         # 供 /ws/git 写操作(如 discard_turn_changes)查询 agent 是否正在执行。
         # 未跟踪的 session 默认返回 False(不忙碌)。
@@ -3402,15 +3405,37 @@ class WebChannel(BaseWsChannel):
             connect_reported = True
             await self._serve_web_messages(ws, query, request_path, remote)
         finally:
-            if gate is not None and registered_uuid:
-                gate.unregister(registered_uuid, ws)
-            sensitive_mask.drop_connection_streams(self._mask_scope(ws))
-            await self.unregister_ws(ws)
-            if rejection is not None:
-                code, reason = rejection
-                await ws.close(code=code, reason=reason)
-            elif connect_reported:
-                await self._notify_web_disconnect(ws, request_path, remote)
+            # shield 只隔离单条消息的取消。连接退出后不再接受排队消息的复核。
+            recheck = None
+            if _user_plane is not None:
+                pending = getattr(ws, "_user_plane_recheck", None)
+                setattr(ws, "_user_plane_recheck", _USER_PLANE_RECHECK_STOPPED)
+                if asyncio.isfuture(pending) and not pending.done():
+                    recheck = pending
+                    self._retiring_rechecks.add(recheck)
+                    recheck.add_done_callback(self._observe_retired_recheck)
+                    recheck.cancel()
+            try:
+                if gate is not None and registered_uuid:
+                    gate.unregister(registered_uuid, ws)
+                sensitive_mask.drop_connection_streams(self._mask_scope(ws))
+                await self.unregister_ws(ws)
+                if rejection is not None:
+                    code, reason = rejection
+                    await ws.close(code=code, reason=reason)
+                elif connect_reported:
+                    await self._notify_web_disconnect(ws, request_path, remote)
+            finally:
+                if recheck is not None:
+                    # wait_for can wait indefinitely for a second cancellation to settle.
+                    _, remaining = await asyncio.wait({recheck}, timeout=_MESSAGE_HANDLER_GRACE_SECONDS)
+                    if remaining:
+                        logger.warning("WebChannel user plane recheck did not stop within the grace period")
+
+    def _observe_retired_recheck(self, task: asyncio.Future) -> None:
+        self._retiring_rechecks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.warning("WebChannel retired user plane recheck failed: %s", type(error).__name__)
 
     async def _serve_web_messages(
         self, ws: Any, query: dict[str, list[str]], request_path: str, remote: Any,
@@ -3458,7 +3483,9 @@ class WebChannel(BaseWsChannel):
             # truncating responses mid-flight; cancel if they exceed a grace period.
             if inflight:
                 try:
-                    await asyncio.wait_for(asyncio.gather(*inflight, return_exceptions=True), timeout=5.0)
+                    await asyncio.wait_for(
+                        asyncio.gather(*inflight, return_exceptions=True), timeout=_MESSAGE_HANDLER_GRACE_SECONDS
+                    )
                 except asyncio.TimeoutError:
                     for t in inflight:
                         t.cancel()
@@ -3615,6 +3642,8 @@ class WebChannel(BaseWsChannel):
         每一批消息都重新校验，撤销的授权最迟在下一条消息生效。
         """
         pending = getattr(ws, "_user_plane_recheck", None)
+        if pending is _USER_PLANE_RECHECK_STOPPED:
+            return False
         if pending is None or pending.done():
             from agent_gateway.enterprise.user_plane_auth.user_plane_gate import (
                 get_user_plane_gate,
@@ -3624,6 +3653,8 @@ class WebChannel(BaseWsChannel):
             setattr(ws, "_user_plane_recheck", pending)
         # shield：某个消息的处理被取消时，不取消其他消息正在共用的这次复核。
         verdict = await asyncio.shield(pending)
+        if ws._user_plane_recheck is _USER_PLANE_RECHECK_STOPPED:
+            return False
         if verdict.allowed:
             return True
         logger.warning(
