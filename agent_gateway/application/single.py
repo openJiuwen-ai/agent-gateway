@@ -130,8 +130,11 @@ async def start_web_core(
         if services.config_updater is not None:
             await services.config_updater.start()
         log_stage("web_core_ready")
-    except BaseException:
-        await _stop_web_runtime(web_channel, web_task)
+    except BaseException as exc:
+        # The mount plan only owns the listener after this function returns.
+        await run_shutdown((
+            ("web startup rollback", lambda: _stop_web_runtime(web_channel, web_task)),
+        ), primary=exc)
         raise
     return web_task
 

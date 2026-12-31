@@ -173,6 +173,40 @@ async def test_startup_error_survives_config_and_telemetry_failures(host):
     host.ctx.restart_gateway.assert_not_called()
 
 
+async def test_web_start_error_survives_repeated_cancellation_during_rollback(host):
+    entered, release = asyncio.Event(), asyncio.Event()
+    web, _ = single.assemble_web.return_value
+    original = OSError("updater startup")
+    host.graph.config_updater.start.side_effect = original
+
+    async def stop_web():
+        entered.set()
+        await release.wait()
+        host.events.append("web.drained")
+
+    web.stop.side_effect = stop_web
+    task = asyncio.create_task(single.run_single(host.ctx))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        for reason in ("first", "second"):
+            task.cancel(reason)
+            await asyncio.sleep(0)
+            assert not task.done()
+        release.set()
+        with pytest.raises(OSError) as caught:
+            await task
+        assert caught.value is original
+        web.stop.assert_awaited_once()
+        assert host.events[:2] == ["web.drained", "config.stop"]
+        assert host.events[-1] == "telemetry.stop"
+        assert all(worker.done() for worker in host.tasks)
+        single.assemble_tui_acp.assert_not_called()
+        host.ctx.restart_gateway.assert_not_called()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_host_retains_first_error_across_both_layers(host, caplog):
     _request_restart(host)
     first = ValueError("config-private-detail")

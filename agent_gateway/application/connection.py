@@ -9,6 +9,8 @@ import logging
 import os
 from typing import Any
 
+from agent_gateway.application._shutdown import run_shutdown
+
 logger = logging.getLogger("gateway")
 _DEFAULT_WEB_READY_TIMEOUT_SECONDS = 40.0
 _WEB_READY_TIMEOUT_ENV = "GATEWAY_WEB_READY_TIMEOUT_SECONDS"
@@ -146,9 +148,16 @@ async def _wait_for_web_channel_listening(
             channel.config.port,
             channel.config.path,
         )
-    finally:
+    except BaseException as exc:
+        # Success already consumed ready.result(). A late cancellation during
+        # rollback must not interrupt the waiter or replace the startup error.
         ready.cancel()
-        await asyncio.gather(ready, return_exceptions=True)
+
+        async def join_ready() -> None:
+            await asyncio.gather(ready, return_exceptions=True)
+
+        await run_shutdown((("web readiness", join_ready),), primary=exc)
+        raise
 
 
 async def _stop_web_runtime(

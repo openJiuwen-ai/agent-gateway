@@ -7,14 +7,23 @@ author_email: maoqiming1@huawei.com
 modules: [application]
 files:
   - agent_gateway/application/_shutdown.py
+  - agent_gateway/application/connection.py
+  - agent_gateway/application/optional_channels.py
   - agent_gateway/application/services.py
   - agent_gateway/application/single.py
 ---
 
 # 单进程应用停机规约
 
-最近修订：2026-12-30。适用于 `assemble_services` 返回后的 `run_single(ctx)` 及独立的
+最近修订：2026-12-31。适用于 `assemble_services` 返回后的 `run_single(ctx)` 及独立的
 `GatewayServices.stop()`。交接前由装配方回滚，进程信号恢复和最终遥测兜底由 `startup` 负责。
+
+## Web 启动交接
+
+`mount_web_core` 成功后由挂载计划卸载 Web。在此之前，等待监听、启动派发或启动配置更新器失败或被取消时，
+就绪检查负责收回自己的等待任务，`start_web_core` 负责停止 Web 并等待服务任务结束。
+挂载方撤销仍指向本实例的精确注册和运行记录，不重复停止。回滚期间的取消或普通清理错误不得覆盖原始启动异常。
+已启动的派发和配置更新器仍由原停机阶段负责。
 
 ## 停止顺序与归属
 
@@ -39,4 +48,5 @@ files:
 
 [停机故障回归](../../../../tests/unit_tests/gateway/test_application_shutdown.py)、
 [装配契约](../../../../tests/unit_tests/gateway/test_application_assembly_contract.py)、
-[故障依据](../../bugfix/application/B_20261229_1035_application-shutdown.md)。
+[故障依据](../../bugfix/application/B_20261229_1035_application-shutdown.md)、
+[Web 启动回滚](../../bugfix/application/B_20261231_0854_web-start-rollback.md)。

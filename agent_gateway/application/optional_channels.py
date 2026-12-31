@@ -769,7 +769,7 @@ class OptionalChannels:
         if spec.on_start is not None:
             try:
                 await spec.on_start(rt)
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
                 # on_start 钩子内部已回收半成品监听（如 start_web_core），此处只回收注册与运行记录。
                 rt.state = LifecycleState.FAILED
                 rt.last_error = str(exc)

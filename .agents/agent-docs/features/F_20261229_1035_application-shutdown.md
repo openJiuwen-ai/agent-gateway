@@ -7,6 +7,8 @@ author_email: maoqiming1@huawei.com
 modules: [application]
 files:
   - agent_gateway/application/_shutdown.py
+  - agent_gateway/application/connection.py
+  - agent_gateway/application/optional_channels.py
   - agent_gateway/application/services.py
   - agent_gateway/application/single.py
   - tests/unit_tests/gateway/test_application_shutdown.py
@@ -69,3 +71,11 @@ Windows，Python 3.14.0，pytest 9.1.1，Runtime Foundation `a359e1eacacd7de75f2
 不保证失败组件已完成内部释放。重复取消会等待剩余步骤，没有全局停机时限。
 未联调真实 AgentServer、IM、生产数据库、etcd 或 Unix 退出信号。组件改为依赖特定任务身份、
 启动交接或重启裁决变化时，需重验两层取消、部分启动和进程用例。
+
+## 2026-12-31 Web 启动交接前的回滚
+
+补齐 D-02 在 Web 部分启动时的实现。就绪检查和 `start_web_core` 分别复用 `run_shutdown`
+保护各自持有的任务，`OptionalChannels` 在自定义启动被取消时沿用原有精确注销逻辑。
+保留[挂载模型](F_20261221_1052_channel-mount-declarations.md)的分工：
+监听未交接时不由宿主兜底再停一次。成功时已读取就绪任务结果，不再为它额外创建等待。
+不改变派发顺序、重启决定或转发路径。复现、取舍与验证见[故障记录](../bugfix/application/B_20261231_0854_web-start-rollback.md)。
