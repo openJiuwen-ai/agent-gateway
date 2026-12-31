@@ -180,7 +180,9 @@ def test_macos_stdout_is_normalized(monkeypatch, tmp_path: Path) -> None:
 
     assert selected == [str(target.resolve())]
     assert calls[0][1] == "file picker"
-    assert "with multiple selections allowed" in calls[0][0][0]
+    first_script, first_args = calls[0][0][0]
+    assert "with multiple selections allowed" in first_script
+    assert first_args[0] == str(tmp_path)
 
 
 def test_macos_cancel_returns_none(monkeypatch) -> None:

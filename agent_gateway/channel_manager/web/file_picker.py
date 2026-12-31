@@ -360,17 +360,23 @@ def _select_files_macos(*, initial_dir: str, allow_multiple: bool) -> list[str] 
         "return posixList as text"
     )
     script_with_default = (
-        f'set defaultFolder to POSIX file "{initial_dir}"\n'
-        f'set chosen to choose file with prompt "{_DIALOG_TITLE}" '
-        f"default location defaultFolder{multi}\n"
-        f"{body}"
+        "on run argv\n"
+        "set defaultFolder to POSIX file (item 1 of argv)\n"
+        "set dialogPrompt to item 2 of argv\n"
+        f"set chosen to choose file with prompt dialogPrompt default location defaultFolder{multi}\n"
+        f"{body}\nend run"
     )
     script_plain = (
-        f'set chosen to choose file with prompt "{_DIALOG_TITLE}"{multi}\n'
-        f"{body}"
+        "on run argv\n"
+        "set dialogPrompt to item 1 of argv\n"
+        f"set chosen to choose file with prompt dialogPrompt{multi}\n"
+        f"{body}\nend run"
     )
 
-    stdout = run_osascript_dialog((script_with_default, script_plain), picker_label="file picker")
+    stdout = run_osascript_dialog(
+        ((script_with_default, (initial_dir, _DIALOG_TITLE)), (script_plain, (_DIALOG_TITLE,))),
+        picker_label="file picker",
+    )
     return _selected_paths_from_stdout(stdout)
 
 
