@@ -347,6 +347,80 @@ async def test_runtime_push_pool_drops_only_matching_connection():
     assert await pool.endpoints() == []
 
 
+@pytest.mark.parametrize("stop_first", [True, False])
+async def test_runtime_shutdown_waits_for_rollback_without_cancelling_it_twice(stop_first):
+    waiting, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def ready():
+        waiting.set()
+        if stop_first:
+            await asyncio.Event().wait()
+        raise OSError("subscription failed")
+
+    async def disconnect():
+        cleaning.set()
+        await release.wait()
+
+    push = Mock(connect=AsyncMock(), wait_push_ready=ready, disconnect=AsyncMock(side_effect=disconnect))
+    pool = EndpointPushPool(lambda: push)
+    pool.start()
+    request = asyncio.create_task(pool.ensure("http://pod", AsyncMock()))
+    closing = []
+    try:
+        await asyncio.wait_for(waiting.wait(), 2)
+        closing.append(asyncio.create_task(pool.close()))
+        await asyncio.wait_for(cleaning.wait(), 2)
+        closing.append(asyncio.create_task(pool.close()))
+        await asyncio.sleep(0)
+        closing[0].cancel()
+        await asyncio.gather(closing[0], return_exceptions=True)
+        assert not request.done()
+        assert not closing[1].done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError if stop_first else OSError):
+            await request
+        await closing[1]
+        push.disconnect.assert_awaited_once()
+        assert await pool.endpoints() == []
+        with pytest.raises(RuntimeError, match="not connected"):
+            await pool.ensure("http://pod", AsyncMock())
+    finally:
+        release.set()
+        await asyncio.gather(request, *closing, return_exceptions=True)
+
+
+async def test_runtime_shutdown_during_stale_cleanup_does_not_admit_the_send():
+    cleaning, release, cleaned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def disconnect():
+        cleaning.set()
+        await release.wait()
+        cleaned.set()
+
+    stale = Mock(_running=False, disconnect=disconnect)
+    fresh = Mock(connect=AsyncMock(), wait_push_ready=AsyncMock(), disconnect=AsyncMock())
+    pool = EndpointPushPool(lambda: fresh)
+    pool.start()
+    pool.clients["http://pod"] = stale
+    request = asyncio.create_task(pool.ensure("http://pod", AsyncMock()))
+    try:
+        await asyncio.wait_for(cleaning.wait(), 2)
+        stopping = asyncio.create_task(pool.close())
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    with pytest.raises(RuntimeError, match="client not connected"):
+        await request
+    await stopping
+    assert not request.cancelled()
+    assert cleaned.is_set()
+    fresh.disconnect.assert_awaited_once()
+    pool.start()
+    await pool.ensure("http://pod", AsyncMock())
+    await pool.close()
+    assert fresh.disconnect.await_count == 2
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [429, 503])
 @pytest.mark.parametrize("stream", [False, True])

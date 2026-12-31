@@ -870,6 +870,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [D-20261230-1155-southbound-pool-retirement](designs/active/D-20261230-1155-southbound-pool-retirement/design.md) | D | 南向连接池在等待者取消后继续释放连接的设计方案 | mingo007 | — |
+| [D-20261230-1219-runtime-push-drain](designs/active/D-20261230-1219-runtime-push-drain/design.md) | D | Runtime 关停只等待推送准备和路由收尾 | mingo007 | — |
 | [D-20261230-1257-managed-ws-retry-guard](designs/active/D-20261230-1257-managed-ws-retry-guard/design.md) | D | 托管 WebSocket 按建连尝试校验重试资格 | mingo007 | — |
 | [F_20261223_1552_adx-websocket-connection](features/F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 | [F_20261224_2005_managed-ws-attempt](features/F_20261224_2005_managed-ws-attempt.md) | F | 托管 WebSocket 建连结果与追踪归属一同登记和清理 | mingo007 | 无独立 D：只合并连接池内部同一次建连的两份登记，不改变南向接口、重试、复用或关闭规则。 |
@@ -878,6 +879,7 @@ generated: true
 | [F_20261228_2050_websocket-cancel-expiry](features/F_20261228_2050_websocket-cancel-expiry.md) | F | WebSocket 按请求 ID 持有取消标记的到期动作 | mingo007 | 无独立 D：仅整理南向数据面内部到期动作的归属，不调整协议、业务重试、超时或队列分发契约。 |
 | [F_20261228_2328_websocket-push-order-wait](features/F_20261228_2328_websocket-push-order-wait.md) | F | WebSocket 同轮推送只等待前帧结束 | mingo007 | 无独立 D：在现有连接任务归属下修正排序等待，不改变线协议、排序键或退订策略。 |
 | [F_20261230_1201_southbound-pool-retirement](features/F_20261230_1201_southbound-pool-retirement.md) | F | 南向连接池持有等待取消后尚未结束的释放批次 | mingo007 | [D-20261230-1155-southbound-pool-retirement](designs/active/D-20261230-1155-southbound-pool-retirement/design.md) |
+| [F_20261230_1227_runtime-push-drain](features/F_20261230_1227_runtime-push-drain.md) | F | Runtime 订阅准备和流式续租按操作收尾 | mingo007 | [D-20261230-1219-runtime-push-drain](designs/active/D-20261230-1219-runtime-push-drain/design.md) |
 | [F_20261230_1300_managed-ws-retry-guard](features/F_20261230_1300_managed-ws-retry-guard.md) | F | 托管连接池在冷启动重试前复查建连尝试 | mingo007 | [D-20261230-1257-managed-ws-retry-guard](designs/active/D-20261230-1257-managed-ws-retry-guard/design.md) |
 | [B_20261209_1436_enterprise_export_download](bugfix/channel_manager/B_20261209_1436_enterprise_export_download.md) | B | 企业版资产导出下载 400/502，且 HTTP 北向仅企业版挂载 | whds5279 | 无独立 D：企业平面 download 按 token/url 分流，缺路由三元组改为 400，资产 HTTP 北向只在企业版挂载。 |
 | [B_20261221_1122_team-catalog-quota-deleted-session](bugfix/southbound/B_20261221_1122_team-catalog-quota-deleted-session.md) | B | 企业版团队目录态 team.list 被网关亲和号带入会话分支 | zmingh | 无独立 D：无独立 D，跨两仓定点修复；Worker 侧分发与生命周期守卫见 jiuwenswarm B_20261221_1122_team-catalog-quota-deleted-session。 |
@@ -885,10 +887,12 @@ generated: true
 | [B_20261226_1941_http-sse-cancellation-owner](bugfix/southbound/B_20261226_1941_http-sse-cancellation-owner.md) | B | HTTP 流重试后旧清理任务提前解除迟到帧过滤 | mingo007 | 无独立 D：仅修正 HTTP 连接内取消标记与到期清理的归属，沿用原有重试条件、两秒窗口和帧格式。 |
 | [B_20261228_2050_websocket-cancel-expiry](bugfix/southbound/B_20261228_2050_websocket-cancel-expiry.md) | B | WebSocket 连续超时后旧清理任务误删下一轮取消标记 | mingo007 | 无独立 D：恢复连接内已有的两秒迟到帧过滤，不改变请求 ID 复用策略。 |
 | [B_20261230_1201_southbound-pool-retirement](bugfix/southbound/B_20261230_1201_southbound-pool-retirement.md) | B | 南向断开等待者取消后再次停机漏关连接 | mingo007 | [D-20261230-1155-southbound-pool-retirement](designs/active/D-20261230-1155-southbound-pool-retirement/design.md) |
+| [B_20261230_1227_runtime-push-drain](bugfix/southbound/B_20261230_1227_runtime-push-drain.md) | B | Runtime 关停等待整个流消费者且可能打断订阅回滚 | mingo007 | [D-20261230-1219-runtime-push-drain](designs/active/D-20261230-1219-runtime-push-drain/design.md) |
 | [B_20261230_1300_managed-ws-retry-guard](bugfix/southbound/B_20261230_1300_managed-ws-retry-guard.md) | B | 托管 WebSocket 退役后仍向旧目标重试握手 | mingo007 | [D-20261230-1257-managed-ws-retry-guard](designs/active/D-20261230-1257-managed-ws-retry-guard/design.md) |
 | [B_20261230_1329_websocket-callback-drain](bugfix/southbound/B_20261230_1329_websocket-callback-drain.md) | B | 断连通知已结束但登记未移除时网关退出忙等 | mingo007 | 无独立 D：落实已有断连通知等待契约，修正同一组件内的任务终态判断，无新增接口或方案变更。 |
 | [S_02_adx-managed-client](specs/southbound/S_02_adx-managed-client.md) | S | 一体机 ADX 托管客户端规约 | zhuyutong | — |
 | [S_04_websocket-connection](specs/southbound/S_04_websocket-connection.md) | S | 南向 WebSocket 连接规约 | mingo007 | — |
+| [S_05_runtime-push-drain](specs/southbound/S_05_runtime-push-drain.md) | S | Runtime 推送订阅关停规约 | mingo007 | — |
 
 <a id="module-southbound-orchestration"></a>
 
@@ -914,11 +918,15 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [D-20261230-1219-runtime-push-drain](designs/active/D-20261230-1219-runtime-push-drain/design.md) | D | Runtime 关停只等待推送准备和路由收尾 | mingo007 | — |
 | [F_20261218_1455_ag-ui-shared-thread-store](features/F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 | [F_20261225_1631_southbound-readability](features/F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 | [F_20261228_2254_runtime-affinity-owner](features/F_20261228_2254_runtime-affinity-owner.md) | F | Runtime 流保活按当前实例续期 | mingo007 | 无独立 D：仅在委托客户端内落实断开时回收保活的既有职责，不改消息、路由、重试和团队终态契约。 |
+| [F_20261230_1227_runtime-push-drain](features/F_20261230_1227_runtime-push-drain.md) | F | Runtime 订阅准备和流式续租按操作收尾 | mingo007 | [D-20261230-1219-runtime-push-drain](designs/active/D-20261230-1219-runtime-push-drain/design.md) |
 | [B_20261218_1725_ag-ui-claim-recovery](bugfix/ag_ui/B_20261218_1725_ag-ui-claim-recovery.md) | B | AG-UI 未派发请求的占用恢复与主备选库 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 | [B_20261228_2254_runtime-affinity-owner](bugfix/southbound/B_20261228_2254_runtime-affinity-owner.md) | B | 断开后缓冲的团队延迟帧重新启动 Runtime 保活 | mingo007 | 无独立 D：单模块修复已结束的保活引用仍能申请团队占用的问题，不改变 SSE 交付。 |
+| [B_20261230_1227_runtime-push-drain](bugfix/southbound/B_20261230_1227_runtime-push-drain.md) | B | Runtime 关停等待整个流消费者且可能打断订阅回滚 | mingo007 | [D-20261230-1219-runtime-push-drain](designs/active/D-20261230-1219-runtime-push-drain/design.md) |
+| [S_05_runtime-push-drain](specs/southbound/S_05_runtime-push-drain.md) | S | Runtime 推送订阅关停规约 | mingo007 | — |
 
 <a id="module-southbound-orchestration-managed"></a>
 
