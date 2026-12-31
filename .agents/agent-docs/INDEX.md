@@ -616,15 +616,18 @@ generated: true
 |---|---|---|---|---|
 | [D-20261210-1341-agentos-auth-revocation](designs/active/D-20261210-1341-agentos-auth-revocation/design.md) | D | AgentOS 账户吊销订阅设计方案 | yechenzhen | — |
 | [D-20261229-1429-revocation-round-isolation](designs/active/D-20261229-1429-revocation-round-isolation/design.md) | D | AgentOS 吊销订阅轮次隔离设计方案 | mingo007 | — |
+| [D-20261229-1759-revocation-store-lifecycle](designs/active/D-20261229-1759-revocation-store-lifecycle/design.md) | D | AgentOS 吊销订阅快照客户端生命周期设计方案 | mingo007 | — |
 | [F_20261204_0931_agentos_workspace_affinity](features/F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
 | [F_20261210_1341_agentos_auth_revocation_subscription](features/F_20261210_1341_agentos_auth_revocation_subscription.md) | F | AgentOS 账户吊销订阅实施与决策归档 | yechenzhen | [D-20261210-1341-agentos-auth-revocation](designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
 | [F_20261225_1631_southbound-readability](features/F_20261225_1631_southbound-readability.md) | F | 南向请求链路与客户端选择的可读性重构 | zhuyutong | 无独立 D：沿用 GitCode 议题 489 的分阶段方案，未另建独立设计。 |
 | [F_20261229_1435_revocation-round-isolation](features/F_20261229_1435_revocation-round-isolation.md) | F | AgentOS 吊销订阅轮次隔离实施与决策归档 | mingo007 | [D-20261229-1429-revocation-round-isolation](designs/active/D-20261229-1429-revocation-round-isolation/design.md) |
+| [F_20261229_1810_revocation-store-lifecycle](features/F_20261229_1810_revocation-store-lifecycle.md) | F | AgentOS 吊销订阅快照客户端生命周期实施记录 | mingo007 | [D-20261229-1759-revocation-store-lifecycle](designs/active/D-20261229-1759-revocation-store-lifecycle/design.md) |
 | [B_20261218_1027_agent-image-not-found](bugfix/southbound/B_20261218_1027_agent-image-not-found.md) | B | 第三方 Agent 镜像缺失被标记为可重试 | zhuyutong | 无独立 D：修正创建前的错误分类，沿用现有运行时清理机制。 |
 | [B_20261229_1050_revocation-task-finalization](bugfix/agentos/B_20261229_1050_revocation-task-finalization.md) | B | 吊销订阅任务收尾阻断 Python 3.14 严格导入 | mingo007 | [D-20261210-1341-agentos-auth-revocation](designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
 | [B_20261229_1057_revocation-job-drain](bugfix/agentos/B_20261229_1057_revocation-job-drain.md) | B | 吊销清理等待已完成任务时占住事件循环 | mingo007 | [D-20261210-1341-agentos-auth-revocation](designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
 | [B_20261229_1435_revocation-round-isolation](bugfix/agentos/B_20261229_1435_revocation-round-isolation.md) | B | 吊销订阅旧轮回调迟到后继续处理过期记录 | mingo007 | [D-20261229-1429-revocation-round-isolation](designs/active/D-20261229-1429-revocation-round-isolation/design.md) |
 | [B_20261229_1442_revocation-reconnect-step](bugfix/agentos/B_20261229_1442_revocation-reconnect-step.md) | B | AgentOS 吊销订阅就绪后断流误选末档重连间隔 | mingo007 | [D-20261210-1341-agentos-auth-revocation](designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
+| [B_20261229_1810_revocation-store-lifecycle](bugfix/agentos/B_20261229_1810_revocation-store-lifecycle.md) | B | AgentOS 吊销订阅停止后快照客户端未关闭 | mingo007 | [D-20261229-1759-revocation-store-lifecycle](designs/active/D-20261229-1759-revocation-store-lifecycle/design.md) |
 | [S_01_workspace_placement](specs/agentos/S_01_workspace_placement.md) | S | 一体机 workspace 归属规约 | Yoggaboomin | — |
 | [S_02_adx-managed-client](specs/southbound/S_02_adx-managed-client.md) | S | 一体机 ADX 托管客户端规约 | zhuyutong | — |
 | [S_02_auth_revocation_subscription](specs/agentos/S_02_auth_revocation_subscription.md) | S | AgentOS 账户吊销订阅规约 | yechenzhen | — |
