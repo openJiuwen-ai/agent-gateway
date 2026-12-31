@@ -649,6 +649,78 @@ async def test_sandbox_probe_reclaims_terminal_environment(monkeypatch, status):
         await router.shutdown()
 
 
+async def test_extension_shutdown_joins_disconnect_before_final_cleanup(monkeypatch):
+    from agent_gateway.extensions.agentos.agentos_router import extension
+
+    config = _config(monkeypatch)
+    auth = SimpleNamespace(aclose=AsyncMock())
+    monkeypatch.setattr(extension, "AgentOSAuthenticator", lambda *args, **kwargs: auth)
+    ext = extension.AgentOSRouter(replace(config, router=replace(config.router, auth_enabled=True)))
+    client = ext.get_client()
+    await client.connect("")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def fail_disconnect():
+        await client.disconnect()
+        entered.set()
+        await release.wait()
+        raise OSError("control disconnect failed")
+
+    monkeypatch.setattr(client._managed_control, "disconnect", fail_disconnect)
+    registry_close = AsyncMock(wraps=client._registry.close)
+    monkeypatch.setattr(client._registry, "close", registry_close)
+    disconnect = asyncio.create_task(client.disconnect())
+    await asyncio.wait_for(entered.wait(), 3)
+    stops = [asyncio.create_task(ext.shutdown()) for _ in range(2)]
+    try:
+        await asyncio.sleep(0)
+        assert all(not task.done() for task in stops)
+        auth.aclose.assert_not_awaited()
+        assert not client._control.http.is_closed
+    finally:
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(disconnect, *stops, return_exceptions=True), 3)
+    assert all(isinstance(error, OSError) and str(error) == "control disconnect failed" for error in results)
+    registry_close.assert_awaited_once()
+    auth.aclose.assert_awaited_once()
+    assert client._control.http.is_closed
+
+
+async def test_cancelled_extension_shutdown_keeps_unconnected_cleanup_alive(monkeypatch):
+    from agent_gateway.extensions.agentos.agentos_router import extension
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def close_auth():
+        await ext.shutdown()
+        entered.set()
+        await release.wait()
+        raise OSError("auth close failed")
+
+    config = _config(monkeypatch)
+    auth = SimpleNamespace(aclose=AsyncMock(side_effect=close_auth))
+    monkeypatch.setattr(extension, "AgentOSAuthenticator", lambda *args, **kwargs: auth)
+    ext = extension.AgentOSRouter(replace(config, router=replace(config.router, auth_enabled=True)))
+    client = ext.get_client()
+    first = asyncio.create_task(ext.shutdown())
+    await asyncio.wait_for(entered.wait(), 3)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(first, 3)
+    retry = asyncio.create_task(ext.shutdown())
+    try:
+        await asyncio.sleep(0)
+        assert not retry.done() and not client._control.http.is_closed
+    finally:
+        release.set()
+        result, = await asyncio.wait_for(asyncio.gather(retry, return_exceptions=True), 3)
+    assert isinstance(result, OSError) and str(result) == "auth close failed"
+    assert client._control.http.is_closed
+    with pytest.raises(OSError, match="auth close failed"):
+        await client.shutdown()
+    auth.aclose.assert_awaited_once()
+
+
 async def test_loader_registers_one_canonical_router_for_adx_backend(monkeypatch):
     from agent_gateway.extensions.agentos.agentos_router import extension
     from agent_gateway.extensions.loader import ExtensionLoader

@@ -38,7 +38,6 @@ class AgentOSRouter(AgentServerClientExtension, ThirdAgentExtension):
             )
         self._router_client = AdxRouterClient(config, auth_client=auth_client)
         self._third_agent = AgentOSThirdAgent(self._router_client)
-        self._closed = False
 
     async def initialize(self, config) -> None:
         del config
@@ -115,9 +114,6 @@ class AgentOSRouter(AgentServerClientExtension, ThirdAgentExtension):
         )
 
     async def shutdown(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
         await self._router_client.shutdown()
 
 

@@ -2424,6 +2424,87 @@ async def test_idle_reaper_disabled_with_nonpositive_timeout() -> None:
 
 
 @pytest.mark.asyncio
+async def test_connect_cannot_reopen_a_draining_or_shutdown_router() -> None:
+    backend = FakeAdxControlClient()
+    client = _router_client(backend)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed_disconnect():
+        entered.set()
+        await release.wait()
+
+    backend.disconnect = AsyncMock(side_effect=delayed_disconnect)
+    await client.connect("")
+    first = asyncio.create_task(client.disconnect())
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        with pytest.raises(RuntimeError, match="closing"):
+            await client.connect("")
+        assert not client.server_ready
+    finally:
+        release.set()
+        await asyncio.wait_for(first, 3)
+    await client.connect("")
+    assert client.server_ready
+    await client.shutdown()
+    assert backend.disconnect.await_count == 2
+    with pytest.raises(RuntimeError, match="closed"):
+        await client.connect("")
+    assert not client.server_ready
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reconnect", [False, True])
+async def test_disconnect_retires_connect_even_when_already_closed(reconnect) -> None:
+    backend = FakeAdxControlClient()
+    client = _router_client(backend)
+    if reconnect:
+        await client.connect("")
+        await client.disconnect()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed_connect(uri):
+        entered.set()
+        await release.wait()
+
+    backend.connect = delayed_connect
+    backend.disconnect = AsyncMock()
+    connecting = asyncio.create_task(client.connect(""))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        await asyncio.wait_for(client.disconnect(), 3)
+        release.set()
+        with pytest.raises(RuntimeError, match="closed during connect"):
+            await asyncio.wait_for(connecting, 3)
+        backend.disconnect.assert_awaited_once()
+        assert not client.server_ready and client._idle_reaper_task is None
+    finally:
+        release.set()
+        await asyncio.gather(connecting, return_exceptions=True)
+        await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_connect_completion_cannot_overwrite_shutdown() -> None:
+    backend = FakeAdxControlClient()
+    client = _router_client(backend)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed_connect(uri):
+        entered.set()
+        await release.wait()
+
+    backend.connect = delayed_connect
+    connecting = asyncio.create_task(client.connect(""))
+    await asyncio.wait_for(entered.wait(), 3)
+    await client.shutdown()
+    release.set()
+    with pytest.raises(RuntimeError, match="closed"):
+        await asyncio.wait_for(connecting, 3)
+    assert not client.server_ready and client._idle_reaper_task is None
+
+
+@pytest.mark.asyncio
 async def test_idle_reaper_task_lifecycle_on_connect_disconnect() -> None:
     backend = FakeAdxControlClient()
     client = _router_client(
