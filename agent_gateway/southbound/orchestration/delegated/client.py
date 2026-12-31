@@ -341,6 +341,7 @@ class DelegatedAgentClient(SouthboundAgentClient):
         self._connected = False
         self._on_server_push: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         self._push_pool = EndpointPushPool(lambda: http_factory(retry_push_connect=False))
+        self._shutdown_touches: set[asyncio.Future[None]] = set()
         self._pod_clients = self._push_pool.clients  # compatibility with readiness observers
         self._rpc_origins = RpcOriginTable(logger)
         self._pod_router = DelegatedRouter(
@@ -395,7 +396,8 @@ class DelegatedAgentClient(SouthboundAgentClient):
             return
         self._ensure_connected()
         await self._push_pool.ensure(base_url, lambda wire: self._handle_pod_push(base_url, wire))
-
+        # Disconnect may still be draining keepalives before closing the pool.
+        self._ensure_connected()
 
     async def connect(self, uri: str) -> None:
         _ = uri
@@ -442,6 +444,8 @@ class DelegatedAgentClient(SouthboundAgentClient):
         if keepalives:
             await asyncio.gather(*keepalives, return_exceptions=True)
         await self._push_pool.close()
+        if self._shutdown_touches:
+            await asyncio.wait(self._shutdown_touches)
         self._rpc_origins.clear()
         if self._owns_http:
             try:
@@ -669,7 +673,9 @@ class DelegatedAgentClient(SouthboundAgentClient):
                             yield chunk
                         return
                     except Exception as exc:
-                        if attempt == 1 or yielded or not _can_resend_stream(exc, envelope, session_id):
+                        if attempt == 1 or yielded or not self._connected:
+                            raise
+                        if not _can_resend_stream(exc, envelope, session_id):
                             raise
 
                 # 重发沿用业务 ID，先清除旧流的取消标记，防止丢弃新分片。
@@ -681,7 +687,21 @@ class DelegatedAgentClient(SouthboundAgentClient):
             raise
         finally:
             if route_id is not None:
-                await self._touch_quiet(session_id, route_id)
+                await self._finish_stream_route(session_id, route_id)
+
+    async def _finish_stream_route(self, session_id: str, route_id: str) -> None:
+        if self._connected:
+            await self._touch_quiet(session_id, route_id)
+            return
+        # A cancelled subscription exits in the consumer task. Keep the control
+        # client alive for its final touch, not for the rest of that task.
+        done = asyncio.get_running_loop().create_future()
+        self._shutdown_touches.add(done)
+        try:
+            await self._touch_quiet(session_id, route_id)
+        finally:
+            self._shutdown_touches.remove(done)
+            done.set_result(None)
 
     async def _stream_with_touch(
         self,

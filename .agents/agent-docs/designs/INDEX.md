@@ -41,6 +41,7 @@ generated: true
 | [southbound](#module-southbound) |
 | [southbound/data](#module-southbound-data) |
 | [southbound/orchestration](#module-southbound-orchestration) |
+| [southbound/orchestration/delegated](#module-southbound-orchestration-delegated) |
 | [southbound/orchestration/managed](#module-southbound-orchestration-managed) |
 | [storage_assembly](#module-storage_assembly) |
 | [tests/unit_tests/extensions](#module-tests-unit_tests-extensions) |
@@ -341,6 +342,7 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261230-1155-southbound-pool-retirement](active/D-20261230-1155-southbound-pool-retirement/design.md) | 南向连接池在等待者取消后继续释放连接的设计方案 | in-development | mingo007 | protocol | 2026-12-30 |
+| [D-20261230-1219-runtime-push-drain](active/D-20261230-1219-runtime-push-drain/design.md) | Runtime 关停只等待推送准备和路由收尾 | in-development | mingo007 | routing | 2026-12-30 |
 | [D-20261230-1257-managed-ws-retry-guard](active/D-20261230-1257-managed-ws-retry-guard/design.md) | 托管 WebSocket 按建连尝试校验重试资格 | in-development | mingo007 | routing | 2026-12-30 |
 
 <a id="module-southbound-orchestration"></a>
@@ -352,6 +354,16 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261204-1625-agentos-instance-admission](active/D-20261204-1625-agentos-instance-admission/design.md) | AgentOS 单节点实例上限生命周期准入设计方案 | in-development | ruiqiang2 | core | 2026-12-04 |
+
+<a id="module-southbound-orchestration-delegated"></a>
+
+## southbound/orchestration/delegated
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261230-1219-runtime-push-drain](active/D-20261230-1219-runtime-push-drain/design.md) | Runtime 关停只等待推送准备和路由收尾 | in-development | mingo007 | routing | 2026-12-30 |
 
 <a id="module-southbound-orchestration-managed"></a>
 
