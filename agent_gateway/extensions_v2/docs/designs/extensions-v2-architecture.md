@@ -5,7 +5,7 @@
 | 项 | 说明 |
 | --- | --- |
 | 类型 | 设计基线 |
-| 最近一次修订日期 | 2026-11-04 |
+| 最近一次修订日期 | 2026-12-29 |
 | 所属模块 | `jiuwenswarm/gateway/extensions_v2/` |
 | 上游依据 | agent-core `openjiuwen.core.events`；AgentServer 详细架构（jiuwenswarm 仓 `jiuwenswarm/extensions_v2/docs/designs/extensions-v2-architecture.md`） |
 | 关联文档 | [设计概览](extensions-v2-overview.md)、[开发模板](builtin-event-development-guide.md)、[运行时规约](../specs/S_01_gateway-extension-runtime.md) |
@@ -110,7 +110,7 @@ sequenceDiagram
     ASM->>RT: GatewayRuntime(channel, config)
     ASM->>RT: start()
     RT->>BS: register_event_types(bus, runtime)
-    RT->>BS: register_handlers(bus, runtime)
+    RT->>BS: 依次迭代 register_build_handlers 和 register_request_handlers
     RT->>RT: trigger(ops.build) 一次
     RT->>LD: load_gateway_packages(install_dir)
     LD-->>RT: LoadedPackage[]
@@ -142,7 +142,8 @@ sequenceDiagram
 
 ### 4.3 停机
 
-`shutdown_gateway_extensions()` 先清空单例再调用 `runtime.shutdown()`：注销 USER 与 BUILTIN handler、清空包注册、清空 `UiStateStore`。`WebChannel.shutdown()` 中调用该入口。
+`shutdown_gateway_extensions()` 先清空单例再调用 `runtime.shutdown()`：注销 USER 与普通 BUILTIN handler、清空包注册和 `UiStateStore`。
+构建处理器只在 `ops.build` 成功前参与回滚，成功后随本轮总线存续，详见[运行时规约第 9 节](../specs/S_01_gateway-extension-runtime.md)。
 
 ## 5. 事件体系
 

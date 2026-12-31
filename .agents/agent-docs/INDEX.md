@@ -643,6 +643,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [D-20261229-2144-extension-shutdown-drain](designs/active/D-20261229-2144-extension-shutdown-drain/design.md) | D | 扩展装配停机时完整收回本轮资源 | mingo007 | — |
+| [D-20261229-2156-extension-build-lifetime](designs/active/D-20261229-2156-extension-build-lifetime/design.md) | D | 按构建结果划分扩展内置处理器的清理责任 | mingo007 | — |
 | [F_20261211_1715_gateway_message_normalize_event](features/F_20261211_1715_gateway_message_normalize_event.md) | F | Gateway 消息规范化事件边界纵切 | GuoRen868 | 无独立 D：从既有 13 事件边界候选中抽取单个事件纵切，未单独建立设计文档；事件契约与运行时约束以 business_models.py / business_runtime.py 为准。 |
 | [F_20261215_2310_builtin_system_plugins](features/F_20261215_2310_builtin_system_plugins.md) | F | Gateway 如何加载内置系统插件和普通系统插件 | lizhiyuan | 无独立 D：沿用 Gateway 扩展运行时规约，在现有加载流程中读取应用准备的安装记录。 |
 | [F_20261223_0150_orphaned-hub-client](features/F_20261223_0150_orphaned-hub-client.md) | F | 删除已无调用方的 Gateway SkillHub 客户端模块 | mingo007 | 无独立 D：纯删除无调用方的模块与其单测，不改在用路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
@@ -650,6 +651,7 @@ generated: true
 | [F_20261225_1812_extension-forward-drain-ownership](features/F_20261225_1812_extension-forward-drain-ownership.md) | F | 扩展管理转发任务取消收尾 | mingo007 | 无独立 D：单一 helper 的任务所有权修复，不改变管理接口、响应格式或 AgentServer 契约，因此无需独立设计。 |
 | [F_20261228_2133_extension-install-rollback](features/F_20261228_2133_extension-install-rollback.md) | F | 由装配层回收未交接的 Gateway 扩展运行时 | mingo007 | 无独立 D：沿用 S_01 的单例与关闭职责，补齐初始化异常路径。 |
 | [F_20261229_2148_extension-shutdown-drain](features/F_20261229_2148_extension-shutdown-drain.md) | F | 装配层等待扩展 CLI 与运行时分别完成停机 | mingo007 | [D-20261229-2144-extension-shutdown-drain](designs/active/D-20261229-2144-extension-shutdown-drain/design.md) |
+| [F_20261229_2202_extension-build-lifetime](features/F_20261229_2202_extension-build-lifetime.md) | F | 扩展构建处理器随总线冻结，普通处理器仍逐项注销 | mingo007 | [D-20261229-2156-extension-build-lifetime](designs/active/D-20261229-2156-extension-build-lifetime/design.md) |
 | [F_20261229_2217_extension-symlink-fixtures](features/F_20261229_2217_extension-symlink-fixtures.md) | F | 隔离扩展文件测试的符号链接前置条件 | mingo007 | 无独立 D：仅调整扩展测试准备，不改变路径检查、生产接口或数据形态。 |
 | [F_20261230_1057_browser-bridge-test-data](features/F_20261230_1057_browser-bridge-test-data.md) | F | 浏览器桥单测统一从用例临时目录启动扩展运行时 | mingo007 | 无独立 D：复用已有测试配置，保留生产数据位置、应用激活和请求分派规则。 |
 | [B_20261202_1401_standalone-enable-result](bugfix/extensions_v2/B_20261202_1401_standalone-enable-result.md) | B | 独立 Gateway 扩展重新启用的加载回执 | Song Haoran | 无独立 D：修复既有启用操作的回执与实际激活语义。 |
@@ -660,6 +662,7 @@ generated: true
 | [B_20261228_2133_extension-install-rollback](bugfix/extensions_v2/B_20261228_2133_extension-install-rollback.md) | B | 扩展初始化中断后遗留运行时或包存储绑定 | mingo007 | 无独立 D：修复既有装配失败降级与单例释放流程，不改公开接口。 |
 | [B_20261228_2139_cli-install-forwarding](bugfix/extensions_v2/B_20261228_2139_cli-install-forwarding.md) | B | 本机 CLI 安装处理器取消后转发任务仍在运行 | mingo007 | 无独立 D：落实 S_01 已有的组合包转发任务清理规则，不改安装协议。 |
 | [B_20261229_2145_extension-shutdown-drain](bugfix/extensions_v2/B_20261229_2145_extension-shutdown-drain.md) | B | 关闭本机 CLI 失败或停机被取消后丢失扩展运行时 | mingo007 | [D-20261229-2144-extension-shutdown-drain](designs/active/D-20261229-2144-extension-shutdown-drain/design.md) |
+| [B_20261229_2158_extension-build-lifetime](bugfix/extensions_v2/B_20261229_2158_extension-build-lifetime.md) | B | 正常停机误注销冻结处理器，注册中断却漏回滚 | mingo007 | [D-20261229-2156-extension-build-lifetime](designs/active/D-20261229-2156-extension-build-lifetime/design.md) |
 | [B_20261229_2217_extension-symlink-fixtures](bugfix/extensions_v2/B_20261229_2217_extension-symlink-fixtures.md) | B | Windows 无创建链接权限时扩展测试未到达业务断言 | mingo007 | 无独立 D：单个测试目录的环境依赖隔离，不修改扩展运行时。 |
 | [B_20261230_1057_browser-bridge-test-data](bugfix/extensions_v2/B_20261230_1057_browser-bridge-test-data.md) | B | 浏览器桥单测向工作目录的宿主外观记录追加测试包 | mingo007 | 无独立 D：单个测试模块漏传已有数据目录参数，不改变运行时契约。 |
 

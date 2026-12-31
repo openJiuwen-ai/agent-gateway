@@ -299,7 +299,9 @@ USER handler 返回 `deny` 或 `consume` 时，内层 UI 分派器及 CORE 均�
 2. `ops.build` 只在 `runtime.start()` 内执行一次，先于任何包发布。
 3. `runtime.active` 只统计 USER handler。
 4. 帧拦截超时 5 秒；超时或异常按 `forward` 继续。
-5. 停机会注销全部 USER 与 BUILTIN handler 并清空进程内状态存储（`UiStateStore`）；包存储与数据目录保留。
+5. 停机会注销 USER 和普通 BUILTIN handler 并清空进程内状态存储（`UiStateStore`）；包存储与数据目录保留。
+   注册时逐项记录 ID。`ops.build` 成功前，启动回滚也注销已登记的构建处理器；成功后这些处理器由本轮总线冻结，
+   即使后续启动失败也不能再逐项注销。见[构建处理器停机记录](../../../../.agents/agent-docs/bugfix/extensions_v2/B_20261229_2158_extension-build-lifetime.md)。
    装配层在锁内摘除本轮引用并等待本机 CLI 关闭，在锁外关闭本轮运行时；前一步失败不跳过后一步。
    摘除后调用方取消不打断这两步，结束后优先传播首次取消，否则传播首个关闭错误。
    等锁期间取消不摘除资源。见[停机中断记录](../../../../.agents/agent-docs/bugfix/extensions_v2/B_20261229_2145_extension-shutdown-drain.md)。

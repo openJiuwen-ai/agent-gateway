@@ -2,10 +2,8 @@
 
 """Register Gateway event types, CORE handlers and BUILTIN handlers.
 
-The Gateway mirrors AgentServer's bootstrap: one function adds event types
-together with their CORE handler, a second adds the platform BUILTIN handlers
-that observe existing event types. A host calls both before the runtime
-publishes packages, so a package always meets a fully registered bus.
+The Gateway registers event types and CORE handlers before platform BUILTIN
+handlers. Yield each id immediately so a later failure can be rolled back.
 
 The WebUI family (``ui.render``) is registered by
 :class:`GatewayWebUIRuntime`, exactly like AgentServer delegates its ``ui.*``
@@ -15,6 +13,7 @@ outbound requests carry no WebUI state.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 from openjiuwen.core.events import OPS_BUILD_EVENT_TYPE, ExtensionEventBus, HandlerLevel
@@ -71,55 +70,31 @@ def register_event_types(bus: ExtensionEventBus, runtime: GatewayRuntime) -> Non
     bus.register_event_type(EVENT_GATEWAY_DISCONNECT, match_pattern_subset, disconnect_core)
 
 
-def register_handlers(bus: ExtensionEventBus, runtime: GatewayRuntime) -> list[str]:
-    """Register BUILTIN handlers and return their ids for shutdown."""
+def register_build_handlers(bus: ExtensionEventBus, runtime: GatewayRuntime) -> Iterator[str]:
+    """Yield ids that can only be unregistered before a successful ops.build."""
 
-    handler_ids = [
-        bus.register_event_handler(
-            OPS_BUILD_EVENT_TYPE,
-            runtime.browser.build_ops_handler(),
-            {},
-            HandlerLevel.BUILTIN,
-        ),
-        bus.register_event_handler(
-            OPS_BUILD_EVENT_TYPE,
-            build_gateway_ops_build_handler(bus),
-            {},
-            HandlerLevel.BUILTIN,
-        ),
-    ]
-    handler_ids.extend(runtime.webui.register_handlers(bus))
-    handler_ids.append(
-        bus.register_event_handler(
-            OPS_BUILD_EVENT_TYPE,
-            build_http_ops_build_handler(runtime.config.http),
-            {},
-            HandlerLevel.BUILTIN,
-        )
+    yield bus.register_event_handler(
+        OPS_BUILD_EVENT_TYPE, runtime.browser.build_ops_handler(), {}, HandlerLevel.BUILTIN,
     )
-    handler_ids.append(
-        bus.register_event_handler(
-            OPS_BUILD_EVENT_TYPE,
-            build_data_ops_build_handler(runtime),
-            {},
-            HandlerLevel.BUILTIN,
-        )
+    yield bus.register_event_handler(
+        OPS_BUILD_EVENT_TYPE, build_gateway_ops_build_handler(bus), {}, HandlerLevel.BUILTIN,
     )
-    handler_ids.append(
-        bus.register_event_handler(
-            EVENT_GATEWAY_REQUEST,
-            runtime.browser.build_request_dispatch_handler(),
-            {},
-            HandlerLevel.BUILTIN,
-        )
+    yield from runtime.webui.register_handlers(bus)
+    yield bus.register_event_handler(
+        OPS_BUILD_EVENT_TYPE, build_http_ops_build_handler(runtime.config.http), {}, HandlerLevel.BUILTIN,
+    )
+    yield bus.register_event_handler(
+        OPS_BUILD_EVENT_TYPE, build_data_ops_build_handler(runtime), {}, HandlerLevel.BUILTIN,
+    )
+
+
+def register_request_handlers(bus: ExtensionEventBus, runtime: GatewayRuntime) -> Iterator[str]:
+    """Yield request handler ids owned by the runtime until shutdown."""
+
+    yield bus.register_event_handler(
+        EVENT_GATEWAY_REQUEST, runtime.browser.build_request_dispatch_handler(), {}, HandlerLevel.BUILTIN,
     )
     # USER request policies run first; host methods only answer requests they continue (S_10 section 3).
-    handler_ids.append(
-        bus.register_event_handler(
-            EVENT_GATEWAY_REQUEST,
-            build_host_request_handler(runtime),
-            {},
-            HandlerLevel.BUILTIN,
-        )
+    yield bus.register_event_handler(
+        EVENT_GATEWAY_REQUEST, build_host_request_handler(runtime), {}, HandlerLevel.BUILTIN,
     )
-    return handler_ids
