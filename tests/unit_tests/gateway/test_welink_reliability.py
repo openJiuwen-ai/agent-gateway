@@ -83,7 +83,7 @@ def test_failed_delivery_retries_same_batch_before_polling_new_messages(tmp_path
         def __init__(self):
             self.calls = 0
             self.committed = []
-        def poll(self):
+        def read_registered(self):
             self.calls += 1
             return [WelinkHistoryMessage(message_id=str(self.calls), sender_id='u', sender_name='U', text='hello', group_id='g')]
         def commit(self, group_id, message_id):
@@ -272,7 +272,7 @@ def test_unaccepted_batch_survives_gateway_restart(tmp_path, monkeypatch):
         def __init__(self, identifier):
             self.identifier = identifier
             self.committed = []
-        def poll(self):
+        def read_registered(self):
             return [WelinkHistoryMessage(message_id=self.identifier, sender_id='u', sender_name='U', text='hello', group_id='g')]
         def commit(self, group, identifier):
             self.committed.append(identifier)

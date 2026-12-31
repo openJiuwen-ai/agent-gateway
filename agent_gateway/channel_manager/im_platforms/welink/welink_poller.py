@@ -4,9 +4,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import copy_context
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
@@ -114,6 +119,84 @@ class MembershipStore:
         temporary.replace(self._path)
 
 
+@dataclass(frozen=True)
+class _Revoke:
+    group_id: str
+
+
+@dataclass(frozen=True)
+class _Advance:
+    group_id: str
+    cursor: str
+
+
+_HistoryResult = list[WelinkHistoryMessage] | _Revoke | _Advance
+
+
+class PollSession:
+    """One serial polling loop. Reads can outlive it, admitted writes cannot."""
+
+    def __init__(self) -> None:
+        self.stopped = False
+        self._writing: asyncio.Future[None] | None = None
+        self._delivery_owner: asyncio.Task | None = None
+        self._settled: asyncio.Future[None] | None = None
+
+    async def poll(self, poller: WelinkPoller) -> list[WelinkHistoryMessage]:
+        result = await asyncio.to_thread(poller.read_registered)
+        if self.stopped:
+            return []
+        if isinstance(result, (_Revoke, _Advance)):
+            await self.write(poller.apply_update, result)
+            return []
+        return result
+
+    @contextmanager
+    def delivery(self) -> Iterator[None]:
+        """Keep one already admitted delivery and its acknowledgement together."""
+        self._delivery_owner = asyncio.current_task()
+        self._settled = asyncio.get_running_loop().create_future()
+        try:
+            yield
+        finally:
+            self._settled.set_result(None)
+            self._settled = None
+            self._delivery_owner = None
+
+    async def write(self, operation: Callable[..., None], *args: object) -> None:
+        if self.stopped and self._delivery_owner is not asyncio.current_task():
+            return
+        future = asyncio.get_running_loop().run_in_executor(None, copy_context().run, operation, *args)
+        self._writing = future
+        try:
+            await self._join(future)
+            future.result()
+        finally:
+            self._writing = None
+
+    async def stop(self) -> None:
+        self.stopped = True
+        # An inbound handler can itself request shutdown. It must be able to return its disposition.
+        if self._delivery_owner is not asyncio.current_task():
+            await self._join(self._settled or self._writing)
+
+    @staticmethod
+    async def _join(future: asyncio.Future[None] | None) -> None:
+        if future is None:
+            return
+        # asyncio.wait does not forward cancellation to the executor future.
+        cancelled = None
+        while not future.done():
+            try:
+                await asyncio.wait((future,))
+            except asyncio.CancelledError as exc:
+                cancelled = cancelled or exc
+        if cancelled is not None:
+            if not future.cancelled():
+                future.exception()
+            raise cancelled
+
+
 class WelinkPoller:
     """Follow the recent-conversation list and read only groups shared with this assistant.
 
@@ -169,26 +252,51 @@ class WelinkPoller:
         self._latest_catchup: set[str] = set()
 
     def poll(self) -> list[WelinkHistoryMessage]:
-        now = time.monotonic()
-        if self._registered_groups is not None:
-            self.last_page = None
-            self._snapshot = tuple(self._registered_groups())
-            groups = list(self._snapshot)
-            if self._last_group in groups:
-                index = groups.index(self._last_group) + 1
-                groups = groups[index:] + groups[:index]
-            for group in groups:
-                if self._group_holds.get(group, 0) <= now:
-                    self._last_group = group
-                    if self._needs_catchup is not None and self._needs_catchup(group):
-                        self._latest_catchup.add(group)
-                    try:
-                        return self._read_history(group, now)
-                    except Exception:
-                        self._group_holds[group] = time.monotonic() + self._rate_limit_backoff_seconds
-                        logger.warning("[Welink] subscribed history unavailable group_id=%s", group)
-                        return []
+        result = self.read_registered() if self._registered_groups is not None else self._discover()
+        if isinstance(result, (_Revoke, _Advance)):
+            self.apply_update(result)
             return []
+        return result
+
+    def read_registered(self) -> _HistoryResult:
+        """Select one subscribed group and query it without changing durable state."""
+        now = time.monotonic()
+        self.last_page = None
+        self._snapshot = tuple(self._registered_groups())
+        groups = list(self._snapshot)
+        if self._last_group in groups:
+            index = groups.index(self._last_group) + 1
+            groups = groups[index:] + groups[:index]
+        for group in groups:
+            if self._group_holds.get(group, 0) <= now:
+                self._last_group = group
+                if self._needs_catchup is not None and self._needs_catchup(group):
+                    self._latest_catchup.add(group)
+                try:
+                    return self._read_history(group, now)
+                except Exception:
+                    self._hold_group(group)
+                    return []
+        return []
+
+    def apply_update(self, update: _Revoke | _Advance) -> None:
+        try:
+            if isinstance(update, _Advance):
+                self.commit(update.group_id, update.cursor)
+                logger.info("[Welink] baseline group_id=%s cursor=%s", update.group_id, update.cursor)
+            elif self._revoke_group is not None:
+                self._revoke_group(update.group_id)
+        except Exception:
+            if self._registered_groups is None:
+                raise
+            self._hold_group(update.group_id)
+
+    def _hold_group(self, group: str) -> None:
+        self._group_holds[group] = time.monotonic() + self._rate_limit_backoff_seconds
+        logger.warning("[Welink] subscribed history unavailable group_id=%s", group)
+
+    def _discover(self) -> _HistoryResult:
+        now = time.monotonic()
         group_ids = self._load_recent(now)
         if not group_ids:
             return []
@@ -373,7 +481,7 @@ class WelinkPoller:
             self._member_recheck_after[group_id] = now + self._membership_recheck_seconds
             logger.info("[Welink] skip group without this assistant group_id=%s", group_id)
 
-    def _read_history(self, group_id: str, now: float) -> list[WelinkHistoryMessage]:
+    def _read_history(self, group_id: str, now: float) -> _HistoryResult:
         record = self._membership.get(group_id)
         assistants = set(record[1]) if record else set()
         cursor = self._cursors.get(group_id)
@@ -386,9 +494,7 @@ class WelinkPoller:
             code = payload.get("resultCode") if isinstance(payload, dict) else None
             returncode = getattr(history, "returncode", 0)
             if str(code) == "403":
-                if self._revoke_group is not None:
-                    self._revoke_group(group_id)
-                return []
+                return _Revoke(group_id)
             if returncode not in (0, None) or code not in (None, 0, "0") or not isinstance(payload, (dict, list)):
                 self._group_holds[group_id] = time.monotonic() + self._rate_limit_backoff_seconds
                 return []
@@ -414,9 +520,7 @@ class WelinkPoller:
         )
         self._history_checked.add(group_id)
         if advanced and advanced != cursor and not newer:
-            self._cursors.set(group_id, advanced)
-            logger.info("[Welink] baseline group_id=%s cursor=%s", group_id, advanced)
-            return []
+            return _Advance(group_id, advanced)
         limit = _CATCHUP_LIMIT if catch_up else _DELIVER_LIMIT
         if len(newer) > limit:
             logger.info(
