@@ -214,12 +214,16 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [D-20261230-1139-feishu-card-finalization](designs/active/D-20261230-1139-feishu-card-finalization/design.md) | D | 飞书流式卡片收尾归属设计方案 | mingo007 | — |
+| [D-20261230-1442-feishu-upload-receipt](designs/active/D-20261230-1442-feishu-upload-receipt/design.md) | D | 飞书附件上传回执与文件句柄绑定设计方案 | mingo007 | — |
 | [F_20261223_1414_feishu-post-decode-once](features/F_20261223_1414_feishu-post-decode-once.md) | F | 飞书富文本正文和内嵌图片复用一次解码与语言选择 | mingo007 | 无独立 D：仅复用飞书单条入站消息的解码结果，不改变协议、下载或落盘策略，无需独立设计。 |
 | [F_20261225_1320_feishu-progress-stop-ownership](features/F_20261225_1320_feishu-progress-stop-ownership.md) | F | Feishu 群进度提示停机收尾 | mingo007 | 无独立 D：单个 channel 调用既有共享 tracker 收尾接口，不改变 tracker 契约或跨模块设计，因此无需独立设计。 |
 | [F_20261228_2040_feishu-reply-ack](features/F_20261228_2040_feishu-reply-ack.md) | F | 飞书渠道持有并在停机时排空数字分身回执 | mingo007 | 无独立 D：飞书渠道内部的回执任务管理，沿用主回复和回执路由，不调整跨模块契约。 |
 | [F_20261230_1148_feishu-card-finalization](features/F_20261230_1148_feishu-card-finalization.md) | F | 飞书已发送的流式卡片由会话统一收尾 | mingo007 | [D-20261230-1139-feishu-card-finalization](designs/active/D-20261230-1139-feishu-card-finalization/design.md) |
+| [F_20261230_1451_feishu-upload-receipt](features/F_20261230_1451_feishu-upload-receipt.md) | F | 飞书上传按打开的文件校验大小并返回回执 | mingo007 | [D-20261230-1442-feishu-upload-receipt](designs/active/D-20261230-1442-feishu-upload-receipt/design.md) |
 | [B_20261228_2040_feishu-reply-ack](bugfix/channel_manager/B_20261228_2040_feishu-reply-ack.md) | B | 飞书停止后仍有数字分身回执在运行，迟到的主回复还能追加回执 | mingo007 | 无独立 D：恢复单渠道 stop 清理后台任务的职责，不修改消息或共享协议。 |
 | [B_20261230_1148_feishu-card-finalization](bugfix/channel_manager/B_20261230_1148_feishu-card-finalization.md) | B | 飞书卡片写失败漏关及并发收尾重复请求 | mingo007 | [D-20261230-1139-feishu-card-finalization](designs/active/D-20261230-1139-feishu-card-finalization/design.md) |
+| [B_20261230_1451_feishu-upload-receipt](bugfix/channel_manager/B_20261230_1451_feishu-upload-receipt.md) | B | 飞书图片回退上传后清理临时文件导致漏发 | mingo007 | [D-20261230-1442-feishu-upload-receipt](designs/active/D-20261230-1442-feishu-upload-receipt/design.md) |
+| [S_07_feishu-upload-receipt](specs/channel_manager/S_07_feishu-upload-receipt.md) | S | 飞书异步附件上传回执规约 | mingo007 | — |
 
 <a id="module-channel_manager-im_platforms-wechat"></a>
 

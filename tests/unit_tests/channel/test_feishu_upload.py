@@ -1,14 +1,18 @@
 # pylint: disable=protected-access
 """Tests for FeishuChannel media upload (P1)."""
 
+import asyncio
 import json
 import os
 import tempfile
+import threading
+from contextlib import contextmanager
 from unittest.mock import MagicMock, AsyncMock
 
 import pytest
 from e2a.message import Message, EventType
 
+from agent_gateway.channel_manager.im_platforms.feishu import feishu_file_service
 from agent_gateway.channel_manager.im_platforms.feishu.feishu_connect import FeishuChannel, FeishuConfig
 from agent_gateway.channel_manager.base import RobotMessageRouter
 
@@ -45,6 +49,175 @@ def _make_file_message(files: list[str], receive_id: str = "oc_test123") -> Mess
         event_type=EventType.CHAT_FILE,
         metadata={"feishu_chat_id": receive_id},
     )
+
+
+@pytest.fixture
+def upload_channel(tmp_path):
+    ch = _make_channel()
+    ch._file_service = feishu_file_service.FeishuFileService(ch._api_client, ch.config, str(tmp_path))
+    api = ch._api_client.im.v1
+    api.image.create.return_value.success.return_value = False
+    api.file.create.return_value.success.return_value = True
+    api.file.create.return_value.data.file_key = "file_test"
+    api.message.create.return_value.success.return_value = True
+    return ch
+
+
+async def test_send_uses_fallback_key_after_source_cleanup(upload_channel, tmp_path):
+    path = tmp_path / "figure.png"
+    path.write_bytes(b"picture")
+    api = upload_channel._api_client.im.v1
+
+    def cleanup_after_upload():
+        path.unlink()
+        return True
+
+    api.file.create.return_value.success.side_effect = cleanup_after_upload
+    await upload_channel.send(_make_file_message([str(path)]))
+
+    api.image.create.assert_called_once()
+    api.file.create.assert_called_once()
+    upload = api.file.create.call_args.args[0].request_body
+    assert (upload.file_type, upload.file_name) == ("stream", path.name)
+    assert upload.file.closed and not path.exists()
+    api.message.create.assert_called_once()
+    message = api.message.create.call_args.args[0].request_body
+    assert (message.receive_id, message.msg_type) == ("oc_test123", "file")
+    assert json.loads(message.content) == {"file_key": "file_test"}
+
+
+async def test_fallback_size_belongs_to_second_open(upload_channel, tmp_path):
+    path = tmp_path / "figure.png"
+    path.write_bytes(b"first")
+    api = upload_channel._api_client.im.v1
+
+    def reject_image():
+        path.write_bytes(b"second")
+        return False
+
+    def accept_file():
+        path.write_bytes(b"replacement")
+        return True
+
+    api.image.create.return_value.success.side_effect = reject_image
+    api.file.create.return_value.success.side_effect = accept_file
+    result = await upload_channel._file_service.upload_image(str(path))
+    assert result == {
+        "file_key": "file_test", "file_name": path.name, "file_size": len(b"second"), "file_type": "file",
+    }
+
+
+@pytest.mark.parametrize("image,limit_mb", [(True, 20), (False, 30)])
+@pytest.mark.parametrize("extra", [0, 1])
+async def test_upload_limit_applies_to_opened_file(upload_channel, tmp_path, monkeypatch, image, limit_mb, extra):
+    path = tmp_path / ("figure.png" if image else "report.pdf")
+    path.write_bytes(b"initial")
+    size = limit_mb * 1024 * 1024 + extra
+    api = upload_channel._api_client.im.v1
+    api.image.create.return_value.success.return_value = True
+    api.image.create.return_value.data.image_key = "img_test"
+
+    def open_changed_file(name, mode):
+        with path.open("wb") as output:
+            output.truncate(size)
+        return open(name, mode)
+
+    monkeypatch.setattr(feishu_file_service, "open", open_changed_file, raising=False)
+    service = upload_channel._file_service
+    upload = service.upload_image if image else service.upload_file_resource
+    result = await upload(str(path))
+
+    assert path.stat().st_size == size
+    if extra:
+        assert result is None
+        api.image.create.assert_not_called()
+        api.file.create.assert_not_called()
+    elif image:
+        assert result == {"image_key": "img_test", "file_key": "img_test", "file_type": "image"}
+        api.file.create.assert_not_called()
+    else:
+        assert result == {
+            "file_key": "file_test", "file_name": path.name, "file_size": size,
+            "file_type": "pdf", "file_category": "file",
+        }
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+async def test_image_fallback_rechecks_limit(upload_channel, tmp_path, extra):
+    path = tmp_path / "figure.png"
+    path.write_bytes(b"initial")
+    api = upload_channel._api_client.im.v1
+    size = 20 * 1024 * 1024 + extra
+
+    def reject_image():
+        with path.open("wb") as output:
+            output.truncate(size)
+        return False
+
+    api.image.create.return_value.success.side_effect = reject_image
+    await upload_channel.send(_make_file_message([str(path)]))
+    api.image.create.assert_called_once()
+    assert path.stat().st_size == size
+    if extra:
+        api.file.create.assert_not_called()
+        api.message.create.assert_not_called()
+    else:
+        api.file.create.assert_called_once()
+        api.message.create.assert_called_once()
+
+
+@pytest.mark.parametrize("raises", [False, True])
+async def test_failed_fallback_closes_file_without_sending(upload_channel, tmp_path, raises):
+    path = tmp_path / "figure.png"
+    path.write_bytes(b"picture")
+    api = upload_channel._api_client.im.v1
+    if raises:
+        api.file.create.side_effect = OSError("upload interrupted")
+    else:
+        api.file.create.return_value.success.return_value = False
+
+    await upload_channel.send(_make_file_message([str(path)]))
+    assert api.image.create.call_args.args[0].request_body.image.closed
+    assert api.file.create.call_args.args[0].request_body.file.closed
+    api.message.create.assert_not_called()
+
+
+async def test_cancelled_image_upload_closes_source_without_fallback(upload_channel, tmp_path, monkeypatch):
+    path = tmp_path / "figure.png"
+    path.write_bytes(b"picture")
+    api = upload_channel._api_client.im.v1
+    loop = asyncio.get_running_loop()
+    entered, closed = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+
+    @contextmanager
+    def tracked_open(name, mode):
+        try:
+            with open(name, mode) as stream:
+                yield stream
+        finally:
+            loop.call_soon_threadsafe(closed.set)
+
+    def reject_after_release(request):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(3)
+        return api.image.create.return_value
+
+    monkeypatch.setattr(feishu_file_service, "open", tracked_open, raising=False)
+    api.image.create.side_effect = reject_after_release
+    task = asyncio.create_task(upload_channel.send(_make_file_message([str(path)])))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    await asyncio.wait_for(closed.wait(), 2)
+    assert api.image.create.call_args.args[0].request_body.image.closed
+    api.file.create.assert_not_called()
+    api.message.create.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

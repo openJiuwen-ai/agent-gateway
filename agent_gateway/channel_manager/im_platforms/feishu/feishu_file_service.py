@@ -7,7 +7,7 @@ import mimetypes
 import os
 import re
 from collections.abc import Callable
-from typing import Any
+from typing import Any, BinaryIO
 
 from agent_gateway.channel_manager.im_platforms.attachment import AttachmentFileService
 from agent_gateway.channel_manager.im_platforms.errors import (
@@ -18,6 +18,9 @@ from agent_gateway.common.paths import logger
 
 # 类型别名，用于类型提示
 FeishuConfig = Any  # 避免循环导入
+
+_IMAGE_LIMIT_MIB = 20
+_FILE_LIMIT_MIB = 30
 
 # ──────────────────────────────────────────────────────────────────────────────
 # 飞书 file.create API 支持的 file_type 枚举
@@ -468,32 +471,42 @@ class FeishuFileService(AttachmentFileService):
     # 文件上传
     # ──────────────────────────────────────────────────────────────────────────
 
-    async def _create_file(self, file_path: str, file_type: str) -> Any:
-        """调用 file.create 上传文件（同步 SDK 调用放到线程池），返回原始响应。"""
+    @staticmethod
+    async def _upload_from_path(
+        file_path: str, limit_mib: int, create: Callable[[BinaryIO], Any],
+    ) -> tuple[Any, int] | None:
+        """大小校验和回执使用同一次打开的文件，上传结束后源路径可能已被清理。"""
+        def _do_upload():
+            with open(file_path, "rb") as file_obj:
+                size = os.fstat(file_obj.fileno()).st_size
+                if size > limit_mib * 1024 * 1024:
+                    logger.error("附件超过飞书限制 %dMiB: %s (%d)", limit_mib, file_path, size)
+                    return None
+                return create(file_obj), size
+
+        return await asyncio.get_running_loop().run_in_executor(None, _do_upload)
+
+    async def _create_file(
+        self, file_path: str, file_type: str, *, limit_mib: int,
+    ) -> tuple[Any, int] | None:
+        """调用 file.create，返回原始响应与上传前的文件大小。"""
         from lark_oapi.api.im.v1 import CreateFileRequest, CreateFileRequestBody
 
-        file_name = os.path.basename(file_path)
-        loop = asyncio.get_running_loop()
-
-        def _do_upload():
-            file_obj = open(file_path, "rb")
-            try:
-                request = (
-                    CreateFileRequest.builder()
-                    .request_body(
-                        CreateFileRequestBody.builder()
-                        .file_name(file_name)
-                        .file_type(file_type)
-                        .file(file_obj)
-                        .build()
-                    )
+        def _create(file_obj: BinaryIO):
+            request = (
+                CreateFileRequest.builder()
+                .request_body(
+                    CreateFileRequestBody.builder()
+                    .file_name(os.path.basename(file_path))
+                    .file_type(file_type)
+                    .file(file_obj)
                     .build()
                 )
-                return self._api_client.im.v1.file.create(request)
-            finally:
-                file_obj.close()
+                .build()
+            )
+            return self._api_client.im.v1.file.create(request)
 
-        return await loop.run_in_executor(None, _do_upload)
+        return await self._upload_from_path(file_path, limit_mib, _create)
 
     async def _upload_image_internal(self, file_path: str) -> dict | None:
         """
@@ -504,31 +517,23 @@ class FeishuFileService(AttachmentFileService):
         try:
             from lark_oapi.api.im.v1 import CreateImageRequest, CreateImageRequestBody
 
-            file_size = os.path.getsize(file_path)
-            if file_size > 20 * 1024 * 1024:
-                logger.error("图片超过飞书限制 20MB: %s (%d)", file_path, file_size)
-                return None
-
-            loop = asyncio.get_running_loop()
-
-            def _do_upload():
-                file_obj = open(file_path, "rb")
-                try:
-                    request = (
-                        CreateImageRequest.builder()
-                        .request_body(
-                            CreateImageRequestBody.builder()
-                            .image_type("message")
-                            .image(file_obj)
-                            .build()
-                        )
+            def _create(file_obj: BinaryIO):
+                request = (
+                    CreateImageRequest.builder()
+                    .request_body(
+                        CreateImageRequestBody.builder()
+                        .image_type("message")
+                        .image(file_obj)
                         .build()
                     )
-                    return self._api_client.im.v1.image.create(request)
-                finally:
-                    file_obj.close()
+                    .build()
+                )
+                return self._api_client.im.v1.image.create(request)
 
-            response = await loop.run_in_executor(None, _do_upload)
+            result = await self._upload_from_path(file_path, _IMAGE_LIMIT_MIB, _create)
+            if result is None:
+                return None
+            response, _ = result
 
             if response.success():
                 image_key = response.data.image_key
@@ -552,7 +557,10 @@ class FeishuFileService(AttachmentFileService):
     async def _upload_image_as_file(self, file_path: str) -> dict | None:
         """使用文件 API 上传图片（图片 API 失败时的回退方案）。"""
         try:
-            response = await self._create_file(file_path, "stream")
+            result = await self._create_file(file_path, "stream", limit_mib=_IMAGE_LIMIT_MIB)
+            if result is None:
+                return None
+            response, file_size = result
 
             if not response.success():
                 logger.error(
@@ -561,7 +569,6 @@ class FeishuFileService(AttachmentFileService):
                 return None
 
             file_key = response.data.file_key
-            file_size = os.path.getsize(file_path)
             logger.info("飞书文件 API 上传图片成功: %s → %s", file_path, file_key)
             return {
                 "file_key": file_key,
@@ -586,13 +593,11 @@ class FeishuFileService(AttachmentFileService):
         根据文件扩展名自动选择合适的 file_type（如 opus/mp4/pdf/doc/xls/ppt/stream）。
         """
         try:
-            file_size = os.path.getsize(file_path)
-            if file_size > 30 * 1024 * 1024:
-                logger.error("文件超过飞书限制 30MB: %s (%d)", file_path, file_size)
-                return None
-
             feishu_file_type = get_feishu_file_type(file_path)
-            response = await self._create_file(file_path, feishu_file_type)
+            result = await self._create_file(file_path, feishu_file_type, limit_mib=_FILE_LIMIT_MIB)
+            if result is None:
+                return None
+            response, file_size = result
 
             if not response.success():
                 logger.error("上传文件失败: code=%s msg=%s", response.code, response.msg)
