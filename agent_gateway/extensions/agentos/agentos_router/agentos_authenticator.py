@@ -58,6 +58,10 @@ class AgentOSAuthenticator(CredentialAuthenticator):
             timeout=self._timeout, verify=ssl_context if ssl_context is not None else True,
         )
 
+    async def aclose(self) -> None:
+        """释放校验与刷新共用的 IAM 连接池。"""
+        await self._auth_client.aclose()
+
     @staticmethod
     def _failure(error: str, code: str) -> AuthResult:
         return AuthResult(
@@ -145,7 +149,7 @@ class AgentOSAuthenticator(CredentialAuthenticator):
         backoff = _AUTH_BACKOFF_INITIAL_SECONDS
         json_retry_used = False
         attempt = 0
-        while attempt < _AUTH_MAX_ATTEMPTS:
+        while attempt < _AUTH_MAX_ATTEMPTS and not self._auth_client.is_closed:
             remaining = self._remaining(deadline)
             if remaining <= 0:
                 self._log_retry(attempt=attempt, error="budget_exhausted", final=True)
@@ -268,7 +272,7 @@ class AgentOSAuthenticator(CredentialAuthenticator):
     async def refresh_access_token(self, refresh_token: str) -> str | None:
         """使用 Manager refresh token 换取新的 access token。"""
         refresh_token = (refresh_token or "").strip()
-        if not refresh_token:
+        if not refresh_token or self._auth_client.is_closed:
             return None
         try:
             resp = await self._auth_client.post(
