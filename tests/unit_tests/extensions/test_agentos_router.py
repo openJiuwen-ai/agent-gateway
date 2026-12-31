@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -93,6 +94,7 @@ from agent_gateway.extensions.agentos.agentos_router.backend import (
 )
 from agent_gateway.southbound.client import SouthboundAgentClient
 from agent_gateway.southbound.data.websocket import WebSocketConnection
+from tests.unit_tests.extensions._workspace_links import link_workspace_directory
 
 
 def _ssh_channel(
@@ -1191,10 +1193,11 @@ def test_resolve_agent_workspace_requires_a_user_directory(tmp_path, user) -> No
 def test_resolve_agent_workspace_preserves_root_after_parent_traversal(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     (tmp_path / "home" / "child").mkdir(parents=True)
-    (tmp_path / "link").symlink_to(tmp_path / "home" / "child", target_is_directory=True)
+    link_workspace_directory(tmp_path / "link", tmp_path / "home" / "child")
     (tmp_path / "imports" / "alice").mkdir(parents=True)
-    users = tmp_path / "home" / "users"
-    users.symlink_to(tmp_path / "imports", target_is_directory=True)
+    # Windows collapses link/.. before following link; POSIX follows it first.
+    users = (tmp_path if os.name == "nt" else tmp_path / "home") / "users"
+    link_workspace_directory(users, tmp_path / "imports")
 
     assert resolve_agent_workspace("alice", workspace_root="link/../users") == str(users / "alice")
 
@@ -1202,9 +1205,15 @@ def test_resolve_agent_workspace_preserves_root_after_parent_traversal(tmp_path,
 def test_resolve_agent_workspace_checks_symlink_target(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     users = tmp_path / "users"
-    users.mkdir()
     target = tmp_path / "target"
-    (users / "alice").symlink_to(target, target_is_directory=True)
+    if os.name == "nt":
+        # A directory junction cannot change into a file link. Redirect its parent.
+        target.mkdir()
+        link_workspace_directory(users, target)
+        target = target / "alice"
+    else:
+        users.mkdir()
+        (users / "alice").symlink_to(target, target_is_directory=True)
     with pytest.raises(ValueError, match="does not exist"):
         resolve_agent_workspace("alice", workspace_root="users")
     target.touch()

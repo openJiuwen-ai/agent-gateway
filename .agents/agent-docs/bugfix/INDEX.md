@@ -50,6 +50,7 @@ generated: true
 | [southbound/orchestration/delegated](#module-southbound-orchestration-delegated) |
 | [startup](#module-startup) |
 | [storage_assembly](#module-storage_assembly) |
+| [tests/unit_tests/extensions](#module-tests-unit_tests-extensions) |
 | [transport](#module-transport) |
 
 <a id="module-application"></a>
@@ -416,6 +417,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261218_1725_ag-ui-claim-recovery](ag_ui/B_20261218_1725_ag-ui-claim-recovery.md) | B | AG-UI 未派发请求的占用恢复与主备选库 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+
+<a id="module-tests-unit_tests-extensions"></a>
+
+## tests/unit_tests/extensions
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261230_1939_workspace-link-fixtures](extensions/B_20261230_1939_workspace-link-fixtures.md) | B | Windows 缺少链接特权时工作区路由测试在准备阶段失败 | mingo007 | [D-20261230-1936-workspace-link-fixtures](../designs/active/D-20261230-1936-workspace-link-fixtures/design.md) |
 
 <a id="module-transport"></a>
 

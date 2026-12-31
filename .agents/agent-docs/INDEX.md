@@ -77,6 +77,7 @@ generated: true
 | [storage/backends/db](#module-storage-backends-db) |
 | [storage_assembly](#module-storage_assembly) |
 | [telemetry.py](#module-telemetry-py) |
+| [tests/unit_tests/extensions](#module-tests-unit_tests-extensions) |
 | [tests/unit_tests/gateway](#module-tests-unit_tests-gateway) |
 | [transport](#module-transport) |
 | [未分类](#module-unclassified) |
@@ -939,6 +940,16 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261221_2102_gateway-logging-rework](features/F_20261221_2102_gateway-logging-rework.md) | F | 网关日志 | hh0205 | 无独立 D：网关与 JiuwenSwarm 使用相同的服务日志目录和消息关联字段。 |
+
+<a id="module-tests-unit_tests-extensions"></a>
+
+## tests/unit_tests/extensions
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [D-20261230-1936-workspace-link-fixtures](designs/active/D-20261230-1936-workspace-link-fixtures/design.md) | D | 托管工作区目录链接测试设计方案 | mingo007 | — |
+| [F_20261230_1939_workspace-link-fixtures](features/F_20261230_1939_workspace-link-fixtures.md) | F | 托管工作区路由测试使用可验证的目录重定向 | mingo007 | [D-20261230-1936-workspace-link-fixtures](designs/active/D-20261230-1936-workspace-link-fixtures/design.md) |
+| [B_20261230_1939_workspace-link-fixtures](bugfix/extensions/B_20261230_1939_workspace-link-fixtures.md) | B | Windows 缺少链接特权时工作区路由测试在准备阶段失败 | mingo007 | [D-20261230-1936-workspace-link-fixtures](designs/active/D-20261230-1936-workspace-link-fixtures/design.md) |
 
 <a id="module-tests-unit_tests-gateway"></a>
 

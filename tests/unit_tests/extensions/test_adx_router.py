@@ -4,6 +4,7 @@ import asyncio
 import base64
 import inspect
 import json
+import os
 import tempfile
 from types import SimpleNamespace
 from dataclasses import replace
@@ -22,16 +23,20 @@ from agent_gateway.extensions.adx.control_client import AdxControlClient
 from agent_gateway.extensions.adx.router_client import AdxRouterClient
 from agent_gateway.extensions.agentos.agentos_router.registry_client import InstanceRecord
 from agent_gateway.extensions.agentos.agentos_router.backend import AGENT_GENERATION_ENV
+from tests.unit_tests.extensions._workspace_links import link_workspace_directory
 
 
 def _config(monkeypatch, *, sandbox=None, prepared_users=('alice', 'bob'), workspace_root=None, **overrides):
     monkeypatch.setenv('TEST_ADX_KEY', 'platform-secret')
     root = workspace_root or Path(tempfile.mkdtemp(prefix='adx-env-gateway-'))
+    # Provision the target directly; Windows can reject mkdir through a junction.
+    # The router must still see the configured path, not this resolved directory.
+    setup_root = root.resolve(strict=True)
     for user in ('alice', 'bob'):
-        (root / user).mkdir()
+        (setup_root / user).mkdir()
         # AgentOS deployment initializes workspaces before Gateway accepts requests.
         if user in prepared_users:
-            folder = root / user / '.jiuwenswarm/config'
+            folder = setup_root / user / '.jiuwenswarm/config'
             folder.mkdir(parents=True)
             (folder / 'config.yaml').write_text('sandbox: {type: adx-environment}\n', encoding='utf-8')
     settings = {'ingress_url': 'https://adx.example', 'tenant': 'appliance', 'token_env': 'TEST_ADX_KEY',
@@ -296,13 +301,13 @@ async def test_adx_create_preserves_workspace_symlink_for_affinity(monkeypatch, 
     target.parent.mkdir(parents=True)
     if relative_root:
         monkeypatch.chdir(tmp_path)
-        root.symlink_to(target.parent, target_is_directory=True)
+        link_workspace_directory(root, target.parent)
         config = _config(monkeypatch, workspace_root=Path('users'))
     else:
         root.mkdir()
         config = _config(monkeypatch, workspace_root=root)
         public.rename(target)
-        public.symlink_to(target, target_is_directory=True)
+        link_workspace_directory(public, target)
     router, _ = _router(config)
     await router.connect('')
     try:
@@ -324,7 +329,12 @@ async def test_adx_create_rejects_symlink_through_missing_directory(monkeypatch,
     target = tmp_path / 'imports' / 'alice'
     target.parent.mkdir()
     public.rename(target)
-    public.symlink_to('../absent/../imports/alice', target_is_directory=True)
+    if os.name == 'nt':
+        # Windows normalizes '..' before lookup. Break a verified link instead.
+        link_workspace_directory(public, target)
+        target.parent.rename(tmp_path / 'moved')
+    else:
+        public.symlink_to('../absent/../imports/alice', target_is_directory=True)
     assert not public.exists()
 
     router, _ = _router(config)
