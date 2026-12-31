@@ -19,6 +19,8 @@ files:
   - tests/unit_tests/channel/test_web_revocation_gate.py
   - tests/unit_tests/extensions/test_agentos_handshake_identity.py
   - tests/unit_tests/extensions/test_agentos_workspace_chat_auth.py
+  - tests/unit_tests/gateway/test_credential_network_contract.py
+  - tests/unit_tests/gateway/test_e2a_proxy.py
   - tests/unit_tests/gateway/test_expert_upload_guard.py
   - tests/unit_tests/gateway/test_gateway_listener_lifecycle.py
   - tests/unit_tests/gateway/test_inbound_identity_projection.py
@@ -84,3 +86,20 @@ Pong，确认连接与路由已登记，再检查关闭码 1001、索引清空�
 拒绝回调恰好执行一次。保留 15 秒就绪、5 秒握手时限。启用扩展的握手和生命周期继续由
 `test_gateway_auth_points.py` 和 `test_gateway_extension_runtime_lifecycle.py` 验证。
 沿用扩展规约第 1、2、6、9 节，不改变生产启停或认证行为。见[故障记录](../bugfix/channel_manager/web/B_20261228_2243_web-test-runtime-isolation.md)。
+
+## 2026-12-30：凭据网络契约与 E2A 回放
+
+凭据测试自行启动 uvicorn 并挂载 Web 应用。保留真实握手、凭据剔除与注销路径，
+用 `AsyncExitStack` 在创建各资源时登记清理：先停 uvicorn，再关通道，最后回收派发、
+转发、客户端、StubAgentServer 和测试状态。进入测试和正常退出时检查没有进程级装配。
+冷启动实测超过 5 秒，标记 `integration` 和 `slow`，不改变默认收集范围。
+
+E2A 回放只直接送入 `chat.send` 帧，三个 `app_id` 场景复用 `native_web_transport`，
+保留真实消息转换与回放断言。不在监听器测试中补关旧宿主，不修改 CLI 停机或 TLS 校验。
+
+## 2026-12-31：凭据测试先装配扩展，再发起连接
+
+通道登记清理并完成入站接线后，在建立网络连接前等待 `web_channel.start_extensions()`。
+它只装配宿主，不提前发送首帧的连接通知。真实握手仍执行扩展鉴权和原生校验，沿用 10 秒超时。
+本用例验证凭据传递和注销，不测冷启动耗时；禁用扩展会失去宿主生命周期覆盖，延长超时仍依赖运行环境。
+握手超时对照和退出检查见[故障记录](../bugfix/channel_manager/web/B_20261228_2243_web-test-runtime-isolation.md)。

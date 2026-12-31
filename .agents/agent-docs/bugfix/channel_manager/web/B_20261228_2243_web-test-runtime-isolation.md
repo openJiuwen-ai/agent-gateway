@@ -19,6 +19,8 @@ files:
   - tests/unit_tests/channel/test_web_revocation_gate.py
   - tests/unit_tests/extensions/test_agentos_handshake_identity.py
   - tests/unit_tests/extensions/test_agentos_workspace_chat_auth.py
+  - tests/unit_tests/gateway/test_credential_network_contract.py
+  - tests/unit_tests/gateway/test_e2a_proxy.py
   - tests/unit_tests/gateway/test_expert_upload_guard.py
   - tests/unit_tests/gateway/test_gateway_listener_lifecycle.py
   - tests/unit_tests/gateway/test_inbound_identity_projection.py
@@ -145,3 +147,43 @@ Windows，Python 3.11.18、3.14.0，基线 `8b1b408d1`。新进程单跑
   及 Runtime、登录、AG-UI 三份单测，各 120 项通过（与前组重叠 107 项）。十种顺序混排各 100 次通过。
 - 预置另一循环的真实宿主和 CLI 后，四项单测及 WSS 鉴权均通过，无新宿主构建，原对象逐项恢复。
   此验证不衡量生产环境的扩展启动耗时，未连接外部 AgentServer。
+
+## 2026-12-30：凭据握手与回放分别留下本机 CLI
+
+Windows / Python 3.14.0，基线 `2616fd3d5`。在同一进程用 `python -m pytest --no-cov -q -o log_cli=false`
+依次运行以下节点（前 3 个文件位于 `tests/unit_tests/gateway/`）：
+
+1. `test_credential_network_contract.py::test_web_ws_and_http_use_explicit_credentials_over_real_as_network`
+2. `test_enterprise_link_mtls.py::test_web_channel_keeps_http_and_websocket_without_mtls[personal-default]`
+3. `test_e2a_proxy.py::test_chat_send_and_runtime_replay_use_same_web_application`（3 个参数）
+4. `tests/integration/gateway/test_listener_tls.py::test_web_listener_enforces_handshake_auth_over_wss`
+
+基线 4 通过、2 失败。第 1 项握手经 `start_extensions` 装配，但结束时只停止自建的 uvicorn
+和消息派发等服务；第 3 项经 `ensure_extensions` 装配，注销 socket 不会停止宿主。
+第 2、4 项分别在关闭前一轮 CLI 时触发 `_stop_serving` 属性错误。第 2 项未启用 mTLS，
+因此该错误不依赖企业证书校验是否成功。
+
+最初尝试两处都禁用扩展，关闭错误消失，但第 2 项成为首个装配宿主的测试，
+在 Python 3.14 和 3.11 分别遇到过 `httpx.ConnectTimeout`。未据此增大超时。
+凭据测试改为保留真实握手并在原循环关闭通道，只有直接送帧的回放测试复用原生传输夹具。
+
+- Python 3.11.18 基线同样 4 通过、2 失败。修复后两个版本均 6 通过。
+  `pytest.main` 在每个节点结束时观察装配、CLI 及其环境变量，6 项均无残留。
+- Python 3.11.18 在握手后确认宿主与 CLI 已发布，再注入断言失败。观察到 uvicorn、通道、
+  StubAgentServer 依次停止，原断言仍可见，装配、CLI 及其环境变量均已清空。
+- 同版本合跑 A2A 频道与入站边界、凭据网络和流水线、本地凭据、E2A 代理、应用装配、
+  Web 模式转发、企业 mTLS、扩展鉴权/请求/生命周期/传输事件及 TLS 和 CLI 集成测试，
+  353 通过，1 项因缺少 wave 4 gateway ops 跳过。未接外部 AgentServer。
+
+## 2026-12-31：凭据测试首次握手等待扩展冷启动
+
+Windows / Python 3.11.18，在 `8b1b408d1` 上单跑 `test_credential_network_contract.py`，
+保留 `--cov=agent_gateway`，可在 `connect()` 复现 `timed out during opening handshake`。
+仅补充停机清理仍会失败：以客户端调用 `connect()` 为起点，0.033 秒进入
+`start_extensions()`，12.527 秒才完成，已超过 `open_timeout=10`。3.14.0 同次对照
+9.366 秒完成并通过，不能用一次通过排除时序问题。
+
+改为在测试准备期间启动同一个宿主。上述 6 项顺序回归开启覆盖率后，两版均全部通过；
+3.11 首次装配用了 13.075 秒，发起连接时装配已完成，握手再次调用同一入口直接返回。
+逐项检查装配和 CLI 均已释放。3.11 在握手后注入断言，原断言可见，通道和本地服务仍被回收。
+这些结果只验证测试时序和资源归属，不代表生产握手提速。

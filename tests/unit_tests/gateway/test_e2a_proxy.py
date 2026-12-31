@@ -95,6 +95,7 @@ async def test_proxy_preserves_authoritative_routing_metadata(method):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("native_web_transport")
 @pytest.mark.parametrize(
     ("app_id", "expected"),
     [(None, "default"), ("", "default"), ("web-app", "web-app")],
