@@ -42,6 +42,7 @@ generated: true
 | [southbound/orchestration](#module-southbound-orchestration) |
 | [southbound/orchestration/managed](#module-southbound-orchestration-managed) |
 | [storage_assembly](#module-storage_assembly) |
+| [tests/unit_tests/extensions](#module-tests-unit_tests-extensions) |
 | [transport](#module-transport) |
 
 <a id="module-agentos"></a>
@@ -352,6 +353,16 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261218-1209-ag-ui-shared-thread-store](active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | in-development | Yukuan Jia | storage | 2026-12-22 |
+
+<a id="module-tests-unit_tests-extensions"></a>
+
+## tests/unit_tests/extensions
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261230-1936-workspace-link-fixtures](active/D-20261230-1936-workspace-link-fixtures/design.md) | 托管工作区目录链接测试设计方案 | in-development | mingo007 | tooling | 2026-12-30 |
 
 <a id="module-transport"></a>
 
