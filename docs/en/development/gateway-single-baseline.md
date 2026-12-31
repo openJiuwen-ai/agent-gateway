@@ -154,8 +154,11 @@ The single-process host creates one `application/single.py::AgentPrewarmSync` pe
 Initial configuration, channel changes and local configuration reloads share a debounce
 task. A separate task syncs every 60 seconds. Before sending, the synchronizer checks
 the opt-in switch again and reads, deduplicates and sorts the current channel IDs,
-excluding ACP and A2A. After stopping configuration work and before stopping A2A,
-the host cancels and awaits the debounce task first, then the periodic task.
+excluding ACP and A2A. Web saves can schedule work before the first periodic start.
+After stopping configuration work and before stopping A2A, the host calls `stop()`.
+It rejects late requests before cancelling and awaiting the debounce and periodic tasks.
+Repeated stops share the same cleanup. Only an explicit `start()` after cleanup
+allows the synchronizer to accept work again.
 
 `test_optional_channels_lifecycle.py` checks ownership, retries and cleanup.
 The process test `test_gateway_optional_channels_lifecycle.py` checks the host's
