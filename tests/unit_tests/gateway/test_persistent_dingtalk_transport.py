@@ -467,15 +467,14 @@ async def test_stop_gives_up_on_a_callback_that_ignores_cancellation(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_stop_cancels_a_callback_scheduled_while_draining():
+async def test_stop_refuses_new_callbacks_while_draining():
     channel = _channel()
     started = asyncio.Event()
-    late_tasks = []
-    http_closed_after_late_cancel = []
+    events = []
 
     async def callback(event):
         if event.message_id == "late":
-            await asyncio.Event().wait()
+            events.append("unexpected delivery")
             return
         started.set()
         try:
@@ -483,10 +482,10 @@ async def test_stop_cancels_a_callback_scheduled_while_draining():
         finally:
             owned = set(channel._background_tasks)
             channel.enqueue_persistent_event(_callback(msgId="late"))
-            late_tasks.extend(set(channel._background_tasks) - owned)
+            events.append("rejected" if owned == channel._background_tasks else "scheduled")
 
     async def close_http():
-        http_closed_after_late_cancel.append(bool(late_tasks) and late_tasks[0].done())
+        events.append("closed")
 
     channel.set_persistent_inbound_callback(callback)
     channel._http.aclose.side_effect = close_http
@@ -495,10 +494,95 @@ async def test_stop_cancels_a_callback_scheduled_while_draining():
 
     await channel.stop()
 
-    assert len(late_tasks) == 1
-    assert late_tasks[0].cancelled()
-    assert http_closed_after_late_cancel == [True]
+    assert events == ["rejected", "closed"]
     assert not channel._background_tasks
+
+
+def _register_handler(channel):
+    channel._initialize_stream_client()
+    return channel._client.callback_handler_map[dingtalk_connect.ChatbotMessage.TOPIC]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_retired_sdk_callbacks_do_not_reach_the_host_after_stop_or_restart(persistent):
+    channel = _channel()
+    host = AsyncMock()
+    if persistent:
+        channel.set_persistent_inbound_callback(host)
+    else:
+        channel.config.agent_id = ""
+        channel.handle_incoming_message = host
+    old = _register_handler(channel)
+    frame = dingtalk_connect.CallbackMessage()
+    frame.headers.message_id = "frame-id"
+    frame.data = _callback()
+    acks = []
+
+    async def stop_stream():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            acks.append(await old.raw_process(frame))
+
+    async def close_http():
+        acks.append(await old.raw_process(frame))
+
+    channel._http.aclose.side_effect = close_http
+    channel._stream_task = asyncio.create_task(stop_stream())
+    await asyncio.sleep(0)
+    await channel.stop()
+    acks.append(await old.raw_process(frame))
+    current = _register_handler(channel)
+    acks.append(await old.raw_process(frame))
+    await asyncio.gather(*tuple(channel._background_tasks))
+    host.assert_not_awaited()
+    assert [ack.code for ack in acks] == [500] * 4
+    assert all(ack.headers.message_id == "frame-id" for ack in acks)
+    assert (await current.raw_process(frame)).code == 200
+    await asyncio.gather(*tuple(channel._background_tasks))
+    host.assert_awaited_once()
+    await channel.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persist_error", [False, True])
+async def test_old_download_finishing_after_restart_cannot_dispatch_or_reply(persist_error):
+    channel = _channel()
+    channel.config.agent_id = ""
+    old = _register_handler(channel)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def download(*args):
+        entered.set()
+        await release.wait()
+        if persist_error:
+            raise dingtalk_connect.AttachmentPersistError("unavailable")
+        return "old file", [{"name": "old"}]
+
+    channel.handle_file_message = download
+    channel.handle_incoming_message = AsyncMock()
+    channel.send_attachment_error_reply = AsyncMock()
+    frame = SimpleNamespace(data=_callback(msgtype="file"))
+    pending = asyncio.create_task(old.process(frame))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        await channel.stop()
+        current = _register_handler(channel)
+    finally:
+        release.set()
+        await asyncio.gather(pending)
+    await asyncio.gather(*tuple(channel._background_tasks))
+    assert pending.result()[0] == 500
+    channel.handle_incoming_message.assert_not_awaited()
+    channel.send_attachment_error_reply.assert_not_awaited()
+    channel.handle_file_message = AsyncMock(return_value=("new file", [{"name": "new"}]))
+    assert (await current.process(frame))[0] == 200
+    assert (await current.process(frame))[0] == 200
+    await asyncio.gather(*tuple(channel._background_tasks))
+    channel.handle_incoming_message.assert_awaited_once()
+    assert channel.handle_incoming_message.await_args.args[0].content == "new file"
+    await channel.stop()
 
 
 def test_routing_keys_keep_the_default_app_on_the_legacy_key():
