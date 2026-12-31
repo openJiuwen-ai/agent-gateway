@@ -347,6 +347,20 @@ _PERMISSIONS_ROUTES: tuple[WebHttpMappedRoute, ...] = (
         "permissions", "删除一条覆盖项",
         path_to_param={"id": "id"},
     ),
+    # 企业版会话级授权模式（默认权限 / 完全授权）：session_id 由 query / body 携带，
+    # 归属校验在 AgentServer 完成。
+    WebHttpMappedRoute(
+        "GET", "/permissions/session-authorization-mode",
+        "permissions.session.authorization_mode.get",
+        "permissions", "读取企业版当前会话授权模式",
+        query_keys=("session_id",),
+    ),
+    WebHttpMappedRoute(
+        "POST", "/permissions/session-authorization-mode",
+        "permissions.session.authorization_mode.set",
+        "permissions", "设置企业版当前会话授权模式（body.session_id + body.mode）",
+        accept_body=True,
+    ),
 )
 
 # ---------------------------------------------------------------------------

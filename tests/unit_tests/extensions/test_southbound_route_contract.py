@@ -115,6 +115,14 @@ _GATEWAY_ONLY: dict[str, str] = {
         "POST /workspace/quota-policies/refresh，Gateway 策略投影变更后南向通知；"
         "协议包 RUNTIME_HTTP_ROUTES 尚未登记该 REST 成员"
     ),
+    "permissions.session.authorization_mode.get": (
+        "企业版会话授权模式读取：AgentServer 已提供 GET /permissions/session-authorization-mode"
+        "（jiuwenswarm pod_rest_map）；协议包尚未登记该 REST 成员，Gateway 先行对齐南向 path"
+    ),
+    "permissions.session.authorization_mode.set": (
+        "企业版会话授权模式设置：AgentServer 已提供 POST /permissions/session-authorization-mode"
+        "（jiuwenswarm pod_rest_map）；协议包尚未登记该 REST 成员，Gateway 先行对齐南向 path"
+    ),
 }
 
 #: 协议包仍声明、Gateway 已下线的方法。新增项必须写明为什么、以及何时移除。
