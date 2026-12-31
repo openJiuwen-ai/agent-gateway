@@ -3,6 +3,7 @@
 """Concurrent abandoned calls may replace their original connection only once."""
 
 import asyncio
+import logging
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -28,6 +29,10 @@ def database(monkeypatch):
 
 @pytest.mark.parametrize("scenario", ["overlap", "late", "failure"])
 async def test_abandoned_queries_share_their_connection_replacement(monkeypatch, scenario, database, caplog):
+    # Keep log capture independent of the application's handler configuration.
+    logger = logging.Logger(store.__name__)
+    logger.addHandler(caplog.handler)
+    monkeypatch.setattr(store, "logger", logger)
     actor = store.TeamStoreActor()
     actor._loop = asyncio.get_running_loop()
     actor._thread = threading.current_thread()
@@ -104,6 +109,7 @@ async def test_abandoned_queries_share_their_connection_replacement(monkeypatch,
 
     monkeypatch.setattr(store, "asyncio", SimpleNamespace(
         run_coroutine_threadsafe=submit, current_task=asyncio.current_task,
+        create_task=asyncio.create_task,
         CancelledError=asyncio.CancelledError, shield=asyncio.shield,
     ))
 
@@ -130,6 +136,14 @@ async def test_abandoned_queries_share_their_connection_replacement(monkeypatch,
     database.assert_called_once()
     assert actor._reconnecting is None
     if scenario == "failure":
+        connections[0].disconnect.assert_awaited_once()
+        # Source masking can render the traceback and clear exc_info before any handler runs.
+        assert len(reconnects) == 2
+        assert all(task.exception() is connections[0].connect.side_effect for task in reconnects)
+        assert any(
+            record.levelno == logging.ERROR and "OSError: database unavailable" in logging.Formatter().format(record)
+            for record in caplog.records if record.name == store.__name__
+        )
         with pytest.raises(RuntimeError, match="not connected"):
             _ = actor.handler
         return
