@@ -277,7 +277,7 @@ class AuthSessionStore:
         self._by_session: dict[str, AuthSession] = {}
         self._by_user: dict[str, str] = {}
         self._loaded = False
-        self._loaded_mtime: int | None = None
+        self._loaded_stamp: tuple[int, int, int] | None = None
 
     def get(self, session_id: str) -> AuthSession | None:
         with self._lock:
@@ -374,11 +374,20 @@ class AuthSessionStore:
     def _session_file() -> Path:
         return auth_dir() / _SESSION_FILE_NAME
 
+    @staticmethod
+    def _archive_stamp(path: Path) -> tuple[int, int, int] | None:
+        # 原子替换可能保留相同的 mtime，文件标识仍会改变。
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return stat.st_dev, stat.st_ino, stat.st_mtime_ns
+
     def _ensure_loaded(self, *, force: bool = False) -> None:
         """从存档同步会话。
 
         jiuwenswarm 是**多进程**的：Gateway 负责登录并写存档，AgentServer 另一个
-        进程要读到同一份登录态。所以这里不能只加载一次——按存档 mtime 判断，
+        进程要读到同一份登录态。所以这里不能只加载一次——按文件标识和 mtime 判断，
         文件变了就重新加载，否则登录前启动的进程永远看不到登录。写操作前强制
         读取一次，避免文件系统时间戳粒度不足时用旧快照覆盖其他进程的更新。
         """
@@ -389,15 +398,11 @@ class AuthSessionStore:
         if not path.exists():
             self._loaded = True
             return
-        try:
-            mtime = path.stat().st_mtime_ns
-        except OSError:
-            mtime = None
-        if not force and self._loaded:
-            if mtime is not None and mtime == self._loaded_mtime:
-                return
+        stamp = self._archive_stamp(path)
+        if not force and self._loaded and stamp is not None and stamp == self._loaded_stamp:
+            return
         self._loaded = True
-        self._loaded_mtime = mtime
+        self._loaded_stamp = stamp
         self._by_session.clear()
         self._by_user.clear()
         try:
@@ -431,12 +436,10 @@ class AuthSessionStore:
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps({"v": _ARCHIVE_VERSION, "payload": payload}), encoding="utf-8")
             _restrict(tmp)
+            # 在发布前记录本次写入的标识，避免误记另一进程随后替换的版本。
+            stamp = self._archive_stamp(tmp)
             tmp.replace(path)
-            # 记下自己写出的 mtime：这不是外部变更，不该触发重新加载
-            try:
-                self._loaded_mtime = path.stat().st_mtime_ns
-            except OSError:
-                self._loaded_mtime = None
+            self._loaded_stamp = stamp
         except Exception as exc:  # noqa: BLE001 — 落盘失败不影响本次登录
             logger.warning("[Auth] 会话落盘失败（仅内存生效）: %s", exc)
 
