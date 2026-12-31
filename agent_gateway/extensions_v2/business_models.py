@@ -8,6 +8,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from e2a.message import ReqMethod
+
 
 def _mapping() -> Mapping[str, Any]:
     return {}
@@ -363,7 +365,7 @@ class SignedAccess:
 @dataclass(frozen=True, slots=True)
 class ControlInput:
     context: BusinessContext
-    operation: str
+    operation: ReqMethod
     args: Mapping[str, Any] = field(default_factory=_mapping)
     target: TargetSpec | None = None
 
@@ -441,6 +443,7 @@ ProjectResult = ProjectedFrames | Dropped | Rejected
 DeliveryResult = DeliveryPlan | Dropped | Rejected
 
 EVENT_MESSAGE_NORMALIZE = "gateway.message_normalize"
+EVENT_SOUTHBOUND_CONTROL = "gateway.southbound_control"
 # Event type -> (input model, allowed result types) used by business event validation.
 EVENT_CONTRACTS = {
     "gateway.admission_decide": (AdmissionInput, (Admitted, Rejected)),
@@ -456,7 +459,7 @@ EVENT_CONTRACTS = {
         FileInput,
         (FileStat, FileEntries, FileRead, FileWritten, FileMutation, SignedAccess, Rejected),
     ),
-    "gateway.southbound_control": (ControlInput, (ControlValue, ControlApplied, Rejected)),
+    EVENT_SOUTHBOUND_CONTROL: (ControlInput, (ControlValue, ControlApplied, Rejected)),
     "gateway.event_project": (ProjectInput, (ProjectedFrames, Dropped, Rejected)),
     "gateway.delivery_decide": (DeliveryInput, (DeliveryPlan, Dropped, Rejected)),
 }

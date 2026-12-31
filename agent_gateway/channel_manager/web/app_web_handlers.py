@@ -3484,52 +3484,94 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             label="path.select_files",
         )
 
-    async def _path_select_file(ws, req_id, params, _session_id):
-        if not isinstance(params, dict):
-            params = {}
+    async def _path_select_file(ws, req_id, params, session_id, user_id=None):
+        from collections.abc import Mapping
 
-        initial_dir = params.get("initial_dir")
-        initial_path = params.get("initial_path")
-        title = params.get("title")
-        if initial_dir is not None and not isinstance(initial_dir, str):
+        from agent_gateway.common.request_identity import (
+            WEB_IDENTITY_FIELDS, WEB_ROUTING_ID_FIELDS, apply_routing_metadata, web_routing_identity,
+        )
+        from e2a.message import ReqMethod
+
+        from agent_gateway.extensions_v2.business_models import (
+            EVENT_SOUTHBOUND_CONTROL, BusinessContext, ControlApplied, ControlInput, ControlValue, Rejected,
+        )
+        from agent_gateway.extensions_v2.business_runtime import invoke_business
+
+        routing_metadata = apply_routing_metadata(None, getattr(ws, "_web_routing", None))
+        routing_identity = web_routing_identity(routing_metadata)
+        routing_attributes = {
+            field: routing_identity[field]
+            for field in WEB_ROUTING_ID_FIELDS
+            if field in routing_identity
+        }
+        principal_id = user_id or routing_identity.get("user_id") or None
+        context = BusinessContext(
+            protocol="web", phase="southbound_control", principal_id=principal_id,
+            tenant_id=routing_identity.get("group_id"), session_id=session_id or None,
+            provenance="host" if principal_id else "anonymous",
+            attributes={"routing": routing_attributes} if routing_attributes else {},
+        )
+        host_params = params if isinstance(params, dict) else {}
+
+        async def native(value):
+            args = dict(host_params)
+            if isinstance(value.args, Mapping):
+                for key, item in value.args.items():
+                    if key in WEB_IDENTITY_FIELDS:
+                        continue
+                    args[key] = item
+
+            initial_dir = args.get("initial_dir")
+            initial_path = args.get("initial_path")
+            title = args.get("title")
+            if initial_dir is not None and not isinstance(initial_dir, str):
+                return Rejected("BAD_REQUEST", "initial_dir must be string")
+            if initial_path is not None and not isinstance(initial_path, str):
+                return Rejected("BAD_REQUEST", "initial_path must be string")
+            if title is not None and not isinstance(title, str):
+                return Rejected("BAD_REQUEST", "title must be string")
+
+            resolved_initial_dir = initial_dir.strip() if isinstance(initial_dir, str) else None
+            if isinstance(initial_path, str) and initial_path.strip():
+                resolved_initial_dir = str(Path(initial_path.strip()).expanduser().parent)
+
+            from agent_gateway.channel_manager.web.directory_picker import select_file_native
+
+            try:
+                selected = await asyncio.to_thread(
+                    select_file_native,
+                    initial_dir=resolved_initial_dir,
+                    title=title.strip() if isinstance(title, str) else None,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[path.select_file] picker unavailable: %s", exc)
+                return Rejected("UNSUPPORTED", str(exc))
+
+            if not selected:
+                return ControlValue({"path": None, "cancelled": True})
+            return ControlValue({"path": selected, "cancelled": False})
+
+        result = await invoke_business(
+            EVENT_SOUTHBOUND_CONTROL,
+            ControlInput(context, ReqMethod.PATH_SELECT_FILE, host_params),
+            native,
+        )
+        if isinstance(result, Rejected):
+            await channel.send_response(ws, req_id, ok=False, error=result.message, code=result.code)
+        elif isinstance(result, ControlValue):
+            await channel.send_response(ws, req_id, ok=True, payload=result.value)
+        elif isinstance(result, ControlApplied):
+            state = result.state
+            if not isinstance(state, Mapping):
+                await channel.send_response(
+                    ws, req_id, ok=False, error="invalid path.select_file result", code="INTERNAL_ERROR",
+                )
+            else:
+                await channel.send_response(ws, req_id, ok=True, payload=dict(state))
+        else:
             await channel.send_response(
-                ws, req_id, ok=False, error="initial_dir must be string", code="BAD_REQUEST",
+                ws, req_id, ok=False, error="invalid path.select_file result", code="INTERNAL_ERROR",
             )
-            return
-        if initial_path is not None and not isinstance(initial_path, str):
-            await channel.send_response(
-                ws, req_id, ok=False, error="initial_path must be string", code="BAD_REQUEST",
-            )
-            return
-        if title is not None and not isinstance(title, str):
-            await channel.send_response(
-                ws, req_id, ok=False, error="title must be string", code="BAD_REQUEST",
-            )
-            return
-
-        resolved_initial_dir = initial_dir.strip() if isinstance(initial_dir, str) else None
-        if isinstance(initial_path, str) and initial_path.strip():
-            resolved_initial_dir = str(Path(initial_path.strip()).expanduser().parent)
-
-        from agent_gateway.channel_manager.web.directory_picker import select_file_native
-
-        try:
-            selected = await asyncio.to_thread(
-                select_file_native,
-                initial_dir=resolved_initial_dir,
-                title=title.strip() if isinstance(title, str) else None,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("[path.select_file] picker unavailable: %s", exc)
-            await channel.send_response(
-                ws, req_id, ok=False, error=str(exc), code="UNSUPPORTED",
-            )
-            return
-
-        if not selected:
-            await channel.send_response(ws, req_id, ok=True, payload={"path": None, "cancelled": True})
-            return
-        await channel.send_response(ws, req_id, ok=True, payload={"path": selected, "cancelled": False})
 
     async def _memory_compute(ws, req_id, params, session_id):
         if _HAS_PSUTIL:
