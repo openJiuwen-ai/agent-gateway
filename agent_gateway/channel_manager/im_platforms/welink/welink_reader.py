@@ -128,26 +128,33 @@ class WelinkReader:
         return {key: channel for key, channel in tuple(self.channels.items())
                 if (key, channel.config.agent_id) in targets}
 
+    def _history_jobs(self, messages: list[WelinkHistoryMessage]) -> list[dict[str, Any]]:
+        """Plan one group's page before any ordinary delivery can establish visibility."""
+        page = self._poller.catchup_page
+        if page is None and not messages:
+            return []
+        group = page[0] if page is not None else messages[0].group_id
+        jobs = []
+        agents = {}
+        for credential, channel in self._eligible(group).items():
+            key = self._key(credential, group)
+            if key not in self._seen:
+                if page is None:
+                    continue
+                jobs.append({'prepare_catchup': True, 'group': group, 'credential': credential, 'seen_key': key,
+                             'history': [asdict(item) for item in page[1]],
+                             'target_agents': {credential: channel.config.agent_id}})
+            agents[credential] = channel.config.agent_id
+        for item in messages:
+            jobs.append({'message': asdict(item), 'targets': list(agents),
+                         'target_agents': agents.copy(), 'commit': True})
+        return jobs
+
     async def scan(self) -> None:
         if not self._pending:
             messages = await asyncio.to_thread(self._poller.poll)
-            jobs = []
-            page = self._poller.last_page
-            if page is not None:
-                group, history = page
-                for credential, channel in self._eligible(group).items():
-                    key = self._key(credential, group)
-                    if key in self._seen:
-                        continue
-                    jobs.append({'prepare_catchup': True, 'group': group, 'credential': credential, 'seen_key': key,
-                                 'history': [asdict(item) for item in history],
-                                 'target_agents': self._target_agents([credential])})
-            for item in messages:
-                targets = list(self._eligible(item.group_id))
-                jobs.append({'message': asdict(item), 'targets': targets,
-                             'target_agents': self._target_agents(targets), 'commit': True})
-            self._pending = jobs
-            write_checkpoint(self._pending_path, jobs)
+            self._pending = self._history_jobs(messages)
+            write_checkpoint(self._pending_path, self._pending)
         while self._pending:
             job = self._pending[0]
             if job.get('prepare_catchup'):
