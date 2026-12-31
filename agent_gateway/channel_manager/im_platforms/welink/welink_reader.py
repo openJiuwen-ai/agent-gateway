@@ -14,7 +14,9 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 
-from .welink_messages import WelinkHistoryMessage, WelinkMedia, select_new_messages
+from .facts import welink_connection_key
+from .welink_cli import WelinkCli
+from .welink_messages import WelinkHistoryMessage, WelinkMedia, parse_auth_status, select_new_messages
 from .welink_poller import CursorStore, WelinkPoller
 from .welink_subscriptions import MentionSubscriptions
 
@@ -22,6 +24,31 @@ if TYPE_CHECKING:
     from .welink_connect import WelinkChannel
 
 logger = logging.getLogger(__name__)
+
+
+def auth_recheck_due(last_success: float, now: float, *, interval: float = 600) -> bool:
+    """Retry failures on every tick and cache successful checks for ten minutes."""
+    return last_success <= 0 or now - last_success >= interval
+
+
+async def refresh_reader_auth(cli: WelinkCli, account: str, last_success: float) -> float:
+    """Return the timestamp authorizing polling, or zero to defer polling and replay."""
+    now = time.monotonic()
+    if not auth_recheck_due(last_success, now):
+        return last_success
+    try:
+        status = await asyncio.to_thread(cli.auth_status)
+    except Exception:
+        return 0.0
+    if not status.ok:
+        return 0.0
+    logged_in, resolved = parse_auth_status(status.stdout, status.stderr)
+    # As at QR login, a status-only CLI may use the declared account but cannot contradict it.
+    if not logged_in or not account.strip():
+        return 0.0
+    if resolved and welink_connection_key(resolved) != welink_connection_key(account):
+        return 0.0
+    return now
 
 
 def read_checkpoint(path: Path) -> Any:
@@ -198,15 +225,11 @@ class WelinkReader:
             write_checkpoint(self._pending_path, self._pending)
 
     async def run(self) -> None:
-        from .welink_connect import auth_recheck_due
-
         while True:
             try:
-                channel = next(iter(self.channels.values()), None)
-                now = time.monotonic()
-                if channel is not None and auth_recheck_due(self._auth_ok_at, now):
-                    self._auth_ok_at = now if await asyncio.to_thread(channel._logged_in) else 0
-                if self._auth_ok_at:
+                if self.channels:
+                    self._auth_ok_at = await refresh_reader_auth(self._cli, self.account, self._auth_ok_at)
+                if self.channels and self._auth_ok_at:
                     await self.scan()
             except asyncio.CancelledError:
                 raise
