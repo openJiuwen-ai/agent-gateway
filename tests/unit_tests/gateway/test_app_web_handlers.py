@@ -1116,6 +1116,65 @@ async def test_path_select_file_returns_selected_path(
 
 
 @pytest.mark.asyncio
+async def test_path_select_file_scopes_filters_to_one_dialog(monkeypatch, tmp_path):
+    from agent_gateway.channel_manager.web import directory_picker
+
+    channel = _bind()
+    selected = tmp_path / "report.CsV"
+    dialog = Mock(side_effect=[str(selected), str(tmp_path / "claude.cmd")])
+    monkeypatch.setattr(directory_picker, "sys", SimpleNamespace(platform="win32"))
+    filedialog = SimpleNamespace(askopenfilename=dialog)
+    monkeypatch.setattr(directory_picker, "run_tk_dialog", lambda **kw: kw["ask_fn"](None, filedialog))
+    selected.touch()
+    await channel.methods["path.select_file"](
+        object(), "filtered", {"initial_path": str(tmp_path), "extensions": [".XLSX", " csv ", ".Csv"]}, "s",
+    )
+    assert channel.responses[-1]["payload"] == {"path": str(selected.resolve()), "cancelled": False}
+    assert dialog.call_args.kwargs["initialdir"] == str(tmp_path.resolve())
+    assert dialog.call_args.kwargs["filetypes"] == [("Supported files", ("*.xlsx", "*.csv"))]
+
+    cli = {"cli_agent": "claude", "initial_path": str(selected), "title": "Choose Claude"}
+    await channel.methods["path.select_file"](object(), "cli", cli, "s")
+    assert channel.responses[-1]["payload"]["path"] == str((tmp_path / "claude.cmd").resolve())
+    assert dialog.call_args.kwargs["initialdir"] == str(tmp_path.resolve())
+    assert dialog.call_args.kwargs["title"] == "Choose Claude"
+    assert dialog.call_args.kwargs["filetypes"] == [("Executable files", "*.exe"), ("All files", "*.*")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extensions", [None, []])
+async def test_path_select_file_falls_back_to_initial_dir(monkeypatch, tmp_path, extensions):
+    dialog = Mock(return_value=None)
+    monkeypatch.setattr("agent_gateway.channel_manager.web.directory_picker.select_file_native", dialog)
+    channel = _bind()
+    params = {"initial_dir": str(tmp_path), "initial_path": str(tmp_path / "lost" / "cli"), "extensions": extensions}
+    await channel.methods["path.select_file"](object(), "fallback", params, "s")
+    dialog.assert_called_once_with(initial_dir=str(tmp_path), title=None)
+    assert channel.responses[-1]["payload"] == {"path": None, "cancelled": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extensions", ["csv", {}, [None], ["."], ["*.csv"], ["../csv"], ["csv", "x|*"]])
+async def test_path_select_file_rejects_invalid_filters(monkeypatch, extensions):
+    dialog = Mock()
+    monkeypatch.setattr("agent_gateway.channel_manager.web.directory_picker.select_file_native", dialog)
+    channel = _bind()
+    await channel.methods["path.select_file"](object(), "invalid", {"extensions": extensions}, "s")
+    assert channel.responses[-1]["code"] == "BAD_REQUEST"
+    dialog.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_path_select_file_rejects_mismatched_result_without_retry(monkeypatch):
+    dialog = Mock(return_value="report.csv.exe")
+    monkeypatch.setattr("agent_gateway.channel_manager.web.directory_picker.select_file_native", dialog)
+    channel = _bind()
+    await channel.methods["path.select_file"](object(), "mismatch", {"extensions": ["csv"]}, "s")
+    assert channel.responses[-1]["code"] == "BAD_REQUEST"
+    dialog.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_path_select_file_returns_cancelled(monkeypatch: pytest.MonkeyPatch) -> None:
     channel = FakeWebChannel()
     monkeypatch.setattr(

@@ -95,6 +95,7 @@ generated: true
 | [B_20261208_0918_welink-bindings-edition-check-at-import](channel_manager/web/B_20261208_0918_welink-bindings-edition-check-at-import.md) | B | WeLink 本地接口在并行单测中偶发被判为企业版而拒绝 | yechenzhen | 无独立 D：单模块的测试隔离缺陷修复，WeLink 本地接口的企业版判定规则没有变化，无独立设计。 |
 | [B_20261209_1436_enterprise_export_download](channel_manager/B_20261209_1436_enterprise_export_download.md) | B | 企业版资产导出下载 400/502，且 HTTP 北向仅企业版挂载 | whds5279 | 无独立 D：企业平面 download 按 token/url 分流，缺路由三元组改为 400，资产 HTTP 北向只在企业版挂载。 |
 | [B_20261220_1321_session-delete-completion](channel_manager/web/B_20261220_1321_session-delete-completion.md) | B | 会话删除失败时保留上下文，完成快照先到时仍能释放 | mingo007 | 无独立 D：修正既有会话删除结果的判断和轮询时序，不改变 RPC 或事件格式。 |
+| [B_20261231_1135_web-file-picker](channel_manager/web/B_20261231_1135_web-file-picker.md) | B | 单文件选择器误开父目录且无法按扩展名筛选 | lizhiyuan | 无独立 D：修复现有本地单文件选择器，新增可选筛选参数，沿用原有返回格式，无独立设计文档。 |
 
 <a id="module-common"></a>
 

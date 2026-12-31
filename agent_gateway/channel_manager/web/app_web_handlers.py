@@ -3994,18 +3994,19 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             )
             return
 
-        resolved_initial_dir = initial_dir.strip() if isinstance(initial_dir, str) else None
-        if isinstance(initial_path, str) and initial_path.strip():
-            resolved_initial_dir = str(Path(initial_path.strip()).expanduser().parent)
-
-        from agent_gateway.channel_manager.web.directory_picker import select_file_native
+        from agent_gateway.channel_manager.web.directory_picker import InvalidFileSelection, select_file_from_request
 
         try:
             selected = await asyncio.to_thread(
-                select_file_native,
-                initial_dir=resolved_initial_dir,
-                title=title.strip() if isinstance(title, str) else None,
+                select_file_from_request,
+                initial_dir=initial_dir,
+                initial_path=initial_path,
+                title=title,
+                extensions=params.get("extensions"),
             )
+        except InvalidFileSelection as exc:
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST")
+            return
         except Exception as exc:  # noqa: BLE001
             logger.warning("[path.select_file] picker unavailable: %s", exc)
             await channel.send_response(
